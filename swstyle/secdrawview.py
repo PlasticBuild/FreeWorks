@@ -192,20 +192,20 @@ _DONE = []
 
 
 def install():
-    """Wraps the View Palette's place() and the drawing views' named orientation (Model View's More views)."""
+    """Wraps the View Palette's place_view() and the drawing views' named orientation (Model View's More views)."""
     if _DONE:
         return
     _DONE.append(True)
     from . import drawpalette as DP, drawings as D
-    place0 = DP.place
+    place0 = DP.place_view
 
-    def place(page, doc, name, at, *a, **k):
+    def place_view(page, doc, name, at, *a, **k):
         v = place0(page, doc, name, at, *a, **k)
         if v is not None and isinstance(name, str) and name.startswith(DP.NAMED):
             after_named(v, name[len(DP.NAMED):])
         return v
-    place.__wrapped__ = place0
-    DP.place = place
+    place_view.__wrapped__ = place0
+    DP.place_view = place_view
 
     named0 = getattr(D, "_name_orientation", None)
     if named0 is not None:

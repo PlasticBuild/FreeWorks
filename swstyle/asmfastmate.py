@@ -158,9 +158,10 @@ def recognised(comp):
 
 def pick_hole(asm, link, info, pick=None, point=None):
     """(component, hole face) the fastener goes in: the face dropped on, else the nearest that fits."""
+    from . import toolbox
     holes = _holes(asm, link)
     if pick is not None:
-        comp, sub = pick[0], str(pick[1]).split(".")[-1]
+        comp, sub = pick[0], toolbox._of_whole(pick[0], str(pick[1])).split(".")[-1]
         for h in holes:
             if h[0] is comp and h[1] == sub:
                 return h
@@ -206,7 +207,8 @@ def auto_mate(asm, link, pick=None, point=None):
         on_far = seat is not st["seat"]
         want = -st["into"] if on_far else st["into"]
         n = App.Vector(info["seat_normal"])
-        rot = App.Rotation(n, want)
+        from . import leastturn
+        rot = leastturn.onto(n, want)
         seat_face = toolbox.global_shape(seat[0]).getElement(seat[1])
         level = (seat_face.CenterOfMass - st["centre"]).dot(st["into"])
         centre = st["centre"] + st["into"] * level

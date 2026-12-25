@@ -45,7 +45,7 @@ def read(path):
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
         text = raw.decode("cp1252", "replace")
-    lines = text.splitlines()
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")      # not at the other line ends a text may hold
     tags = []
     for i in range(0, len(lines) - 1, 2):
         try:
@@ -54,6 +54,20 @@ def read(path):
         except ValueError:
             continue
     return tags
+
+
+def one_line_texts(path):
+    """path, a DXF TechDraw wrote: a dimension's text of several lines as one tag. TechDraw writes its line ends as they
+    are, and from there on every line was taken for something else: the views were lost."""
+    data = open(path, "rb").read().replace(b"\r\n", b"\n")
+    text = rb"((?:(?!\n  0\n).)*?)"
+    good = re.sub(rb"(\n 40\n[^\n]*\n  1\n)" + text + rb"(\n  7\nSTANDARD\n)",
+                  lambda m: m.group(1) + m.group(2).replace(b"\n", b" ") + m.group(3), data, flags=re.S)
+    good = re.sub(rb"(\n 70\n[^\n]*\n  1\n)" + text + rb"(\n  3\nSTANDARD\n100\nAcDb)",
+                  lambda m: m.group(1) + m.group(2).replace(b"\n", rb"\P") + m.group(3), good, flags=re.S)
+    if good != data:
+        with open(path, "wb") as f:
+            f.write(good)
 
 
 def sections(tags):
@@ -116,6 +130,8 @@ def scale_entity(ent, k):
         if code == 40 and kind not in ("ELLIPSE", "SPLINE"):
             scale = True
         if code in (41, 43) and kind in ("MTEXT", "LWPOLYLINE", "VERTEX", "POLYLINE"):
+            scale = True
+        if kind == "HATCH" and code in (41, 43, 44, 45, 46, 49):
             scale = True
         if kind == "INSERT" and code in (41, 42, 43):
             scale = False
@@ -264,6 +280,67 @@ def _plain(text):
     return t.replace("{", "").replace("}", "")
 
 
+def _hatch_lines(ent, common):
+    """A HATCH of section_hatches as R12, which has no hatches, can have it: the lines it is drawn with, a filled one
+    as triangles."""
+    loops, rows, left, solid = [], [], 0, False
+    for code, v in ent:
+        if code == 93:
+            loops.append([])
+            left = int(v)
+        elif code == 10 and left:
+            x = float(v)
+        elif code == 20 and left:
+            loops[-1].append((x, float(v)))
+            left -= 1
+        elif code == 70:
+            solid = v.strip() == "1"
+        elif code == 53:
+            rows.append([float(v)])
+        elif rows and code in (43, 44, 45, 46, 49):
+            rows[-1].append(float(v))
+    if solid:
+        from . import drawdxfnotes
+        return [[(0, "SOLID")] + common + [(c + k, _fmt(q)) for k, p in enumerate((a, b, d, d)) for c, q in
+                                          ((10, p[0]), (20, p[1]), (30, 0.0))]
+                for a, b, d in drawdxfnotes._filled(loops)]
+    return [[(0, "LINE")] + common + [(10, _fmt(a[0])), (20, _fmt(a[1])), (30, "0.0"),
+                                     (11, _fmt(b[0])), (21, _fmt(b[1])), (31, "0.0")]
+            for row in rows for a, b in _pattern_lines(loops, *row)]
+
+
+def _pattern_lines(loops, angle, x0, y0, dx, dy, *dashes):
+    """One row of a hatch pattern (degrees, a point, the step to the next line, dash lengths, gaps below 0) as the lines
+    inside loops (even-odd)."""
+    ux, uy = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+    gap, along, whole = dy * ux - dx * uy, dx * ux + dy * uy, sum(abs(d) for d in dashes)
+    if abs(gap) < 1e-6 or dashes and whole < 1e-6:
+        return []
+    edges = [((p[0] - x0, p[1] - y0), (q[0] - x0, q[1] - y0)) for pts in loops for p, q in zip(pts, pts[1:] + pts[:1])]
+    far = sorted((p[1] * ux - p[0] * uy) / gap for p, _q in edges)
+    out = []
+    for j in range(math.floor(far[0]), math.ceil(far[-1]) + 1) if far else ():
+        o, cuts = (j + 1e-7) * gap, []
+        for p, q in edges:
+            a, b = p[1] * ux - p[0] * uy - o, q[1] * ux - q[0] * uy - o
+            if (a < 0) != (b < 0):
+                t = a / (a - b)
+                cuts.append((p[0] + (q[0] - p[0]) * t) * ux + (p[1] + (q[1] - p[1]) * t) * uy)
+        cuts.sort()
+        for a, b in zip(cuts[0::2], cuts[1::2]):
+            parts = [(a, b)] if not dashes else []
+            if dashes:
+                s = j * along + math.floor((a - j * along) / whole) * whole
+                while s < b:
+                    for d in dashes:
+                        if d >= 0 and s + d >= a and s <= b:
+                            parts.append((max(s, a), min(s + d, b)))
+                        s += abs(d)
+            out += [((x0 + ux * s - uy * o, y0 + uy * s + ux * o), (x0 + ux * t - uy * o, y0 + uy * t + ux * o))
+                    for s, t in parts]
+    return out
+
+
 def to_r12(ent, splines=True):
     kind = ent[0][1]
     common = _common(ent)
@@ -284,7 +361,9 @@ def to_r12(ent, splines=True):
         if 50 in g:
             e.append((50, _fmt(g[50])))
         return [e]
-    if kind in ("HATCH", "IMAGE", "IMAGEDEF", "WIPEOUT", "LEADER", "MLEADER", "VIEWPORT", "ACAD_TABLE"):
+    if kind == "HATCH":
+        return _hatch_lines(ent, common)
+    if kind in ("IMAGE", "IMAGEDEF", "WIPEOUT", "LEADER", "MLEADER", "VIEWPORT", "ACAD_TABLE"):
         return []
     out, skip = [], False
     for code, v in ent:
@@ -392,7 +471,7 @@ def shift_entity(ent, dx):
     keep = _VECTORS.get(ent[0][1], ())
     out = []
     for code, v in ent:
-        f = _num(v) if 10 <= code <= 18 and code not in keep else None
+        f = _num(v) if 10 <= code <= 18 and code not in keep or code == 43 and ent[0][1] == "HATCH" else None
         out.append((code, _fmt(f + dx)) if f is not None else (code, v))
     return out
 
@@ -431,7 +510,7 @@ def doc_units(doc):
 
 
 def convert(src, dst, version=DEFAULT_VERSION, scale=1.0, splines=True, font="TrueType", more=(), hidden=None, merge=0.0,
-            extra=(), layers=None, view_blocks=None, units=4):
+            extra=(), layers=None, view_blocks=None, units=4, sheets=None, looks=()):
     """TechDraw's DXF src rewritten to dst for the Export Options. With the defaults dst is a plain copy.
     more: [(path, dx)] other sheets' DXFs put in the same file dx to the right (All sheets to one file).
     hidden: {"lines": [(dx, hidden edge)], "linetype": HIDDEN or SLD-Dashed} (hidden_lines): TechDraw writes the
@@ -444,9 +523,12 @@ def convert(src, dst, version=DEFAULT_VERSION, scale=1.0, splines=True, font="Tr
     the sheet format on FORMAT), with line weights in 2000 and later.
     view_blocks: [{TechDraw layer: view block name}] one per sheet (src first): Export drawing views as blocks, the
     entities of each view (and its annotations) in a block of that name, with an INSERT of it.
-    units: the $INSUNITS written (units105; scale already holds the change from millimetres)."""
+    units: the $INSUNITS written (units105; scale already holds the change from millimetres).
+    sheets: [drawdxfnotes.Sheet or None] one per sheet (src first): what the sheet does not show is left out, and its
+    dimensions look as they do on the sheet, tolerances and leader lines included.
+    looks: one per sheet (src first): its lines with a look of their own (line_looks)."""
     UNITS_CODE[0] = units
-    if (hidden and hidden.get("lines")) or merge > 0 or extra or layers or view_blocks:
+    if (hidden and hidden.get("lines")) or merge > 0 or extra or layers or view_blocks or any(sheets or ()) or any(looks):
         pass
     elif not more and version == TECHDRAW_VERSION and scale == 1.0 and splines and font == "TrueType" and units == 4:
         if src != dst:
@@ -459,14 +541,20 @@ def convert(src, dst, version=DEFAULT_VERSION, scale=1.0, splines=True, font="Tr
     anon = [0]
     for n, (path, dx) in enumerate([(src, 0.0)] + list(more)):
         secs = sections(read(path))
+        sheet = sheets[n] if sheets and n < len(sheets) else None
+        own = looks[n] if n < len(looks) else {}
+        gone, dims, said = (sheet.hidden | sheet.own, sheet.dims, sheet.texts) if sheet is not None else ((), {}, {})
         if tables is None:
             tables = secs.get("TABLES", [])
         blocks = []                       # (name, flags, base, entities)
         rename = {}
         for b in _blocks(secs.get("BLOCKS", [])):
             name = b[0]
-            if name.upper() in ("*MODEL_SPACE", "*PAPER_SPACE", "$MODEL_SPACE", "$PAPER_SPACE"):
+            if name.upper() in ("*MODEL_SPACE", "*PAPER_SPACE", "$MODEL_SPACE", "$PAPER_SPACE") or \
+                    (name.startswith("*") and name[1:] in gone):
                 continue
+            if name.startswith("*") and name[1:] in dims:
+                b = b[:3] + (dims[name[1:]],) + b[4:]
             if name.startswith("*"):
                 if n or not re.match(r"\*[DUXTA]\d+$", name):
                     anon[0] += 1
@@ -476,18 +564,27 @@ def convert(src, dst, version=DEFAULT_VERSION, scale=1.0, splines=True, font="Tr
             blocks.append(b)
         if n == 0 and hidden and hidden.get("lines"):
             tables = list(tables) + linetype_record(hidden.get("linetype", HIDDEN_LTYPES[0][0]), acad == "AC1009")
-        if n == 0 and extra:
-            known = {nm for nm, _d, _p in HIDDEN_LTYPES + CENTER_LTYPES}
-            want = sorted({_tag(e, 6) for e in extra} & known)
+        if (n == 0 and extra) or dims or own:
+            known = {nm for nm, _d, _p in HIDDEN_LTYPES + CENTER_LTYPES + LOOK_LTYPES} | set(SHEET_LTYPES)
+            want = {_tag(e, 6) for es in [extra if n == 0 else ()] + list(dims.values()) for e in es}
+            want |= {dict(tags or ()).get(6) for rows in own.values() for _edge_, tags in rows}
+            want = sorted(want & known)
             have = {_name(r) for r in _records(tables, "LTYPE")}
             for name in want:
                 if name not in have:
-                    tables = list(tables) + linetype_record(name, acad == "AC1009")
+                    tables = list(tables) + linetype_record(name, acad == "AC1009", scale)
         mine = [g for x0, g in (hidden or {}).get("lines", []) if abs(x0 - dx) < 1e-9]
         pre = []
         for e in split(secs.get("ENTITIES", [])):
+            if _tag(e, 8) in gone:
+                continue
+            if e[0][1] == "DIMENSION" and said.get(_tag(e, 8)):
+                e = [(c, said[_tag(e, 8)] if c == 1 else v) for c, v in e]
             if mine and is_hidden(e, mine):
                 e = with_linetype(e, hidden.get("linetype", "HIDDEN"))
+            e = with_look(e, own.get(_tag(e, 8), ()))
+            if e is None:
+                continue
             pre.append(scale_entity(shift_entity(e, dx), scale))
         if n == 0 and extra:
             pre.extend(scale_entity(e, scale) for e in extra)
@@ -497,9 +594,13 @@ def convert(src, dst, version=DEFAULT_VERSION, scale=1.0, splines=True, font="Tr
         grouped = {}
         for e in pre:
             w = _weight_of(e, layers)
-            home = vb.get(_tag(e, 8))
+            home, own_layer = vb.get(_tag(e, 8)), _tag(e, OWN_LAYER)
+            e = [t for t in e if t[0] != OWN_LAYER]
             for x in convert_one(e, splines):
                 x = _relayer(_renamed(x, rename), layers, w, acad)
+                if own_layer:
+                    own_layer = ((layers or {}).get("own") or {}).get(own_layer, own_layer)
+                    x = [(c, own_layer) if c == 8 else (c, v) for c, v in x]
                 if home:
                     if acad == "AC1009":
                         x = [(c, v) for c, v in x if c != 100]
@@ -515,6 +616,8 @@ def convert(src, dst, version=DEFAULT_VERSION, scale=1.0, splines=True, font="Tr
         for name, flags, base, bents in blocks:
             cb = []
             for e in bents:
+                if name.startswith("*"):                # a dimension's lines and text are drawn from here, not moved with it
+                    e = shift_entity(e, dx)
                 w = _weight_of(e, layers)
                 for x in convert_one(scale_entity(e, scale), splines):
                     cb.append(_relayer(_renamed(x, rename), layers, w, acad))
@@ -617,13 +720,30 @@ HIDDEN_LTYPES = (("HIDDEN", "Hidden __ __ __ __ __ __ __ __", (6.35, -3.175)),
 LINE_STYLES = ("AutoCAD standard styles", "Custom styles (SLD-Dashed)")
 
 
+SHEET_LTYPES = {}       # {name: (description, dash pattern in sheet mm)}: the dashes of what drawdxfnotes writes
+
+
+def dashed(pattern):
+    """The name of a line type with these dashes and gaps (sheet mm, a dash first): what is drawn dashed on the sheet has the
+    same dashes in the DXF."""
+    if len(pattern) % 2:
+        pattern = list(pattern) * 2
+    pat = [round(max(float(x), 0.01), 2) for x in pattern]
+    name = ("DASH_" + "_".join("%d" % round(x * 100) for x in pat))[:31]
+    SHEET_LTYPES[name] = ("Dashed " + "__ " * 6, tuple(x if i % 2 == 0 else -x for i, x in enumerate(pat)))
+    return name
+
+
 def hidden_linetype(style):
     return HIDDEN_LTYPES[1][0] if style == LINE_STYLES[1] else HIDDEN_LTYPES[0][0]
 
 
-def linetype_record(name, r12=False):
-    """A dashed LTYPE table record (tag list, starting with its 0 tag)."""
-    desc, pat = next(((d, p) for n, d, p in HIDDEN_LTYPES + CENTER_LTYPES if n == name), HIDDEN_LTYPES[0][1:])
+def linetype_record(name, r12=False, scale=1.0):
+    """A dashed LTYPE table record (tag list, starting with its 0 tag). scale: the drawing's, for the sheet's own dashes."""
+    desc, pat = next(((d, p) for n, d, p in HIDDEN_LTYPES + CENTER_LTYPES + LOOK_LTYPES if n == name), HIDDEN_LTYPES[0][1:])
+    if name in SHEET_LTYPES:
+        desc, pat = SHEET_LTYPES[name]
+        pat = [x * scale for x in pat]
     rec = [(0, "LTYPE"), (2, name), (70, "0"), (3, desc), (72, "65"), (73, str(len(pat))),
            (40, _fmt(sum(abs(x) for x in pat)))]
     for x in pat:
@@ -667,9 +787,8 @@ def hidden_lines(page):
     """The hidden edges the sheet's views show (Hidden Lines Visible: HardHidden) that TechDraw's DXF writes as
     plain lines, in sheet mm: [("line", a, b) | ("circle", centre, r)]. Hidden edges lying on a visible edge are
     left out (SolidWorks draws the visible line there)."""
-    import math as _m
-    from . import drawings as D
-    out = []
+    from . import drawcropdxf, drawings as D
+    out, crops = [], drawcropdxf.crops(page)
     for v in D.views_of(page):
         if not getattr(v, "HardHidden", False) or getattr(v, "SWShadeOf", ""):
             continue
@@ -678,12 +797,9 @@ def hidden_lines(page):
         except Exception:
             continue
         x0, y0 = D.view_position(v)
-        rot = _m.radians(float(getattr(v, "Rotation", 0.0) or 0.0))
-        c, s_ = _m.cos(rot), _m.sin(rot)
 
         def put(p):
-            x, y = p.x, -p.y               # view geometry Y points down
-            return (x0 + x * c - y * s_, y0 + x * s_ + y * c)
+            return (x0 + p.x, y0 - p.y)     # view geometry Y points down; a turned view's lines are turned already
 
         def geo(e):
             t = e.Curve.TypeId
@@ -705,11 +821,15 @@ def hidden_lines(page):
             if g[0] == "circle" and any(w[0] == "circle" and abs(w[2] - g[2]) < 0.02 and
                                         abs(w[1][0] - g[1][0]) < 0.02 and abs(w[1][1] - g[1][1]) < 0.02 for w in vis):
                 continue
+            if g[0] == "line" and v.Name in crops:
+                out += [("line", a, b) for a, b in drawcropdxf.cut_line(g[1], g[2], crops[v.Name][1])]
+                continue
             out.append(g)
     return out
 
 
 def _encode(v, enc):
+    v = v.replace("\u2300", "%%c").replace("\\U+2300", "%%c")      # the diameter sign as AutoCAD writes it: Arial has no U+2300
     if enc == "utf-8":
         return v
     out = []
@@ -925,8 +1045,8 @@ BEND_LAYER = "BEND_LINES"         # as the part's flat pattern DXF / DWG output 
 
 def bend_segments(page):
     """The bend lines of the sheet's flat pattern views, in sheet millimetres: [((x1, y1), (x2, y2))]."""
-    from . import drawings as D, drawviews as DV, drawtables as DT, drawannot as DA
-    out = []
+    from . import drawcropdxf, drawings as D, drawviews as DV, drawtables as DT, drawannot as DA
+    out, crops = [], drawcropdxf.crops(page)
     for v in D.views_of(page):
         try:
             lines = DT.bend_lines(v)
@@ -939,7 +1059,8 @@ def bend_segments(page):
         for e in lines:
             a = DA._project(v, e.Vertexes[0].Point)
             b = DA._project(v, e.Vertexes[-1].Point)
-            out.append(((x0 + a.x * k, y0 + a.y * k), (x0 + b.x * k, y0 + b.y * k)))
+            a, b = (x0 + a.x * k, y0 + a.y * k), (x0 + b.x * k, y0 + b.y * k)
+            out += drawcropdxf.cut_line(a, b, crops[v.Name][1]) if v.Name in crops else [(a, b)]
     return out
 
 
@@ -1123,179 +1244,11 @@ def _transform(text):
     return m
 
 
-def _path_points(d):
-    """The polylines of an SVG path (M, L, H, V, Z, absolute and relative; curves by their end points)."""
-    toks = re.findall(r"[MmLlHhVvZzCcSsQqTtAa]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?", d or "")
-    out, cur, x, y, sx, sy, cmd, i = [], [], 0.0, 0.0, 0.0, 0.0, "M", 0
-    need = {"M": 2, "L": 2, "H": 1, "V": 1, "C": 6, "S": 4, "Q": 4, "T": 2, "A": 7}
-    while i < len(toks):
-        tk = toks[i]
-        if tk.isalpha():
-            cmd = tk
-            i += 1
-            if cmd in "Zz":
-                if cur:
-                    cur.append(cur[0])
-                    out.append(cur)
-                cur = []
-                x, y = sx, sy
-            continue
-        n = need[cmd.upper()]
-        try:
-            v = [float(t) for t in toks[i:i + n]]
-        except ValueError:
-            break
-        if len(v) < n:
-            break
-        i += n
-        rel = cmd.islower()
-        u = cmd.upper()
-        if u == "H":
-            x = x + v[0] if rel else v[0]
-        elif u == "V":
-            y = y + v[0] if rel else v[0]
-        else:
-            x, y = (x + v[-2], y + v[-1]) if rel else (v[-2], v[-1])
-        if u == "M":
-            if len(cur) > 1:
-                out.append(cur)
-            cur = [(x, y)]
-            sx, sy = x, y
-            cmd = "l" if rel else "L"
-        else:
-            cur.append((x, y))
-    if len(cur) > 1:
-        out.append(cur)
-    return out
-
-
-def _stroke(el, inherited):
-    w = el.get("stroke-width")
-    st = el.get("style") or ""
-    m = re.search(r"stroke-width\s*:\s*([\d.]+)", st)
-    if m:
-        w = m.group(1)
-    try:
-        return float(re.match(r"[\d.]+", w).group(0)) if w else inherited
-    except Exception as _fw_err:
-        _fw_log("drawdxf.py:1160", _fw_err)
-        return inherited
-
-
-def format_entities(svg_path, texts=None, layer=FORMAT_LAYER):
-    """The sheet format at svg_path as DXF entities in sheet mm (Y up), on layer: its lines, rectangles and
-    circles, and its texts (the title block fields with their values from texts {field: value})."""
-    import xml.etree.ElementTree as ET
-    try:
-        root = ET.parse(svg_path).getroot()
-    except Exception as _fw_err:
-        _fw_log("drawdxf.py:1171", _fw_err)
-        return []
-    vb = [float(x) for x in re.findall(r"[-+]?[\d.]+", root.get("viewBox", ""))]
-    h = vb[3] if len(vb) == 4 else float(re.match(r"[\d.]+", root.get("height", "0")).group(0) or 0)
-    if len(vb) == 4 and vb[1]:
-        h += vb[1]
-    texts = texts or {}
-    out = []
-    ed = "{https://www.freecad.org/wiki/index.php?title=Svg_Namespace}editable"
-
-    def P(m, x, y):
-        X = m[0] * x + m[2] * y + m[4]
-        Y = m[1] * x + m[3] * y + m[5]
-        return X, h - Y
-
-    def lw(w, m):
-        return None if w is None else w * math.sqrt(abs(m[0] * m[3] - m[1] * m[2]))
-
-    def line(a, b, w):
-        e = [(0, "LINE"), (8, layer)]
-        if w is not None:
-            e.append((370, str(lineweight(w))))
-        out.append(e + [(10, _fmt(a[0])), (20, _fmt(a[1])), (30, "0.0"), (11, _fmt(b[0])), (21, _fmt(b[1])),
-                        (31, "0.0")])
-
-    def walk(el, m, w):
-        tag = el.tag.split("}")[-1]
-        if tag in ("metadata", "defs", "title", "desc", "style"):
-            return
-        if (el.get("display") == "none") or "display:none" in (el.get("style") or "").replace(" ", ""):
-            return
-        m = _mat(m, _transform(el.get("transform")))
-        w = _stroke(el, w)
-        fill_only = (el.get("stroke") == "none") and tag != "text"
-        if tag == "rect" and not fill_only:
-            x, y = float(el.get("x", 0)), float(el.get("y", 0))
-            ww, hh = float(el.get("width", 0)), float(el.get("height", 0))
-            pts = [P(m, x, y), P(m, x + ww, y), P(m, x + ww, y + hh), P(m, x, y + hh), P(m, x, y)]
-            for a, b in zip(pts, pts[1:]):
-                line(a, b, lw(w, m))
-        elif tag == "line" and not fill_only:
-            line(P(m, float(el.get("x1", 0)), float(el.get("y1", 0))),
-                 P(m, float(el.get("x2", 0)), float(el.get("y2", 0))), lw(w, m))
-        elif tag in ("polyline", "polygon") and not fill_only:
-            v = [float(x) for x in re.findall(r"[-+]?[\d.]+(?:[eE][-+]?\d+)?", el.get("points", ""))]
-            pts = [P(m, v[i], v[i + 1]) for i in range(0, len(v) - 1, 2)]
-            if tag == "polygon" and pts:
-                pts.append(pts[0])
-            for a, b in zip(pts, pts[1:]):
-                line(a, b, lw(w, m))
-        elif tag == "path" and not fill_only:
-            for poly in _path_points(el.get("d")):
-                pts = [P(m, x, y) for x, y in poly]
-                for a, b in zip(pts, pts[1:]):
-                    if abs(a[0] - b[0]) > 1e-6 or abs(a[1] - b[1]) > 1e-6:
-                        line(a, b, lw(w, m))
-        elif tag == "circle" and not fill_only:
-            c = P(m, float(el.get("cx", 0)), float(el.get("cy", 0)))
-            r = float(el.get("r", 0)) * math.sqrt(abs(m[0] * m[3] - m[1] * m[2]))
-            e = [(0, "CIRCLE"), (8, layer)]
-            ww = lw(w, m)
-            if ww is not None:
-                e.append((370, str(lineweight(ww))))
-            out.append(e + [(10, _fmt(c[0])), (20, _fmt(c[1])), (30, "0.0"), (40, _fmt(r))])
-        elif tag == "text":
-            field = el.get(ed)
-            spans = [s for s in el.iter() if s.tag.split("}")[-1] == "tspan"] or [el]
-            value = texts.get(field) if field else None
-            lines = str(value).split("\n") if value is not None else ["".join(s.itertext()) for s in spans[:1]] + \
-                ["".join(s.itertext()) for s in spans[1:]]
-            size = el.get("font-size") or ""
-            for s in spans:
-                size = s.get("font-size") or size
-            m2 = re.search(r"font-size\s*:\s*([\d.]+)", el.get("style") or "")
-            try:
-                size = float(re.match(r"[\d.]+", size).group(0)) if size else (float(m2.group(1)) if m2 else 3.5)
-            except Exception:
-                size = 3.5
-            size *= math.sqrt(abs(m[0] * m[3] - m[1] * m[2]))
-            anchor = el.get("text-anchor") or "start"
-            align = {"start": 0, "middle": 1, "end": 2}.get(anchor, 0)
-            for k, txt in enumerate(lines):
-                txt = txt.strip("\n")
-                if not txt.strip():
-                    continue
-                s = spans[k] if k < len(spans) else spans[-1]
-                x = float(s.get("x") or el.get("x") or 0)
-                y = float(s.get("y") or el.get("y") or 0) + (k - min(k, len(spans) - 1)) * size * 1.4
-                a = P(m, x, y)
-                e = [(0, "TEXT"), (8, layer), (10, _fmt(a[0])), (20, _fmt(a[1])), (30, "0.0"), (40, _fmt(size)),
-                     (1, txt)]
-                if align:
-                    e += [(72, str(align)), (11, _fmt(a[0])), (21, _fmt(a[1])), (31, "0.0")]
-                out.append(e)
-            return
-        for ch in el:
-            walk(ch, m, w)
-
-    walk(root, (1, 0, 0, 1, 0, 0), None)
-    return out
-
-
 def sheet_layers(page, visible_mm=0.35, thin_mm=0.18):
     """{"rename", "records", "weights"} for convert: each view's TechDraw layer (its object name) to the
     drawing layer it is on (layer 0 when none; FORMAT for what was drawn on the sheet format), the drawing's
     layers as LAYER records (colour, off when hidden), the views' lines at visible_mm and annotations at
-    thin_mm."""
+    thin_mm. drawexport.apply_map adds "own": {drawing layer: mapped layer} for the lines with a layer of their own."""
     from . import drawings as D
     try:
         from . import drawextras as DX
@@ -1308,11 +1261,11 @@ def sheet_layers(page, visible_mm=0.35, thin_mm=0.18):
     rename, weights = {}, {}
     seen = set()
 
-    def visit(o):
+    def visit(o, group=""):
         if o is None or o.Name in seen:
             return
         seen.add(o.Name)
-        name = getattr(o, "SWLayer", "") or getattr(o, "FWLayer", "")
+        name = getattr(o, "SWLayer", "") or getattr(o, "FWLayer", "") or group
         if not name and DS is not None and DS.on_format(o):
             name = FORMAT_LAYER
         rename[o.Name] = name or "0"
@@ -1321,7 +1274,7 @@ def sheet_layers(page, visible_mm=0.35, thin_mm=0.18):
         else:
             weights[o.Name] = thin_mm
         for ch in list(getattr(o, "Views", []) or []):
-            visit(ch)
+            visit(ch, name)                 # a view of a projection group without a layer of its own is on the group's
     for o in list(page.Views or []):
         visit(o)
     records = [layer_record("0")]
@@ -1360,8 +1313,7 @@ def center_marks(page, linetype="CENTER", ext=2.5):
             if e.Curve.TypeId != "Part::GeomCircle":
                 continue
             p = e.Curve.Center
-            x, y = p.x, -p.y
-            cx, cy = x0 + x * c - y * s_, y0 + x * s_ + y * c
+            cx, cy = x0 + p.x, y0 - p.y             # a turned view's lines are turned already
             r = float(e.Curve.Radius)
             if any(abs(cx - a) < 0.01 and abs(cy - b) < 0.01 for a, b in done):
                 continue
@@ -1371,17 +1323,19 @@ def center_marks(page, linetype="CENTER", ext=2.5):
                                      (cx + k * s_, cy - k * c, cx - k * s_, cy + k * c)):
                 out.append([(0, "LINE"), (8, v.Name), (6, linetype), (370, "18"), (10, _fmt(ax)), (20, _fmt(ay)), (30, "0.0"),
                             (11, _fmt(bx)), (21, _fmt(by)), (31, "0.0")])
-    return out
+    from . import drawcropdxf
+    return drawcropdxf.cut_entities(page, out)
 
 
-def view_captions(page, size=3.5, layer="0"):
+def view_captions(page, size=3.5, layer=None, skip=()):
     """The views' labels (SECTION A-A / SCALE 1 : 1, DETAIL B, VIEW C: their Caption), as TEXT entities in sheet mm
-    centred under each view: SolidWorks writes them; TechDraw's DXF leaves them out."""
+    centred under each view: SolidWorks writes them; TechDraw's DXF leaves them out. layer: their view's when None.
+    skip: views without one."""
     from . import drawings as D, drawviews as DV
     out = []
     for v in D.views_of(page):
         text = str(getattr(v, "Caption", "") or "").strip()
-        if not text or getattr(v, "SWShadeOf", ""):
+        if not text or getattr(v, "SWShadeOf", "") or v.Name in skip:
             continue
         try:
             a, b, c, _e = DV.view_box(v)
@@ -1390,7 +1344,7 @@ def view_captions(page, size=3.5, layer="0"):
         x = (a + c) / 2.0
         for j, line in enumerate(text.splitlines()):
             y = b - 6.0 - j * size * 1.6
-            out.append([(0, "TEXT"), (8, layer), (10, _fmt(x)), (20, _fmt(y)), (30, "0.0"), (40, _fmt(size)),
+            out.append([(0, "TEXT"), (8, layer or v.Name), (10, _fmt(x)), (20, _fmt(y)), (30, "0.0"), (40, _fmt(size)),
                         (1, line), (72, "1"), (11, _fmt(x)), (21, _fmt(y)), (31, "0.0")])
     return out
 
@@ -1400,7 +1354,7 @@ def _section_faces(v):
     import FreeCAD as App
     import Part
     from . import drawviews as DV
-    shapes = [s for s in (getattr(o, "Shape", None) for o in DV.source_shapes(v)) if s is not None and not s.isNull()]
+    shapes = [DV.placed_shape(o) for o in DV.source_shapes(v) if getattr(o, "Shape", None) is not None and not o.Shape.isNull()]
     if not shapes:
         return [], None
     whole = shapes[0] if len(shapes) == 1 else Part.makeCompound(shapes)
@@ -1429,16 +1383,59 @@ def _section_faces(v):
     return cut, kept
 
 
-def section_hatches(page, layer="0", pattern="ANSI31", scale=1.0):
+def _section_pattern(v, at):
+    """(name, [(angle, x, y, dx, dy, dashes...)]) of the lines section view v at sheet point at is hatched with; (None, [])
+    for a filled one."""
+    from . import drawviews as DV
+    if str(getattr(v, "CutSurfaceDisplay", "PatHatch")) == "Color":
+        return None, []
+    k, turn = float(getattr(v, "HatchScale", 1.0) or 1.0), float(getattr(v, "HatchRotation", 0.0) or 0.0)
+    name = str(getattr(v, "NameGeomPattern", "") or "ansi31").strip()
+    texts = []
+    for prop in ("PatIncluded", "FileGeomPattern"):
+        try:
+            with open(str(getattr(v, prop, "") or ""), encoding="utf-8", errors="replace") as f:
+                texts.append(f.read())
+        except OSError:
+            continue
+    rows = []
+    for text in texts + [DV.ANSI_PAT]:
+        found = False
+        for line in text.splitlines():
+            line = line.split(";")[0].strip()
+            if line.startswith("*"):
+                if rows:
+                    break
+                found = line[1:].split(",")[0].strip().lower() == name.lower()
+            elif line and found:
+                try:
+                    rows.append([float(q) for q in line.split(",") if q.strip()])
+                except ValueError:
+                    continue
+        if rows:
+            break
+    off = getattr(v, "HatchOffset", None)
+    out = []
+    for angle, x, y, dx, dy, *dashes in (r for r in rows if len(r) >= 5):
+        c, s = math.cos(math.radians(turn)), math.sin(math.radians(turn))
+        a, b = math.cos(math.radians(angle + turn)), math.sin(math.radians(angle + turn))
+        x, y, dx, dy = x * k, y * k, dx * k, dy * k
+        out.append([angle + turn, at[0] + x * c - y * s + getattr(off, "x", 0.0), at[1] + x * s + y * c + getattr(off, "y", 0.0),
+                    dx * a - dy * b, dx * b + dy * a] + [d * k for d in dashes])
+    return name.upper(), out
+
+
+def section_hatches(page, layer=None, skip=()):
     """The section views' cut faces as HATCH entities (sheet mm): SolidWorks writes the hatch; TechDraw's DXF has
     none. Each cut face is projected as the view projects its piece and placed where the view's own drawn edges
-    are (checked point by point, else left out)."""
+    are (checked point by point, else left out). layer: their view's when None. skip: views that are not shown."""
     import math as _m
     import FreeCAD as App
-    from . import drawings as D, drawviews as DV
+    from . import drawannot as DA, drawcropdxf, drawings as D, drawviews as DV
     out = []
     for v in D.views_of(page):
-        if v.TypeId not in ("TechDraw::DrawViewSection", "TechDraw::DrawComplexSection") or getattr(v, "SWShadeOf", ""):
+        if v.TypeId not in ("TechDraw::DrawViewSection", "TechDraw::DrawComplexSection") or \
+                getattr(v, "SWShadeOf", "") or v.Name in skip:
             continue
         if str(getattr(v, "CutSurfaceDisplay", "PatHatch")) in ("Hide", "None"):
             continue
@@ -1458,8 +1455,8 @@ def section_hatches(page, layer="0", pattern="ANSI31", scale=1.0):
             drawn = []
             for e in v.getVisibleEdges():
                 for p in (e.Vertexes[0].Point, e.Vertexes[-1].Point):
-                    x, y = p.x, -p.y
-                    drawn.append((x0 + x * c - y * s_, y0 + x * s_ + y * c))
+                    x, y = p.x, -p.y                # turned with the view: here as it was not
+                    drawn.append((x0 + x * c + y * s_, y0 - x * s_ + y * c))
             if not drawn:
                 continue
             pts3 = [p.Point for p in kept.Vertexes]
@@ -1479,31 +1476,161 @@ def section_hatches(page, layer="0", pattern="ANSI31", scale=1.0):
                 continue                    # the projection does not land on the view's edges: leave it out
 
             def sheet(p):
-                return (p.dot(vx) * k + tx, sign * p.dot(vy) * k + ty)
+                x, y = p.dot(vx) * k + tx - x0, sign * p.dot(vy) * k + ty - y0
+                return (x0 + x * c - y * s_, y0 + x * s_ + y * c)
+            pattern, rows = _section_pattern(v, (x0, y0))
+            if pattern and not rows or not pattern and getattr(v.ViewObject, "CutSurfaceTransparency", 0) >= 100:
+                continue
             for f in faces:
                 loops = []
                 for wire in [f.OuterWire] + [w_ for w_ in f.Wires if not w_.isSame(f.OuterWire)]:
-                    pts = [sheet(p) for p in wire.discretize(Deflection=0.01)]
+                    # edge by edge: a wire with nothing but an inner edge crashed FreeCAD
+                    pts = [sheet(p) for p in DA._wire_points(wire, 0.01)]
                     if len(pts) > 2 and abs(pts[0][0] - pts[-1][0]) < 1e-6 and abs(pts[0][1] - pts[-1][1]) < 1e-6:
                         pts = pts[:-1]
                     if len(pts) > 2:
                         loops.append(pts)
                 if not loops:
                     continue
-                e = [(0, "HATCH"), (8, layer), (100, "AcDbHatch"), (10, "0.0"), (20, "0.0"), (30, "0.0"),
-                     (210, "0.0"), (220, "0.0"), (230, "1.0"), (2, pattern), (70, "0"), (71, "0"), (91, str(len(loops)))]
-                for j, pts in enumerate(loops):
-                    e += [(92, "3" if j == 0 else "2"), (72, "0"), (73, "1"), (93, str(len(pts)))]
-                    for x, y in pts:
-                        e += [(10, _fmt(x)), (20, _fmt(y))]
-                    e += [(97, "0")]
-                e += [(75, "0"), (76, "1"), (52, "0.0"), (41, _fmt(scale)), (77, "0"), (78, "1"),
-                      (53, "45.0"), (43, "0.0"), (44, "0.0"), (45, _fmt(-2.245 * scale)), (46, _fmt(2.245 * scale)),
-                      (79, "0"), (98, "0")]
-                out.append(e)
+                for loops in drawcropdxf.cut_loops(v, loops):
+                    e = [(0, "HATCH"), (8, layer or v.Name), (370, "18"), (100, "AcDbHatch"), (10, "0.0"), (20, "0.0"), (30, "0.0"),
+                         (210, "0.0"), (220, "0.0"), (230, "1.0"), (2, pattern or "SOLID"), (70, "0" if pattern else "1"),
+                         (71, "0"), (91, str(len(loops)))]
+                    if not pattern:
+                        e.insert(2, (62, str(aci("#%02x%02x%02x" % tuple(round(255 * q) for q in v.ViewObject.CutSurfaceColor[:3])))))
+                    for j, pts in enumerate(loops):
+                        e += [(92, "3" if j == 0 else "2"), (72, "0"), (73, "1"), (93, str(len(pts)))]
+                        for x, y in pts:
+                            e += [(10, _fmt(x)), (20, _fmt(y))]
+                        e += [(97, "0")]
+                    e += [(75, "0"), (76, "1")]
+                    if pattern:
+                        e += [(52, "0.0"), (41, "1.0"), (77, "0"), (78, str(len(rows)))]
+                        for row in rows:
+                            e += [(c, _fmt(q)) for c, q in zip((53, 43, 44, 45, 46), row)] + [(79, str(len(row) - 5))]
+                            e += [(49, _fmt(q)) for q in row[5:]]
+                    e.append((98, "0"))
+                    out.append(e)
         except Exception as _fw_err:
             _fw_log("drawdxf.py:section_hatches", _fw_err)
     return out
+
+
+# ---- lines with a look of their own
+LOOK_LTYPES = (("PHANTOM", "Phantom ____ _ _ ____", (31.75, -6.35, 6.35, -6.35, 6.35, -6.35)),
+               ("SLD-Phantom", "Phantom ____ _ _ ____", (12.0, -3.0, 2.0, -3.0, 2.0, -3.0)),
+               ("DOT", "Dot . . . . . .", (0.0, -6.35)),
+               ("SLD-Dot", "Dot . . . . . .", (0.0, -2.0)))
+
+
+OWN_LAYER = -8          # a tag that is never written: the layer an added line of a view has for itself (sheet_layers)
+
+
+def line_looks(page, styles, without=()):
+    """{view: [(edge on the sheet, tags)]} for its lines that the Line Format toolbar gave a colour, a thickness or a style,
+    and for the lines added to it (centerlines ...), which can be on a layer of their own. tags: None when the line was
+    hidden with Hide/Show Edges, or is on a layer in without. TechDraw's DXF writes all lines of a view alike."""
+    import FreeCAD as App
+
+    from . import drawcosmeticfmt, drawdxfnotes, drawings as D, drawlineformat, drawviews
+    own = styles == LINE_STYLES[1]
+    ltypes = {2: hidden_linetype(styles), 3: LOOK_LTYPES[2 + own][0], 4: center_linetype(styles), 5: LOOK_LTYPES[own][0]}
+    black = not drawlineformat.color_display(page.Document)
+    out = {}
+    for v in drawdxfnotes._tree(page):
+        if not v.isDerivedFrom("TechDraw::DrawViewPart"):
+            continue
+        kept, gone = drawlineformat.formats(v), drawlineformat._hidden(v)
+        looks = {i: None if i in gone else kept[i] for i in set(kept) | set(gone)}
+        on = dict(row.rsplit("|", 1) for row in getattr(v, "SWLayerTags", []) or [] if "|" in row)
+        layers = {}
+        added = len(v.CosmeticEdges) + len(v.CenterLines)
+        if added:
+            count = 0
+            while _edge(v, count) is not None:
+                count += 1
+            for i in range(max(0, count - added), count):
+                tag = drawcosmeticfmt.tag_of(v, "Edge%d" % i)
+                if tag and drawcosmeticfmt.get_format(v, tag):
+                    looks[i] = drawcosmeticfmt.get_format(v, tag)
+                    layers[i] = on.get(tag)
+                    if layers[i] in without:
+                        looks[i] = None
+        (x, y), scale = D.view_position(v), drawviews.view_scale(v)
+        for i, look in sorted(looks.items()):
+            edge = _edge(v, i)
+            if edge is None:
+                continue
+            place = App.Matrix()
+            place.scale(scale, scale, scale)
+            place.move(App.Vector(x, y, 0))
+            tags = None
+            if look is not None:
+                style, weight, colour = look
+                tags = [(6, ltypes[style])] if style in ltypes else []
+                if max(colour) > 0 and not black:
+                    tags.append((62, str(near_aci(colour))))
+                tags.append((370, str(lineweight(weight))))
+                if layers.get(i) not in (None, "", "-None-"):
+                    tags.append((OWN_LAYER, layers[i]))
+            out.setdefault(v.Name, []).append((edge.transformGeometry(place), tags))
+    return out
+
+
+def _edge(view, i):
+    try:
+        return view.getEdgeByIndex(i)
+    except Exception:
+        return None                             # no more edges
+
+
+def _points(ent):
+    """Points along an entity, its ends among them."""
+    g, kind = _codes(ent), ent[0][1]
+    if kind == "LINE":
+        (a, b), (c, d) = (g[10], g[20]), (g[11], g[21])
+        return [(a, b), ((a + c) / 2, (b + d) / 2), (c, d)]
+    if kind in ("CIRCLE", "ARC"):
+        a, b = (math.radians(g.get(50, 0.0)), math.radians(g.get(51, 0.0))) if kind == "ARC" else (0.0, 5.0)
+        b += 2 * math.pi if b < a else 0.0
+        side = -1 if g.get(230, 1.0) < 0 else 1
+        return [(side * (g[10] + g[40] * math.cos(t)), g[20] + g[40] * math.sin(t)) for t in (a, (a + b) / 2, b)]
+    pts = {"ELLIPSE": _ellipse_points, "SPLINE": _spline_points, "LWPOLYLINE": _lw_points}.get(kind, lambda e: [()])(ent)[0]
+    return [pts[0], pts[len(pts) // 3], pts[len(pts) // 2], pts[-1]] if pts else []
+
+
+def with_look(ent, looks, tol=0.02):
+    """ent (a line of a view as TechDraw writes it, sheet mm) with the tags of the one in looks (see line_looks) that it is, or
+    is a part of. None when that one is hidden."""
+    import Part
+    pts = _points(ent) if looks else ()
+    for edge, tags in looks if pts else ():
+        box = edge.BoundBox
+        if all(box.XMin - tol < x < box.XMax + tol and box.YMin - tol < y < box.YMax + tol and
+               edge.distToShape(Part.Vertex(x, y, 0))[0] < tol for x, y in pts):
+            if tags is None:
+                return None
+            body = [t for t in ent[1:] if t[0] not in {code for code, _v in tags}]
+            i = next((n for n, (code, _v) in enumerate(body) if code == 8), -1) + 1
+            return [ent[0]] + body[:i] + tags + body[i:]
+    return ent
+
+
+def palette():
+    """{colour index: (r, g, b)} of AutoCAD's colours, the greys and the shades included."""
+    import colorsys
+    out = {1: (1, 0, 0), 2: (1, 1, 0), 3: (0, 1, 0), 4: (0, 1, 1), 5: (0, 0, 1), 6: (1, 0, 1), 8: (.5, .5, .5), 9: (.75, .75, .75)}
+    for i in range(10, 250):
+        value = (1.0, 0.65, 0.5, 0.3, 0.15)[i % 10 // 2]
+        out[i] = colorsys.hsv_to_rgb((i // 10 - 1) * 15 / 360.0, 0.5 if i % 2 else 1.0, value)
+    return out
+
+
+def near_aci(colour):
+    """The colour index nearest (r, g, b), each 0 to 1. 7 (black on white paper) for black."""
+    if max(colour) < 0.02:
+        return 7
+    return min(palette().items(), key=lambda row: sum((a - b) ** 2 for a, b in zip(row[1], colour)))[0]
 
 
 CENTER_LTYPES = (("CENTER", "Center ____ _ ____ _ ____", (31.75, -6.35, 6.35, -6.35)),

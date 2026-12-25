@@ -21,6 +21,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import contextlib
 import importlib
 import json
 
@@ -86,14 +87,64 @@ def _mark(obj, prop, text):
         obj.addProperty("App::PropertyString", prop, "FreeCAD", "FreeCAD class, put back on open")
         obj.setEditorMode(prop, 2)
     if getattr(obj, prop) != text:
-        setattr(obj, prop, text)
+        _swap(obj, prop, text)
+
+
+_swapped = None  # (object, property, value) while the save itself writes it
+
+
+def _swap(obj, prop, value):
+    global _swapped
+    previous = _swapped
+    _swapped = (obj, prop, value)
+    try:
+        setattr(obj, prop, value)
+    finally:
+        _swapped = previous
+
+
+def swapping(obj, prop):
+    """This change is the save taking a class off or putting it back, not an edit made during the save."""
+    if prop == "_LinkTouched":
+        return _quiet[0] > 0    # a component of an object that is written without its class (the part of a cut)
+    current = _swapped
+    return (current is not None and current[0] is obj and current[1] == prop
+            and getattr(obj, prop) == current[2])
 
 
 _held = {}       # document name -> [(object, app proxy or None, view proxy or None)]
+_quiet = [0]     # strip() or put_back() runs: FreeCAD touches the links to each object that changes
+
+
+def _still(doc):
+    """The links that wait for no rebuild, in doc and in the open assemblies that use it, and the star of those."""
+    users = [d for d in App.listDocuments().values() if d is not doc and doc in d.getDependentDocuments(False)]
+    links = [o for d in [doc] + users for o in d.Objects
+             if o.hasExtension("App::LinkBaseExtension") and "Touched" not in o.State]
+    return links, [(d, _modified(d)) for d in users]
+
+
+def _as_before(still):
+    links, stars = still
+    for link in links:
+        link.purgeTouched()
+    for d, was in stars:
+        _keep_modified(d, was)
 
 
 def strip(doc):
-    """Takes the FreeWorks classes off every object, for the save."""
+    """Takes the FreeWorks classes off every object, for the save. An assembly with a cut in it showed its component
+    as changed after each save, and the save warned about edits: the component is a link to the cut part."""
+    still = _still(doc)
+    _quiet[0] += 1
+    try:
+        _strip(doc)
+    finally:
+        _quiet[0] -= 1
+        _as_before(still)
+
+
+def _strip(doc):
     held = []
     for obj in doc.Objects:
         proxy = getattr(obj, "Proxy", None) if "Proxy" in obj.PropertiesList else None
@@ -110,7 +161,7 @@ def strip(doc):
             if view:
                 _mark(obj, VIEW_PROP, _text(vproxy))
             if app:
-                obj.Proxy = None
+                _swap(obj, "Proxy", None)
             if view:
                 vobj.Proxy = None
         except Exception as error:
@@ -123,6 +174,7 @@ def strip(doc):
 
 
 HIDDEN_KEY = "FreeWorksHidden"
+SHOWN_KEY = "FreeWorksShown"
 
 
 def _note_hidden(doc):
@@ -132,16 +184,55 @@ def _note_hidden(doc):
         hidden = [o.Name for o in doc.Objects
                   if getattr(o, "ViewObject", None) is not None and (APP_PROP in o.PropertiesList or VIEW_PROP in o.PropertiesList)
                   and not o.ViewObject.Visibility]
+        shown = {"shown": [o.Name for b in _bodies(doc, hidden) for o in _solid_steps(b) if o.ViewObject.Visibility],
+                 "of": [o.Name for o in doc.Objects if o.isDerivedFrom("PartDesign::Feature")]}
         meta = dict(doc.Meta or {})
-        want = json.dumps(hidden) if hidden else None
-        if meta.get(HIDDEN_KEY) != want:
-            if want is None:
-                meta.pop(HIDDEN_KEY, None)
+        was = dict(meta)
+        for key, value in ((HIDDEN_KEY, hidden), (SHOWN_KEY, shown if hidden else None)):
+            if value:
+                meta[key] = json.dumps(value)
             else:
-                meta[HIDDEN_KEY] = want
+                meta.pop(key, None)
+        if meta != was:
             doc.Meta = meta
     except Exception as _fw_err:
         _fw_log("cleanfiles.py:hidden", _fw_err)
+
+
+def _solid_steps(body):
+    return [o for o in body.Group if o.isDerivedFrom("PartDesign::Feature") and getattr(o, "ViewObject", None) is not None]
+
+
+def _bodies(doc, names):
+    """The bodies that hold one of these solid features."""
+    names = set(names)
+    return [b for b in doc.Objects if b.TypeId == "PartDesign::Body" and any(o.Name in names for o in _solid_steps(b))]
+
+
+def _shown_of(doc):
+    """(the solid features that showed when the file was saved, all its solid features), or (None, None) when that is not
+    known. Files from before SHOWN_KEY: read from the file itself."""
+    try:
+        meta = doc.Meta or {}
+        if SHOWN_KEY in meta:
+            note = json.loads(meta[SHOWN_KEY])
+            return note["shown"], note["of"]
+        import re
+        import zipfile
+        with zipfile.ZipFile(doc.FileName) as z:
+            rows = z.read("GuiDocument.xml").decode("utf-8", "replace").split('<ViewProvider name="')[1:]
+        shown, steps = [], []
+        for row in rows:
+            name = row.split('"', 1)[0]
+            obj = doc.getObject(name)
+            if obj is None or obj.isDerivedFrom("PartDesign::Feature"):     # None: deleted since
+                steps.append(name)
+                if re.search(r'<Property name="Visibility"[^>]*>\s*<Bool value="true"/>', row):
+                    shown.append(name)
+        return shown, steps
+    except Exception as _fw_err:
+        _fw_log("cleanfiles.py:shown", _fw_err)
+        return None, None
 
 
 def _hidden_of(doc):
@@ -151,31 +242,133 @@ def _hidden_of(doc):
         return []
 
 
+_settled = set()     # names of the documents whose screen is the user's own by now
+_opening = {}        # document name -> a mark of its own while the document is opening
+_by_hand = {}        # document name -> what was shown or hidden since the file was read, and not by the open itself
+_own = [0]           # the open is at work: what shows and hides now is its doing
+
+
+class _Hand:
+    """Looks on only while a file with hidden FreeWorks objects opens. FreeCAD shows them while it reads the file, never
+    after that: from then on every other change is the user's, and _rehide leaves it alone. The object is asked, not its
+    view: a view that is still being made has no object yet, and reading view.Object then ends FreeCAD."""
+
+    def slotChangedObject(self, obj, prop):
+        try:
+            if prop != "Visibility" or _own[0] or any(d.Restoring or d.Recomputing for d in App.listDocuments().values()):
+                return
+            hand = _by_hand.get(obj.Document.Name)
+            if hand is not None:
+                hand.add(obj.Name)
+        except Exception as _fw_err:
+            _fw_log("cleanfiles.py:by hand", _fw_err)
+
+
+_hand = _Hand()
+
+
+def _look_on(name):
+    if not _by_hand:
+        App.addDocumentObserver(_hand)
+    _by_hand[name] = set()
+
+
+def _look_off(name):
+    if _by_hand.pop(name, None) is not None and not _by_hand:
+        App.removeDocumentObserver(_hand)
+
+
+def _settle(name, doc):
+    if App.listDocuments().get(name) is doc:
+        _settled.add(name)
+        _opening.pop(name, None)
+        _look_off(name)
+
+
+def _wait(name, doc, mark, left=10):
+    """The open asks for the classes more than once. It is over after ten turns of 100 ms, each started by the
+    one before: while a large part keeps the window busy they do not pass."""
+    if _opening.get(name) is not mark or App.listDocuments().get(name) is not doc:
+        return
+    if not left:
+        _settle(name, doc)
+        return
+    from PySide import QtCore
+    QtCore.QTimer.singleShot(100, lambda: _wait(name, doc, mark, left - 1))
+
+
+def _just_opened(doc, steps):
+    """What a save wrote down is for the open of that file. restore() runs again at every later change of the
+    part (multibody.later): the old notes then hid a feature added after the save, or left the screen empty
+    when the last feature was deleted. steps: the solid features in the file."""
+    name = doc.Name
+    if name in _settled:
+        return False
+    first = name not in _opening
+    if first:
+        _opening[name] = mark = object()
+        _wait(name, doc, mark)
+    now = {o.Name for o in doc.Objects if o.isDerivedFrom("PartDesign::Feature")}
+    if steps is not None and now != set(steps) or not first and (doc.UndoCount or doc.HasPendingTransaction):
+        _settle(name, doc)
+        return False
+    return True
+
+
 def _rehide(doc):
     names = _hidden_of(doc)
-    if not names:
+    if not names or doc.Name in _settled:
         return
+    shown, of = _shown_of(doc)
+    if not _just_opened(doc, of):
+        return
+    hand = _by_hand.get(doc.Name, ())
+    _own[0] += 1
     try:
         gdoc = Gui.getDocument(doc.Name)
         was = gdoc.Modified
         for name in names:
             obj = doc.getObject(name)
             vo = getattr(obj, "ViewObject", None) if obj is not None else None
-            if vo is not None and vo.Visibility:
+            if vo is not None and vo.Visibility and name not in hand and not getattr(obj, "SourceName", ""):
                 vo.Visibility = False
+        # FreeCAD shows one solid feature of a body at a time, and shows the class-less ones on its own: that hid the feature
+        # that showed the part, and a part with a FreeWorks feature before its last one opened with nothing on the screen
+        bodies = [b for b in _bodies(doc, names) if not any(o.Name in hand for o in _solid_steps(b))]
+        if bodies and shown is not None:
+            steps = [o for b in bodies for o in _solid_steps(b)]
+            for want in (False, True):
+                for o in steps:
+                    if (o.Name in shown) is want and o.ViewObject.Visibility is not want:
+                        o.ViewObject.Visibility = want
+        # a row of the Surface Bodies folder can be out of date when the file is saved: its surface says what shows
+        from . import surfacebodies
+        surfacebodies.follow(doc)
         if gdoc.Modified != was:
             gdoc.Modified = was
     except Exception as _fw_err:
         _fw_log("cleanfiles.py:rehide", _fw_err)
+    finally:
+        _own[0] -= 1
 
 
 def put_back(doc):
     """After the save: the same class objects go straight back on."""
+    still = _still(doc)
+    _quiet[0] += 1
+    try:
+        _put_back(doc)
+    finally:
+        _quiet[0] -= 1
+        _as_before(still)
+
+
+def _put_back(doc):
     for obj, proxy, vproxy in _held.pop(doc.Name, []):
         touched = "Touched" in obj.State
         try:
             if proxy is not None:
-                obj.Proxy = proxy
+                _swap(obj, "Proxy", proxy)
             if vproxy is not None:
                 obj.ViewObject.Proxy = vproxy
         except Exception as error:
@@ -184,13 +377,40 @@ def put_back(doc):
             obj.purgeTouched()
 
 
+def _no_edits():
+    """What is made again in a file is no edit of it, nor of the assemblies that show it."""
+    if not App.GuiUp:
+        return contextlib.nullcontext()
+    from . import cleanopen
+    return cleanopen.none_changed()
+
+
+_making = [0]    # restore() runs
+
+
+def classes_back():
+    """The classes are put back into a file after it was opened. What changes meanwhile is no edit."""
+    return _making[0] > 0
+
+
 def restore(doc):
     """A file FreeWorks saved: makes each object's class again from its plain-text note."""
+    _making[0] += 1
+    try:
+        with _no_edits():
+            _restore(doc)
+    finally:
+        _making[0] -= 1
+
+
+def _restore(doc):
+    opened = _modified(doc)     # no edit: a file only just opened asked to be saved on Close
     views = []
     for obj in doc.Objects:
         props = obj.PropertiesList
         if APP_PROP in props and obj.getPropertyByName(APP_PROP) and \
                 "Proxy" in props and not _ours(getattr(obj, "Proxy", None)):
+            unmade = "Touched" in obj.State
             try:
                 proxy = _instance(obj.getPropertyByName(APP_PROP))
                 if proxy is not None:
@@ -202,7 +422,8 @@ def restore(doc):
             except Exception as error:
                 if _first_try(doc, obj):
                     App.Console.PrintWarning("FreeCAD: %s could not get its class back (%s)\n" % (obj.Label, error))
-            obj.purgeTouched()
+            if not (unmade and getattr(obj.Proxy, "SAVED_UNMADE", False)):
+                obj.purgeTouched()
             if _ours(getattr(obj, "Proxy", None)) and _lost_pick(obj):
                 # F11: a rebuild that ran before the class was back (restorehook reports the open 100 ms or
                 # more later) made nothing and marked the feature Valid: a FreeWorks Fillet whose pick is lost
@@ -215,6 +436,7 @@ def restore(doc):
                 _keep_modified(doc, was)
         if VIEW_PROP in props and obj.getPropertyByName(VIEW_PROP):
             views.append(obj)
+    _keep_modified(doc, opened)
     if (views or _hidden_of(doc)) and App.GuiUp:
         from PySide import QtCore
         names = (doc.Name, [o.Name for o in views])     # now: the document can be gone when the timer fires
@@ -224,6 +446,11 @@ def restore(doc):
 def _lost_pick(obj):
     """obj links to an element FreeCAD marks lost (?Edge10)."""
     try:
+        # Fillet face sets use LinkSubListGlobal. Only test active fillet inputs here.
+        if getattr(obj, "SWStyleKind", "") in ("FullRoundFillet", "FaceFillet"):
+            from .simplefeature import lost_fillet_pick
+            if lost_fillet_pick(obj):
+                return True
         for prop in obj.PropertiesList:
             if obj.getTypeIdOfProperty(prop) not in ("App::PropertyLinkSub", "App::PropertyLinkSubList",
                                                      "App::PropertyLinkSubHidden", "App::PropertyXLinkSub",
@@ -318,6 +545,22 @@ def _restore_views(doc_name, names):
     doc = App.listDocuments().get(doc_name)
     if doc is None:
         return
+    opened = _modified(doc)
+    _own[0] += 1
+    try:
+        with _no_edits():
+            _give_views(doc, names)
+            _reclaim(doc_name, names)
+            from . import fmtree
+            fmtree._own_icons(doc)      # (restorehook called it before the classes were back)
+    finally:
+        _own[0] -= 1
+    with _no_edits():
+        _rehide(doc)
+    _keep_modified(doc, opened)
+
+
+def _give_views(doc, names):
     for name in names:
         obj = doc.getObject(name)
         vobj = getattr(obj, "ViewObject", None)
@@ -334,8 +577,6 @@ def _restore_views(doc_name, names):
                 _attach(vobj, proxy)
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: %s's view could not get its class back (%s)\n" % (obj.Label, error))
-    _reclaim(doc_name, names)
-    _rehide(doc)
 
 
 def _attach(vobj, proxy):
@@ -394,9 +635,13 @@ def _reclaim(doc_name, names):
 class _Observer:
     def slotDeletedDocument(self, doc):
         _tried.pop(doc.Name, None)      # (r2) a later document of the same name starts clean
+        _settled.discard(doc.Name)
+        _opening.pop(doc.Name, None)
+        _look_off(doc.Name)
         _plain.discard(doc.Name)
 
     def slotStartSaveDocument(self, doc, filename):
+        _settle(doc.Name, doc)
         strip(doc)
 
     def slotFinishSaveDocument(self, doc, filename):
@@ -411,6 +656,7 @@ class _Observer:
             if doc.Restoring or not _waiting(doc):
                 return
             names = [o.Name for o in doc.Objects if _waits(o)]
+            was = _modified(doc)
             restore(doc)
             back = []
             for name in names:
@@ -421,14 +667,20 @@ class _Observer:
             # (r2) rebuilt again only when a class did come back: one that cannot (a newer file's class, a
             # renamed one, another add-on's) is tried once per document and then left, never a rebuild loop
             if back:
+                _keep_modified(doc, was)
                 from PySide import QtCore
                 QtCore.QTimer.singleShot(0, lambda n=doc.Name, d=doc: _rebuild_again(n, d))
         except Exception as _fw_err:
             _fw_log("cleanfiles.py:recomputed", _fw_err)
 
     def slotFinishRestoreDocument(self, doc):
+        _settled.discard(doc.Name)      # File > Revert reads the file into the same document
+        _opening.pop(doc.Name, None)
+        _look_off(doc.Name)
         # FreeCAD sets the saved (empty) Proxy values after this signal: put the classes on after it
         if App.GuiUp:
+            if _hidden_of(doc):
+                _look_on(doc.Name)
             from PySide import QtCore
             name = doc.Name
             QtCore.QTimer.singleShot(0, lambda: restore_named(name))

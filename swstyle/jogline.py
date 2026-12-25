@@ -66,6 +66,18 @@ def _like(old, new):
     return new
 
 
+def _without_equal(constraints, geo):
+    """The constraints without the Equal of line geo: on the piece that is left, it would hold that at the whole line's
+    length and push the rest of the sketch away. The lines it was equal to stay equal to one another."""
+    import Sketcher
+    equal = [c for c in constraints if c.Type == "Equal" and geo in (c.First, c.Second)]
+    if not equal:
+        return constraints
+    others = [c.Second if c.First == geo else c.First for c in equal]
+    return ([c for c in constraints if not any(c is e for e in equal)]
+            + [Sketcher.Constraint("Equal", others[0], other) for other in others[1:]])
+
+
 def cut(sketch, geo, p1, p2):
     """Line geo (A to B) becomes A to p1 and a new line p2 to B; the far end's relations move to
     the new line and lengths along the line span both. Returns the new line."""
@@ -75,10 +87,15 @@ def cut(sketch, geo, p1, p2):
     line = sketch.Geometry[geo]
     a, b = line.StartPoint, line.EndPoint
     construction = bool(sketch.getConstruction(geo))
-    expressions = [(path, text) for path, text in sketch.ExpressionEngine if path.startswith(".Constraints.")]
+    formulas = {path.lstrip("."): text for path, text in sketch.ExpressionEngine}
     old = list(sketch.Constraints)
+    path = lambda k, c: "Constraints.%s" % c.Name if c.Name else "Constraints[%d]" % k
+    equations = {id(c): formulas[path(k, c)] for k, c in enumerate(old) if path(k, c) in formulas}
+    old = _without_equal(old, geo)
     geos = geomkeep.read(sketch)
     geos[geo] = geomkeep.like(geos[geo], Part.LineSegment(a, p1))
+    # an open sketch solves at each step: with the whole line's relations still on, the short piece pulled the rest along
+    sketch.Constraints = [c for c in old if geo not in (c.First, c.Second, c.Third)]
     sketch.Geometry = geos
     last = sketch.addGeometry(Part.LineSegment(p2, b), construction)
     out = []
@@ -92,13 +109,13 @@ def cut(sketch, geo, p1, p2):
                 setattr(c, key, last)
         out.append(c)
     sketch.Constraints = out
-    kept = dict(sketch.ExpressionEngine)
-    for path, text in expressions:
-        if path not in kept:
+    kept = {name.lstrip(".") for name, _text in sketch.ExpressionEngine}
+    for k, (c, now) in enumerate(zip(old, out)):        # one for one
+        if id(c) in equations and path(k, now) not in kept:
             try:
-                sketch.setExpression(path[1:], text)
+                sketch.setExpression("Constraints[%d]" % k, equations[id(c)])
             except Exception as _fw_err:
-                _fw_log("jogline.py:73", _fw_err)
+                _fw_log("jogline.py:equation", _fw_err)
     return last
 
 
@@ -155,7 +172,10 @@ def _page_class():
             if page is None or obj != page.sketch.Name or not sub:
                 return
             point = page.sketch.getGlobalPlacement().inverse().multVec(V(*pnt))
-            QtCore.QTimer.singleShot(0, lambda s=sub.rsplit(".", 1)[-1], p=point: page.picked(s, p))
+            name = sub.rsplit(".", 1)[-1]
+            if name.startswith("Constraint"):
+                name = sketchtoolpm.under_label(page.sketch, name) or name      # the line under a dimension's thin line
+            QtCore.QTimer.singleShot(0, lambda s=name, p=point: page.picked(s, p))
 
     class Drag(QtCore.QObject):
         """FwJogLineDrag: the pointer's moves in the 3D view size the jog; the next click there places it."""
@@ -279,11 +299,12 @@ def _page_class():
                 Gui.Selection.clearSelection()
             except Exception as _fw_err:
                 _fw_log("jogline.py:177", _fw_err)
-            if not sub.startswith("Edge"):
-                return
-            geo = int(sub[4:]) - 1
             if self.line is not None:
                 return          # the preview's pieces: the jog is placed
+            if not sub.startswith("Edge"):
+                self.show_note("Pick a line.", True)
+                return
+            geo = int(sub[4:]) - 1
             if geo >= self.count or self.sketch.Geometry[geo].TypeId != "Part::GeomLineSegment":
                 self.show_note("Pick a line.", True)
                 return

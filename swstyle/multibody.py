@@ -33,6 +33,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import contextlib
 import math
 import os
 import re
@@ -47,8 +48,13 @@ try:
 except Exception:   # pragma: no cover - Part is always there in FreeCAD
     Part = None
 
+from . import bodymates
+from . import bodynames
+from . import bodyrefs
+from . import bodyspeed
 from . import pickguard
 from . import icons
+from .facemerge import tidy
 
 FOLDER_TYPE = "SWStyle::SolidBodies"
 ROW_TYPE = "SWStyle::SolidBody"
@@ -128,13 +134,21 @@ def _failed_or_empty(feature):
         return True
 
 
+_prints = []            # the bodies measured last: [(solid, its print)]
+
+
 def _print(solid):
     """Size and place of a solid, to know it again after a rebuild."""
     try:
         if solid.ShapeType == "Compound" and solid.countElement("Solid") == 1:
             solid = solid.Solids[0]     # extapps/71: a feature's one-solid compound: the solid's own print
+        for known, text in _prints:     # measuring a big body takes 80 ms, and one click asks several times
+            if known.isSame(solid):
+                return text
         com = solid.CenterOfMass
-        return (solid.Volume, com.x, com.y, com.z)
+        _prints.insert(0, (solid, (solid.Volume, com.x, com.y, com.z)))
+        del _prints[24:]
+        return _prints[0][1]
     except Exception:
         bb = solid.BoundBox
         return (bb.XLength * bb.YLength * bb.ZLength, bb.Center.x, bb.Center.y, bb.Center.z)
@@ -453,11 +467,13 @@ def resolve(text, pieces):
     if want is None:
         return None
     best = None
+    ties = bodyrefs.on("BodyPicksTracked")      # two bodies with one centre: by volume, then by place in the list
     for i, s in enumerate(pieces):
         v, x, y, z = _print(s)
         if want[0] > 0 and not 0.5 < v / want[0] < 2.0:
             continue
         d = math.sqrt((x - want[1]) ** 2 + (y - want[2]) ** 2 + (z - want[3]) ** 2)
+        d = (round(d, 6), round(abs(v - want[0]) / max(abs(want[0]), 1e-9), 6), i != index) if ties else (d,)
         if best is None or d < best[0]:
             best = (d, i)
     if best is not None:
@@ -471,9 +487,9 @@ def _result(shapes):
     shapes = [s for s in shapes if s is not None and not s.isNull()]
     if not shapes:
         return Part.Shape()
-    if len(shapes) == 1:
+    if len(shapes) == 1 and shapes[0].Placement.isIdentity():
         return shapes[0]
-    return Part.makeCompound(shapes)
+    return bodynames.compound(shapes)       # a lone body that was moved, too: FreeCAD drops a feature's own move
 
 
 def _base_solids(obj):
@@ -525,15 +541,16 @@ def _scoped_copies(helper, source, before):
     if getattr(helper, "ScopeAll", True) or getattr(helper, "AutoSelect", True) or len(before) < 2:
         return result.copy()
     try:
-        base = Part.makeCompound(before)
+        base = bodynames.compound(before)
         removed = base.cut(result)
         added = result.cut(base)
     except Exception as error:
         _fw_log("multibody.py:scoped copies", error)
         return result.copy()
     out = []                    # [(solid, on a body picked)]
-    for b in before:
-        if not in_scope(helper, b):
+    chosen = _scoped(helper, before)
+    for i, b in enumerate(before):
+        if i not in chosen:
             out.append((b, False))
             continue
         piece = b.cut(removed) if removed.Solids else b
@@ -637,57 +654,73 @@ class NoMerge:
             obj.addProperty("App::PropertyBool", "AutoSelect", "Feature Scope", "Auto-select the bodies the cut reaches")
             obj.AutoSelect = True
             obj.addProperty("App::PropertyString", "ScopeBodies", "Feature Scope", "The bodies picked (JSON)")
+        if "ScopeKnown" not in obj.PropertiesList:
+            obj.addProperty("App::PropertyStringList", "ScopeKnown", "Feature Scope",
+                            "All bodies there were when the bodies were picked")
+            obj.setEditorMode("ScopeKnown", 2)
 
     def execute(self, obj):
+        from . import simplefeature
+        simplefeature.take(obj, self._built(obj))      # with its Placement: a part begun on the Front Plane was turned
+
+    def _built(self, obj):
         source = obj.Source
         if source is None:
-            obj.Shape = obj.BaseFeature.Shape.copy() if obj.BaseFeature is not None else Part.Shape()
-            return
+            return obj.BaseFeature.Shape.copy() if obj.BaseFeature is not None else Part.Shape()
+        if getattr(source, "Suppressed", False):
+            # by a configuration: its own solid (AddSubShape) is still there, but takes no part
+            return source.Shape.copy()
         before = _base_solids(source)
         if not is_cut(source) and not is_boss(source):
             # a Mirror or a pattern (no tool of its own): Feature Scope, Selected bodies keeps the
             # bodies not picked as they were (pkg310)
-            obj.Shape = _scoped_copies(obj, source, before)
-            return
+            return _scoped_copies(obj, source, before)
         try:
             tool = [s for s in _placed_tool(source).Solids]
         except Exception:
             tool = []
         cut = is_cut(source)
-        if cut and tool and not getattr(obj, "ScopeAll", True) and not getattr(obj, "AutoSelect", True):
+        scoped = not getattr(obj, "ScopeAll", True) and not getattr(obj, "AutoSelect", True)
+        chosen = _scoped(obj, before) if scoped and before and tool else set()
+        if cut and tool and scoped:
             # Feature Scope, Selected bodies: the cut changes the bodies picked only
             out = []
-            for b in before:
-                out.extend(_refined(b.cut(tool), source).Solids if in_scope(obj, b) else [b])
-            obj.Shape = _result(out)
-            return
+            for i, b in enumerate(before):
+                out.extend(_refined(b.cut(tool), source).Solids if i in chosen else [b])
+            return _result(out)
         if obj.Merge or cut:
-            scoped = not cut and not getattr(obj, "ScopeAll", True) and not getattr(obj, "AutoSelect", True)
             if len(before) <= 1 or not tool or (not _interfering(before) and not scoped):
-                obj.Shape = source.Shape.copy()
-                return
+                return source.Shape.copy()
             if cut:
                 out = []
                 for b in before:
                     rest = b.cut(tool)
                     out.extend(_refined(rest, source).Solids)
-                obj.Shape = _result(out)
-                return
+                return _result(out)
             touched = [b for b in before if any(_touches(b, t) for t in tool)]
-            if not getattr(obj, "ScopeAll", True) and not getattr(obj, "AutoSelect", True):
+            if scoped:
                 # Feature Scope, Selected bodies: the boss merges with the bodies picked only
-                touched = [b for b in touched if in_scope(obj, b)]
+                touched = [b for b in touched if any(b is before[i] for i in chosen)]
             others = [b for b in before if not any(b is t for t in touched)]
             if touched:
                 fused = _refined(tool[0].fuse(touched + tool[1:]), source)
-                obj.Shape = _result(others + list(fused.Solids))
-            else:
-                obj.Shape = _result(before + tool)
-            return
-        obj.Shape = _result(list(before) + tool)
+                return _result(others + list(fused.Solids))
+            return _result(before + tool)
+        return _result(list(before) + tool)
 
     def onDocumentRestored(self, obj):
         self.setup(obj)
+        if obj.ScopeAll or obj.AutoSelect or obj.Source is None:
+            return
+        try:
+            before = _base_solids(obj.Source)
+            found = _scope_indices(obj, before)
+            if None in found:
+                _scope_lost[(obj.Document.Name, obj.Source.Name)] = obj.Name
+            elif before and not list(obj.ScopeKnown):
+                _keep_scope(obj, before, found)     # an older file: its bodies are as they were picked
+        except Exception as _fw_err:
+            _fw_log("multibody.py:scope restored", _fw_err)
 
     def dumps(self):
         return None
@@ -747,8 +780,65 @@ def _scope_prints(helper):
         return []
 
 
-def in_scope(helper, solid):
-    return any(_same_print(_print(solid), p) for p in _scope_prints(helper))
+_scope_lost = {}        # (document, feature) -> its hidden step, that failed because a body picked is gone
+
+
+def _scope_indices(helper, before):
+    """The index in before of each body picked, None for one that is gone. An earlier feature edited later changes
+    a body's size and centre: the step keeps the list of all bodies it saw last (ScopeKnown: the picks it is for,
+    their places in the list, the bodies), and bodyrefs finds them again."""
+    known = list(getattr(helper, "ScopeKnown", None) or [])
+    if len(known) > 2 and known[0] == helper.ScopeBodies and bodyrefs.on("BodyPicksTracked"):
+        places = [int(k) for k in known[1].split(",") if k]
+        if bodyrefs.short(known[2:]) == bodyrefs.texts(before):
+            return places
+        table = bodyrefs.match(known[2:], before)[0]
+        return [table[k] for k in places]
+    prints = _scope_prints(helper)
+    return [i for i, s in enumerate(before) if any(_same_print(_print(s), p) for p in prints)]
+
+
+def _keep_scope(helper, before, places):
+    """Keeps the bodies as they are now: the next rebuild starts from them."""
+    import json
+    known = list(helper.ScopeKnown)
+    if not bodyrefs.on("BodyPicksTracked") or len(places) < len(_scope_prints(helper)):
+        return
+    if known and known[0] == helper.ScopeBodies and bodyrefs.short(known[2:]) == bodyrefs.texts(before):
+        return
+    helper.ScopeBodies = json.dumps([list(_print(before[i])) for i in places])
+    helper.ScopeKnown = [helper.ScopeBodies, ",".join(map(str, places))] + bodyrefs.states(before)
+
+
+def _scoped(helper, before):
+    """The indexes in before of the bodies picked, for a rebuild. One that is gone fails the feature."""
+    places = _scope_indices(helper, before)
+    if None in places:
+        _scope_lost[(helper.Document.Name, helper.Source.Name)] = helper.Name
+        raise RuntimeError("A body picked in Feature Scope is gone. Edit %s and pick the bodies again."
+                           % helper.Source.Label)
+    _keep_scope(helper, before, places)
+    return set(places)
+
+
+def scope_gone(feature):
+    """True when a body picked in the feature's Feature Scope is gone (its hidden step failed for it)."""
+    if feature is None:
+        return False
+    try:
+        name = _scope_lost.get((feature.Document.Name, feature.Name))
+        step = feature.Document.getObject(name) if name else None
+        return step is not None and step.Source == feature and "Invalid" in step.State
+    except Exception as _fw_err:
+        _fw_log("multibody.py:scope gone", _fw_err)
+        return False
+
+
+def _has_scope(feature):
+    """The page shows Feature Scope: in a multibody part, as in SolidWorks, and where a body picked is gone (the
+    one body left has to be picked instead)."""
+    from . import webodycut
+    return len(_base_solids(feature)) > 1 or scope_gone(feature) or bool(webodycut.choices(feature))
 
 
 def scope_of(feature):
@@ -757,7 +847,7 @@ def scope_of(feature):
     before = _base_solids(feature)
     if helper is None or "ScopeAll" not in helper.PropertiesList:
         return True, True, []
-    return helper.ScopeAll, helper.AutoSelect, [b for b in before if in_scope(helper, b)]
+    return helper.ScopeAll, helper.AutoSelect, [before[i] for i in _scope_indices(helper, before) if i is not None]
 
 
 def set_scope(feature, all_bodies, auto, picked):
@@ -775,6 +865,10 @@ def set_scope(feature, all_bodies, auto, picked):
     helper.ScopeAll = bool(all_bodies)
     helper.AutoSelect = bool(auto)
     helper.ScopeBodies = json.dumps([list(_print(s)) for s in picked])
+    before = _base_solids(feature)
+    places = [i for i, b in enumerate(before) if any(b.isSame(p) for p in picked)]
+    helper.ScopeKnown = [helper.ScopeBodies, ",".join(map(str, places))] + bodyrefs.states(before) \
+        if len(places) == len(picked) and before else []
     if body.Tip == helper and App.GuiUp and Gui.ActiveDocument.getInEdit() is None:
         try:
             feature.Visibility = False
@@ -860,7 +954,7 @@ def _points_outside(value, doc):
 def _refined(shape, source):
     if getattr(source, "Refine", False):
         try:
-            return shape.removeSplitter()
+            return tidy(shape)
         except Exception as _fw_err:
             _fw_log("multibody.py:616", _fw_err)
     return shape
@@ -969,6 +1063,7 @@ class ScopeBox(QtCore.QObject):
 
     def __init__(self, owner, feature):
         super().__init__(owner)
+        from . import webodycut
         self.doc, self.name = feature.Document.Name, feature.Name
         self.box = QtWidgets.QGroupBox("Feature Scope", owner)
         self.box.setObjectName(SCOPE_BOX)
@@ -988,6 +1083,12 @@ class ScopeBox(QtCore.QObject):
             item = QtWidgets.QListWidgetItem("Body %d (%.0f mm\u00b3)" % (i + 1, s.Volume))
             item.setFlags(item.flags() | QtCore.Qt.ItemIsUserCheckable)
             item.setCheckState(QtCore.Qt.Checked if any(s.isSame(p) for p in picked) else QtCore.Qt.Unchecked)
+            self.list.addItem(item)
+        self.weldment = webodycut.choices(feature)      # the weldment's bodies stand below the solids
+        for _ref, name, ticked in self.weldment:
+            item = QtWidgets.QListWidgetItem(name)
+            item.setFlags(item.flags() | QtCore.Qt.ItemIsUserCheckable)
+            item.setCheckState(QtCore.Qt.Checked if ticked else QtCore.Qt.Unchecked)
             self.list.addItem(item)
         (self.all if everything else self.some).setChecked(True)
         self.auto.setChecked(auto)
@@ -1009,13 +1110,26 @@ class ScopeBox(QtCore.QObject):
         self.list.setVisible(self.some.isChecked() and not self.auto.isChecked())
 
     def changed(self, *args):
+        from . import webodycut
         self._shown()
         feature = self.feature()
         if feature is None:
             return
         picked = [self.solids[i] for i in range(self.list.count())
                   if self.list.item(i).checkState() == QtCore.Qt.Checked and i < len(self.solids)]
+        members = [ref for i, (ref, _name, _ticked) in enumerate(self.weldment, len(self.solids))
+                   if self.list.item(i).checkState() == QtCore.Qt.Checked]
+        webodycut.set_scope(feature, self.all.isChecked(), self.auto.isChecked(), members)
         set_scope(feature, self.all.isChecked(), self.auto.isChecked(), picked)
+
+    def _tick(self, row):
+        """After the click: the rebuild removes the member's shape that is being selected, which ended FreeCAD."""
+        def tick():
+            Gui.Selection.clearSelection()
+            item = self.list.item(row)
+            if item is not None:
+                item.setCheckState(QtCore.Qt.Unchecked if item.checkState() == QtCore.Qt.Checked else QtCore.Qt.Checked)
+        QtCore.QTimer.singleShot(0, self.list, tick)
 
     def addSelection(self, doc, obj, sub, pnt):
         """A click on a body in the view ticks it (Selected bodies, Auto-select off)."""
@@ -1023,15 +1137,20 @@ class ScopeBox(QtCore.QObject):
             return
         if not self.list.isVisible() or not sub.startswith("Face"):
             return
+        from . import webodycut
+        ref = webodycut.clicked(self.feature(), doc, obj, sub)
+        if ref is not None:
+            for i, row in enumerate(self.weldment, len(self.solids)):
+                if row[0] == ref:
+                    self._tick(i)
+            return
         try:
             face = App.getDocument(doc).getObject(obj).Shape.getElement(sub)
         except Exception:
             return
         for i, s in enumerate(self.solids):
             if s.distToShape(face)[0] < 1e-6 and i < self.list.count():
-                item = self.list.item(i)
-                item.setCheckState(QtCore.Qt.Unchecked if item.checkState() == QtCore.Qt.Checked else QtCore.Qt.Checked)
-                QtCore.QTimer.singleShot(0, Gui.Selection.clearSelection)
+                self._tick(i)
                 return
 
     def _stop(self, *args):
@@ -1055,10 +1174,10 @@ def install_pm(view):
     cut = feature.TypeId in CUT_TYPES
     if not cut and feature.TypeId not in BOSS_TYPES:
         return
-    if cut and (view.findChild(QtWidgets.QGroupBox, SCOPE_BOX) is not None or len(_base_solids(feature)) < 2):
+    if cut and (view.findChild(QtWidgets.QGroupBox, SCOPE_BOX) is not None or not _has_scope(feature)):
         return      # Feature Scope shows in multibody parts only, as in SolidWorks
     if not cut and view.findChild(QtWidgets.QCheckBox, MERGE_BOX) is not None:
-        if view.findChild(QtWidgets.QGroupBox, SCOPE_BOX) is None and len(_base_solids(feature)) > 1:
+        if view.findChild(QtWidgets.QGroupBox, SCOPE_BOX) is None and _has_scope(feature):
             _add_scope(view, feature)       # the boss's Feature Scope (multibody parts), features/164
         return
     if not cut and not _base_solids(feature):
@@ -1083,7 +1202,7 @@ def install_pm(view):
         return
     merge = MergeBox(form, feature)
     form.layout().addWidget(merge.box)
-    if len(_base_solids(feature)) > 1:
+    if _has_scope(feature):
         scope = ScopeBox(form, feature)
         form.layout().addWidget(scope.box)
 
@@ -1486,6 +1605,8 @@ class SolidBodiesFolderView:
             doc = obj.Document
         except (ReferenceError, RuntimeError):
             return []
+        if obj is not folder(doc):
+            return []       # a second folder that Undo or Redo brought back: the rows stay in the one that is shown
         out = []
         for r in rows(doc):
             try:
@@ -1868,6 +1989,8 @@ def is_helper(obj):
     try:
         if getattr(getattr(obj, "Proxy", None), "Type", None) == NOMERGE_TYPE:
             return True          # the hidden step of Merge result off: part of its feature
+        if type(getattr(obj, "Proxy", None)).__name__ == "WeldmentFace":
+            return True          # what a sketch on a member stands on (weattach)
         return _GAP in obj.Label or type(getattr(obj, "Proxy", None)).__name__.endswith(("Row", "Folder"))
     except Exception:
         return False
@@ -1901,9 +2024,52 @@ def _drop_extra_folders(doc, box):
                                         and "Count" in obj.PropertiesList)
         if stray:
             try:
-                doc.removeObject(obj.Name)
+                _drop(doc, obj)
             except Exception as _fw_err:
                 _fw_log("multibody.py:1547", _fw_err)
+
+
+def _drop(doc, obj):
+    """Takes a row, or a second folder, out of the tree. While there are undo steps it is only hidden, and goes for good
+    when the file is opened again: to remove an object that a step knows FreeCAD makes a step of its own. Undo then
+    brought back no more than the row, which went again, so that a deleted body never came back."""
+    if obj.ViewObject is None or not (doc.UndoCount or doc.RedoCount or doc.HasPendingTransaction):
+        doc.removeObject(obj.Name)
+    elif obj.ViewObject.ShowInTree:
+        obj.ViewObject.ShowInTree = False
+
+
+_CLAIMED = {}           # document name -> {folder name: names of the rows in it} at the last look; none after Undo, Redo
+
+
+def _claim_again(doc):
+    """FreeCAD's tree asks a folder for its rows only when the folder itself changes. After Undo and Redo the rows were
+    other ones, the folder was not, and it stood empty: the Solid Bodies row was left out."""
+    now = {o.Name: tuple(r.Name for r in o.ViewObject.Proxy.claimChildren()) for o in doc.Objects
+           if getattr(getattr(o, "Proxy", None), "Type", None) == FOLDER_TYPE and o.ViewObject is not None
+           and hasattr(o.ViewObject.Proxy, "claimChildren")}
+    before = _CLAIMED.get(doc.Name)
+    _CLAIMED[doc.Name] = now
+    gdoc = Gui.getDocument(doc.Name)
+    changed = gdoc.Modified
+    for name, held in now.items():
+        if before is None or before.get(name) != held:
+            doc.getObject(name).touch()             # sync() takes the mark off again
+    if not changed and gdoc.Modified:
+        gdoc.Modified = False       # a file that was only opened has nothing to save
+
+
+_BODY_OF = {}           # (document, row) names -> the ID of the body the row is for
+
+
+def _for_body(row, body):
+    """False for the row of a deleted body when a new one got its name: the new one does not take over its settings."""
+    return _BODY_OF.get((row.Document.Name, row.Name), body.ID) == body.ID
+
+
+def _left_over(row):
+    """True for a row that is out of the tree: with a shown row of the same name it is the one of a deleted body."""
+    return row.ViewObject is not None and not row.ViewObject.ShowInTree
 
 
 def sync(doc):
@@ -1916,6 +2082,19 @@ def sync(doc):
     if _editing_sketch() is False and scope(doc):
         doc.recompute()
         return   # the recompute brings us back
+    with _no_edit(doc):
+        _sync_rows(doc, body_list)
+
+
+def _no_edit(doc):
+    """The folder and its rows are FreeWorks' own: a part that was only opened closes without "Save changes?"."""
+    if not App.GuiUp:
+        return contextlib.nullcontext()
+    from . import cleanopen
+    return cleanopen.unchanged(doc)
+
+
+def _sync_rows(doc, body_list):
     found = []   # (body, index, name)
     for body in body_list:
         for i, (name, _) in enumerate(solids(body)):
@@ -1933,18 +2112,19 @@ def sync(doc):
     spare = [r for r in existing]
     for body, i, name in found:
         match = None
-        for r in by_key.get((body.Name, name), []):
-            if r.Name not in used:
+        for r in sorted(by_key.get((body.Name, name), []), key=_left_over):
+            if r.Name not in used and _for_body(r, body):
                 match = r
                 break
         if match is None:
             # A body renamed by a later feature keeps its row when it sits at the same place.
             match = next((r for r in spare if r.Name not in used and r.Body == body.Name and r.Index == i
-                          and not any(n == r.SolidName for _, _, n in found)), None)
+                          and _for_body(r, body) and not any(n == r.SolidName for _, _, n in found)), None)
         if match is None:
             match = _make_row(doc)
             match.Body = body.Name
         used.add(match.Name)
+        _BODY_OF[(doc.Name, match.Name)] = body.ID
         ordered.append(match)
         if match.SolidName != name:
             match.SolidName = name
@@ -1957,8 +2137,8 @@ def sync(doc):
     for r in existing:
         if r.Name in used:
             continue
-        if r.Body not in body_names:
-            doc.removeObject(r.Name)
+        if r.Body not in body_names or any((b.Name, n) == (r.Body, r.SolidName) for b, _, n in found):
+            _drop(doc, r)
         elif App.GuiUp and r.ViewObject is not None and r.ViewObject.ShowInTree:
             # Gone for now (rolled back, or in edit); its settings come back with it.
             r.ViewObject.ShowInTree = False
@@ -1968,8 +2148,10 @@ def sync(doc):
     _set_label(box, "Solid Bodies(%d)" % count)
     if App.GuiUp and box.ViewObject is not None and box.ViewObject.ShowInTree != bool(count):
         box.ViewObject.ShowInTree = bool(count)   # SolidWorks shows the folder once there is a body
+    if App.GuiUp:
+        _claim_again(doc)
     # The folder and rows only hold settings: they never need a rebuild.
-    for obj in [box] + rows(doc):
+    for obj in [o for o in doc.Objects if getattr(getattr(o, "Proxy", None), "Type", None) == FOLDER_TYPE] + rows(doc):
         try:
             obj.purgeTouched()
         except Exception as _fw_err:
@@ -2021,7 +2203,7 @@ _pending = {}  # document name -> original document until its timer runs
 
 def later(doc):
     """Sync once, after FreeCAD has finished what it is doing."""
-    if doc is None:
+    if doc is None or doc.Temporary:        # a hidden helper has no tree; a folder there made it unfit for the next try
         return
     name = doc.Name
     if _pending.get(name) is doc:
@@ -2084,14 +2266,41 @@ class _BodyOp:
     def setup(self, obj):
         if "Bodies" not in obj.PropertiesList:
             obj.addProperty("App::PropertyStringList", "Bodies", "Bodies", "Picked bodies (index:volume:x:y:z)")
+        if "Known" not in obj.PropertiesList:
+            obj.addProperty("App::PropertyStringList", "Known", "Bodies", "All bodies there were when the bodies were picked")
+            obj.setEditorMode("Known", 2)
+
+    note = ""           # what the page has to say about a build that did not fail
 
     def onDocumentRestored(self, obj):
         self.setup(obj)
+        if len(obj.Bodies) and not len(obj.Known):
+            bodyrefs.learn(obj, _base_solids(obj))      # an older file: its bodies are as they were picked
 
-    def picked(self, obj, pieces, texts=None):
+    def execute(self, obj):
+        from . import simplefeature
+        simplefeature._why_failed.pop(simplefeature._key(obj), None)
+        try:
+            self.build(obj)
+        except Exception as error:
+            simplefeature._why_failed[simplefeature._key(obj)] = str(error)     # for the page (FreeCAD keeps "Error")
+            raise
+
+    def bodies(self, obj, lost=True):
+        """(the bodies before this feature, indexes of the picked ones)."""
+        pieces = _base_solids(obj)
+        bodyrefs.learn(obj, pieces)
+        picked = self.picked(obj, pieces, lost=lost)
+        bodyrefs.keep_up(obj, pieces)
+        return pieces, picked
+
+    def picked(self, obj, pieces, texts=None, lost=True):
+        """Indexes of the picked bodies. One that is gone fails the feature (lost=False: it is left out)."""
         out = []
-        for text in (obj.Bodies if texts is None else texts):
-            i = resolve(text, pieces)
+        texts = list(obj.Bodies if texts is None else texts)
+        for i in bodyrefs.indices(obj, texts, pieces):
+            if i is None and lost and bodyrefs.on("BodyPicksTracked"):
+                raise RuntimeError("A body picked for this feature is gone. Edit the feature and pick the bodies again.")
             if i is not None and i not in out:
                 out.append(i)
         return out
@@ -2112,10 +2321,11 @@ class DeleteKeep(_BodyOp):
         if "Keep" not in obj.PropertiesList:
             obj.addProperty("App::PropertyBool", "Keep", "Bodies", "Keep the picked bodies (off: delete them)")
 
-    def execute(self, obj):
-        pieces = _base_solids(obj)
-        picked = set(self.picked(obj, pieces))
-        if obj.Keep:
+    def build(self, obj):
+        pieces, picked = self.bodies(obj, lost=obj.Keep)        # a body to delete that is gone is no fault
+        if obj.Keep and not list(obj.Bodies):
+            out = pieces                # nothing picked yet: the bodies stay in view, to be clicked
+        elif obj.Keep:
             out = [s for i, s in enumerate(pieces) if i in picked]
         else:
             out = [s for i, s in enumerate(pieces) if i not in picked]
@@ -2154,17 +2364,27 @@ class MoveCopy(_BodyOp):
                 ("RotateRef", "App::PropertyString", "Rotate", "What the Rotate reference box shows"),
                 ("EulerRotation", "App::PropertyBool", "Rotate", "Euler's angular rotation: the three angles are yaw, pitch and roll, each about the axes the turn before it left"),
                 ("UseConstraints", "App::PropertyBool", "Constraints", "Place the bodies with mates"),
-                ("Mates", "App::PropertyStringList", "Constraints", "The mates, one per line")):
+                ("Mates", "App::PropertyStringList", "Constraints", "The mates, one per line"),
+                ("TranslateLinks", "App::PropertyLinkSubList", "Translate", "The picked edge, or the two picked vertices"),
+                ("RotateLinks", "App::PropertyLinkSubList", "Rotate", "The picked edge or vertex"),
+                ("MateLinks", "App::PropertyLinkSubList", "Constraints", "The picks of the mates, two for each"),
+                ("MateData", "App::PropertyStringList", "Constraints", "Alignment and picked objects of each mate")):
             if name not in props:
                 obj.addProperty(kind, name, group, tip)
+                if name.endswith("Links") or name == "MateData":
+                    obj.setEditorMode(name, 2)
                 if name == "TranslateMode":
                     obj.TranslateMode = list(TRANSLATE_MODES)
                 elif name == "RotateMode":
                     obj.RotateMode = list(ROTATE_MODES)
 
     def transform(self, obj):
+        bodyrefs.follow(obj)
         if getattr(obj, "UseConstraints", False) and getattr(obj, "Mates", None):
-            return mate_placement(obj.Mates)
+            data = list(getattr(obj, "MateData", None) or [])
+            if any(line.split("|")[0] for line in data):
+                return bodymates.solve(bodymates.read(obj.Mates, data))
+            return mate_placement(obj.Mates)        # an older file: its bodies stay where they were
         mode = getattr(obj, "TranslateMode", "Delta XYZ")
         if mode == "Along edge":
             d = App.Vector(obj.TranslateDir)
@@ -2187,9 +2407,8 @@ class MoveCopy(_BodyOp):
         return App.Placement(shift, App.Rotation()).multiply(
             App.Placement(c, rot).multiply(App.Placement(-c, App.Rotation())))
 
-    def execute(self, obj):
-        pieces = _base_solids(obj)
-        picked = self.picked(obj, pieces)
+    def build(self, obj):
+        pieces, picked = self.bodies(obj)
         step = self.transform(obj)
         out = []
         for i, s in enumerate(pieces):
@@ -2259,9 +2478,9 @@ def entity(shape):
 
 def mate_text(kind, moving, fixed, value=0.0):
     def enc(e):
-        return ";".join([e[0]] + ["%.9g,%.9g,%.9g" % (x.x, x.y, x.z) if isinstance(x, App.Vector) else "%.9g" % x
+        return ";".join([e[0]] + ["%.15g,%.15g,%.15g" % (x.x, x.y, x.z) if isinstance(x, App.Vector) else "%.15g" % x
                                   for x in e[1:]])
-    return "|".join((kind, enc(moving), enc(fixed), "%.9g" % value))
+    return "|".join((kind, enc(moving), enc(fixed), "%.15g" % value))
 
 
 def _dec(text):
@@ -2283,7 +2502,8 @@ def _moved(e, place):
 
 def _turn(place, frm, to, about):
     """place followed by the shortest turn of direction frm onto to, about the point."""
-    rot = App.Rotation(frm, to)
+    from . import leastturn
+    rot = leastturn.onto(frm, to)
     return App.Placement(about, rot).multiply(App.Placement(-about, App.Rotation())).multiply(place)
 
 
@@ -2381,38 +2601,54 @@ class Combine(_BodyOp):
         if "MainBody" not in props:
             obj.addProperty("App::PropertyString", "MainBody", "Combine", "Main body (Subtract)")
 
-    def execute(self, obj):
-        pieces = _base_solids(obj)
-        picked = self.picked(obj, pieces)
+    def build(self, obj):
+        from . import wemix
+        self.made, self.note = 0, ""        # how many bodies the picked ones became (Bodies to Keep)
+        own, picked = self.bodies(obj)
+        main = self.picked(obj, own, [obj.MainBody]) if obj.Operation == "Subtract" and obj.MainBody else []
+        members = wemix.shapes(obj)         # the weldment's bodies among them
+        pieces = own + members
+        picked += range(len(own), len(pieces))
         if obj.Operation == "Subtract":
-            main = self.picked(obj, pieces, [obj.MainBody]) if obj.MainBody else []
             main = main[0] if main else None
             tools = [i for i in picked if i != main]
             if main is None or not tools:
-                obj.Shape = _result(pieces)
+                obj.Shape = _result(own)
                 return
-            result = pieces[main].cut([pieces[i] for i in tools])
-            used = {main} | set(tools)
+            used = [main] + tools
         else:
-            if len(picked) < 2:
-                obj.Shape = _result(pieces)
+            if len(picked) < 2 or picked[0] >= len(own):
+                obj.Shape = _result(own)
                 return
-            first = pieces[picked[0]]
-            rest = [pieces[i] for i in picked[1:]]
-            if obj.Operation == "Add":
-                result = first.fuse(rest)
-                try:
-                    result = result.removeSplitter()
-                except Exception as _fw_err:
-                    _fw_log("multibody.py:2024", _fw_err)
-            else:
-                result = first
-                for other in rest:
-                    result = result.common(other)
-            used = set(picked)
-        out = [s for i, s in enumerate(pieces) if i not in used]
-        out.extend(result.Solids)
-        obj.Shape = _result(out)
+            used = picked
+        solids = self.result(obj.Operation, pieces[used[0]], [pieces[i] for i in used[1:]])
+        obj.Shape = _result([s for i, s in enumerate(pieces) if i not in used] + solids)
+
+    def result(self, operation, first, rest):
+        """The bodies that first (the main body) and the rest become."""
+        if operation == "Subtract":
+            result = first.cut(rest)
+        elif operation == "Add":
+            result = first.fuse(rest)
+            try:
+                result = tidy(result)
+            except Exception as _fw_err:
+                _fw_log("multibody.py:2024", _fw_err)
+        else:
+            result = first
+            for other in rest:
+                result = result.common(other)
+        self.made = len(result.Solids)
+        if not self.made and bodyrefs.on("CombineSaysEmpty"):
+            raise RuntimeError("The picked bodies have no common volume." if operation == "Common"
+                               else "Nothing is left of the main body.")
+        if operation == "Add" and self.made > 1:
+            self.note = "The picked bodies do not all touch: they stay %d bodies." % self.made
+        elif operation == "Subtract":
+            if (any(not first.BoundBox.intersect(tool.BoundBox) for tool in rest)
+                    or abs(first.Volume - result.Volume) < 1e-9 * first.Volume):
+                self.note = "A picked body does not cut the main body: it takes nothing away and is used up."
+        return result.Solids
 
 
 class MirrorBody(_BodyOp):
@@ -2428,19 +2664,87 @@ class MirrorBody(_BodyOp):
             obj.addProperty("App::PropertyBool", "Merge", "Mirror", "Merge solids")
             obj.Merge = True
 
+    LOST = "The face or plane to mirror about is gone. Edit the feature and pick it again."
+
+    def _off_itself(self, obj, pieces, picked):
+        """Up to 0.5.5 a face clicked on the page was kept as a face of this feature's own result, so the copy
+        came and went with each rebuild. The face of the part before it that gives the result as it stands takes
+        its place."""
+        now = obj.Shape
+        if now.isNull() or not picked:
+            raise RuntimeError(self.LOST)
+        have = now.Solids
+        if not _alike(have, pieces):            # else the copy was lost at the last rebuild already
+            for n, face in self._could_be(obj, now, pieces, picked):
+                if _alike(have, self._made(obj, pieces, picked, *self._middle(face))):
+                    obj.MirrorPlane = (obj.BaseFeature, ["Face%d" % n])
+                    # this is the pick now: what is remembered of the face of the result would call it lost
+                    # right after the rebuild
+                    from . import persistrefs
+                    persistrefs.forget(obj, "MirrorPlane")
+                    return
+        raise RuntimeError(self.LOST)
+
+    def opened(self, obj):
+        """An old file has been opened: its face is put right now, while the result still stands as it was saved.
+        After the next change of a size that result could no longer tell which face it was. The file does not
+        count as changed by this."""
+        if not obj.MirrorPlane or obj.MirrorPlane[0] is not obj or obj.BaseFeature is None:
+            return
+        gdoc = Gui.getDocument(obj.Document.Name)
+        changed, touched = gdoc.Modified, "Touched" in obj.State
+        try:
+            pieces = _base_solids(obj)
+            self._off_itself(obj, pieces, self.picked(obj, pieces))
+        except RuntimeError:
+            return                              # the next rebuild says what is missing
+        if not touched:
+            obj.purgeTouched()
+        gdoc.Modified = changed
+
+    def _could_be(self, obj, now, pieces, picked):
+        """(number, face) of the flat faces before the mirror that can have made the result now, one of each plane.
+        First the one with the number that was clicked: without the copy the result's faces are those before it."""
+        faces = obj.BaseFeature.Shape.Faces
+        name = (obj.MirrorPlane[1] or [""])[0].split(".")[-1]
+        clicked = int(name[4:]) if name.startswith("Face") and name[4:].isdigit() else 0
+
+        def extent(shape):                      # BoundBox is wider round a spline until the shape has been drawn
+            return shape.optimalBoundingBox(False, False)
+        whole = extent(now)
+        near = 0.01 * whole.DiagonalLength
+        tried = []
+        for n, face in sorted(enumerate(faces, 1), key=lambda f: f[0] != clicked):
+            if face.findPlane() is None:
+                continue
+            point, normal = self._middle(face)
+            if any(abs(normal.dot(m)) > 1 - 1e-12 and abs((point - q).dot(m)) < 1e-7 for q, m in tried):
+                continue
+            tried.append((point, normal))
+            box = App.BoundBox()
+            for i, piece in enumerate(pieces):
+                box.add(extent(piece))
+                if i in picked:
+                    box.add(extent(piece.mirror(point, normal)))
+            if all(abs(getattr(box, k) - getattr(whole, k)) <= near
+                   for k in ("XMin", "XMax", "YMin", "YMax", "ZMin", "ZMax")):
+                yield n, face
+
+    @staticmethod
+    def _middle(face):
+        u0, u1, v0, v1 = face.ParameterRange
+        return face.valueAt((u0 + u1) / 2, (v0 + v1) / 2), face.normalAt((u0 + u1) / 2, (v0 + v1) / 2)
+
     def plane(self, obj):
         link = obj.MirrorPlane
         if not link:
             return None
         target, subs = link[0], link[1]
         try:
+            if subs and subs[0].startswith("?"):
+                return None             # FreeCAD's mark for a face that is no longer there
             if subs and subs[0]:
-                face = target.Shape.getElement(subs[0])
-                surface = face.Surface
-                u0, u1, v0, v1 = face.ParameterRange
-                point = face.valueAt((u0 + u1) / 2, (v0 + v1) / 2)
-                normal = face.normalAt((u0 + u1) / 2, (v0 + v1) / 2)
-                return point, normal
+                return self._middle(target.Shape.getElement(subs[0]))
             place = target.Placement
             body = body_of(obj)
             # Origin planes are placed in the Body's coordinates already.
@@ -2449,32 +2753,59 @@ class MirrorBody(_BodyOp):
         except Exception:
             return None
 
-    def execute(self, obj):
-        pieces = _base_solids(obj)
-        picked = self.picked(obj, pieces)
-        plane = self.plane(obj)
-        if plane is None or not picked:
+    def build(self, obj):
+        pieces, picked = self.bodies(obj)
+        if not list(obj.Bodies):
             obj.Shape = _result(pieces)
             return
-        point, normal = plane
-        out = list(pieces)
+        if obj.MirrorPlane and obj.MirrorPlane[0] is obj:
+            self._off_itself(obj, pieces, picked)
+        plane = self.plane(obj)
+        if plane is None:
+            raise RuntimeError(self.LOST)
+        obj.Shape = _result(self._made(obj, pieces, picked, *plane))
+
+    def _made(self, obj, pieces, picked, point, normal):
+        """The bodies after the mirror."""
         copies = [pieces[i].mirror(point, normal) for i in picked]
-        if obj.Merge:
-            merged_out = []
-            touched = set()
-            for k, i in enumerate(picked):
-                fused = pieces[i].fuse(copies[k])
-                try:
-                    fused = fused.removeSplitter()
-                except Exception as _fw_err:
-                    _fw_log("multibody.py:2087", _fw_err)
-                merged_out.extend(fused.Solids)
-                touched.add(i)
-            out = [s for i, s in enumerate(pieces) if i not in touched] + merged_out
-        else:
-            for c in copies:
-                out.extend(c.Solids)
-        obj.Shape = _result(out)
+        if not obj.Merge:
+            return list(pieces) + [s for c in copies for s in c.Solids]
+        merged_out = []
+        for k, i in enumerate(picked):
+            fused = pieces[i].fuse(copies[k])
+            try:
+                fused = tidy(fused)
+            except Exception as _fw_err:
+                _fw_log("multibody.py:2087", _fw_err)
+            merged_out.extend(fused.Solids)
+        return [s for i, s in enumerate(pieces) if i not in picked] + merged_out
+
+
+def _same_face(shape, face):
+    """The name of the face of shape that lies where this one does and is as large (the result's faces are copies of
+    those before it), else of the nearest one in the same plane (merged with its copy it is larger), or None."""
+    at, size = face.CenterOfMass, face.Area
+    near = 1e-6 * max(1.0, shape.BoundBox.DiagonalLength)
+    level = []
+    for n, f in enumerate(shape.Faces, 1):
+        if abs(f.Area - size) <= near * max(1.0, size) and (f.CenterOfMass - at).Length <= near:
+            return "Face%d" % n
+        if face.isCoplanar(f):
+            level.append((f.distToShape(face)[0], n))
+    return "Face%d" % min(level)[1] if level else None
+
+
+def _alike(some, others):
+    """The same bodies: as many, and each has one of its volume at its place among the others."""
+    left = list(others)
+    for one in some:
+        near = 1e-5 * max(1.0, one.BoundBox.DiagonalLength)
+        k = next((k for k, other in enumerate(left) if (one.CenterOfMass - other.CenterOfMass).Length <= near
+                  and abs(one.Volume - other.Volume) <= 1e-5 * max(1.0, one.Volume)), None)
+        if k is None:
+            return False
+        del left[k]
+    return not left
 
 
 OPS = {"DeleteKeep": DeleteKeep, "MoveCopy": MoveCopy, "Combine": Combine, "MirrorBody": MirrorBody}
@@ -2508,7 +2839,8 @@ class BodyOpView:
     def setEdit(self, vobj, mode=0):
         if mode != 0:
             return None
-        Gui.Control.showDialog(BodyOpPanel(vobj.Object, new=False))
+        from . import wemix
+        Gui.Control.showDialog(wemix.page(vobj.Object, False))
         return True
 
     def unsetEdit(self, vobj, mode=0):
@@ -2552,6 +2884,58 @@ def _active_body(doc, picked_rows):
     return found[0] if found else None
 
 
+def _weldment_body(obj):
+    """A structural member as it is after its trims and cuts, or another body of the weldment (gusset, end cap): these
+    are outside the part's Body."""
+    from . import wepick
+    module = type(getattr(obj, "Proxy", None)).__module__ or ""
+    return module.split(".")[-1].startswith("we") or bool(wepick._bases(obj))
+
+
+def not_ours(body, picked, sub, title):
+    """Why a body feature of body can't take the pick, or "". A click beside the Body's own solids took the solid
+    nearest to it, so another body than the one clicked was combined, moved or deleted."""
+    if not bodyrefs.on("BodyPageOwnPicks") or body is None or picked is None:
+        return ""
+    holder = picked
+    for part in sub.split(".")[:-1]:
+        holder = picked.Document.getObject(part) or holder
+    holder = holder.getLinkedObject(True) or holder         # a component of an assembly is a link to the body
+    if getattr(getattr(holder, "Proxy", None), "Type", None) == ROW_TYPE:
+        owner = holder.Document.getObject(holder.Body)
+    else:
+        owner = body_of(holder)
+    if owner is body or holder is getattr(body, "BaseFeature", None):
+        return ""
+    if owner is None and not sub and not getattr(getattr(holder, "Shape", None), "Solids", None):
+        return ""           # a row of the tree that is no body
+    if owner is not None and owner is not holder:
+        return "%s is in %s. %s takes the solid bodies of %s." % (holder.Label, owner.Label, title, body.Label)
+    if _weldment_body(holder):
+        from . import webodies, weplates
+        if weplates.ref_of(holder, sub) is not None and title in [op.TITLE for op in webodies.KINDS.values()]:
+            return "%s is a body of the weldment. %s takes either those or the solid bodies of %s, not both." % (
+                holder.Label, title, body.Label)
+        return "%s is a body of the weldment. %s can't use it yet." % (holder.Label, title)
+    return "%s is not a solid body of %s." % (holder.Label, body.Label)
+
+
+def _refused(doc, body, title):
+    """The same for what was picked before the page opened, or for a part whose bodies are all structural members."""
+    if not bodyrefs.on("BodyPageOwnPicks"):
+        return ""
+    for sel in Gui.Selection.getSelectionEx("*"):
+        if sel.Object.Document is doc:
+            for sub in sel.SubElementNames or [""]:
+                why = not_ours(body, sel.Object, sub, title)
+                if why:
+                    return why
+    from . import wecut
+    if not solids(body) and wecut.all_refs(doc):
+        return "The bodies of this part are structural members. %s can't use those yet." % title
+    return ""
+
+
 def _picked_refs(doc, body, picked_rows):
     """Bodies the user had picked before starting: rows of the folder and faces in the view."""
     pieces = [s for _, s in solids(body)]
@@ -2560,7 +2944,9 @@ def _picked_refs(doc, body, picked_rows):
         if r.Body == body.Name and 0 <= r.Index < len(pieces):
             out.append(ref_text(r.Index, pieces[r.Index]))
     try:
-        for sel in Gui.Selection.getSelectionEx(doc.Name):
+        for sel in Gui.Selection.getSelectionEx("*"):       # (a part edited in an assembly: picked in that window)
+            if sel.Object.Document is not doc:
+                continue
             if getattr(getattr(sel.Object, "Proxy", None), "Type", None) == ROW_TYPE:
                 r = sel.Object
                 if r.Body == body.Name and 0 <= r.Index < len(pieces):
@@ -2579,7 +2965,7 @@ def _picked_refs(doc, body, picked_rows):
     return unique
 
 
-def start_op(kind, doc=None, picked_rows=()):
+def start_op(kind, doc=None, picked_rows=(), members=()):
     """Inserts a body feature at the end of the Body's history (the rollback bar) and opens
     its PropertyManager."""
     doc = doc or App.ActiveDocument
@@ -2590,8 +2976,10 @@ def start_op(kind, doc=None, picked_rows=()):
         QtWidgets.QMessageBox.information(Gui.getMainWindow(), "Solid Bodies", "The part has no solid body yet.")
         return None
     refs = _picked_refs(doc, body, list(picked_rows))
+    why = _refused(doc, body, OPS[kind].TITLE)
     if Gui.Control.activeDialog():
         Gui.Control.closeDialog()
+    bodyspeed.opened(body)
     doc.openTransaction(OPS[kind].TITLE)
     try:
         _fix_compound(body)
@@ -2606,6 +2994,13 @@ def start_op(kind, doc=None, picked_rows=()):
             obj.Label = OPS[kind].TITLE + "1"
         body.addObject(obj)
         obj.Bodies = refs
+        bodyrefs.repick(obj, _base_solids(obj))
+        from . import wemix
+        if kind == "Combine":
+            from . import bodycheck
+            bodycheck.watch(obj)
+            if wemix.begin(obj, members):
+                why = ""
         if kind == "MirrorBody":
             try:
                 planes = [f for f in body.Origin.OriginFeatures if f.TypeId == "App::Plane"]
@@ -2614,10 +3009,13 @@ def start_op(kind, doc=None, picked_rows=()):
                     obj.MirrorPlane = (front, [""])
             except Exception as _fw_err:
                 _fw_log("multibody.py:2232", _fw_err)
-        doc.recompute()
+        bodyspeed.preview(obj)
         Gui.Selection.clearSelection()
         if App.GuiUp:
-            Gui.Control.showDialog(BodyOpPanel(obj, new=True))
+            panel = wemix.page(obj, True)
+            if why:
+                panel._say_error(why)
+            Gui.Control.showDialog(panel)
     except BaseException:
         try:
             doc.abortTransaction()
@@ -2649,6 +3047,11 @@ def _box_visible(w, on):
         box.setVisible(on)
 
 
+def _main_first():
+    """Switch CombineMainFirst (Mod/FreeWorks, on): Subtract's first pick goes to Main Body."""
+    return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("CombineMainFirst", True)
+
+
 class BodyOpPanel:
     """SolidWorks-style PropertyManager for the body features."""
 
@@ -2657,10 +3060,10 @@ class BodyOpPanel:
         self.doc = obj.Document
         self.name = obj.Name
         self.new = new
-        self.kind = obj.Proxy.Type
+        self.kind = getattr(obj.Proxy, "PAGE", obj.Proxy.Type)
         self.body = body_of(obj)
         if not new:
-            self.doc.openTransaction("Edit " + obj.Label)
+            self._opened(obj)
         self.form = QtWidgets.QWidget()
         title = {"SWStyle::DeleteKeep": "Body-Delete/Keep", "SWStyle::MoveCopy": "Move/Copy Body",
                  "SWStyle::Combine": "Combine", "SWStyle::MirrorBody": "Mirror"}[self.kind]
@@ -2723,6 +3126,13 @@ class BodyOpPanel:
             self.list.setProperty("swNeed", True)
             self.list.setToolTip("Bodies to delete or keep" if self.kind == "SWStyle::DeleteKeep" else "Bodies to move or copy")
         layout.addWidget(self.list)
+        from .simplefeature import _error_css
+        self.error = QtWidgets.QLabel("")       # why the feature cannot be made
+        self.error.setObjectName("SWStyle_BodyOpError")
+        self.error.setWordWrap(True)
+        self.error.setStyleSheet(_error_css())
+        self.error.hide()
+        layout.addWidget(self.error)
         if self.kind == "SWStyle::DeleteKeep":
             # SolidWorks 2026: the small bodies picked by size (Tools > Selection > Select Bodies by Size)
             self.by_size = QtWidgets.QPushButton("Select Bodies by Size...")
@@ -2811,10 +3221,43 @@ class BodyOpPanel:
             self.mate_value.setRange(-1e6, 1e6)
             self.mate_value.setDecimals(3)
             mlay.addWidget(self.mate_value)
+            # the names of these three are inferred (general knowledge of the product, no reading of its page)
+            self.mate_flip = QtWidgets.QCheckBox("Flip dimension")
+            self.mate_flip.setObjectName("SWStyle_MateFlip")
+            self.mate_flip.setToolTip("Puts the bodies on the other side")
+            mlay.addWidget(self.mate_flip)
+            self.mate_align_title = self._title("Mate Alignment")
+            mlay.addWidget(self.mate_align_title)
+            row = QtWidgets.QHBoxLayout()
+            self.mate_align = {}
+            sides = QtWidgets.QButtonGroup(self.mates_page)
+            for key, text, tip in (("aligned", "Aligned", "The two picks face the same way"),
+                                   ("anti", "Anti-Aligned", "The two picks face each other")):
+                b = QtWidgets.QRadioButton(text)
+                b.setObjectName("SWStyle_MateAlign_" + key)
+                b.setToolTip(tip)
+                sides.addButton(b)
+                row.addWidget(b)
+                self.mate_align[key] = b
+            self._mate_sides = sides
+            mlay.addLayout(row)
+            row = QtWidgets.QHBoxLayout()
             add = QtWidgets.QPushButton("Add Mate")
             add.setObjectName("SWStyle_MateAdd")
             add.clicked.connect(self._add_mate)
-            mlay.addWidget(add)
+            row.addWidget(add)
+            self.mate_undo = QtWidgets.QPushButton("Undo")
+            self.mate_undo.setObjectName("SWStyle_MateUndo")
+            self.mate_undo.setToolTip("Takes the last mate off")
+            self.mate_undo.clicked.connect(self._undo_mate)
+            row.addWidget(self.mate_undo)
+            mlay.addLayout(row)
+            self.mate_error = QtWidgets.QLabel("")      # the first form's error text is far up the page
+            self.mate_error.setObjectName("SWStyle_MateError")
+            self.mate_error.setWordWrap(True)
+            self.mate_error.setStyleSheet(_error_css())
+            self.mate_error.hide()
+            mlay.addWidget(self.mate_error)
             mlay.addWidget(self._title("Mates"))
             self.mate_list = QtWidgets.QListWidget()
             self.mate_list.setObjectName("SWStyle_MateList")
@@ -2849,6 +3292,46 @@ class BodyOpPanel:
         if self.kind == "SWStyle::MoveCopy":
             QtCore.QTimer.singleShot(0, _weak(self._show_mode))     # the boxes exist once the panel shows
         self._sync_op_fields()
+
+    # -- what the page for structural members does its own way (webodies.Page) --
+    def _opened(self, obj):
+        bodyspeed.opened(self.body, obj)
+        self.doc.openTransaction("Edit " + obj.Label)
+        bodyrefs.refresh(obj, self._pieces())
+
+    def _indices(self, texts, pieces):
+        return bodyrefs.indices(self.obj(), texts, pieces)
+
+    def _text(self, index, pieces):
+        return ref_text(index, pieces[index])
+
+    def _links(self, prop, picks):
+        setattr(self.obj(), prop, picks)
+
+    def _link_name(self, link):
+        return link[0][0].Name if link else ""
+
+    def _foreign(self, picked, sub):
+        """Why the page can't take the pick, or ""."""
+        return not_ours(self.body, picked, sub, OPS[self.kind.split("::")[1]].TITLE)
+
+    def _index_of(self, picked, sub, pieces, pos):
+        if getattr(getattr(picked, "Proxy", None), "Type", None) == ROW_TYPE:
+            return picked.Index if picked.Body == self.body.Name else None
+        return self._index_in_base(picked, sub, pieces, pos) if sub else None
+
+    def _result(self):
+        return self.obj().Shape
+
+    def centres(self):
+        """The middles of the picked bodies before the move (the triad)."""
+        out = []
+        for text in self.obj().Bodies:
+            try:
+                out.append(App.Vector(*map(float, text.split(":")[-3:])))
+            except Exception as _fw_err:
+                _fw_log("multibody.py:centres", _fw_err)
+        return out
 
     # -- widgets --
     def _title(self, text):
@@ -2905,13 +3388,12 @@ class BodyOpPanel:
         pieces = self._pieces()
         names = self._names()
         self.list.clear()
-        for text in obj.Bodies:
-            i = resolve(text, pieces)
+        for i in self._indices(list(obj.Bodies), pieces):
             self.list.addItem(names[i] if i is not None and i < len(names) else "(missing body)")
         if self.kind == "SWStyle::Combine":
             self.main.clear()
             if obj.MainBody:
-                i = resolve(obj.MainBody, pieces)
+                i = self._indices([obj.MainBody], pieces)[0]
                 self.main.addItem(names[i] if i is not None and i < len(names) else "(missing body)")
         if self.kind == "SWStyle::MirrorBody":
             link = obj.MirrorPlane
@@ -2920,14 +3402,30 @@ class BodyOpPanel:
             else:
                 text = ""
             self.plane.setText(text)
+        self._say_error(self._why_not() or (obj.Proxy.note if self._ready() else ""))
         self._gate_ok()
 
+    def _why_not(self):
+        """Why the feature could not be made, or ""."""
+        obj = self.obj()
+        if obj is None or "Invalid" not in obj.State:
+            return ""
+        from . import simplefeature
+        return simplefeature.why_failed(obj)
+
+    def _say_error(self, text):
+        for label in (self.error, getattr(self, "mate_error", None)):
+            if label is not None:
+                label.setText(text)
+                label.setVisible(bool(text))
+
     def _nothing_picked(self):
-        """Delete/Keep and Move/Copy with no body picked: SolidWorks keeps the page open and asks for
+        """Delete/Keep, Move/Copy and Mirror with no body picked: SolidWorks keeps the page open and asks for
         the bodies (an Enter or a direct OK made a feature that did nothing, with an undo step of its
         own). Same words and place as the page's check (pmkeys.empty_box, the list's swNeed)."""
         why = {"SWStyle::DeleteKeep": "Select the bodies to delete or keep first.",
-               "SWStyle::MoveCopy": "Select the bodies to move or copy first."}.get(self.kind)
+               "SWStyle::MoveCopy": "Select the bodies to move or copy first.",
+               "SWStyle::MirrorBody": "Select the bodies to mirror first."}.get(self.kind)
         obj = self.obj() if why else None
         if obj is None or list(getattr(obj, "Bodies", []) or []):
             return False
@@ -2948,7 +3446,7 @@ class BodyOpPanel:
         if obj is None:
             return False
         if obj.Operation == "Subtract":
-            return bool(obj.MainBody) and len(obj.Bodies) >= 1
+            return bool(obj.MainBody) and any(b != obj.MainBody for b in obj.Bodies)
         return len(obj.Bodies) >= 2
 
     def _gate_ok(self):
@@ -2977,6 +3475,17 @@ class BodyOpPanel:
         self.main_title.setVisible(subtract)
         self.main.setVisible(subtract)
         self.bodies_title.setText("Bodies to Subtract" if subtract else "Bodies to Combine")
+        if _main_first():
+            # SolidWorks: Main Body takes the first pick of a Subtract, and the bodies box the next ones
+            self._aim("MainBody" if subtract and not self.obj().MainBody else "Bodies")
+
+    def _aim(self, target):
+        """The box the next pick in the view goes to; on the Combine page it is drawn as the active one."""
+        self.target = target
+        if self.kind == "SWStyle::Combine" and _main_first():
+            from .asmpattern import mark_active
+            mark_active(self.main, target == "MainBody")
+            mark_active(self.list, target == "Bodies")
 
     # -- Combine: Show Preview --
     def _set_see_through(self, on):
@@ -3017,12 +3526,12 @@ class BodyOpPanel:
     def _show_preview(self):
         self._rebuild()
         obj = self.obj()
-        if obj is None or obj.Shape.isNull() or "Invalid" in obj.State:
+        if obj is None or self._result().isNull() or "Invalid" in obj.State:
             return
         try:
             from pivy import coin
             inp = coin.SoInput()
-            inp.setBuffer(obj.Shape.writeInventor())
+            inp.setBuffer(self._result().writeInventor())
             geo = coin.SoDB.readAll(inp)
             if geo is None:
                 return
@@ -3049,13 +3558,15 @@ class BodyOpPanel:
         obj = self.obj()
         if obj is not None:
             obj.touch()
-            self.doc.recompute()
+            bodyspeed.preview(obj)
         self._fill()
 
     def _set(self, prop, value):
         obj = self.obj()
         if obj is not None:
             setattr(obj, prop, value)
+            if prop in ("Bodies", "MainBody"):
+                bodyrefs.repick(obj, self._pieces())
             self._rebuild()
 
     def _set_axis(self, prop, k, value):
@@ -3069,6 +3580,9 @@ class BodyOpPanel:
             v.y = value
         else:
             v.z = value
+        if prop == "RotateCenter" and obj.RotateMode != "About edge" and obj.RotateRef:
+            obj.RotateLinks, obj.RotateRef = [], ""     # a typed origin takes the picked vertex's place
+            self.rot_ref.clear()
         self._set(prop, v)
 
     def _set_keep(self, keep):
@@ -3110,9 +3624,9 @@ class BodyOpPanel:
     def _clear_ref(self, prop):
         obj = self.obj()
         if prop == "TranslateRef":
-            obj.TranslateMode, obj.TranslateRef = "Delta XYZ", ""
+            obj.TranslateMode, obj.TranslateRef, obj.TranslateLinks = "Delta XYZ", "", []
         else:
-            obj.RotateMode, obj.RotateRef = "X/Y/Z angles", ""
+            obj.RotateMode, obj.RotateRef, obj.RotateLinks = "X/Y/Z angles", "", []
         self._rebuild()
         self._show_refs()
 
@@ -3130,8 +3644,8 @@ class BodyOpPanel:
         for w, on in ((self.trans_dist, tmode == "Along edge"), (self.rot_angle, rmode == "About edge")):
             w.setVisible(on)
             w.label.setVisible(on)
-        for w in self.angles:
-            w.setVisible(rmode != "About edge")
+        for w in self.angles + (self.center if bodyrefs.on("MoveBodyFollows") else []):
+            w.setVisible(rmode != "About edge")     # the edge is the axis: the origin has no say
         self.euler.setVisible(rmode != "About edge")
         self._labels_follow()
 
@@ -3156,33 +3670,38 @@ class BodyOpPanel:
             if row is not None:
                 row.setVisible(not box.isHidden())
 
-    def _ref_pick(self, prop, element, text):
+    def _ref_pick(self, prop, pick):
+        """pick: (geometry in the body's coordinates, straight, words, [link] when it can be followed)."""
         obj = self.obj()
+        geo, straight, text, link = pick
         if prop == "TranslateRef":
-            if element.ShapeType == "Edge" and element.Vertexes:
-                d = element.Vertexes[-1].Point - element.Vertexes[0].Point
-                if d.Length < 1e-9:
-                    return
-                obj.TranslateMode, obj.TranslateDir, obj.TranslateRef = "Along edge", d, text
+            if geo[0] == "axis" and straight:
+                obj.TranslateMode, obj.TranslateDir, obj.TranslateRef = "Along edge", geo[2], text
+                self._links("TranslateLinks", link)
                 if abs(obj.TranslateDistance) < 1e-12:
                     obj.TranslateDistance = 10.0
-            elif element.ShapeType == "Vertex":
+            elif geo[0] == "point":
                 if obj.TranslateMode == "Vertex to vertex" and obj.TranslateRef.count(",") == 0 and obj.TranslateRef:
-                    obj.TranslateTo, obj.TranslateRef = element.Point, obj.TranslateRef + ", " + text
+                    obj.TranslateTo, obj.TranslateRef = geo[1], obj.TranslateRef + ", " + text
+                    self._links("TranslateLinks", bodyrefs.flat(obj.TranslateLinks) + link)
                 else:
-                    obj.TranslateMode, obj.TranslateFrom, obj.TranslateTo = "Vertex to vertex", element.Point, element.Point
+                    obj.TranslateMode, obj.TranslateFrom, obj.TranslateTo = "Vertex to vertex", geo[1], geo[1]
                     obj.TranslateRef = text
+                    self._links("TranslateLinks", link)
             else:
+                self._say_error("Pick a straight edge, a reference axis or a vertex.")
                 return
         else:
-            if element.ShapeType == "Edge" and element.Vertexes:
-                e = entity(element)
-                obj.RotateMode, obj.RotateAxis, obj.RotateCenter, obj.RotateRef = "About edge", e[2], e[1], text
+            if geo[0] == "axis":
+                obj.RotateMode, obj.RotateAxis, obj.RotateCenter, obj.RotateRef = "About edge", geo[2], geo[1], text
+                self._links("RotateLinks", link)
                 if abs(obj.RotateAngle) < 1e-12:
                     obj.RotateAngle = 90.0
-            elif element.ShapeType == "Vertex":
-                obj.RotateMode, obj.RotateCenter, obj.RotateRef = "X/Y/Z angles", element.Point, text
+            elif geo[0] == "point":
+                obj.RotateMode, obj.RotateCenter, obj.RotateRef = "X/Y/Z angles", geo[1], text
+                self._links("RotateLinks", link)
             else:
+                self._say_error("Pick an edge, a reference axis or a vertex.")
                 return
         self._rebuild()
         for box, v in zip(self.center, (obj.RotateCenter.x, obj.RotateCenter.y, obj.RotateCenter.z)):
@@ -3216,48 +3735,106 @@ class BodyOpPanel:
         for line in self.obj().Mates:
             kind, _a, _b, value = (line.split("|") + ["", "", "", "0"])[:4]
             self.mate_list.addItem(kind + ("  %s" % value if kind in ("Distance", "Angle") else ""))
+        self._mate_value_shown()
         self._show_refs()
 
+    def _mate_kind_now(self):
+        return next((n for n, b in self.mate_kind.items() if b.isChecked()), "Coincident")
+
     def _mate_value_shown(self):
-        if not hasattr(self, "mate_value"):
+        if not hasattr(self, "mate_undo"):
             return                  # still building the page
-        kind = next((n for n, b in self.mate_kind.items() if b.isChecked()), "Coincident")
+        kind = self._mate_kind_now()
         self.mate_value.setVisible(kind in ("Distance", "Angle"))
         self.mate_value.setSuffix(" deg" if kind == "Angle" else " mm")
+        new = bodyrefs.on("MoveBodyMateSides")
+        self.mate_flip.setVisible(new and kind in ("Distance", "Angle"))
+        self.mate_undo.setVisible(new)
+        ends = self._mate_ends() if new else None
+        sides = ends is not None and bodymates.has_sides(kind, ends[0][0], ends[1][0])
+        for w in [self.mate_align_title] + list(self.mate_align.values()):
+            w.setVisible(sides)
+        self.mate_undo.setEnabled(bool(self.obj().Mates))
 
-    def _mate_pick(self, element, text, moving):
-        try:
-            geo = entity(element)
-        except Exception as error:
-            App.Console.PrintWarning("Move/Copy Body: %s\n" % error)
-            return
-        self.mate_picks.append((geo, text, moving))
-        self.mate_picks = self.mate_picks[-2:]
+    def _mate_pick(self, pick, body):
+        """body: index of the picked body that moves, or None for a pick that stays."""
+        self.mate_picks = (self.mate_picks + [(pick, body is not None)])[-2:]
         self.mate_box.clear()
-        for _g, t, _m in self.mate_picks:
-            self.mate_box.addItem(t)
+        for p, _m in self.mate_picks:
+            self.mate_box.addItem(p[2])
+        ends = self._mate_ends()
+        if ends is not None:
+            place = App.Placement()
+            try:
+                place = self.obj().Proxy.transform(self.obj())      # where the mates before this one have it
+            except Exception as _fw_err:
+                _fw_log("multibody.py:mate-pick", _fw_err)
+            self.mate_align[bodymates.nearest(_moved(ends[0][0], place), ends[1][0])].setChecked(True)
+        self._say_error("")
+        self._mate_value_shown()
+
+    def _mate_ends(self):
+        """The two picks as (moving, fixed), or None. Of two that move (Copy) the first one does."""
+        if len(self.mate_picks) < 2:
+            return None
+        (a, ma), (b, mb) = self.mate_picks
+        return (b, a) if mb and not ma else (a, b)
 
     def _add_mate(self):
-        if len(self.mate_picks) < 2:
+        ends = self._mate_ends()
+        if ends is None:
             return
-        (ga, ta, ma), (gb, tb, mb) = self.mate_picks
-        if mb and not ma:
-            ga, gb = gb, ga
-        kind = next((n for n, b in self.mate_kind.items() if b.isChecked()), "Coincident")
-        obj = self.obj()
-        obj.Mates = list(obj.Mates) + [mate_text(kind, ga, gb, self.mate_value.value())]
+        obj, kind = self.obj(), self._mate_kind_now()
+        moves = [m for _p, m in self.mate_picks]
+        why = ""
+        if not any(moves):
+            why = "Pick one face, edge or vertex on a body that moves."
+        elif all(moves) and not obj.Copy:
+            why = "Both picks are on bodies that move. Pick one on a body that stays."
+        elif not bodymates.fits(kind, ends[0][0], ends[1][0]):
+            why = "A %s mate cannot join those two picks." % kind
+        if why:
+            self._say_error(why)
+            return
+        value = self.mate_value.value() if kind in ("Distance", "Angle") else 0.0
+        if self.mate_flip.isChecked():
+            value = -value
+        side = next((k for k, b in self.mate_align.items() if b.isChecked()), "aligned")
+        old_way = not bodyrefs.on("MoveBodyMateSides") and not any(d.split("|")[0] for d in obj.MateData)
+        picks, data = bodyrefs.flat(obj.MateLinks), list(obj.MateData)
+        data += ["||"] * (len(obj.Mates) - len(data))
+        for i, line in enumerate(data):         # an older file's mates take the sides they had
+            if not line.split("|")[0] and not old_way:
+                old = bodymates.read(obj.Mates, [])[i]
+                faces = old[0] in ("Coincident", "Distance") and old[1][0] == old[2][0] == "plane"
+                data[i] = "|".join(["anti" if faces else bodymates.nearest(old[1], old[2])] + line.split("|")[1:])
+        data.append("|".join(["" if old_way else side] + [self._link_name(end[3]) for end in ends]))
+        obj.Mates = list(obj.Mates) + [mate_text(kind, ends[0][0], ends[1][0], value)]
+        self._links("MateLinks", picks + ends[0][3] + ends[1][3])
+        obj.MateData = data
         self.mate_picks = []
         self.mate_box.clear()
+        self.mate_flip.setChecked(False)
         self._rebuild()
         self._show_mode()
 
     def _delete_mate(self):
-        row = self.mate_list.currentRow()
+        self._drop_mate(self.mate_list.currentRow())
+
+    def _undo_mate(self):
+        self._drop_mate(len(self.obj().Mates) - 1)
+
+    def _drop_mate(self, row):
         obj = self.obj()
-        mates = list(obj.Mates)
+        mates, data = list(obj.Mates), list(obj.MateData)
         if 0 <= row < len(mates):
+            pairs = bodyrefs.mate_links(obj)
             mates.pop(row)
-            obj.Mates = mates
+            if row < len(data):
+                data.pop(row)
+                pairs.pop(row)
+            obj.Mates, obj.MateData = mates, data
+            self._links("MateLinks", [pick for pair in pairs for pick in pair if pick])
             self._rebuild()
             self._show_mode()
 
@@ -3311,63 +3888,114 @@ class BodyOpPanel:
                 Gui.Selection.addSelection(self.doc.Name, picked.Name)
                 surfdelkeep.start(self.doc)
                 return
-        if self.kind == "SWStyle::MoveCopy" and self.target in ("TranslateRef", "RotateRef", "Mate") and sub:
-            name = sub.split(".")[-1]
-            holder = picked
+        if self.kind == "SWStyle::MoveCopy" and self.target in ("TranslateRef", "RotateRef", "Mate"):
+            holder, name = picked, sub.split(".")[-1]
             for part in sub.split(".")[:-1]:
                 found = self.doc.getObject(part)
                 if found is not None:
                     holder = found
-            try:
-                element = holder.Shape.getElement(name)
-            except Exception:
-                element = None
             Gui.Selection.clearSelection()
-            if element is None:
+            if not name and not bodyrefs.datum(holder):
                 return
-            text = "%s@%s" % (name, holder.Label)
+            try:
+                pick, body = self._read_pick(holder, name)
+            except Exception as error:
+                self._say_error(str(error))
+                return
             if self.target == "Mate":
-                pieces = self._pieces()
-                i = self._index_in_base(holder, name, pieces)
-                moving = i is not None and i in self.picked_indices(pieces)
-                self._mate_pick(element, text, moving)
+                self._mate_pick(pick, body)
             else:
-                self._ref_pick(self.target, element, text)
+                self._ref_pick(self.target, pick)
             return
         if self.target == "MirrorPlane":
-            if picked.TypeId == "App::Plane" or (sub and sub.startswith("Face")):
-                self._set("MirrorPlane", (picked, [sub] if sub else [""]))
             Gui.Selection.clearSelection()
-            self.target = "Bodies"
+            self._mirror_plane(picked, sub)
+            return
+        why = self._foreign(picked, sub)
+        if why:
+            from . import webodies
+            if webodies.switch(self, picked, sub):
+                return
+            Gui.Selection.clearSelection()
+            self._say_error(why)
             return
         pieces = self._pieces()
-        index = None
-        if getattr(getattr(picked, "Proxy", None), "Type", None) == ROW_TYPE:
-            if picked.Body == self.body.Name:
-                index = picked.Index
-        elif sub:
-            index = self._index_in_base(picked, sub, pieces, pos)
+        index = self._index_of(picked, sub, pieces, pos)
         Gui.Selection.clearSelection()
         if index is None or index >= len(pieces):
             return
-        text = ref_text(index, pieces[index])
-        if self.target == "MainBody":
-            self._set("MainBody", text)
-            self.target = "Bodies"
-            return
+        text = self._text(index, pieces)
         current = list(obj.Bodies)
-        now = [resolve(t, pieces) for t in current]
+        now = self._indices(current, pieces)
+        if self.target == "MainBody":
+            if index in now:            # picked for Add before: it moves up, and does not stand in both boxes
+                current.pop(now.index(index))
+                obj.Bodies = current
+            self._set("MainBody", text)
+            self._aim("Bodies")
+            return
         if index in now:
             current.pop(now.index(index))   # a second click on a picked body takes it off
         else:
             current.append(text)
         self._set("Bodies", current)
 
+    def _mirror_plane(self, picked, sub):
+        """A plane, or a flat face. The view shows this feature's own result: a face clicked there is looked up in
+        the part before it, since the result changes with the plane."""
+        obj, name = self.obj(), sub.split(".")[-1]
+        for part in sub.split(".")[:-1]:
+            picked = self.doc.getObject(part) or picked
+        if bodyrefs.is_plane(picked):
+            self._set("MirrorPlane", (picked, [""]))
+            self.target = "Bodies"
+            return
+        if not name.startswith("Face"):
+            self._say_error("Pick a flat face or a plane to mirror about.")
+            return
+        face = picked.Shape.getElement(name)
+        if picked is obj or picked is obj.getParentGeoFeatureGroup():
+            base = obj.BaseFeature
+            name = next(("Face%d" % n for n, f in enumerate(base.Shape.Faces, 1) if f.isSame(face)), None) \
+                or _same_face(base.Shape, face)
+            if name is None:
+                self._say_error("That face is made by this mirror. Pick one that was there before it, or a plane.")
+                return
+            picked = base
+        if face.findPlane() is None:
+            self._say_error("Pick a flat face or a plane to mirror about.")
+            return
+        self._set("MirrorPlane", (picked, [name]))
+        self.target = "Bodies"
+
+    def _read_pick(self, holder, name):
+        """((geometry in the body's coordinates before the move, straight, words, [link] when it can be followed),
+        the picked body it is on when that body moves)."""
+        obj = self.obj()
+        words = "%s@%s" % (name, holder.Label) if name and not bodyrefs.datum(holder) else holder.Label
+        if bodyrefs.datum(holder):
+            name = ""
+        elif holder is obj:
+            # a click on the bodies as this feature has already moved them: the same face where it was before
+            body, sub = bodyrefs.under(obj, name, self._pieces(), self.picked_indices(self._pieces()))
+            if sub is None:
+                raise RuntimeError("That pick is not on a body from before this feature. Pick another.")
+            holder, name = obj.BaseFeature, sub
+        geo = bodyrefs.geometry(obj, holder, name)
+        straight = geo[0] == "axis" and geo[3] == 0
+        link = [(holder, name)] if bodyrefs.on("MoveBodyFollows") and bodyrefs.inside(obj, holder) else []
+        body = None
+        if name:
+            pieces = self._pieces()
+            i = self._index_in_base(holder, name, pieces, exact=True)
+            body = i if i in self.picked_indices(pieces) else None
+        return (geo, straight, words, link), body
+
     def picked_indices(self, pieces):
         obj = self.obj()
-        return [i for i in (resolve(t, pieces) for t in obj.Bodies) if i is not None]
+        return [i for i in self._indices(list(obj.Bodies), pieces) if i is not None]
 
-    def _index_in_base(self, picked, sub, pieces, pos=None):
+    def _index_in_base(self, picked, sub, pieces, pos=None, exact=False):
         try:
             element = picked.Shape.getElement(sub.split(".")[-1])
         except Exception:
@@ -3376,6 +4004,8 @@ class BodyOpPanel:
             group = solid.Faces if element.ShapeType == "Face" else solid.Edges if element.ShapeType == "Edge" else solid.Vertexes
             if any(element.isSame(g) for g in group):
                 return i
+        if exact:
+            return None
         try:
             # a click on this feature's own preview (its faces are copies): the body under the clicked point.
             # A revolved face's centre of mass lies on its axis, so the rim's face went to the hub there and
@@ -3416,9 +4046,16 @@ class BodyOpPanel:
             return False
         if not self._ready():
             return False                 # OK is grey until the bodies are picked (Enter too)
+        if bodyrefs.on("BodyPageRefusesFault"):
+            bodyspeed.finish(self.obj())
+            why = self._why_not()
+            if why:                      # the page stays open and says what is wrong
+                self._say_error(why)
+                return False
         self._clear_preview()
         self._done()
-        self.doc.recompute()
+        bodyspeed.finish(self.obj())
+        bodyspeed.closed(self.doc)
         self.doc.commitTransaction()
         Gui.Control.closeDialog()
         try:
@@ -3431,13 +4068,14 @@ class BodyOpPanel:
     def reject(self):
         self._clear_preview()
         self._done()
-        self.doc.abortTransaction()
+        from . import asmincontext
+        asmincontext.cancel(self.doc)
         Gui.Control.closeDialog()
         try:
             Gui.ActiveDocument.resetEdit()
         except Exception as _fw_err:
             _fw_log("multibody.py:2974", _fw_err)
-        self.doc.recompute()
+        bodyspeed.cancelled(self.doc)
         later(self.doc)
         return True
 
@@ -3449,12 +4087,18 @@ class _Focus(QtCore.QObject):
         super().__init__(widget)
         self.panel = panel
         self.target = target
+        if isinstance(widget, QtWidgets.QAbstractScrollArea):
+            widget.viewport().installEventFilter(self)      # a list gets the click there, and no focus when it has it
 
     def eventFilter(self, watched, event):
         if not isinstance(event, QtCore.QEvent):
             return False        # a stale PySide wrapper (QLayoutItem etc.) can arrive here
         if event.type() in (QtCore.QEvent.FocusIn, QtCore.QEvent.MouseButtonPress):
-            self.panel.target = self.target
+            if self.panel.kind == "SWStyle::Combine" and event.type() == QtCore.QEvent.FocusIn and _main_first() \
+                    and event.reason() in (QtCore.Qt.OtherFocusReason, QtCore.Qt.ActiveWindowFocusReason,
+                                           QtCore.Qt.PopupFocusReason):
+                return False        # the window or the page came to the front, nobody chose this box
+            self.panel._aim(self.target)
         return False
 
 
@@ -3462,6 +4106,10 @@ class _Focus(QtCore.QObject):
 
 class _Observer:
     def slotDeletedDocument(self, doc):
+        del _prints[:]
+        _CLAIMED.pop(doc.Name, None)
+        for key in [k for k in _BODY_OF if k[0] == doc.Name]:
+            del _BODY_OF[key]   # the next document of this name has other bodies
         try:
             unlink_other_documents(doc)
         except Exception as _fw_err:
@@ -3493,12 +4141,21 @@ class _Observer:
             _fw_log("multibody.py:3020", _fw_err)
 
     def slotFinishRestoreDocument(self, doc):
+        for obj in doc.Objects:
+            proxy = getattr(obj, "Proxy", None)
+            if getattr(proxy, "Type", None) == MirrorBody.Type:
+                try:
+                    proxy.opened(obj)
+                except Exception as _fw_err:
+                    _fw_log("multibody.py:opened", _fw_err)
         later(doc)
 
     def slotUndoDocument(self, doc):
+        _CLAIMED.pop(doc.Name, None)
         later(doc)
 
     def slotRedoDocument(self, doc):
+        _CLAIMED.pop(doc.Name, None)
         later(doc)
 
 
@@ -3654,7 +4311,12 @@ class _OpCommand:
         return doc is not None      # bodyfirst-1126: no Body in the part opens a page that says what to do (no grey button)
 
     def Activated(self):
-        doc = App.ActiveDocument
+        from . import asmincontext
+        doc = asmincontext.begin(App.ActiveDocument)
+        from . import webodies
+        if webodies.takes(self.kind, doc):
+            webodies.start(self.kind, doc)
+            return
         if self.kind == "DeleteKeep" and not bodies(doc):
             from . import surfdelkeep
             if surfdelkeep.applies(doc):
@@ -3690,6 +4352,8 @@ def install():
         restorehook.on_restored(_observer.slotFinishRestoreDocument)
         from . import cleanfiles          # saved files open clean without FreeWorks
         cleanfiles.install()
+        from . import straystep           # an undo step that FreeCAD leaves open made Cancel do nothing
+        straystep.install()
     if App.GuiUp:
         for name, (kind, text, tip, icon) in COMMANDS.items():
             try:

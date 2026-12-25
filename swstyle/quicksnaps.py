@@ -184,6 +184,20 @@ def recover():
     return True
 
 
+WHEN_SNAP_OFF = "FwQuickSnapWhenSnapOff"     # Snap group
+
+
+def overrides_snap_off():
+    """A Quick Snap is waiting and FwQuickSnapWhenSnapOff is on: it snaps even with Enable snapping cleared
+    (the Quick Snap is the filter for the next entity, not a change to the options)."""
+    if ONE_SHOT.key is None:
+        return False
+    try:
+        return _params().GetBool(WHEN_SNAP_OFF, False)
+    except Exception:
+        return False
+
+
 _POINT_PICKS = frozenset(("Point", "CenterPoint", "Midpoint", "Quadrant", "Intersection", "Nearest",
                           "HVPoint", "Grid"))
 _LINE_START = _POINT_PICKS | {"Tangent"}

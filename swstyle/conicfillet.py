@@ -36,6 +36,8 @@ def _fw_log(site, err):
 import math
 
 import FreeCAD as App
+from . import arcfillet, keepover, roundprofile
+from .facemerge import tidy
 
 TYPE = "PartDesign::FeaturePython"
 PROFILES = ("Circular", "Conic Rho", "Conic Radius", "Curvature Continuous")
@@ -53,6 +55,8 @@ def _curve(p0, corner, p2, profile, rho=0.5, conic_radius=None, theta=math.pi / 
     import Part
     if profile == "Line":           # a chamfer's flat
         return Part.LineSegment(p0, p2)
+    if profile == "Arc":            # a true round: its face is a cylinder, or a torus round a corner
+        return _arc(p0, corner, p2, (corner - p0).Length * math.tan(theta / 2.0))
     if profile == "Curvature Continuous":
         c = Part.BezierCurve()
         c.setPoles([p0, p0 + (corner - p0) * 0.5, corner, corner + (p2 - corner) * 0.5, p2])
@@ -215,8 +219,11 @@ def tangent_continued(shape, edges):
 def face_width(face, edge, p_start, t, length, side):
     """How far the face reaches from the edge, square to it (to its nearest other edge)."""
     import Part
-    best = None
+    best = beside = None
     reach = face.BoundBox.DiagonalLength * 2.0 + 1.0
+    others = [(g, g.BoundBox) for g in face.Edges if not g.isSame(edge)]
+    for _g, box in others:
+        box.enlarge(1e-3)
     # a line square to the edge from points along it (not its ends, where the face's side edges
     # start at width 0) to the first other edge it meets
     for k in (0.02, 0.25, 0.5, 0.75, 0.98):
@@ -225,8 +232,9 @@ def face_width(face, edge, p_start, t, length, side):
             ray = Part.LineSegment(p, p + side * reach).toShape()
         except Exception:
             continue
-        for g in face.Edges:
-            if g.isSame(edge):
+        path = ray.BoundBox
+        for g, box in others:
+            if not box.intersect(path):     # measuring it takes 2 ms, and a face can have a hundred edges
                 continue
             try:
                 d, pairs, _info = ray.distToShape(g)
@@ -234,11 +242,132 @@ def face_width(face, edge, p_start, t, length, side):
                 continue
             if d > 1e-6:
                 continue
+            # a slanted end of the face narrows it only near the corner
+            joined = any(v.isSame(o) for v in g.Vertexes for o in edge.Vertexes)
             for q, _q2 in pairs:
                 w = (q - p).dot(side)
-                if w > 1e-6 and (best is None or w < best):
+                if w <= 1e-6:
+                    continue
+                if joined:
+                    beside = max(w, beside or w)
+                elif best is None or w < best:
                     best = w
-    return best
+    return best if best is not None else beside
+
+
+def ends_straight(face, edge, p_start, t, length, side, width):
+    """True when the face stops at this width all along the edge: at an outer edge beside it, not at a hole, a step or a
+    slanted side in one place."""
+    beside = []
+    for g in face.OuterWire.Edges:
+        if g.isSame(edge) or g.Curve.__class__.__name__ not in ("Line", "LineSegment"):
+            continue
+        ends = [v.Point - p_start for v in g.Vertexes]
+        if all(abs(q.dot(side) - width) < 1e-5 for q in ends):
+            beside.append(sorted(q.dot(t) for q in ends))
+    if not beside:
+        return False
+    corners = [v.Point - p_start for g in face.OuterWire.Edges if not g.isSame(edge)
+               and any(v.isSame(o) for v in g.Vertexes for o in edge.Vertexes) for v in g.Vertexes]
+    low = max([0.0] + [q.dot(t) for q in corners if q.dot(t) < length / 2.0])       # a slanted end of the face
+    high = min([length] + [q.dot(t) for q in corners if q.dot(t) > length / 2.0])
+    at = low + 1e-5
+    for a, b in sorted(beside):
+        if a > at + 1e-5:
+            return False
+        at = max(at, b)
+    return at >= high - 1e-5
+
+
+def held_all_along(edge, faces, radius):
+    """True when every face too narrow for this round is as narrow all along the edge."""
+    p_start = edge.Vertexes[0].Point
+    t = edge.Vertexes[-1].Point - p_start
+    length = t.Length
+    t.normalize()
+    sides = [_side(f, p_start + t * (length / 2.0), t, f.normalAt(0, 0)) for f in faces]
+    full = radius / math.tan(sides[0].getAngle(sides[1]) / 2.0)
+    for f, side in zip(faces, sides):
+        w = face_width(f, edge, p_start, t, length, side)
+        if w is not None and w < full - 1e-6 and not ends_straight(f, edge, p_start, t, length, side, w):
+            return False
+    return True
+
+
+def _gaps(edge, faces, radius, width=None):
+    """For both faces beside a straight edge: what is missing of the face in the strip along the edge that the round takes
+    (or in one of this width).
+    [(matrix to x along the edge and y into the face, length of the edge, width of the strip, [missing faces])]"""
+    import Part
+    p_start = edge.Vertexes[0].Point
+    t = edge.Vertexes[-1].Point - p_start
+    length = t.Length
+    t.normalize()
+    sides = [_side(f, p_start + t * (length / 2.0), t, f.normalAt(0, 0)) for f in faces]
+    full = width or radius / math.tan(sides[0].getAngle(sides[1]) / 2.0)
+    out = []
+    for f, side in zip(faces, sides):
+        far = p_start + side * full
+        strip = Part.Face(Part.makePolygon([p_start, p_start + t * length, far + t * length, far, p_start]))
+        along = App.Placement(p_start, App.Rotation(t, side, App.Vector(), "XYZ")).inverse()
+        out.append((along.toMatrix(), length, full, [g for g in strip.cut(f).Faces if g.Area > 1e-6]))
+    return out
+
+
+def widest(edge, faces, radius):
+    """[how far each face reaches from the edge where it is widest, at most as far as the round goes] when a pocket, a slot or
+    a boss leaves this round less room than that in places. None: there is room everywhere, or the face itself ends there."""
+    import Part
+    out, less = [], False
+    for along, length, full, gaps in _gaps(edge, faces, radius):
+        flat = [(g, g.BoundBox) for g in (g.transformed(along) for g in gaps)]
+        ends = [Part.Vertex(x, 0, 0) for x in (0.0, length)]
+        stops = sorted([0.0, length] + [v.X for g, _b in flat for v in g.Vertexes] + [x for _g, b in flat for x in (b.XMin, b.XMax)])
+
+        def reach(x):
+            line = Part.makeLine((x, -1e-3, 0), (x, full, 0))
+            cuts = [line.common(g) for g, b in flat if b.XMin < x < b.XMax]
+            return min([c.BoundBox.YMin for c in cuts if c.Edges] + [full])
+        spans = [[reach(a + (b - a) * k) for k in (0.01, 0.5, 0.99)] for a, b in zip(stops, stops[1:]) if b - a > 1e-3]
+        most = max(spans, key=lambda s: s[1])
+        if most[1] < full - 1e-3 and max(most) - min(most) > 1e-3:
+            return None         # a slanted end: Keep surface follows it
+        # a face that ends slanted at the end of the edge has nothing in the way there
+        less = less or any(b.YMin < most[1] - 1e-3 and not any(g.distToShape(end)[0] < 1e-6 for end in ends) for g, b in flat)
+        out.append(most[1])
+    return out if less else None
+
+
+def stands_on(solid, edge, radius, width=None):
+    """[(where a boss stands on a face beside the edge, in the way of this round, the way down into the part)]"""
+    import Part
+    faces = solid.ancestorsOfType(edge, Part.Face)
+    out = []
+    for f, (_along, _length, _full, gaps) in zip(faces, _gaps(edge, faces, radius, width)):
+        down = f.normalAt(0, 0) * -1
+        out += [(g, down) for g in gaps if solid.isInside(keepover._inside(g) + down * 1e-3, 1e-7, False)]
+    return out
+
+
+def reach_down(solid, rounded, bosses):
+    """rounded, with the bosses of stands_on() going on down to the round."""
+    lost = solid.cut(rounded)
+    far = lost.BoundBox.DiagonalLength + 1.0
+    more = [part for g, down in bosses for part in g.extrude(down * far).common(lost).Solids if part.common(g).Area > 1e-9]
+    return tidy(rounded.fuse(more)) if more else rounded
+
+
+def shares_face(solid, edge, faces, edges):
+    """True when another of the picked edges runs along the far side of one of edge's two faces, both on the outside: then the
+    edge that the round would end at is rounded itself (not measured in SOLIDWORKS, so Default keeps what it did)."""
+    from . import filletrescue
+    ends = [v.hashCode() for v in edge.Vertexes]
+    for g in edges:
+        if g.isSame(edge) or any(v.hashCode() in ends for v in g.Vertexes):
+            continue
+        if any(g.isSame(e) for f in faces for e in f.Edges):
+            return filletrescue.convex(solid, edge) is not False
+    return False
 
 
 def overflows(solid, edge, faces, d_first, d_second, symmetric_radius=None):
@@ -248,7 +377,7 @@ def overflows(solid, edge, faces, d_first, d_second, symmetric_radius=None):
     t = edge.Vertexes[-1].Point - p_start
     length = t.Length
     t.normalize()
-    sides = [_side(f, p_start, t, f.normalAt(0, 0)) for f in faces]
+    sides = [_side(f, p_start + t * (length / 2.0), t, f.normalAt(0, 0)) for f in faces]
     theta = sides[0].getAngle(sides[1])
     if symmetric_radius is not None and 1e-6 < theta < _m.pi - 1e-6:
         d_first = d_second = symmetric_radius / _m.tan(theta / 2.0)
@@ -257,6 +386,33 @@ def overflows(solid, edge, faces, d_first, d_second, symmetric_radius=None):
         if w is not None and d > w + 1e-6:
             return True
     return False
+
+
+def _held(theta, radius, w_a, w_b):
+    """Keep edge, for a round of one radius: how far it reaches on each face. The radius stays: it is
+    tangent to the wider face and ends on the narrow face's other edge (both too narrow: on both edges).
+    w_a, w_b: the faces' widths (None: no other edge)."""
+    full = radius / math.tan(theta / 2.0)
+    w_a, w_b = (full if w is None else min(w, full) for w in (w_a, w_b))
+
+    def touch(w):
+        high = w * math.sin(theta)
+        return w * math.cos(theta) + math.sqrt(max(0.0, high * (2.0 * radius - high)))
+    if touch(w_a) <= w_b + 1e-9:
+        return w_a, touch(w_a)
+    if touch(w_b) <= w_a + 1e-9:
+        return touch(w_b), w_b
+    return w_a, w_b
+
+
+def _arc(p0, corner, p2, radius):
+    """The round of this radius through both points, bent towards the corner."""
+    import Part
+    middle, chord = (p0 + p2) * 0.5, p2 - p0
+    out = corner - middle
+    out -= chord * (out.dot(chord) / chord.dot(chord))
+    out.normalize()
+    return Part.Arc(p0, middle + out * (radius - math.sqrt(max(0.0, radius ** 2 - chord.dot(chord) / 4.0))), p2)
 
 
 class ProfileLost(RuntimeError):
@@ -287,6 +443,145 @@ def _clip(prism, solid, faces, edge):
         except Exception:
             continue
     return prism
+
+
+def _crossed(one, other, shared, beside, up):
+    """shared, what two pieces have in common past a corner. OpenCascade often finds nothing there although two profiles do cross;
+    the other order or a little tolerance finds it. beside: right at the corner on the face between the edges, up: square to it."""
+    def holds(shape, point):
+        return any(s.isInside(point, 1e-7, False) for s in shape.Solids)
+    for point in (beside + up, beside - up):
+        if not holds(one, point) or not holds(other, point):
+            continue
+        for way in (lambda: shared, lambda: other.common(one), lambda: one.common([other], 1e-6),
+                    lambda: one.common([other], 1e-5), lambda: one.common([other], 1e-4)):
+            found = way()
+            if found.isValid() and holds(found, point):
+                return found
+        raise RuntimeError("The fillet could not be made at these sizes: try smaller ones.")
+    return shared
+
+
+def corner_pieces(solid, edges, cuts, longer):
+    """[(piece, cut away or added)] for the edges that meet round an inner corner of the face between them. Each
+    edge's own piece ends at the other one's wall there; past it goes what the two have in common.
+    longer(k, past): edge k's piece, run on past both ends."""
+    import Part
+    past = solid.BoundBox.DiagonalLength
+    out, runs = [], {}
+    for i, e in enumerate(edges):
+        for j in range(i + 1, len(edges)):
+            if cuts[i] != cuts[j]:
+                continue
+            for v in e.Vertexes:
+                if not any(v.isSame(w) for w in edges[j].Vertexes):
+                    continue
+                face = next((f for f in solid.ancestorsOfType(e, Part.Face)
+                             if any(g.isSame(edges[j]) for g in f.Edges)), None)
+                kinds = {x.Curve.TypeId for x in (e, edges[j])}
+                if face is None or not kinds <= {"Part::GeomLine", "Part::GeomCircle"} or \
+                        not isinstance(face.Surface, Part.Plane):
+                    continue
+                middle = e.valueAt((e.FirstParameter + e.LastParameter) / 2.0)
+                if e.Curve.TypeId == "Part::GeomLine":
+                    into = _side(face, middle, _direction_at(e, v), face.normalAt(0, 0))
+                else:
+                    into = roundprofile.side_at(face, e, v.Point)
+                if into.dot(_direction_at(edges[j], v)) > -1e-6:
+                    continue
+                for k in (i, j):
+                    if k not in runs:
+                        runs[k] = longer(k, past)
+                shared = runs[i].common(runs[j])
+                if keepover.active():
+                    g = edges[j]
+                    other = _side(face, g.valueAt(sum(g.ParameterRange) / 2.0), _direction_at(g, v), face.normalAt(0, 0)) \
+                        if g.Curve.TypeId == "Part::GeomLine" else roundprofile.side_at(face, g, v.Point)
+                    shared = _crossed(runs[i], runs[j], shared, v.Point + (into + other) * 0.01, face.normalAt(0, 0) * 0.01)
+                if "Part::GeomCircle" in kinds:         # a ring can meet the other piece once more elsewhere
+                    shared = Part.makeCompound([s for s in shared.Solids if s.distToShape(v)[0] < 1e-6])
+                if shared.Solids:
+                    out.append((shared, cuts[i]))
+    return out
+
+
+def slanted_ends(solid, edge, faces, start, t, reach):
+    """[(how far the piece has to go past the end, the half space that ends it there)] for the edge's
+    ends on a flat face that is not square to the edge; (0, None) for the others: the piece ends square there.
+    reach: from the edge to the piece's corners on the two faces."""
+    import Part
+    out = []
+    for p in (start, start + t):
+        vertex = next(v for v in edge.Vertexes if (v.Point - p).Length < 1e-6)
+        others = [f for f in solid.ancestorsOfType(vertex, Part.Face) if not any(f.isSame(x) for x in faces)]
+        n = others[0].normalAt(0, 0) if len(others) == 1 and isinstance(others[0].Surface, Part.Plane) else None
+        along = n.dot(t) / t.Length if n is not None else 1.0
+        if abs(along) > 1.0 - 1e-9 or abs(along) < 0.02:
+            out.append((0.0, None))
+            continue
+        # where the piece's corners meet the end face's plane, from the end: > 0 past it, < 0 back over the edge
+        away = 1.0 if p is not start else -1.0
+        steps = [-n.dot(q) / along * away for q in reach]
+        if min(steps) < -t.Length or max(steps) > 1e-9 and not _runs_on(
+                solid, others[0], start + t * 0.5, p, reach, [t * (away * step / t.Length) for step in steps]):
+            _say_square(p)
+            out.append((0.0, None))
+            continue
+        if n.dot(start + t * 0.5 - p) < 0:
+            n = n * -1
+        size = solid.BoundBox.DiagonalLength * 2.0 + 1.0
+        half = Part.makePlane(2 * size, 2 * size, App.Vector(0, 0, 0), n)
+        half.translate(p - half.CenterOfMass)
+        out.append((max(0.0, *steps), half.extrude(n * size)))
+    return out
+
+
+def _runs_on(solid, end, middle, p, reach, on):
+    """True when a piece may run on past the edge's end p, by the vectors on at its two corners, to the plane of
+    the face there. The part past the end must touch nothing but the edge's own faces and that one: cut away, no
+    material may lie behind its sides (the floor below a low wall), and filled in, no air. Only where the wall
+    turns the other way does it end beside that face, in the open."""
+    import Part
+    try:
+        cut = solid.isInside(middle + (reach[0] + reach[1]) * 0.05, 1e-7, True)
+        ends = [q + step for q, step in zip(reach, on)]
+        side = reach[0] + reach[1] + ends[0] + ends[1]
+        # into the piece: back along the edge from its end, else to its other side
+        for a, b, inward in ((*ends, middle - p), (reach[0], ends[0], side), (reach[1], ends[1], side)):
+            n = a.cross(b)
+            if n.Length < 1e-6 or a is not ends[0] and (b - a).dot(p - middle) < 0:
+                continue                    # flat, or cut back at this corner: nothing of the piece is there
+            face = Part.Face(Part.makePolygon([p, p + a, p + b, p]))
+            if a is ends[0] and face.common(end).Area < face.Area * 1e-6:
+                continue
+            face.translate(n * ((1e-5 if n.dot(inward) < 0 else -1e-5) / n.Length))     # just outside the piece
+            behind, least = face.common(solid).Area / face.Area, 1e-3 + 1e-4 * face.Length / face.Area
+            if behind < least or behind > 1.0 - least:      # all on one side: OpenCascade can name the wrong one
+                behind = float(solid.isInside(face.CenterOfMass, 1e-7, False))
+            if (behind if cut else 1.0 - behind) > least:
+                return False
+        return True
+    except Exception as err:
+        _fw_log("conicfillet.py:runs on", err)
+        return False
+
+
+def _behind_the_wall(solid, whole, half, ended, corner):
+    """ended (whole, a piece that is cut away, up to the plane of the wall at its end) and what whole takes of the part right behind
+    that plane, where the wall is shorter than the piece is wide. Another part of the solid there, past a gap, stays. So does what
+    starts right at the corner, the end of the edge: in a pocket the part goes on behind the plane of the next wall."""
+    import Part
+    behind = whole.cut(half).common(solid).Solids
+    own = [x for x in behind if any(f.common(ended).Area > 1e-9 for f in x.Faces) and
+           x.distToShape(Part.Vertex(corner))[0] > 1e-6]
+    return ended if not own else whole if len(own) == len(behind) else ended.fuse(own)
+
+
+def _say_square(p, _said=set()):
+    text = "A fillet or chamfer ends square at (%.2f, %.2f, %.2f): it does not fit on the next wall there.\n" % tuple(p)
+    if text not in _said:                   # once, not at every rebuild and preview
+        _said.add(text)
+        App.Console.PrintWarning(text)
 
 
 def _sweep_conic(curve):
@@ -331,14 +626,16 @@ def _sweep_conic(curve):
 
 
 def piece(solid, edge, faces, d_first, d_second, profile, rho, conic_radius, symmetric_radius=None,
-          chamfer_angle=0.0, overflow="Default"):
-    """(the solid between the profile and the edge, True if it is cut away / False if added)."""
+          chamfer_angle=0.0, overflow="Default", past=0.0, shared=False):
+    """(the solid between the profile and the edge, True if it is cut away / False if added). past: run on
+    this far past both ends. shared: see shares_face()."""
     import Part
-    if edge.Curve.__class__.__name__ not in ("Line", "LineSegment"):
-        raise RuntimeError("Asymmetric and conic fillets are made on straight edges for now.")
-    for f in faces:
-        if f.Surface.__class__.__name__ != "Plane":
-            raise RuntimeError("Asymmetric and conic fillets are made between flat faces for now.")
+    if edge.Curve.__class__.__name__ not in ("Line", "LineSegment") or \
+            any(f.Surface.__class__.__name__ != "Plane" for f in faces):
+        if chamfer_angle:
+            raise RuntimeError(roundprofile.KINDS)
+        return roundprofile.piece(solid, edge, faces, d_first, d_second, profile, rho, conic_radius, symmetric_radius,
+                                  overflow, past)
     p_start = edge.Vertexes[0].Point
     p_end = edge.Vertexes[-1].Point
     t = p_end - p_start
@@ -346,17 +643,32 @@ def piece(solid, edge, faces, d_first, d_second, profile, rho, conic_radius, sym
     t.normalize()
     n_a = faces[0].normalAt(0, 0)
     n_b = faces[1].normalAt(0, 0)
-    a = _side(faces[0], p_start, t, n_a)
-    b = _side(faces[1], p_start, t, n_b)
+    middle = p_start + t * (length / 2.0)      # not an end: a sharp corner there has the face on neither side
+    a = _side(faces[0], middle, t, n_a)
+    b = _side(faces[1], middle, t, n_b)
     theta = a.getAngle(b)                  # the angle between the faces at the edge
     if theta < math.radians(1) or theta > math.radians(179):
         raise RuntimeError("An edge between (almost) flat faces cannot be filleted.")
     if symmetric_radius is not None:
         d_first = d_second = symmetric_radius / math.tan(theta / 2.0)
-    if overflow == "Keep edge":
-        # the fillet ends at the face's other edge: its section is squeezed, the edge stays
+    # inside edge: the corner's wedge is empty and the fillet fills it
+    inside = a + b
+    inside.normalize()
+    round_ = profile == "Circular" and symmetric_radius is not None
+    held = False
+    if overflow == "Keep edge" or overflow == "Default" and round_ and not shared and held_all_along(edge, faces, symmetric_radius):
         w_a = face_width(faces[0], edge, p_start, t, length, a)
         w_b = face_width(faces[1], edge, p_start, t, length, b)
+        held = round_
+    if profile == "Arc":
+        room = widest(edge, faces, symmetric_radius)
+        if room:
+            held, (w_a, w_b) = True, room
+    if held:
+        d_first, d_second = _held(theta, symmetric_radius, w_a, w_b)
+        held = min(d_first, d_second) < symmetric_radius / math.tan(theta / 2.0) - 1e-6
+    elif overflow == "Keep edge":
+        # the fillet ends at the face's other edge: its section is squeezed, the edge stays
         if w_a is not None:
             d_first = min(d_first, w_a)
         if w_b is not None:
@@ -369,14 +681,25 @@ def piece(solid, edge, faces, d_first, d_second, profile, rho, conic_radius, sym
         d_second = d_first * math.sin(alpha) / math.sin(math.pi - alpha - theta)
     p0 = p_start + a * d_first
     p2 = p_start + b * d_second
-    c = _curve(p0, p_start, p2, profile, rho, conic_radius, theta)
+    c = _arc(p0, p_start, p2, symmetric_radius) if held else _curve(p0, p_start, p2, profile, rho, conic_radius, theta)
     if isinstance(c, Part.BezierCurve):
         # The 26.3 interference check can abort on an extruded Bezier
         # surface. Use a B-spline and balance the single-edge conics.
         c = _sweep_conic(c) if profile in ("Conic Rho", "Conic Radius") else c.toBSpline()
     wire = Part.Wire(Part.__sortEdges__([Part.LineSegment(p0, p_start).toShape(),
                                          Part.LineSegment(p_start, p2).toShape(), c.toShape()]))
-    prism = Part.Face(wire).extrude(t * length)
+    (before, first), (after, last) = [(past, None)] * 2 if past else slanted_ends(
+        solid, edge, faces, p_start, t * length, (a * d_first, b * d_second))
+    if before:
+        wire.translate(t * -before)
+    prism = Part.Face(wire).extrude(t * (length + before + after))
+    probe = middle + inside * (min(d_first, d_second) * 0.05)
+    convex = solid.isInside(probe, 1e-7, True)
+    for half, more, corner in ((first, before, p_start), (last, after, p_end)):
+        if half is not None:
+            whole, prism = prism, prism.common(half)
+            if convex and not more:
+                prism = _behind_the_wall(solid, whole, half, prism, corner)
     if overflow == "Keep surface":
         prism = _clip(prism, solid, faces, edge)
         # The clipping planes can remove the entire arc and leave a flat
@@ -384,11 +707,6 @@ def piece(solid, edge, faces, d_first, d_second, profile, rho, conic_radius, sym
         if profile != "Line" and not any(
                 not isinstance(f.Surface, Part.Plane) for f in prism.Faces):
             raise ProfileLost("The fillet does not fit. Try a smaller radius.")
-    # inside edge: the corner's wedge is empty and the fillet fills it
-    inside = (a + b)
-    inside.normalize()
-    probe = p_start + t * (length / 2.0) + inside * (min(d_first, d_second) * 0.05)
-    convex = solid.isInside(probe, 1e-7, True)
     return prism, convex
 
 
@@ -756,7 +1074,9 @@ def _curvature_box(solid, edges, distance):
 
 
 def conic_fillet(solid, edges, d1, d2, profile, rho, conic_radius, symmetric_radius=None, reverse=False,
-                 chamfer_angle=0.0, overflow="Default"):
+                 chamfer_angle=0.0, overflow="Default", firsts=()):
+    """firsts: which face of each edge Distance 1 is measured on (roundprofile.sides()), else the one the shape
+    lists first."""
     import Part
     # Three tangent quartic prisms meeting at every corner can fragment a
     # box, even at modest sizes. Build their common boundary directly.
@@ -781,9 +1101,9 @@ def conic_fillet(solid, edges, d1, d2, profile, rho, conic_radius, symmetric_rad
             d2 = d1 * math.tan(alpha)
         try:
             if circular:
-                result = solid.makeFillet(symmetric_radius, edges)
+                result = arcfillet.make(solid, symmetric_radius, edges)
             elif abs(d1 - d2) < 1.e-9:
-                result = solid.makeChamfer(d1, edges)
+                result = arcfillet.chamfer(solid, d1, edges)
             else:
                 first, second = (d2, d1) if reverse else (d1, d2)
                 swaps = _rim_swaps(solid, loops)
@@ -793,7 +1113,7 @@ def conic_fillet(solid, edges, d1, d2, profile, rho, conic_radius, symmetric_rad
                     rows = [(i, second, first) if i in swaps else (i, first, second) for i in indices]
                     result = multiradius.per_edge(solid, "Chamfer", rows)
                 else:
-                    result = solid.makeChamfer(first, second, edges)
+                    result = arcfillet.chamfer(solid, first, second, edges)
             if (not result.isNull() and len(result.Solids) == 1
                     and result.isValid() and result.Volume > 0):
                 return result.Solids[0]
@@ -819,10 +1139,15 @@ def conic_fillet(solid, edges, d1, d2, profile, rho, conic_radius, symmetric_rad
         # Preserve the order and orientation of all other picks.
         edges = [e for e in edges if e.hashCode() not in joined_edges]
     ncuts, nadds = len(cuts), len(adds)
-    for e in edges:
+
+    picked = edges
+
+    def of_edge(e, past=0.0, profile=profile):
         faces = solid.ancestorsOfType(e, Part.Face)
         if len(faces) != 2:
             raise RuntimeError("A fillet edge must be between two faces.")
+        if firsts:
+            faces = roundprofile.ordered(e, faces, firsts)
         if reverse and chamfer_angle:
             # Angle Distance: Flip direction measures the distance on the other face (SolidWorks);
             # swapping the distances does nothing there, the second one comes from the angle
@@ -830,8 +1155,17 @@ def conic_fillet(solid, edges, d1, d2, profile, rho, conic_radius, symmetric_rad
             first, second = d1, d2
         else:
             first, second = (d2, d1) if reverse else (d1, d2)
-        prism, convex = piece(solid, e, faces, first, second, profile, rho, conic_radius, symmetric_radius,
-                              chamfer_angle, overflow)
+        return piece(solid, e, faces, first, second, profile, rho, conic_radius, symmetric_radius,
+                     chamfer_angle, overflow, past, circular and shares_face(solid, e, faces, picked))
+    pieces = [of_edge(e) for e in edges]
+    own = [cut for _p, cut in pieces]
+    alone = list(pieces)
+    corners = corner_pieces(solid, edges, own, lambda k, past: of_edge(edges[k], past)[0])
+    pieces += corners
+    if firsts and overflow == "Default":
+        pieces += [(tool, True) for tool in roundprofile.run_outs(
+            solid, edges, own, lambda k, past: of_edge(edges[k], past)[0], max(symmetric_radius or 0.0, d1, d2))]
+    for prism, convex in pieces:
         (cuts if convex else adds).append(prism)
     if ncuts or nadds:
         # Separate loops must not cut into one another or an adjacent
@@ -854,8 +1188,14 @@ def conic_fillet(solid, edges, d1, d2, profile, rho, conic_radius, symmetric_rad
         out = out.cut(cuts) if len(cuts) > 1 else out.cut(cuts[0])
     if adds:
         out = out.fuse(adds) if len(adds) > 1 else out.fuse(adds[0])
+    if firsts and not roundprofile.made(solid, out, edges):
+        out = roundprofile.again(solid, edges, alone, pieces[len(alone):]) or roundprofile.by_chamfer(
+            solid, edges, alone, [of_edge(e, profile="Line") for e in edges], corners,
+            corners and corner_pieces(solid, edges, own, lambda k, past: of_edge(edges[k], past, "Line")[0]))
+        if out is None:
+            raise RuntimeError("The fillet could not be made at these sizes: try smaller ones.")
     try:
-        out = out.removeSplitter()
+        out = tidy(out)
     except Exception as _fw_err:
         _fw_log("conicfillet.py:312", _fw_err)
     if out.isNull() or not out.Solids or (len(solid.Solids) == 1 and len(out.Solids) != 1):
@@ -869,6 +1209,32 @@ def conic_fillet(solid, edges, d1, d2, profile, rho, conic_radius, symmetric_rad
                 or (not cuts and out.Volume <= solid.Volume)):
             raise ProfileLost("The fillet could not preserve the body. Try another size.")
     return out
+
+
+def _round_chamfer(obj, base, source, subs, edges):
+    """A chamfer along round edges or round faces: OpenCascade makes it, on the picked edges only where
+    Tangent propagation is off."""
+    import Part
+    from . import offsetchamfer, setbackfillet
+    d1, angle = obj.Distance1.Value, math.radians(obj.ChamferAngle.Value)
+    d2 = d1 if obj.Symmetric else obj.Distance2.Value
+    rows = []
+    for e in edges:
+        if angle:
+            faces = base.ancestorsOfType(e, Part.Face)
+            m = e.valueAt((e.FirstParameter + e.LastParameter) / 2.0)
+            between = math.pi - offsetchamfer._normal(faces[0], m).getAngle(offsetchamfer._normal(faces[1], m))
+            if angle + between >= math.pi - 1e-6:
+                raise RuntimeError("The chamfer angle does not meet the other face.")
+            d2 = d1 * math.sin(angle) / math.sin(angle + between)
+        rows.append((base.findSubShape(e)[1],) + ((d2, d1) if obj.Reverse else (d1, d2)))
+
+    def make(some):
+        wanted = [r for r in rows if some is None or r[0] in some]
+        out = offsetchamfer._over_features(base, "Offset Face", wanted, obj.KeepFeatures)
+        return out if out is not None else offsetchamfer.cut_rows(base, "Offset Face", wanted)
+    return setbackfillet.with_partial(obj, base, source, subs, {i: max(a, b) for i, a, b in rows}, make,
+                                      stop=not obj.TangentPropagation)
 
 
 class ConicFilletFeature:
@@ -910,6 +1276,10 @@ class ConicFilletFeature:
             obj.addProperty("App::PropertyBool", "TangentPropagation", "Fillet",
                             "Off: only the picked edges, not the tangent edges they run into")
             obj.TangentPropagation = True
+        if "FollowTangent" not in props:
+            obj.addProperty("App::PropertyBool", "FollowTangent", "Fillet",
+                            "Tangent propagation follows the edges on round corners (off in parts from before that)")
+            obj.setEditorMode("FollowTangent", 2)
         if "Kind" not in props:
             obj.addProperty("App::PropertyEnumeration", "Kind", "Fillet", "Fillet or Chamfer")
             obj.Kind = ["Fillet", "Chamfer"]
@@ -919,12 +1289,16 @@ class ConicFilletFeature:
             obj.Overflow = list(OVERFLOWS)
         if "ChamferAngle" not in props:
             obj.addProperty("App::PropertyAngle", "ChamferAngle", "Fillet", "Chamfer Angle Distance (0: two distances)")
+        from . import setbackfillet
+        setbackfillet.setup_partial(obj)
+        keepover.setup(obj, "Fillet Options")
 
+    @keepover.on
     def execute(self, obj):
         base = obj.BaseFeature.Shape if obj.BaseFeature is not None else None
         if base is None or base.isNull():
             raise RuntimeError("Fillet needs a part")
-        if "Overflow" not in obj.PropertiesList:
+        if any(p not in obj.PropertiesList for p in ("Overflow", "StopAtTangent", "FollowTangent")):
             self.setup(obj)
         from . import multiradius
         subs = multiradius.feature_subs(obj)
@@ -937,13 +1311,17 @@ class ConicFilletFeature:
             name = sub.split(".")[-1].lstrip("?")
             try:
                 if not name:
-                    picked += list(source.Edges)
+                    picked += roundprofile.rims(source, source)
                 else:
                     g = source.getElement(name)
-                    picked += list(g.Edges) if name.startswith("Face") else [g]
+                    picked += roundprofile.rims(source, g) if name.startswith("Face") else [g]
             except Exception as err:
                 raise RuntimeError("Select %s again. Its reference has changed." % sub) from err
         edges = _picked_edges(base, picked, multiradius._same_edge, source)
+        if obj.Kind == "Chamfer" and (not supported(base, edges) or obj.FollowTangent and obj.TangentPropagation
+                                      and len(roundprofile.run_on(base, edges)) > len(edges)):      # FreeCAD's goes on round a bend
+            obj.Shape = _checked(obj, base, edges, lambda: _round_chamfer(obj, base, source, subs, edges))
+            return
         if obj.Kind == "Chamfer":
             d1 = obj.Distance1.Value
             d2 = d1 if obj.Symmetric else obj.Distance2.Value
@@ -952,16 +1330,46 @@ class ConicFilletFeature:
 
             def cut(shape, along):
                 return conic_fillet(shape, along, d1, d2, "Line", 0.5, 1.0, None, obj.Reverse, obj.ChamferAngle.Value)
-            if clean is base:
-                obj.Shape = cut(base, edges)
-            else:
-                obj.Shape = _put_back(base, clean, cut(clean, clean_edges),
-                                      keep=getattr(obj, "KeepFeatures", True))
+
+            def make():
+                if clean is base:
+                    return keepover.down_to(base, edges, reach, cut(base, edges))
+                return _put_back(base, clean, cut(clean, clean_edges), keep=getattr(obj, "KeepFeatures", True))
+            obj.Shape = _checked(obj, base, edges, make)
             return
-        obj.Shape = conic_fillet(base, edges, obj.Distance1.Value, obj.Distance2.Value, obj.Profile,
-                                 obj.Rho, obj.ConicRadius.Value,
-                                 obj.Radius.Value if obj.Symmetric else None, obj.Reverse,
-                                 0.0, obj.Overflow)
+        from . import setbackfillet
+        size = obj.Radius.Value if obj.Symmetric else max(obj.Distance1.Value, obj.Distance2.Value)
+        firsts = ()
+        if obj.FollowTangent and not (obj.Symmetric and obj.Profile == "Circular"):
+            if obj.TangentPropagation:
+                along = roundprofile.run_on(base, edges)
+                if not all(roundprofile.can(base, e) for e in along[len(edges):]):
+                    raise RuntimeError("The edge runs on into a tangent one that this profile cannot follow. Turn Tangent "
+                                       "propagation off to fillet the picked edges only.")
+                edges = along
+            firsts = roundprofile.sides(base, edges)
+
+        def fillet(shape, along):
+            return conic_fillet(shape, along, obj.Distance1.Value, obj.Distance2.Value, obj.Profile,
+                                obj.Rho, obj.ConicRadius.Value,
+                                obj.Radius.Value if obj.Symmetric else None, obj.Reverse,
+                                0.0, obj.Overflow, firsts)
+
+        def make(some):
+            along = edges if some is None else [e for e in edges if base.findSubShape(e)[1] in some]
+            far = keepover.reach(base, along, size) if obj.Symmetric and keepover.active() else size
+            if obj.Overflow == "Default":
+                try:
+                    clean, clean_edges = _without_features(base, along, far)
+                    if clean is not base:
+                        return _put_back(base, clean, fillet(clean, clean_edges), keep=obj.KeepFeatures)
+                except keepover.Refused:
+                    raise
+                except RuntimeError as err:
+                    _fw_log("conicfillet.py:keep features", err)
+            return keepover.down_to(base, along, far, fillet(base, along))
+        obj.Shape = setbackfillet.with_partial(obj, base, source, subs,
+                                               {base.findSubShape(e)[1]: size for e in edges}, make)
 
     def onDocumentRestored(self, obj):
         self.setup(obj)
@@ -974,6 +1382,17 @@ class ConicFilletFeature:
 
     def loads(self, state):
         return None
+
+
+def _checked(obj, base, edges, make):
+    """make()'s chamfer, or the one made on the boss or cut of these edges alone where make() refuses it or is off."""
+    from . import ownround, setbackfillet
+    if not getattr(obj, "KeepFeatures", True) or setbackfillet.is_partial(obj) or \
+            not obj.TangentPropagation and len(ownround._run(base, edges)) > len(edges):
+        return make()
+    d1 = obj.Distance1.Value
+    what = ownround.Round(None, d1, d1 if obj.Symmetric else obj.Distance2.Value, obj.ChamferAngle.Value, obj.Reverse)
+    return ownround.checked(what, obj.BaseFeature, base, edges, make)
 
 
 def _picked_edges(base, picked, same_edge, source=None):
@@ -1046,6 +1465,8 @@ def _put_back(base, clean, done, keep=True):
     discarded when Keep features is off. The circular search radius can reach
     far beyond the shorter side of an asymmetric chamfer.
     """
+    if keepover.active():
+        return keepover.put_back(base, clean, done, keep)
     out = done
     added, taken = base.cut(clean), clean.cut(base)
     if keep:
@@ -1068,7 +1489,7 @@ def _put_back(base, clean, done, keep=True):
         if out is done:
             return done
     try:
-        out = out.removeSplitter()
+        out = tidy(out)
     except Exception as _fw_err:
         _fw_log("conicfillet.py:455", _fw_err)
     if out.isNull() or not out.isValid() or len(out.Solids) != len(done.Solids):
@@ -1124,6 +1545,8 @@ class ConicFilletView:
 
 def setup_new(obj):
     ConicFilletFeature(obj)
+    obj.FollowTangent = True
+    obj.BossesReachDown = True
     if App.GuiUp:
         ConicFilletView(obj.ViewObject)
     return obj

@@ -45,7 +45,7 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
-from . import contextbar, middlemouse, wheelzoom
+from . import contextbar, middlemouse, wheelzoom, viewpixel
 from . import cmdinfo as _cmdinfo     # iconleak r1: getAction/getInfo leak in FreeCAD
 from .widgets import alive, watch_target
 
@@ -417,6 +417,9 @@ class ViewKeys(QtCore.QObject):
         view = self.shell.view_widget()
         if view is None or not alive(view):
             return
+        from . import sheetkeys
+        if sheetkeys.in_sheet(view):
+            return                  # in a spreadsheet Enter ends the cell, it does not repeat the last command
         widgets = [view]
         if hasattr(view, "viewport") and view.viewport() is not None:
             widgets.append(view.viewport())
@@ -569,7 +572,7 @@ class ViewKeys(QtCore.QObject):
                     and _view() is not None:
                 # SolidWorks: a double-click with the middle button zooms to fit
                 self.middle.double_clicked()
-                Gui.SendMsgToActiveView("ViewFit")
+                viewpixel.fit_active()
                 self.fits += 1
                 return True
             if event.button() == Qt.MiddleButton and self.shell.enabled:

@@ -65,8 +65,8 @@ def join_kept(kept, base):
     except Exception:
         many = False
     if enabled() and many:
-        import Part
-        return Part.makeCompound(list(kept))
+        from . import bodynames
+        return bodynames.compound(kept)
     return kept[0].fuse(kept[1:])
 
 

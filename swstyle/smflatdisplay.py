@@ -76,19 +76,139 @@ def _bundled_unfolder():
 
 
 _BUNDLED = {}
+_faces = []         # the laid out faces of the last flat, before they were sewn into one solid
+_outline = []       # the last flat as smunroll makes it: [faces, straight edges of the rim, bends, uneven, doubts], or nothing
+HAIR = 0.01         # mm between two walls that touch when flat
+
+
+class Overlap(Exception):
+    """Two walls would lie on each other when flat."""
+
+
+def sound(shape):
+    return shape.isValid() and shape.Volume > 0
+
+
+def _area(faces):
+    return sum(f.Area for f in faces)
+
+
+def whole(shape, normal, point, thickness):
+    """shape, a flat just laid out, when it is a good solid with one face on the fixed face's plane; else the one
+    built again. A wall touching the sheet beside it can also stay a face of its own: the DXF had no wall then.
+    That face must be as large as the walls and the unrolled bends are together: a sewn flat can hide two walls that
+    lie on each other, or a bend with a hole in it that came out twisted."""
+    n = App.Vector(normal).normalize()
+    level = [f for f in shape.Faces if f.Surface.TypeId == "Part::GeomPlane" and abs(abs(f.normalAt(0, 0).dot(n)) - 1)
+             < 1e-6 and abs((f.Vertexes[0].Point - point).dot(n)) < 1e-4]
+    if len(level) == 1 and sound(shape) and (
+            not _outline or abs(_area(level) - _area(_outline[0])) < 0.05 + 1e-6 * level[0].Area):
+        return shape
+    return apart(normal, point, thickness) or shape
+
+
+def in_bend(name, folds, thickness):
+    """A test for the last flat: does a point of it lie in a bend?"""
+    if _outline:
+        areas = [(f, 1e-3) for b in _outline[2] for f in b[4]]
+    else:           # as wide as the bend can be
+        wide = {}
+        for mids, _way, angle, radius in _records.get(name, ()):
+            for m in mids:
+                wide[tuple(round(c, 3) for c in m)] = math.radians(abs(angle)) * (radius + thickness) / 2.0
+        areas = [(e, wide.get(tuple(round(c, 3) for c in _mid(e)), 0.0) + 1e-3) for e in (folds.Edges if folds else ())]
+    return lambda point: any(a.distToShape(Part.Vertex(point))[0] < reach for a, reach in areas)
+
+
+def uneven(shape):
+    """shape, the flat, with the pockets, ribs and slanted cuts of its walls: a flat made from the outline has none."""
+    missing, added = _outline[3] if _outline else ((), ())
+    if not missing and not added:
+        return shape
+    done = shape.cut(missing) if missing else shape
+    done = done.fuse(added) if added else done
+    done = done.Solids[0] if len(done.Solids) == 1 else done
+    return done if sound(done) and len(done.Solids) == len(shape.Solids) else shape
+
+
+def apart(normal, point, thickness):
+    """The last flat built again as one valid solid, or None.
+
+    A wall that lies flat right against the sheet beside it (an edge flange at an inner corner) shares its side with
+    it there, and a solid cannot touch itself: the sewn one was not valid. The two get a hairline between them."""
+    n, t = App.Vector(normal).normalize(), float(thickness or 0)
+    if t <= 0:
+        return None
+    top, sides = [], []
+    if _outline:
+        top = _outline[0]
+        for e in _outline[1]:
+            a, b = (v.Point for v in e.Vertexes)
+            if (b - a).Length > HAIR:
+                sides.append((e.extrude(n * -t), n.cross(b - a).normalize()))
+    for f in () if _outline else _faces:
+        flat = f.Surface.TypeId == "Part::GeomPlane"
+        ms = [f.normalAt(*f.Surface.parameter(v.Point)) for v in f.Vertexes]
+        if flat and ms and abs(abs(ms[0].dot(n)) - 1) < 1e-6:
+            up = (f.Vertexes[0].Point - point).dot(n)
+            if abs(up) < 1e-4:
+                f = f.copy()
+                if ms[0].dot(n) < 0:        # laid out face down: faces join only when all look the same way
+                    f.reverse()
+                top.append(f)
+            elif abs(up + t) > 1e-4:
+                return None
+        elif not ms or any(abs(m.dot(n)) > 1e-6 for m in ms):
+            return None         # a formed or countersunk face: more than a cut-out sheet
+        elif flat:
+            sides.append((f, ms[0]))
+    if not top:
+        return None
+    sheet = top[0].multiFuse(top[1:]).removeSplitter() if len(top) > 1 else top[0].copy()
+    if _area(top) - sheet.Area > 1e-4 * sheet.Area:
+        raise Overlap("two walls would lie on each other when flat")
+    if len(sheet.Faces) != 1:
+        return None
+    slits = []
+    for i, (f, m) in enumerate(sides):
+        for g, k in sides[i + 1:]:
+            if abs(m.dot(k)) < 1 - 1e-6 or abs((g.Vertexes[0].Point - f.Vertexes[0].Point).dot(m)) > 1e-4 \
+                    or not f.BoundBox.intersect(g.BoundBox):
+                continue
+            for c in f.common(g).Faces:
+                along = n.cross(m)
+                at = sorted((v.Point.dot(along), v.Point - n * (v.Point - point).dot(n)) for v in c.Vertexes)
+                a, b, w = at[0][1], at[-1][1], m * (HAIR / 2.0)
+                if (b - a).Length > HAIR:
+                    more = (b - a).normalize() * HAIR       # past the ends: a round corner there leaves no thread
+                    a, b = a - more, b + more
+                    slits.append(Part.Face(Part.makePolygon([a - w, b - w, b + w, a + w, a - w])))
+    if slits:
+        sheet = sheet.cut(slits)
+    if len(sheet.Faces) != 1:
+        return None
+    solid = sheet.Faces[0].extrude(n * -t)
+    return solid if solid.ShapeType == "Solid" and solid.isValid() and solid.Volume > 0 else None
 
 
 def _unfold_with(module, k_lookup, tip, face, standard):
     tree = module.SheetTree
-    original = tree.generateBendShell2
+    original, whole = tree.generateBendShell2, tree.unfold_tree2
     made = []
+    del _faces[:]
 
     def recording(self, node):
         shell, wires = original(self, node)
         made.append((list(wires or []), node.bend_dir, math.degrees(abs(node.bend_angle or 0.0)),
                      node.innerRadius or 0.0))
         return shell, wires
-    tree.generateBendShell2 = recording
+
+    def keeping(self, node):
+        found = whole(self, node)
+        if node is self.root:
+            _faces[:] = found[0]
+        return found
+    tree.generateBendShell2, tree.unfold_tree2 = recording, keeping
     import SheetMetalUnfolder
     kept = None
     if module is not SheetMetalUnfolder:
@@ -98,17 +218,59 @@ def _unfold_with(module, k_lookup, tip, face, standard):
     try:
         result = module.getUnfold(k_lookup, tip, face, standard)
     finally:
-        tree.generateBendShell2 = original
+        tree.generateBendShell2, tree.unfold_tree2 = original, whole
         if kept is not None:
             module.Simple_node.k_Factor = kept
     return result, made
 
 
-def unfold(name, k_lookup, tip, face, standard):
+def _mid(edge):
+    return edge.valueAt(0.5 * (edge.FirstParameter + edge.LastParameter))
+
+
+def _unroll(tip, face, thickness, k_of):
+    from . import smunroll
+    del _outline[:]
+    try:
+        _outline[:] = smunroll.unroll(tip.Shape, int(face[4:]) - 1, thickness, k_of) or ()
+    except Exception as _fw_err:
+        _fw_log("smflatdisplay.unroll", _fw_err)
+
+
+def _own_lines(name):
+    """The bend lines of the outline, noted for the flat's bend notes."""
+    bends = _outline[2]
+    _records[name] = [([_mid(e) for e in lines], way, angle, radius) for lines, way, angle, radius, _faces_ in bends]
+    return Part.makeCompound([e for b in bends for e in b[0]])
+
+
+def _lines_differ(folds):
+    """The unfolder drew other bend lines than the bends have: it leaves out those of the bends it could not lay out."""
+    own = sum(e.Length for b in _outline[2] for e in b[0])
+    return abs(own - sum(e.Length for e in (folds.Edges if folds else ()))) > 0.05
+
+
+MANY = 100          # faces of a part from which its outline alone makes the flat
+
+
+def unfold(name, k_lookup, tip, face, standard, thickness=0.0, k_of=None):
     """SheetMetalUnfolder.getUnfold, also noting which way each bend goes (its fold lines, its angle).
     When the SheetMetal add-on's unfolder fails, the bundled one (smcore) tries again: it also
-    finds a wall's other side when a flange or hem ending flush splits that face (features-398)."""
+    finds a wall's other side when a flange or hem ending flush splits that face (features-398).
+    With the sheet's thickness and k_of (see smunroll), the outline is also worked out from the fixed side alone:
+    whole checks the flat with it, and it is the flat when neither unfolder makes one."""
     import SheetMetalUnfolder
+    del _outline[:]
+    if k_of is not None and thickness > 0:
+        _unroll(tip, face, float(thickness), k_of)
+        if _outline and not _outline[4] and len(tip.Shape.Faces) > MANY:
+            plane = tip.Shape.getElement(face)
+            try:
+                solid = apart(plane.normalAt(0, 0), plane.CenterOfMass, thickness)
+            except Overlap:
+                solid = None
+            if solid is not None:       # (the unfolders take minutes for hundreds of holes)
+                return solid, _own_lines(name), plane.normalAt(0, 0), None, 0, "", name
     try:
         result, made = _unfold_with(SheetMetalUnfolder, k_lookup, tip, face, standard)
         failed = result is None or result[0] is None
@@ -125,21 +287,28 @@ def unfold(name, k_lookup, tip, face, standard):
                     error = None
             except Exception as _fw_err:
                 _fw_log("smflatdisplay.unfold.bundled", _fw_err)
+        if (result is None or result[0] is None) and _outline:
+            plane = tip.Shape.getElement(face)
+            solid = apart(plane.normalAt(0, 0), plane.CenterOfMass, thickness)
+            if solid is not None:
+                return solid, _own_lines(name), plane.normalAt(0, 0), None, 0, "", name
         if error is not None:
             raise error
+    if _outline and result is not None and result[0] is not None and _lines_differ(result[1]):
+        return (result[0], _own_lines(name)) + tuple(result[2:])
     rows = []
     for wires, way, angle, radius in made:       # the wires were moved into the flat in place
         mids = []
         for w in wires:
             for e in getattr(w, "Edges", []):
-                mids.append(e.valueAt(0.5 * (e.FirstParameter + e.LastParameter)))
+                mids.append(_mid(e))
         rows.append((mids, way or "up", angle, radius))
     _records[name] = rows
     return result
 
 
 def bend_of(fp, edge):
-    """(way, angle, radius) of the bend a bend line belongs to, or None."""
+    """(way, angle, radius) of the bend a bend line belongs to (in the part's own coordinates), or None."""
     p = edge.valueAt(0.5 * (edge.FirstParameter + edge.LastParameter))
     best, gap = None, 1e-3
     for mids, way, angle, radius in _records.get(fp.Name, []):
@@ -158,6 +327,7 @@ def apply(fp):
     if not getattr(fp, "SWFlattened", False):
         hide(fp)
         return
+    both_sides(fp)
     try:
         _colors(fp, doc)
         _notes(fp, doc)
@@ -168,13 +338,14 @@ def apply(fp):
 
 
 def _colors(fp, doc):
+    from . import smflatten
     up = _rgb(_opt(doc, PAGE, "Bend Lines - Up Direction", "#0000FF"))
     down = _rgb(_opt(doc, PAGE, "Bend Lines - Down Direction", "#FF0000"))
     hem = _rgb(_opt(doc, PAGE, "Bend Lines - Hems", "#00FF00"))
     lines = getattr(fp, "BendLines", None)
     if lines is not None and lines.ViewObject is not None:
         cols = []
-        for e in lines.Shape.Edges:
+        for e in smflatten.local(fp, lines).Edges:
             b = bend_of(fp, e)
             if b is None:
                 cols.append(up)
@@ -203,6 +374,70 @@ def _colors(fp, doc):
             obj.ViewObject.PointColor = sketch
 
 
+OTHER_FACE = "SWOtherFace"
+
+
+def _across(fp):
+    """From the bend lines straight through the sheet to its other face, in the part's own coordinates, or None."""
+    from . import smcornertrim, smflatten
+    lines = smflatten.local(fp, fp.BendLines).Edges
+    flat = smflatten.local(fp)
+    t = float(getattr(smflatten.root(fp.Body), "Thickness", 0) or 0)
+    if not lines or t <= 0:
+        return None
+    n, _face = smcornertrim.flat_normal(flat)
+    level = lines[0].CenterOfMass.dot(n)
+    area = {1: 0.0, -1: 0.0}
+    for f in flat.Faces:
+        if f.Surface.TypeId == "Part::GeomPlane" and abs(abs(f.normalAt(0, 0).dot(n)) - 1) < 1e-6:
+            for way in area:
+                if abs(f.CenterOfMass.dot(n) - level - way * t) < 1e-3:
+                    area[way] += f.Area
+    way = max(area, key=area.get)
+    return n * (way * t) if area[way] > 0 else None
+
+
+def both_sides(fp):
+    """Bend lines lie on the fixed face, so the sheet hid them from its other side. They are drawn there a second
+    time: the same scene nodes, moved through the sheet, so colours, picks and visibility stay one."""
+    try:
+        from pivy import coin
+        from . import smflatten
+        lines = fp.BendLines
+        if lines is None or lines.ViewObject is None:
+            return
+        root = lines.ViewObject.RootNode
+        copy = shown = None
+        for k in range(root.getNumChildren()):
+            node = root.getChild(k)
+            if node.getName().getString() == OTHER_FACE:
+                copy = node
+            elif node.getName().getString() == "ModeSwitch":
+                shown = node
+        through = _across(fp) if fp.SWFlattened and not lines.Shape.isNull() else None
+        if through is None or shown is None:
+            if copy is not None:
+                root.removeChild(copy)
+            return
+        if copy is None:
+            copy = coin.SoSeparator()
+            copy.setName(OTHER_FACE)
+            copy.addChild(coin.SoTranslation())
+            copy.addChild(shown)
+            root.addChild(copy)
+        turn = lines.Placement.Rotation.inverted().multiply(smflatten.place(fp).Rotation)
+        copy.getChild(0).translation.setValue(*turn.multVec(through))
+    except Exception as _fw_err:
+        _fw_log("smflatdisplay.py:both_sides", _fw_err)
+
+
+def both_sides_of(docname, name):
+    doc = App.listDocuments().get(docname)
+    fp = doc.getObject(name) if doc is not None else None
+    if fp is not None:
+        both_sides(fp)
+
+
 def _on_flat(sketch, fp):
     support = getattr(sketch, "AttachmentSupport", None) or getattr(sketch, "Support", None) or []
     try:
@@ -212,24 +447,17 @@ def _on_flat(sketch, fp):
 
 
 def _form_edges(fp):
-    """Indices of the flat's edges inside a forming tool mark (rough: inside each form's box)."""
-    boxes = []
-    for obj in fp.Document.Objects:
-        if "SWFormTool" in obj.PropertiesList or obj.Name.startswith(("FormingTool", "SMForm")):
-            try:
-                bb = obj.Shape.BoundBox
-                if bb.isValid():
-                    boxes.append(bb)
-            except Exception as _fw_err:
-                _fw_log("smflatdisplay.py:165", _fw_err)
-    out = set()
-    if not boxes:
-        return out
-    for i, e in enumerate(fp.Shape.Edges):
-        c = e.BoundBox.Center
-        if any(b.isInside(c) for b in boxes):
-            out.add(i)
-    return out
+    """Indices of the edges that the forming tools' punches have on the flat pattern: those the plain sheet lacks."""
+    from . import smflatten
+    plain = getattr(fp.Proxy, "plain", None)
+    if plain is None or not smflatten.has_forms(fp):
+        return set()
+
+    def key(edge):
+        c = edge.CenterOfMass
+        return round(c.x, 4), round(c.y, 4), round(c.z, 4), round(edge.Length, 4)
+    own = {key(e) for e in plain.Edges}
+    return {i for i, e in enumerate(smflatten.local(fp).Edges) if key(e) not in own}
 
 
 def _flat_normal(fp):
@@ -267,6 +495,7 @@ def note_text(doc, way, angle, radius):
 
 def notes(fp):
     """[(text, position, leader end or None)] for each bend, as the options place them."""
+    from . import smflatten
     doc = fp.Document
     if not _opt(doc, PAGE, "Display sheet metal bend notes", True) or \
             _opt(doc, MBD, "Bend line notes", "Show") == "Hide":
@@ -275,7 +504,7 @@ def notes(fp):
     n, _face = _flat_normal(fp)
     lines = getattr(fp, "BendLines", None)
     out, seen = [], []
-    for e in (lines.Shape.Edges if lines is not None else []):
+    for e in (smflatten.local(fp, lines).Edges if lines is not None else []):
         b = bend_of(fp, e)
         if b is None or not hasattr(e.Curve, "Direction"):
             continue
@@ -294,7 +523,8 @@ def notes(fp):
             out.append((text, mid + side * 12, mid))
         else:
             out.append((text, mid + side * 3, None))
-    return out
+    at = smflatten.place(fp)            # the notes stand by the flat, where the part is
+    return [(text, at.multVec(p), None if to is None else at.multVec(to)) for text, p, to in out]
 
 
 NOTE_INK = (0.1, 0.1, 0.1)          # on a light viewport, as SolidWorks
@@ -416,9 +646,10 @@ def _fixed_face(fp, doc):
     mats = []
     hit = None
     if show and face is not None:
+        from . import smflatten
         c = face.CenterOfMass
         best = 1e9
-        for i, f in enumerate(fp.Shape.Faces):
+        for i, f in enumerate(smflatten.local(fp).Faces):
             if f.Surface.TypeId == "Part::GeomPlane" and abs(abs(f.normalAt(0, 0).dot(n)) - 1) < 1e-6:
                 d = f.distToShape(Part.Vertex(c))[0]
                 if d < best:
@@ -436,7 +667,10 @@ def _fixed_face(fp, doc):
     fp.addProperty("App::PropertyInteger", "SWFixedFaceShown", GROUP, "Face shown as fixed") \
         if "SWFixedFaceShown" not in fp.PropertiesList else None
     fp.setEditorMode("SWFixedFaceShown", 2)
-    fp.SWFixedFaceShown = -1 if hit is None else hit + 1
+    fp.setPropertyStatus("SWFixedFaceShown", "Output")      # written after each rebuild: it asked for another one
+    shown = -1 if hit is None else hit + 1
+    if fp.SWFixedFaceShown != shown:
+        fp.SWFixedFaceShown = shown
 
 
 def _grain(fp, doc):
@@ -447,6 +681,7 @@ def _grain(fp, doc):
             have.ViewObject.Visibility = False
         return
     arrow = _child(fp, "GrainArrow", "Grain Direction")
+    from . import smflatten
     try:
         from . import smflatpm
         g = smflatpm.grain(fp)
@@ -461,7 +696,7 @@ def _grain(fp, doc):
     if d.Length < 1e-9:
         d = App.Vector(1, 0, 0)
     d.normalize()
-    bb = fp.Shape.BoundBox
+    bb = smflatten.local(fp).BoundBox
     c = bb.Center
     n, _f = _flat_normal(fp)
     c = c + n * (bb.ZLength / 2 + 0.01) if abs(n.z) > 0.5 else c
@@ -473,12 +708,30 @@ def _grain(fp, doc):
     edges = [Part.makeLine(c - d * size / 2, tip),
              Part.makeLine(tip, tip - d * head + side * head * 0.6),
              Part.makeLine(tip, tip - d * head - side * head * 0.6)]
-    arrow.Shape = Part.makeCompound(edges)
+    smflatten.put(fp, arrow, Part.makeCompound(edges))
     if arrow.ViewObject is not None:
         arrow.ViewObject.LineColor = (0.1, 0.5, 0.1)
         arrow.ViewObject.LineWidth = 2.0
         arrow.ViewObject.Visibility = True
     arrow.purgeTouched()
+
+
+def _again(fp):
+    """Laid flat once more when Document Properties now show other forming tools or gussets."""
+    from . import smflatten, smformflat
+    view = next((o for o in fp.Document.Objects if type(getattr(o, "Proxy", None)).__name__ == "FlatView"
+                 and o.Body is fp.Body), None)
+    if fp.Body is None or not (fp.SWFlattened or view is not None) \
+            or getattr(fp.Proxy, "key", None) == smformflat.key(fp.Body):
+        return
+    if fp.SWFlattened:
+        smflatten.marks(fp.Body)
+        fp.touch()
+    else:
+        fp.Proxy.key = smformflat.key(fp.Body)
+    if view is not None:
+        view.touch()
+    fp.Document.recompute()
 
 
 def refresh(doc=None):
@@ -490,6 +743,7 @@ def refresh(doc=None):
     for name in names:
         obj = doc.getObject(name)
         if obj is not None:
+            _again(obj)
             apply(obj)
 
 

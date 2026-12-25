@@ -6,6 +6,9 @@ holds the dimension as hovered, and once the document is gone a hover leave (Qt 
 timer) asks the deleted document for its view provider (QGIDatumLabel::hoverLeaveEvent -> QGIView::isVisible ->
 Gui::Document::getViewProvider). Before a sheet's window or its document goes, the scene is told the mouse has
 left (while the document is still there), mouse input to the scene is stopped and the preselection is cleared.
+It crashes every time when a view, a dimension or an edge is still selected on the sheet (Ctrl+W; FreeCAD 26.3 without
+add-ons too): the scene takes its items down one by one and says "selection changed" for each selected one, and the view
+that is just going answers (QGIViewPart::showCenterMarks -> QGIView::isExporting). So the selection ends first as well.
 The same rule holds for any timer slot: never touch a Qt object or a document after it may have gone (check, and
 end the timer when its window closes)."""
 
@@ -41,12 +44,37 @@ def _sheet_views(widget):
     return out
 
 
+def _going(vw):
+    """The sheet of this window is being deleted: more windows show a sheet of its name than there are such sheets. (A
+    picked view on no sheet at all, in this file or another one, says nothing about it.)"""
+    from . import tdscene
+    name = vw.scene().objectName()
+    live = [o for d in App.listDocuments().values() for o in d.Objects
+            if o.Name == name and o.TypeId == "TechDraw::DrawPage" and not getattr(o, "Removing", False)]
+    return sum(1 for v in tdscene.sheet_views() if v.scene() is not None and v.scene().objectName() == name) > len(live)
+
+
+def _deselect(vw):
+    """Nothing on this sheet stays selected. Not while a sheet is being deleted: a view that has just lost its sheet
+    cannot draw itself without its frame (FreeCAD crashes in getScaleString), and that sheet's scene is kept for Undo."""
+    from . import drawings as D
+    for picked in Gui.Selection.getSelectionEx("*", 0):
+        if picked.Object.isDerivedFrom("TechDraw::DrawView"):
+            page = D.page_of(picked.Object)
+            if (page is None or getattr(page, "Removing", False)) and _going(vw):
+                return
+    scene = vw.scene()
+    if scene is not None:
+        scene.clearSelection()
+
+
 def calm_view(vw):
-    """The scene's hover ends now, and no more mouse input reaches it; it comes back by itself if the window is
-    still there afterwards (a close that was cancelled, another document's sheet of the same name)."""
+    """The scene's hover and selection end now, and no more mouse input reaches it; input comes back by itself if the
+    window is still there afterwards (a close that was cancelled, another document's sheet of the same name)."""
     try:
         QtWidgets.QApplication.sendEvent(vw.viewport(), QtCore.QEvent(QtCore.QEvent.Leave))
         vw.setInteractive(False)
+        _deselect(vw)
     except Exception as error:
         App.Console.PrintLog("FreeCAD: sheet close: %s\n" % error)
         return
@@ -186,11 +214,23 @@ class _Observer:
             _fw_log("drawclose.py:120", _fw_err)
 
 
+class _GuiObserver:
+    """Close All and closing FreeCAD do not come through App.closeDocument, and they take the sheet's window away before
+    _Observer hears of it, when the document can no longer be asked for a view provider. This comes before both."""
+
+    def slotDeletedDocument(self, gdoc):
+        try:
+            calm_document(gdoc.Document)
+        except Exception as _fw_err:
+            _fw_log("drawclose.py:gui", _fw_err)
+
+
 def install():
     if _DONE:
         return
-    _DONE.append(_Observer())
+    _DONE.extend((_Observer(), _GuiObserver()))
     App.addDocumentObserver(_DONE[0])
+    Gui.addDocumentObserver(_DONE[1])
     try:
         from . import events
         events.register("drawclose.close", (QtCore.QEvent.Close,), _on_close)

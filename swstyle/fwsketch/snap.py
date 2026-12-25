@@ -31,7 +31,7 @@ import Part
 
 from PySide import QtCore, QtWidgets
 
-from .vec import sub, add, mul, dot, cross, length, dist, unit
+from .vec import sub, add, mul, dot, cross, length, dist, unit, FLAT
 from . import inference as I
 from . import guides as G
 from . import model as M
@@ -99,6 +99,12 @@ RECENT_COUNT = 4
 
 def is_model_geo(geo):
     return geo <= MODEL_BASE
+
+
+def is_part_edge(geo):
+    """An edge or corner of a part: a model target, or one the sketch already refers to (-3, -4, ...).
+    The two must snap alike: the first relation to an edge makes it a reference of the sketch."""
+    return geo <= -3 and geo != I.GEO_UNDEF
 
 
 # Change watch: an App document observer that counts the writes to any sketch's Geometry or
@@ -174,6 +180,12 @@ class Params:
     def __init__(self):
         p = App.ParamGet(SNAP_GROUP)
         self.snap = p.GetBool("Snap", True)
+        if not self.snap:
+            try:
+                from .. import quicksnaps
+                self.snap = quicksnaps.overrides_snap_off()     # FwQuickSnapWhenSnapOff
+            except Exception as _fw_err:
+                _fw_log("fwsketch/snap.py: quick snap with snapping off", _fw_err)
         self.shift_turns_on = p.GetBool("ShiftTurnsOnSnapping", False)   # Shift switches snapping on while it is off
         objects = p.GetBool("SnapToObjects", True)     # the older single switch: the default of each below
         # SolidWorks' Options > Relations/Snaps, one switch per sketch snap
@@ -342,6 +354,20 @@ def axis_shows_as_alignment():
         return True
 
 
+def _shown(key):
+    """A Mod/Sketcher/Snap switch that is on until the user turns it off."""
+    try:
+        return App.ParamGet(SNAP_GROUP).GetBool(key, True)
+    except Exception:
+        return True
+
+
+def guide_lines_from_lines_only():
+    """(on by default) The faint guide lines through the start of the line being drawn come from what it starts on:
+    see guides.candidate_directions."""
+    return _shown("FwGuideLinesFromLines")
+
+
 def intersection_on_axis_line():
     """(off by default) An end snapped where a curve crosses a sketch line lying on the X or Y axis
     gets both On relations (SolidWorks' Intersection), not only the one to the crossing curve."""
@@ -402,6 +428,7 @@ class Snapper:
         self.reference = None           # the tool's anchor (previous click) or None
         self.excluded = set()           # geo ids (and axes) that are no snap target
         self.pixel_size = 0.0           # sketch units per logical pixel
+        self.gauge = FLAT               # distances as they look in the view (tilted: vec.Gauge)
         self.reset()
 
     # --- state ----------------------------------------------------------------------------
@@ -409,6 +436,7 @@ class Snapper:
         self._quick_crossings = None
         self._spline_half = None
         self.woken = []
+        self._anchored = False          # the last move had a point the new element runs from
         self.near_curve = I.GEO_UNDEF
         self.last = None
         self.last_input = None
@@ -470,6 +498,8 @@ class Snapper:
                 if not seen.contains(el.geometry):
                     seen.add(el.geometry)
                     self._model_targets.append((obj, el))
+        from . import neighbours
+        self._model_targets += neighbours.targets(sk, seen, getattr(getattr(body, "Tip", None), "Shape", None))
         return self._model_targets
 
     def entries(self):
@@ -651,19 +681,23 @@ class Snapper:
             # (silhouette.py, as Add Relations uses) stands in for it
             return self._silhouette_reference(obj, el, pos)
         name, rpos = M.reference_target(el, pos)
-        ref = M.add_reference(self.sketch, obj, name)
+        from . import neighbours
+        if neighbours.is_neighbour(self.sketch, obj):
+            ref = neighbours.reference(self.sketch, obj, name)
+        else:
+            ref = M.add_reference(self.sketch, obj, name)
         return None if ref is None else (ref, rpos)
 
     def _silhouette_reference(self, obj, el, pos):
         try:
-            from . import silhouette
+            from . import frames, silhouette
             head = el.name[len(M.SILHOUETTE):]
             face = int(head.split("_")[0]) - 1
             g = el.geometry
             sk = self.sketch
-            normal = silhouette._sketch_normal(sk)
+            normal = frames.direction_in(obj, silhouette._sketch_normal(sk))
             kind = type(obj.Shape.Faces[face].Surface).__name__
-            to_sketch = sk.Placement.inverse()
+            to_sketch = sk.getGlobalPlacement().inverse().multiply(frames.container_placement(obj))
             # the outline (side 0 or 1) that is this element: the one lying on it in the sketch
             probe = I.point_of(g, I.MID) if type(g) is Part.Circle else \
                 ((g.StartPoint.x + g.EndPoint.x) / 2.0, (g.StartPoint.y + g.EndPoint.y) / 2.0)
@@ -723,16 +757,16 @@ class Snapper:
             if not (self._level_reference(G.HORIZONTAL) or self._level_reference(G.VERTICAL)):
                 return None
         screen = self.pixel_size > 0.0
-        if screen and n < self.p.min_direction_pixels * self.pixel_size:
+        if screen and self.gauge.length(direction) < self.p.min_direction_pixels * self.pixel_size:
             return None
         band = self.p.band_pixels * self.pixel_size if screen else 0.0
         tol = self.p.hv_angle
         angle = math.atan2(abs(direction[1]), abs(direction[0]))
         nearer_h = abs(direction[1]) <= abs(direction[0])
         kind = None
-        if angle <= tol or (nearer_h and abs(direction[1]) <= band):
+        if angle <= tol or (nearer_h and self.gauge.beside((1.0, 0.0), direction) <= band):
             kind = "Horizontal"
-        elif math.pi / 2 - angle <= tol or (not nearer_h and abs(direction[0]) <= band):
+        elif math.pi / 2 - angle <= tol or (not nearer_h and self.gauge.beside((0.0, 1.0), direction) <= band):
             kind = "Vertical"
         if kind is not None and not self.p.hv_lines and \
                 not self._level_reference(G.HORIZONTAL if kind == "Horizontal" else G.VERTICAL):
@@ -750,7 +784,9 @@ class Snapper:
                          point_filter=p.filter, axis_band=p.band_pixels * self.pixel_size,
                          min_direction_length=p.min_direction_pixels * self.pixel_size,
                          angle_step=p.angle if p.guides.angles else 0.0)
+        q.gauge = self.gauge
         q.hv_tolerance = p.hv_angle
+        q.axis_candidates = not guide_lines_from_lines_only()
         q.angle_only = not p.hv_lines and p.guides.angles and self._quick_snap_active("Angle")
         if not q.has_anchor:
             q.filter.directions = False
@@ -763,8 +799,9 @@ class Snapper:
         return q
 
     # --- the decision -----------------------------------------------------------------------
-    def snap(self, cursor, pixel_size, allow_point=True, allow_edge=True, allow_angle=True, allow_grid=True):
-        self.pixel_size = pixel_size
+    def snap(self, cursor, pixel_size, allow_point=True, allow_edge=True, allow_angle=True, allow_grid=True, gauge=FLAT):
+        self.gauge = gauge
+        self.pixel_size = pixel_size if gauge.flat else gauge.pixel
         self.last_input = cursor
         d = self._find(cursor, allow_point, allow_edge, allow_angle, allow_grid)
         if allow_point and d.winner not in (SKETCH_POINT, MIDPOINT, QUADRANT, INTERSECTION, TANGENT_POINT, NORMAL_POINT,
@@ -784,7 +821,7 @@ class Snapper:
         if not (self.p.centers if circle_center else self.p.endpoints):
             return False
         query = I.Query(d.position, self.p.radius * self.pixel_size, include_axes=False,
-                        filter=I.Filter(midpoints=False, quadrants=False, intersections=False))
+                        filter=I.Filter(midpoints=False, quadrants=False, intersections=False), gauge=self.gauge)
 
         def eligible(geo, geometry, pos):
             if geo < 0 or is_model_geo(geo):
@@ -843,7 +880,7 @@ class Snapper:
 
         if not self._step_only():
             self.current_geometry = self.entries()
-        anchored = allow_angle and self.reference is not None
+        anchored = self._anchored = allow_angle and self.reference is not None
         if anchored:
             q = self.guide_query(cursor, allow_point, allow_edge, allow_angle)
             self.current_direction = G.find_direction_guide(self.current_geometry, q)
@@ -866,6 +903,8 @@ class Snapper:
             if guides.valid() and not self._kind_allowed(guides.direction()):
                 guides = G.GuideResult(cursor)
             if guides.valid():
+                if anchored and guides.direction() is None:
+                    guides = self._level_from_start(cursor, guides)
                 self.last_guides = guides
                 pos = guides.position
                 for g in guides.guides:
@@ -921,6 +960,28 @@ class Snapper:
                     d.winner = {AXIS: AXIS_GRID, AXIS_ALIGN: AXIS_ALIGN_GRID, ALIGNMENT: ALIGNMENT}.get(d.winner, GRID)
                     d.position = (x, y)
         return d
+
+    def _level_from_start(self, cursor, guides):
+        """An alignment with another point can pull the end so near to level with (or plumb over) the start that the line
+        gets its Horizontal or Vertical, which then puts the end beside the dotted line that was shown. The relation goes
+        first: the end stands level with the start from the outset, and only an alignment across it stays."""
+        kind = self.axis_band(sub(guides.position, self.reference))
+        if kind is None:
+            return guides
+        flat = {(g.geo, g.pos) for g in guides.guides if g.kind == G.ALIGN_H and g.pos != I.NONE}
+        if any(g.kind == G.ALIGN_V and (g.geo, g.pos) in flat for g in guides.guides):
+            return guides       # level with and plumb over one point: the end is on that point (_aligned_on_point)
+        level = kind == "Horizontal"
+        start = G.Guide(G.HORIZONTAL if level else G.VERTICAL, self.reference, (1.0, 0.0) if level else (0.0, 1.0))
+        out = G.GuideResult(cursor)
+        out.guides = [start]
+        out.position = G.project_onto(start, guides.position)
+        for g in guides.guides:
+            if g.kind == (G.ALIGN_V if level else G.ALIGN_H):
+                out.guides.append(g)
+                out.crossing = True
+        self.current_direction = start
+        return out
 
     def _aligned_on_point(self, guides, d, pos):
         """SolidWorks: where a point's level and plumb alignments cross, the pointer is on that point
@@ -1020,14 +1081,14 @@ class Snapper:
             return False
         geometry = self.current_geometry
         radius = p.radius * self.pixel_size
-        q = I.Query(cursor, radius, filter=p.filter)
+        q = I.Query(cursor, radius, filter=p.filter, gauge=self.gauge)
 
         # The curve pass already projects every candidate. Reuse its hits
         # only for the intersection pass of this same pointer event.
         hits = [] if allow_point and q.filter.intersections else None
         # These passes share the exact same center, radius and snapshot.
         # The later check at the final snapped point needs its own query.
-        candidates = I.nearby(geometry, cursor, radius)
+        candidates = I.nearby(geometry, cursor, radius * self.gauge.reach)
         near = I.find_curve_candidate(geometry, q, near_curves=hits, candidates=candidates)
         if near.valid():
             self.near_curve = near.geo
@@ -1037,7 +1098,8 @@ class Snapper:
             return True
 
         if allow_point:
-            q.woken = list(self.woken)
+            # with the curves in reach, not only the nearest: of two lines that lie on each other each has its midpoint
+            q.woken = self.woken + [geo for geo, _curve in hits or () if geo not in self.woken]
             c = self._point_candidate(geometry, q, hits, candidates)
             if c is not None and c.valid():
                 d.winner = {I.VERTEX: SKETCH_POINT, I.MIDPOINT: MIDPOINT, I.QUADRANT: QUADRANT,
@@ -1049,8 +1111,11 @@ class Snapper:
         if not allow_edge:
             return False
 
-        axis_distance = min(abs(cursor[0]), abs(cursor[1]))
-        if near.valid() and near.distance <= axis_distance:
+        level, plumb = self.gauge.beside((1.0, 0.0), cursor), self.gauge.beside((0.0, 1.0), cursor)
+        axis_distance = min(level, plumb)
+        # an axis that shows as a dotted line ranks below a curve, as the other dotted lines do: a pixel nearer to it, the end was
+        # put beside the curve under the pointer, tied to nothing
+        if near.valid() and (near.distance <= axis_distance or axis_shows_as_alignment()):
             entry = (near.geo, self.geometry(near.geo))
             pos = self._circle_point(cursor, entry, d)
             if pos is not None:
@@ -1059,12 +1124,14 @@ class Snapper:
             if not self.p.nearest:
                 return False         # Nearest off: no snap onto the curve itself
             pos = self._direction_crossing(cursor, entry)
+            if pos is None:
+                pos = self._level_crossing(near.position, cursor, entry)
             d.position = pos if pos is not None else near.position
             d.winner, d.geo, d.pos, d.geo2 = SKETCH_CURVE, near.geo, I.NONE, I.GEO_UNDEF
             if pos is None or self._is_line(entry):
                 self._align_nearer(cursor, entry, d, pos)
             return True
-        axis = I.H_AXIS if abs(cursor[1]) <= abs(cursor[0]) else I.V_AXIS
+        axis = I.H_AXIS if level <= plumb else I.V_AXIS
         if axis_distance <= radius and axis not in self.excluded:
             pos = self._direction_crossing(cursor, (axis, None))
             if pos is not None:
@@ -1072,6 +1139,8 @@ class Snapper:
                 d.winner, d.geo = SKETCH_CURVE, axis
                 self._align_nearer(cursor, (axis, None), d, pos)
                 return True
+            if self._level_beside_axis(cursor, axis):
+                return False      # the guides hold the line level: on the axis it would be drawn at a slant
             d.position = (cursor[0], 0.0) if axis == I.H_AXIS else (0.0, cursor[1])
             d.winner, d.geo = AXIS, axis
             if self._align_on_curve(cursor, (axis, None), d):
@@ -1202,7 +1271,7 @@ class Snapper:
             d.winner, d.geo, d.pos, d.geo2 = INTERSECTION, entry[0], I.NONE, best[2]
             d.position = best[1]
             return True
-        if self.reference is None or is_model_geo(entry[0]):
+        if self.reference is None or is_part_edge(entry[0]):
             return False
         if key == "Tangent" and type(g) in (Part.Ellipse, Part.ArcOfEllipse):
             # The one-shot command explicitly asks for this contact even
@@ -1294,10 +1363,10 @@ class Snapper:
         tol = self.p.radius * self.pixel_size
         best = None
         for (px, py), geo, pos in self._mirror_points():
-            if dist((px, py), a) <= tol:
+            if self.gauge.gap((px, py), a) <= tol:
                 continue
             m = (2.0 * px - a[0], 2.0 * py - a[1])
-            dd = dist(m, cursor)
+            dd = self.gauge.gap(m, cursor)
             if dd <= tol and (best is None or dd < best[0]):
                 best = (dd, m, geo, pos)
         if best is None:
@@ -1330,7 +1399,7 @@ class Snapper:
             if g.kind not in (G.ALIGN_H, G.ALIGN_V):
                 continue
             for x in I.intersect_line(g.origin, g.direction, entry):
-                dd = dist(x, cursor)
+                dd = self.gauge.gap(x, cursor)
                 if dd <= best:
                     best, found, guide = dd, x, g
         if found is None:
@@ -1350,7 +1419,7 @@ class Snapper:
         if along is None:
             return self._align_on_curve(cursor, entry, d)
         kept, marks = d.position, len(d.aligned_points)
-        if self._align_on_curve(cursor, entry, d) and dist(d.position, cursor) > dist(kept, cursor) + 1e-12:
+        if self._align_on_curve(cursor, entry, d) and self.gauge.gap(d.position, cursor) > self.gauge.gap(kept, cursor) + 1e-12:
             d.position = kept
             del d.aligned_points[marks:]
             self.last_guides = G.GuideResult(cursor)
@@ -1362,21 +1431,50 @@ class Snapper:
             return None
         best, found = self.p.radius * self.pixel_size, None
         for x in I.intersect_line(self.current_direction.origin, self.current_direction.direction, entry):
-            dd = dist(x, cursor)
+            dd = self.gauge.gap(x, cursor)
             if dd <= best:
                 best, found = dd, x
         return found
 
+    def _level_crossing(self, point, cursor, entry):
+        """The pointer is outside the level (plumb) band but its nearest point on the curve is in it: where
+        the level line itself crosses the curve, when that is within reach. On the curve beside it the end
+        would look level and be neither level nor Horizontal."""
+        if not self._anchored or self.reference is None or not self.pixel_size > 0.0:
+            return None
+        kind = self.axis_band(sub(point, self.reference))
+        if kind is None:
+            return None
+        best, found = self.p.radius * self.pixel_size, None
+        for x in I.intersect_line(self.reference, (1.0, 0.0) if kind == "Horizontal" else (0.0, 1.0), entry):
+            dd = self.gauge.gap(x, cursor)
+            if dd <= best:
+                best, found = dd, x
+        return found
+
+    def _level_beside_axis(self, cursor, axis):
+        """A line that starts a little beside the X (Y) axis and runs along it: it gets Horizontal (Vertical),
+        so its end is level with its start, not on the axis, where it would only move away at the click."""
+        if not self._anchored or self.reference is None or not self.current_direction.valid():
+            return False
+        level = axis == I.H_AXIS
+        off = self.reference[1 if level else 0]
+        along = self.current_direction.direction
+        if abs(off) <= 1e-7 or abs(along[1 if level else 0]) > 1e-9:
+            return False
+        end = (cursor[0], 0.0) if level else (0.0, cursor[1])
+        return self.axis_band(sub(end, self.reference)) == ("Horizontal" if level else "Vertical")
+
     def _circle_point(self, cursor, entry, d):
         if self.reference is None or not self.p.guides.directions or not self.pixel_size > 0.0:
             return None
-        if is_model_geo(entry[0]):
+        if is_part_edge(entry[0]):
             # SolidWorks infers tangent and normal points on sketch arcs and circles only; a line
             # ending on a part's round edge gets Coincident there (tester E14B-03: toe to crown)
             return None
         best, found = self.p.radius * self.pixel_size, None
         for cp in G.circle_points(self.reference, entry):
-            dd = dist(cp.position, cursor)
+            dd = self.gauge.gap(cp.position, cursor)
             if dd <= best:
                 best, found = dd, cp
         if found is None:
@@ -1409,8 +1507,10 @@ class Snapper:
         if self.p.alignment_adds_relation or self.last_decision_at(position) is None \
                 or self.last.winner in (SUPPRESSED, DISABLED):
             return False, False
-        h = any(g.kind == G.ALIGN_H for g in self.last_guides.guides)
-        v = any(g.kind == G.ALIGN_V for g in self.last_guides.guides)
+        # the extension of a level (or upright) line is also level with (or plumb over) its end, and shows as that
+        ends = [g for g in self.last_guides.guides if g.kind == G.EXTENSION and not self.p.extension_adds_relation]
+        h = any(g.kind == G.ALIGN_H for g in self.last_guides.guides) or any(abs(g.direction[1]) <= 1e-9 for g in ends)
+        v = any(g.kind == G.ALIGN_V for g in self.last_guides.guides) or any(abs(g.direction[0]) <= 1e-9 for g in ends)
         return h, v
 
     def axis_alignment_at(self, d, suggestions=()):
@@ -1439,7 +1539,10 @@ class Snapper:
             return hints, active
         w = d.winner
         if w in (MIDPOINT, QUADRANT, INTERSECTION, SKETCH_POINT, TANGENT_POINT, NORMAL_POINT, SKETCH_CURVE, AXIS, AXIS_GRID):
-            active.append(d.position)
+            # on the sketch's X or Y axis the point is level with (or plumb over) the origin, no more: the white
+            # symbol and the dotted line say so, and SolidWorks shows no dot there (shots 32, 34, 35)
+            if not (w in (SKETCH_CURVE, AXIS, AXIS_GRID) and d.geo in (I.H_AXIS, I.V_AXIS) and axis_shows_as_alignment()):
+                active.append(d.position)
         elif w == LINE_MIDPOINT and self.reference is not None:
             # the lit point is the one at the line's middle (SolidWorks shows it orange)
             active.append(((d.position[0] + self.reference[0]) / 2.0, (d.position[1] + self.reference[1]) / 2.0))

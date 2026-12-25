@@ -22,6 +22,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+from . import viewpixel
 import math
 
 import FreeCAD as App
@@ -156,7 +157,7 @@ class CompTriad(instant3d._Instant3D):
 
     def _arrow_mm(self, view, base):
         try:
-            s = view.getPointOnScreen(base)
+            s = viewpixel.on_screen(view, base)
             a = view.getPoint(int(s[0]), int(s[1]))
             b = view.getPoint(int(s[0]) + 100, int(s[1]))
             return max((b - a).Length / 100.0 * ARROW_PX, 1e-6)
@@ -269,13 +270,13 @@ class CompTriad(instant3d._Instant3D):
         best, which = HIT_PX, None
         try:
             for i, (_n, axis) in enumerate(AXES):
-                a = self.view.getPointOnScreen(c + axis * (L * 0.15))
-                b = self.view.getPointOnScreen(c + axis * L)
+                a = viewpixel.on_screen(self.view, c + axis * (L * 0.15))
+                b = viewpixel.on_screen(self.view, c + axis * L)
                 d = instant3d._seg_dist(pos, a, b)
                 if d <= best:
                     best, which = d, ("arrow", i)
             for i, (_n, axis) in enumerate(AXES):
-                pts = [self.view.getPointOnScreen(p) for p in _ring_points(c, axis, L * RING)]
+                pts = [viewpixel.on_screen(self.view, p) for p in _ring_points(c, axis, L * RING)]
                 for a, b in zip(pts, pts[1:]):
                     d = instant3d._seg_dist(pos, a, b)
                     if d < best:

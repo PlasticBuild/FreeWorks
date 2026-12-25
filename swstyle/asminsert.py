@@ -26,8 +26,11 @@ ENVELOPE_BLUE = (0.45, 0.65, 1.0)
 
 # ----------------------------------------------------------------------------- Make virtual
 def make_virtual(asm, link):
-    """The component's part copied into the assembly document and linked there instead."""
-    target = link.LinkedObject
+    """The component's part copied into the assembly document and linked there instead. Returns the component: a
+    subassembly is a new one."""
+    from . import asmcfginst, asmfeature
+    target = asmcfginst.source(link)        # with an assembly hole through it, or in another configuration, it shows one of this file
+    own = asmcfginst.configuration(link) if asmcfginst.is_copy(link) else None
     doc = asm.Document
     if target is None or target.Document is doc:
         return link
@@ -35,18 +38,112 @@ def make_virtual(asm, link):
     copy = copies[0] if isinstance(copies, (list, tuple)) else copies
     if copy.ViewObject is not None:
         copy.ViewObject.Visibility = False
-    from . import asmoptions
+    from . import asmoptions, material
+    if not ac.is_subassembly(link):
+        material.carry(target, copy)
     prefix = asmoptions.virtual_prefix().strip()    # Options > Assemblies, Prefix for virtual components
     part = ("%s %s" % (prefix, ac.part_name(link))) if prefix else ac.part_name(link)
     copy.Label = "%s^%s" % (part, asm.Document.Label)
-    link.LinkedObject = copy
+    if own:
+        for sheet in [o for o in copy.OutListRecursive if o.TypeId == "Spreadsheet::Sheet"]:
+            if "Configuration" in sheet.PropertiesList and own in sheet.getEnumerationsOfProperty("Configuration"):
+                sheet.Configuration = own       # the part is this component's alone: it shows that configuration itself
+    if ac.is_subassembly(link):
+        _as_configured(target, copy, asmcfginst.configuration(link))
+        moved = _moved_in_it(link, target, copy) if ac.is_flexible(link) else None
+        link = _after_its_source(asm, link, copy)
+        if moved is not None:
+            ac.set_flexible(asm, link)      # (it was made anew, and rigid)
+            _move_in_it(link, copy, moved)
+    else:
+        asmfeature.show_part(link, copy)
     if not hasattr(link, VIRTUAL_PROP):
         link.addProperty("App::PropertyBool", VIRTUAL_PROP, "FreeCAD", "Virtual component (kept in the assembly)")
         link.setEditorMode(VIRTUAL_PROP, 2)
     setattr(link, VIRTUAL_PROP, True)
     link.Label = _instance(asm, "[%s^%s]" % (part, asm.Document.Label), link)
+    asmfeature.part_moved(asm, [link])
     doc.recompute()
     return link
+
+
+def _moved_in_it(comp, source, copy):
+    """{name of a component in copy: where the flexible subassembly comp has it}. source and copy are the assembly in its
+    file and its virtual copy."""
+    new = {its.Name: mine.Name for its, mine in zip(ac.components(source), ac.components(copy))}
+    return {new[its.Name]: App.Placement(mine.Placement) for mine, its in ac.pair(ac.sub_components(comp), ac.components(source))
+            if its.Name in new}
+
+
+def _move_in_it(comp, source, places):
+    for mine, its in ac.pair(ac.sub_components(comp), ac.components(source)):
+        if its.Name in places:
+            mine.Placement = places[its.Name]
+
+
+def _after_its_source(asm, comp, source):
+    """The subassembly comp made anew, showing source, an assembly in the same file. FreeCAD opens the objects of a file
+    in the order they were made in: a component older than its source finds that one empty, throws its own components away
+    and makes others, all of them hidden, without their colours and places, and the mates on them lose their faces."""
+    from . import asmremake, asmreplacekind
+    names = asmremake.names(comp)
+    new = asmreplacekind.instead(asm, comp, source)
+    for joint in ac.mates(asm):
+        for prop in ("Reference1", "Reference2"):
+            ref = getattr(joint, prop, None)
+            if ref and ref[0] is new:
+                setattr(joint, prop, (new, [asmremake.along(names, new, element) for element in ref[1]]))
+    return new
+
+
+def _as_configured(source, copy, name):
+    """copy, a virtual copy of the assembly source, has no configurations of its own: its components are suppressed and
+    hidden as in the configuration name of source, the one that was chosen, not as in the one its file shows now."""
+    from . import asmcfginst, asmcomp, configs
+    pairs = list(zip(ac.components(source), ac.components(copy)))
+    mates = {its.Name: mine.Name for its, mine in zip(ac.mates(source), ac.mates(copy))}
+    for its, mine in pairs:         # the mates that went with a component have other names here
+        gone = getattr(its, asmcomp.SUPPRESSED_MATES_PROP, None)
+        if gone:
+            setattr(mine, asmcomp.SUPPRESSED_MATES_PROP, [mates[n] for n in gone if n in mates])
+    table = asmcfginst._table(source.Document)
+    if table is None or name not in table.names() or name == table.active():
+        return
+    for its, mine in pairs:
+        off, hidden = (_ticked(table, configs.alias_of(its, kind, t=table), name) for kind in (configs.COMP, "Hide_"))
+        if off is not None:
+            asmcomp.suppress(mine, off, solve=False)
+        if hidden is not None and not asmcomp.is_suppressed(mine):
+            mine.ViewObject.Visibility = not hidden
+
+
+def _ticked(table, alias, name):
+    """What the row alias says in the configuration name, or None: the table has no such row."""
+    from . import configs
+    try:
+        value = configs.cell_value(table, alias, name)
+    except Exception:
+        return None
+    return None if value is None else value.strip() in ("1", "1.0")
+
+
+def shown_again(doc):
+    """Files saved before that (_after_its_source): the components of a virtual subassembly, all of them hidden by
+    FreeCAD on opening, are shown as its source has them."""
+    from . import asmcomp, cleanopen
+    for comp in doc.Objects:
+        if comp.TypeId != "Assembly::AssemblyLink" or not getattr(comp, VIRTUAL_PROP, False):
+            continue
+        source = comp.LinkedObject
+        if source is None or source.Document is not doc or comp.ID > source.ID:
+            continue
+        kids = ac.pair(ac.sub_components(comp), ac.components(source))
+        parts = [mine for mine, _its in kids if not ac.is_subassembly(mine)]     # a subassembly inside stayed shown
+        if not parts or any(mine.ViewObject.Visibility or getattr(mine, asmcomp.INSIDE_PROP, False) for mine in parts):
+            continue
+        with cleanopen.unchanged(doc):
+            for mine, its in kids:
+                mine.ViewObject.Visibility = its.ViewObject.Visibility
 
 
 def _instance(asm, name, link):
@@ -117,7 +214,8 @@ def envelope_labels(doc):
 
 def _file(comp):
     try:
-        return comp.getLinkedObject(True).Document.FileName or ""
+        from . import asmfeature
+        return asmfeature.linked(comp).Document.FileName or ""
     except Exception:
         return ""
 
@@ -206,14 +304,25 @@ def patch_massprops():
 
     def _targets():
         objs, label = old()
+        asm = ac.assembly_of(App.ActiveDocument) if label != "Selected items" else None
+        if asm is not None:         # its components are counted below, also when none of them is shown
+            objs = [o for o in objs if not _of(asm, o)] + [asm]
         out = []
         for obj in objs:
             if obj.TypeId == "Assembly::AssemblyObject":
-                out += [c for c in ac.components(obj) if not is_envelope(c) and massprops._solids_of(c)
-                        and (massprops.INCLUDE_HIDDEN or _shown(c))]
+                from .asmevaluate import _suppressed
+                out += [c for c in ac.components(obj) if not is_envelope(c) and not _suppressed(c) and
+                        (massprops._solids_of(c) or massprops.INCLUDE_HIDDEN) and (massprops.INCLUDE_HIDDEN or _shown(c))]
             elif not is_envelope(obj):
                 out.append(obj)
         return out, label
+
+    def _of(asm, obj):
+        """obj is the assembly, a component of it or in one of its subassemblies."""
+        while obj is not None and obj is not asm:
+            obj = next((o for o in obj.InList if o.TypeId in ("Assembly::AssemblyObject", "Assembly::AssemblyLink")
+                        and obj in o.Group), None)
+        return obj is asm
 
     def _shown(c):
         vo = getattr(c, "ViewObject", None)
@@ -235,12 +344,16 @@ def patch_massprops():
                 vol = sum(s.Volume for s in massprops._solids_of(obj))
                 if vol > 0:
                     return "(override)", over / (vol * 1e-6)
-            part = obj.getLinkedObject(True)
-            if getattr(part, "Document", None) is not None and part.Document is not obj.Document:
-                d = ae._density(obj, 0.0)
+            from . import asmfeature
+            part = asmfeature.linked(obj)
+            if getattr(part, "Document", None) is not None:
+                from . import material
+                own = bm0(part)         # (the component shows a cut copy of it: that one has none)
+                if own[1]:
+                    return own
+                d = material.density_of(part) or ae._density(obj, 0.0)
                 if d:
-                    from . import material
-                    return material.current(part.Document)[1] or "(part material)", d
+                    return material.of(part)[1] or "(part material)", d
         except Exception as error:
             App.Console.PrintLog("FreeCAD: component material: %s\n" % error)
         return got
@@ -266,6 +379,9 @@ def thumbnail(doc, size=96):
 
 
 # ----------------------------------------------------------------------------- Rotate context toolbar
+NEAR = 48           # pixels: the pointer this close to the bar may be on its way to it
+
+
 class RotateBar(QtWidgets.QFrame):
     """X, Y, Z and the angle: each click turns the component that follows the pointer."""
 
@@ -292,6 +408,19 @@ class RotateBar(QtWidgets.QFrame):
         self.angle.setSuffix("deg")
         self.angle.setValue(90.0)
         lay.addWidget(self.angle)
+
+    def follow(self):
+        """Goes along beside the pointer, and waits when the pointer comes to it. (It always moved on: nobody could click it.)"""
+        at = QtGui.QCursor.pos()
+        if not self.isVisible() or not self.frameGeometry().adjusted(-NEAR, -NEAR, NEAR, NEAR).contains(at):
+            self.move(at + QtCore.QPoint(24, 24))
+
+    def keyPressEvent(self, event):
+        if event.key() == QtCore.Qt.Key_Escape:
+            # the keyboard is in the angle here: Esc ends the command, as it does over the 3D view
+            QtCore.QTimer.singleShot(0, self.panel.reject)
+        else:
+            super().keyPressEvent(event)
 
     def moveEvent(self, event):
         super().moveEvent(event)

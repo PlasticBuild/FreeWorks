@@ -45,10 +45,20 @@ def signature(shape, sub):
             p = el.valueAt((u0 + u1) / 2.0, (v0 + v1) / 2.0)
             if not el.isInside(p, TOL, True):
                 p = el.CenterOfMass
+                if not el.isInside(p, TOL, True):
+                    p = _on_face(el)
             return ("Face", p, el.normalAt(*el.Surface.parameter(p)), el.Area)
     except Exception:
         return None
     return None
+
+
+def _on_face(face):
+    """A point on a face whose middles are both in a hole of it (a ring): in the middle of its largest triangle."""
+    points, triangles = face.tessellate(0.1)
+    size = lambda t: (points[t[1]] - points[t[0]]).cross(points[t[2]] - points[t[0]]).Length
+    a, b, c = (points[i] for i in max(triangles, key=size))
+    return face.Surface.value(*face.Surface.parameter((a + b + c) / 3.0))
 
 
 def _parallel(a, b):
@@ -58,8 +68,24 @@ def _parallel(a, b):
         return False
 
 
-def match(shape, sig):
-    """The sub-element name in shape that is sig's pick, or None."""
+def _elements(shape, kind, seen):
+    """[(edge or face, its box a little larger, its size)] of shape. seen: a dictionary that keeps them for the next pick."""
+    if seen is None:
+        seen = {}
+    if kind not in seen:
+        rows = seen[kind] = []
+        for el in (shape.Edges if kind == "Edge" else shape.Faces):
+            try:
+                box = el.BoundBox
+                box.enlarge(0.01 + 0.5 * box.DiagonalLength)     # it comes from the display mesh, which cuts curves short
+                rows.append((el, box if box.isValid() else None, el.Length if kind == "Edge" else el.Area))
+            except Exception:
+                rows.append((el, None, None))
+    return seen[kind]
+
+
+def match(shape, sig, seen=None):
+    """The sub-element name in shape that is sig's pick, or None. seen: a dictionary to give again for shape's next pick."""
     kind, point, direction, size = sig
     best = None
     vertex = None
@@ -68,18 +94,16 @@ def match(shape, sig):
         vertex = Part.Vertex(point)
     except Exception:
         return None
-    items = shape.Edges if kind == "Edge" else shape.Faces
-    for i, el in enumerate(items):
+    for i, (el, box, got) in enumerate(_elements(shape, kind, seen)):
         try:
-            if el.distToShape(vertex)[0] > TOL:
+            if box is not None and not box.isInside(point) or el.distToShape(vertex)[0] > TOL:
                 continue
             if kind == "Edge":
                 d = el.tangentAt(el.Curve.parameter(point))
             else:
                 d = el.normalAt(*el.Surface.parameter(point))
-            if not _parallel(d, direction):
+            if got is None or not _parallel(d, direction):
                 continue
-            got = el.Length if kind == "Edge" else el.Area
             score = abs(got - size)
             if best is None or score < best[0]:
                 best = (score, "%s%d" % (kind, i + 1))
@@ -140,20 +164,45 @@ def _allowed(old_map, shape, sub, exact, obj=None, prop="", old_sub="", quiet=Fa
     return lostrefs.allow(old_map, shape, sub, exact, "picksgeo", getattr(obj, "Label", ""), prop, old_sub)
 
 
+def _is_gone(obj, prop):
+    """(0.5.5 reliable edits) The element's history says a pick of this link is gone from the model."""
+    try:
+        from . import persistrefs
+        return persistrefs.is_gone(obj, prop)
+    except Exception:
+        return False
+
+
+def _is_right(obj, prop):
+    """(0.5.5 reliable edits) The picks of this link are on their elements: obj fails for another reason."""
+    try:
+        from . import persistrefs
+        return persistrefs.still_right(obj, prop)
+    except Exception:
+        return False
+
+
 def found_again(obj, base_shape, sigs, quiet=True):
     """[sub] for obj's remembered dress-up picks on base_shape, None where a pick is not found or is
     another element (lostrefs)."""
     maps = _good_maps.get((obj.Document.Name, obj.Name)) or [None] * len(sigs)
-    out = []
+    out, seen = [], {}
     for (sub, sig), old_map in zip(sigs, maps):
-        got = match(base_shape, sig)
+        got = match(base_shape, sig, seen)
         exact = got is not None
         if got is None:
-            got = match_near(base_shape, sig)
+            got = match_near(base_shape, sig, seen=seen)
         if got is not None and not _allowed(old_map, base_shape, got, exact, obj, "Base", sub, quiet):
             got = None
         out.append(got)
     return out
+
+
+def forget(obj):
+    """(0.5.5 reliable edits) An Undo, Redo or Cancel put other picks back into obj."""
+    key = (obj.Document.Name, obj.Name)
+    for d in (_good, _good_maps, _links_good):
+        d.pop(key, None)
 
 
 def remembered(obj):
@@ -176,6 +225,10 @@ def repick(saved):
             base, subs = obj.Base
             if base is None or "Invalid" in base.State:
                 continue        # an old shape: matching on it would pick the wrong faces
+            if _is_gone(obj, "Base"):
+                continue        # its error stays: what is there now is another edge
+            if len(subs) != len(sigs):
+                continue        # remembered with other picks (one was gone then): writing them would drop one
             # where they are now: exact, else (an earlier feature changed size) the nearest like
             # edge; either only when it is the same element (1096: never another hole's)
             want = found_again(obj, base.Shape, sigs, quiet=False)
@@ -183,6 +236,8 @@ def repick(saved):
                 continue
             if list(subs) == want and "Invalid" not in obj.State:
                 continue
+            if list(subs) != want and _is_right(obj, "Base"):
+                continue        # a chamfer too large for its hole must not go to the next one
             # (the same names on a failed feature: FreeCAD kept the names' history from the base it
             # had before the move, "Invalid edge link: ;#45:1;:H522,E.Edge1". Set again, they are
             # these edges of the base it has now.)
@@ -201,6 +256,16 @@ def repick(saved):
 # nearest face of the same kind that runs the same way and is close in size.
 
 _links_good = {}     # (document, feature) -> {property: [(object name, sub, signature)]}
+
+
+def picked_anew(obj, prop):
+    """The user picked again in this link, or obj is new and has a deleted feature's name: where the picks were before
+    is no place to look for them when obj can't be made (a fillet edited to another edge went back to the first one)."""
+    key = (obj.Document.Name, obj.Name)
+    if prop == "Base":
+        _good.pop(key, None)
+        _good_maps.pop(key, None)
+    _links_good.get(key, {}).pop(prop, None)
 SKIP = ("AttachmentSupport", "Support", "ExpressionEngine", "Profile", "ReferenceAxis", "Spine")
 
 
@@ -279,11 +344,12 @@ def _rel(shape, point):
     return tuple(out)
 
 
-def match_near(shape, sig, rel=None):
+def match_near(shape, sig, rel=None, seen=None):
     """match(), or else the nearest element of sig's kind that runs the same way, close in size.
     Only a clear winner is taken: when two are about as near, None (the error stays, as the feature
     can't tell them apart). rel (where the pick sat in its shape's box) is kept for later use."""
-    exact = match(shape, sig)
+    seen = {} if seen is None else seen
+    exact = match(shape, sig, seen)
     if exact:
         return exact
     kind, point, direction, size = sig
@@ -295,9 +361,11 @@ def match_near(shape, sig, rel=None):
         _fw_log("picksgeo.py:252", _fw_err)
         return None
     scored = []
-    items = shape.Edges if kind == "Edge" else shape.Faces
-    for i, el in enumerate(items):
+    for i, (el, _box, got) in enumerate(_elements(shape, kind, seen)):
         try:
+            rel = abs(got - size) / max(size, 1e-9)
+            if rel > 0.6:
+                continue
             near = el.distToShape(vertex)
             dist, foot = near[0], near[1][0][0]
             if kind == "Edge":
@@ -308,10 +376,6 @@ def match_near(shape, sig, rel=None):
                 continue
             if kind == "Face" and d.dot(direction) < 0:
                 continue          # a face that faces the other way is not the one picked
-            got = el.Length if kind == "Edge" else el.Area
-            rel = abs(got - size) / max(size, 1e-9)
-            if rel > 0.6:
-                continue
             score = dist + rel * max(size, 1.0) ** (0.5 if kind == "Face" else 1.0)
             scored.append((score, "%s%d" % (kind, i + 1), dist))
         except Exception as _fw_err:
@@ -336,6 +400,8 @@ def repick_links(objs):
             continue
         for p, items in rec.items():
             try:
+                if _is_gone(obj, p) or len(_pairs(getattr(obj, p))) != len(items):
+                    continue
                 t = obj.getTypeIdOfProperty(p)
                 doc = obj.Document
                 new = []
@@ -356,6 +422,9 @@ def repick_links(objs):
                         break
                     new.append((o, m))
                 if not new:
+                    continue
+                if [(o.Name, m) for o, m in new] != [(o.Name, _clean(s)) for o, s in _pairs(getattr(obj, p))] and \
+                        _is_right(obj, p):
                     continue
                 if t in ("App::PropertyLinkSub", "App::PropertyLinkSubGlobal"):
                     value = (new[0][0], [m for _o, m in new])

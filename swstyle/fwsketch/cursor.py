@@ -87,6 +87,8 @@ def glyphs_for(suggestions):
         g = table.get(s.type)
         if s.type == "PointOnObject" and getattr(s, "pos", 0) not in (0, None) and not intersection:
             g = COINCIDENT      # an existing point onto the new curve (Perimeter Circle on an end): Coincident in SW
+        if s.type == "PointOnObject" and getattr(s, "middle", False):
+            g = MIDPOINT        # the middle of an arc: the relation becomes Midpoint
         if g is not None and g not in out:
             out.append(g)
     return out
@@ -164,7 +166,39 @@ def _dimension_badge(p):
     p.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(28, 22.5), QtCore.QPointF(24.5, 20.6), QtCore.QPointF(24.5, 24.4)]))
 
 
-ARROW_BADGES = {"Constraint_Dimension": _dimension_badge}
+def _lock_badge(closed):
+    """The dimension badge with SolidWorks' mouse and padlock above it: a right-click locks (open
+    shackle) or unlocks (closed shackle) the orientation of the dimension being placed."""
+    def draw(p):
+        _dimension_badge(p)
+        grey = QtGui.QColor(70, 70, 70)
+        # the mouse, its right button filled: the button to press
+        p.setPen(QtGui.QPen(grey, 1.0))
+        p.setBrush(QtGui.QColor(250, 250, 250))
+        p.drawRoundedRect(QtCore.QRectF(15.5, 4.5, 7, 10), 3, 3)
+        p.setBrush(QtGui.QColor(*BADGE_BLUE))
+        p.drawRect(QtCore.QRectF(19, 5.5, 2.8, 3.5))
+        p.drawLine(QtCore.QPointF(15.5, 9), QtCore.QPointF(22.5, 9))
+        # the padlock
+        gold = QtGui.QColor(235, 170, 30)
+        p.setBrush(QtCore.Qt.NoBrush)
+        p.setPen(QtGui.QPen(grey, 1.2))
+        lift, shift = (0, 0) if closed else (-1.6, 2.2)
+        shackle = QtGui.QPainterPath()
+        shackle.moveTo(25.6 + shift, 9.5 + lift)
+        shackle.lineTo(25.6 + shift, 7.5 + lift)
+        shackle.arcTo(QtCore.QRectF(25.6 + shift, 5.6 + lift, 3.8 - shift * 0.4, 3.8), 180, -180)
+        if closed:
+            shackle.lineTo(29.4, 9.5)
+        p.drawPath(shackle)
+        p.setBrush(gold)
+        p.drawRect(QtCore.QRectF(24.5, 9.5, 6, 5))
+    return draw
+
+
+ARROW_BADGES = {"Constraint_Dimension": _dimension_badge,
+                "Constraint_Dimension_Lock": _lock_badge(False),
+                "Constraint_Dimension_Locked": _lock_badge(True)}
 
 
 def arrow_with_badge(ratio, draw_badge):
@@ -517,8 +551,12 @@ class Tail:
         except RuntimeError:
             self.glow = None
 
+    lead = ()       # the white symbols that stand before the yellow ones
+
     def show(self, glyphs=(), white=()):
-        key = (tuple(glyphs), tuple(white))
+        """glyphs in yellow (relations that will be added), then white (they only place the point)."""
+        first = self.lead
+        key = (tuple(glyphs), tuple(white), first)
         if not key[0] and not key[1]:
             self.hide()
             return
@@ -526,7 +564,8 @@ class Tail:
             if self.label is None:
                 self._make()
             if key != self.key:
-                tiles = [self.tc.tile(g, False) for g in glyphs] + [self.tc.tile(g, True) for g in white]
+                tiles = ([self.tc.tile(g, True) for g in white if g in first] + [self.tc.tile(g, False) for g in glyphs]
+                         + [self.tc.tile(g, True) for g in white if g not in first])
                 ratio = self.tc.ratio
                 w = sum(t.width() / t.devicePixelRatio() for t in tiles)
                 h = max(t.height() / t.devicePixelRatio() for t in tiles)

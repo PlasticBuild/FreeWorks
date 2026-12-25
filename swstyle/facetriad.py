@@ -31,6 +31,7 @@ def _fw_log(site, err):
         return
 
 
+from . import viewpixel
 import math
 
 import FreeCAD as App
@@ -283,7 +284,7 @@ def _triad_class():
                 if kind == "arm":       # not the arm's root, where the arms meet
                     a, b = pts
                     pts = [a + (b - a) * (j / 8.0) for j in range(2, 9)]
-                scr = [view.getPointOnScreen(p) for p in pts]
+                scr = [viewpixel.on_screen(view, p) for p in pts]
                 for a, b in zip(scr, scr[1:]):
                     dist = bt._seg_dist(pos, a, b)
                     if dist <= bt.HIT_PX and (best is None or dist < best[0]):

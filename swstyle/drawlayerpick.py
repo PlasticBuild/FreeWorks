@@ -5,7 +5,7 @@ the same. Before this, picking such a line picked its view as a whole: the list 
 pick moved the whole view (all its lines and annotations' look) to the layer. A model edge picked on its own
 (which has no layer in SolidWorks) no longer moves its view either.
 
-Off by default until the PC check passes: Preferences parameter "LayerPickLines" (Mod/FreeWorks/Drawings) = True.
+On by default. Switch: Preferences parameter "LayerPickLines" (Mod/FreeWorks/Drawings) = True.
 
 drawpmparts keeps a cosmetic line's layer in its view's SWLayerTags ("tag|layer", layer_cosmetic); this module
 only routes the Layer toolbar and the dialog's Move to it. install() (drawannot calls it when it loads) wraps
@@ -31,7 +31,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 

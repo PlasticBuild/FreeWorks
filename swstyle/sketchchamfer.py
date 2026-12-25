@@ -27,12 +27,13 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtWidgets
 
-from . import contextbar, dimtools, relationspm, sketchtoolpm
+from . import contextbar, dimtools, relationspm, sketchfillet, sketchtoolpm
 from .sketchfillet import TOL, _CornerList, _corner_of_lines, _selected_corners, _take_sizes
 from . import geomkeep
 
 PARAMS = "User parameter:BaseApp/Preferences/Mod/FreeWorks/SketchChamfer"
 COMMAND = "SWStyle_SketchChamfer"
+NONE = -2000        # a relation's place that is not used
 
 
 def _params():
@@ -83,6 +84,8 @@ def _corner_plan(sketch, point, d1, second, angle_mode, first=None, geometry=Non
     if la < TOL or lb < TOL:
         return None
     ua, ub = (far_a - P) * (1.0 / la), (far_b - P) * (1.0 / lb)
+    if abs(ua.x * ub.y - ua.y * ub.x) < 1e-6:
+        return None             # the two lines lie in line: no corner to cut, only a gap would be left
     phi = math.acos(max(-1.0, min(1.0, ua.dot(ub))))
     if angle_mode:
         theta = math.radians(second)
@@ -111,6 +114,30 @@ def _fits(sketch, corners, d1, second, angle_mode):
     return all(distance < geometry[g].length() - TOL for g, distance in used.items())
 
 
+LOSING = ("A segment being chamfered has a midpoint or equal length relation. The relation will be deleted and the "
+          "geometry might move if the chamfer is created. Do you want to continue?")
+
+
+def _losing(sketch, corners, d1, second, angle_mode):
+    """The Midpoint and Equal relations of the lines being cut (indexes), as Sketch Fillet asks about them: kept, they
+    hold the cut line at its old length and push the rest of the sketch. Not for a polygon, which keeps its full sides
+    as guides."""
+    import Part
+    from . import polygonpm
+    geometry = sketch.Geometry
+    plans = [_corner_plan(sketch, p, d1, second, angle_mode, first, geometry) for p, first in corners]
+    if not plans or not all(plans):
+        return []
+    ends = [end for a, pa, b, pb, *_ in plans for end in ((a, pa), (b, pb))]
+    if any(isinstance(g, Part.Circle) for g in geometry) and polygonpm.profile_guides(sketch, geometry, ends):
+        return []
+    lines = {g for g, _pos in ends}
+    return [i for i, c in enumerate(sketch.Constraints)
+            if (c.Type == "Equal" and (c.First in lines or c.Second in lines))
+            or (c.Type == "Symmetric" and c.First == c.Second and c.First in lines
+                and {int(c.FirstPos), int(c.SecondPos)} == {1, 2})]
+
+
 def _polygon_chamfers(sketch, corners, d1, second, angle_mode, equal):
     """Keep a regular polygon as the dimensional guide for its trimmed profile."""
     import Part
@@ -131,6 +158,7 @@ def _polygon_chamfers(sketch, corners, d1, second, angle_mode, equal):
     if sketch.solve() != 0:
         raise ValueError("Resolve the polygon constraints before chamfering.")
     C = dimtools._constraint
+    solid = geomkeep.numbers(sketch)
     cuts = {}
     for a, pa, b, pb, _, ea, eb, _ in plans:
         cuts[a, pa] = ea
@@ -162,6 +190,7 @@ def _polygon_chamfers(sketch, corners, d1, second, angle_mode, equal):
                 constraints.append(C("PointOnObject", new, pos, i))
             else:
                 constraints.append(C("Coincident", new, pos, i, pos))
+    geomkeep.hand_on(sketch, solid)
     pairs, angles = [], []
     for a, pa, b, pb, _, ea, eb, d2 in plans:
         cham = sketch.addGeometry(Part.LineSegment(ea, eb), False)
@@ -280,11 +309,13 @@ def chamfer_corner(sketch, point, d1, second, angle_mode, first=None, equal=Fals
     if plan is None:
         return None
     a, pa, b, pb, P, ea, eb, d2 = plan
+    from . import onedge
+    onedge.join(sketch, a, pa, b, pb)
     # constraints on the corner: the A-B join goes, the rest move to the virtual sharp
     corner = {(a, pa), (b, pb)}
     sharp = sketch.addGeometry(Part.Point(P), True)
     constraints = sketch.Constraints
-    moved, doomed = False, []
+    moved, doomed, directions = False, [], []
     for i, c in enumerate(constraints):
         if c.Type in ("Group", "Text"):
             try:
@@ -293,6 +324,18 @@ def chamfer_corner(sketch, point, d1, second, angle_mode, first=None, equal=Fals
                     continue            # 26.3 Text / Group: ties whole entities, not the corner; kept as it is
             except Exception as _fw_err:
                 _fw_log("sketchchamfer.py:group", _fw_err)
+        g, cut = next(((g, pos) for g, pos in ((a, pa), (b, pb)) if c.First == g), (None, None))
+        if g is not None and c.Type in ("Distance", "DistanceX", "DistanceY") and not c.FirstPos and c.Second == NONE:
+            # The size of the whole line: it goes on to the sharp corner, as a size between the two ends does. Left on
+            # the line that is cut short, it pushed the rest of the sketch away by the length of the cut.
+            ends = [(sharp, 1) if end == cut else (g, end) for end in (1, 2)]
+            (c.First, c.FirstPos), (c.Second, c.SecondPos) = ends
+            moved = True
+            continue
+        if c.Type in ("Perpendicular", "Tangent") and {(c.First, c.FirstPos), (c.Second, c.SecondPos)} == corner:
+            doomed.append(i)        # said of the two ends, it joined them too: only the direction is said again below
+            directions.append((C(c.Type, c.First, c.Second), c.Name))
+            continue
         refs = [(c.First, c.FirstPos), (c.Second, c.SecondPos), (c.Third, c.ThirdPos)]
         hits = [r for r in refs if r in corner]
         if not hits:
@@ -326,20 +369,23 @@ def chamfer_corner(sketch, point, d1, second, angle_mode, first=None, equal=Fals
     cons = [C("Coincident", cham, 1, a, pa), C("Coincident", cham, 2, b, pb),
             C("PointOnObject", sharp, 1, a), C("PointOnObject", sharp, 1, b)]
     sketch.addConstraint(cons)
+    for c, name in directions:
+        i = dimtools.attempt(sketch, c)         # None: the other relations say it already
+        if i is not None and name:
+            sketch.renameConstraint(i, name)
     dims = [C("Distance", sharp, 1, a, pa, float(d1))]
     if not angle_mode:
         dims.append(C("Distance", sharp, 1, b, pb, float(d2)))
-    made = []
-    for d in dims:
-        try:
-            i = sketch.addConstraint(d)
-        except Exception as _fw_err:
-            _fw_log("sketchchamfer.py:131", _fw_err)
-            continue
-        _, bad = dimtools.state(sketch)
-        if bad:
-            sketch.setDriving(i, False)
-        made.append(i)
+    # Both have the value they measure: tried together with one solve, each alone when the sketch can't take both.
+    made = list(sketch.addConstraint(dims))
+    if dimtools.state(sketch)[1]:
+        dimtools._drop(sketch, made)
+        made = []
+        for d in dims:
+            i = sketch.addConstraint([d])[0]
+            if dimtools.state(sketch)[1]:
+                sketch.setDriving(i, False)
+            made.append(i)
     if equal and not angle_mode and len(made) == 2 and all(sketch.Constraints[i].Driving for i in made):
         try:
             _tie_equal(sketch, made[0], made[1])
@@ -347,7 +393,6 @@ def chamfer_corner(sketch, point, d1, second, angle_mode, first=None, equal=Fals
             _fw_log("sketchchamfer.py:equal", _fw_err)
     if angle_mode:
         _angle_dimension(sketch, cham, a, pa, second)
-    sketch.solve()
     return cham
 
 
@@ -388,12 +433,15 @@ def _angle_dimension(sketch, cham, a, pa, degrees):
         angle = _angle_constraint(sketch.Geometry, cham, a, degrees)
         if angle is None:
             return
-        i = sketch.addConstraint(angle)
+        i = sketch.addConstraint([angle])[0]
     except Exception:
         return
     _, bad = dimtools.state(sketch)
     if bad:
         sketch.setDriving(i, False)
+
+
+NO_CORNER = "That is not a corner where two sketch lines meet."
 
 
 class SketchChamferPage(sketchtoolpm.ToolPage):
@@ -439,6 +487,8 @@ class SketchChamferPage(sketchtoolpm.ToolPage):
         for w in (self.angle_distance, self.distance_distance, self.equal):
             w.toggled.connect(self._mode)
         self._mode()
+        from . import pmboxes
+        pmboxes.bind(self.list, remove=self._take_out, clear=self._take_all_out)
         self.observer = sketchtoolpm.PickObserver(self)
         Gui.Selection.addObserver(self.observer)
         subs = relationspm.picked_subs(self.sketch)
@@ -449,6 +499,8 @@ class SketchChamferPage(sketchtoolpm.ToolPage):
             self.picked("Edge%d" % (pending + 1))
         elif subs:
             Gui.Selection.clearSelection()
+            if not corners:
+                self.show_note(NO_CORNER, True)
 
     def _number(self, g, value, name, tip):
         from .filletpm import _spin
@@ -494,7 +546,7 @@ class SketchChamferPage(sketchtoolpm.ToolPage):
             first = self._first_line
             self._first_line = None
         if point is None or len(_line_ends_at(self.sketch, point)) != 2:
-            self.show_note("That is not a corner where two sketch lines meet.", True)
+            self.show_note(NO_CORNER, True)
             return
         if any((point - c[0]).Length < TOL for c in self.corners):
             return
@@ -507,6 +559,15 @@ class SketchChamferPage(sketchtoolpm.ToolPage):
 
     def selection_changed(self):
         pass
+
+    def _take_out(self, row):
+        if 0 <= row < len(self.corners):
+            del self.corners[row]
+            self.list.takeItem(row)
+
+    def _take_all_out(self):
+        self.corners, self._first_line = [], None
+        self.list.clear()
 
     def values(self):
         ang = self.angle_distance.isChecked()
@@ -526,9 +587,14 @@ class SketchChamferPage(sketchtoolpm.ToolPage):
     def finish(self):
         if not self.corners:
             return
-        self.begin()
         d1, second, ang = self.values()
+        losing = _losing(self.sketch, self.corners, d1, second, ang)
+        if losing and not sketchfillet.ask_losing(LOSING):
+            return
+        self.begin()
         try:
+            for i in reversed(losing):
+                self.sketch.delConstraint(i)
             args = (self.sketch, self.corners, d1, second, ang, self.equal.isChecked())
             if not _polygon_chamfers(*args) and not _line_chamfers(*args):
                 for point, first in self.corners:
@@ -536,7 +602,7 @@ class SketchChamferPage(sketchtoolpm.ToolPage):
                                           equal=not ang and self.equal.isChecked())
                     if made is None or self.sketch.solve() != 0:
                         raise ValueError("Could not chamfer every selected corner. The sketch was restored.")
-            sketchtoolpm._refresh(self.sketch)
+            sketchtoolpm.settle(self.sketch, True)
         except Exception as error:
             self.undo_work()
             self.show_note(str(error), True)

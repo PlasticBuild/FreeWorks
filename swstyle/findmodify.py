@@ -7,7 +7,10 @@ pattern's spacing) and the sketches' driving dimensions, of the chosen kind of f
 value lies between From and To. Each match is listed with a tick box. Modify then sets every
 ticked one to a value, adds a value to it, or multiplies it by a factor: one "Find/Modify" Undo
 step, and the part rebuilds. Sizes held by an expression are listed but left alone.
+The window reads and shows lengths in the part's unit; entries() and modify() are in mm and degrees.
 """
+import math
+
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
@@ -39,7 +42,6 @@ def _expressions(obj):
 def entries(doc, kind=None, low=None, high=None):
     """[(object, key, label, value, locked)]: key is a property name, or ("Constraints", i) for a
     sketch dimension; locked when an expression holds it."""
-    import math
     out = []
     for obj in _modelling(doc):
         is_sketch = obj.isDerivedFrom("Sketcher::SketchObject")
@@ -85,20 +87,38 @@ def new_value(old, how, amount):
     return amount
 
 
-def modify(items, how, amount):
-    """Changes each (object, key, label, value, locked) not locked; how many changed."""
-    import math
+def is_length(obj, key):
+    """The size is a length (the part's unit applies), not an angle or a plain number."""
+    if isinstance(key, tuple):
+        return obj.Constraints[key[1]].Type != "Angle"
+    return getattr(getattr(obj, key), "Unit", None) == App.Units.Length
+
+
+def shown(entry, unit, mm, decimals=3):
+    """The value as the window lists it."""
+    obj, key, _label, value, _locked = entry
+    if is_length(obj, key):
+        return "%.*f %s" % (decimals, value / mm, unit)
+    angle = isinstance(key, tuple) or getattr(getattr(obj, key), "Unit", None) == App.Units.Angle
+    return "%.3f%s" % (value, "\u00b0" if angle else "")
+
+
+def modify(items, how, amount, unit=1.0):
+    """Changes each (object, key, label, value, locked) not locked; how many changed. unit: what the amount
+    of a length is in, in mm."""
     count = 0
+    plain = amount
     for obj, key, _label, value, locked in items:
         if locked:
             continue
+        amount = plain * unit if how != "scale" and is_length(obj, key) else plain
         v = new_value(value, how, amount)
         if isinstance(key, tuple):
             c = obj.Constraints[key[1]]
-            obj.setDatum(key[1], App.Units.Quantity("%.12g deg" % v) if c.Type == "Angle" else v)
+            from .fwsketch import modifybox
+            modifybox.set_datum(obj, key[1], App.Units.Quantity(v, App.Units.Angle if c.Type == "Angle" else App.Units.Length), c.Type)
         else:
-            unit = getattr(getattr(obj, key), "Unit", None)
-            if unit is not None and obj.getTypeIdOfProperty(key) == "App::PropertyAngle":
+            if getattr(getattr(obj, key), "Unit", None) is not None and obj.getTypeIdOfProperty(key) == "App::PropertyAngle":
                 setattr(obj, key, App.Units.Quantity("%.12g deg" % v))
             else:
                 setattr(obj, key, v)
@@ -124,6 +144,8 @@ class FindModifyWindow(QtWidgets.QDialog):
         row.addWidget(self.low)
         row.addWidget(QtWidgets.QLabel("to"))
         row.addWidget(self.high)
+        self.find_unit = QtWidgets.QLabel()
+        row.addWidget(self.find_unit)
         form.addRow("Value from:", row)
         self.find = QtWidgets.QPushButton("Find")
         self.find.setObjectName("SWFindRun")
@@ -148,6 +170,9 @@ class FindModifyWindow(QtWidgets.QDialog):
         self.apply.clicked.connect(self.modify)
         mrow.addWidget(self.how)
         mrow.addWidget(self.amount)
+        self.amount_unit = QtWidgets.QLabel()
+        mrow.addWidget(self.amount_unit)
+        self.how.currentIndexChanged.connect(lambda _i: self.show_unit())
         mrow.addWidget(self.apply)
         mrow.addStretch(1)
         lay.addWidget(mod)
@@ -168,8 +193,24 @@ class FindModifyWindow(QtWidgets.QDialog):
         box.setValue(value)
         return box
 
+    def unit(self):
+        """(symbol, mm) of the part's length unit."""
+        from . import equations
+        return equations._doc_length(App.ActiveDocument) if App.ActiveDocument else ("mm", 1.0)
+
+    def show_unit(self):
+        """The unit beside the boxes, and as many decimals as it needs (3 in mm, 4 in inches)."""
+        name, mm = self.unit()
+        self.decimals = 3 + max(0, round(math.log10(mm)))
+        for box in (self.low, self.high, self.amount):
+            box.setDecimals(self.decimals)
+            box.setToolTip("Lengths in %s, angles in degrees" % name)
+        self.find_unit.setText(name)
+        self.amount_unit.setText("" if self.how.currentData() == "scale" else name)
+
     def fill_kinds(self):
         doc = App.ActiveDocument
+        self.show_unit()
         self.kind.clear()
         self.kind.addItem("All", "")
         for k in kinds(doc) if doc else []:
@@ -181,9 +222,15 @@ class FindModifyWindow(QtWidgets.QDialog):
         if doc is None:
             self.found = []
             return
-        self.found = entries(doc, self.kind.currentData() or None, self.low.value(), self.high.value())
-        for obj, key, label, value, locked in self.found:
-            item = QtWidgets.QTreeWidgetItem([obj.Label, label, "%.3f%s" % (value, "  (expression)" if locked else "")])
+        self.show_unit()
+        name, mm = self.unit()
+        low, high, near = self.low.value(), self.high.value(), .5 * 10. ** -self.decimals
+        self.found = [e for e in entries(doc, self.kind.currentData() or None)
+                      if low - near <= e[3] / (mm if is_length(e[0], e[1]) else 1.) <= high + near]
+        for entry in self.found:
+            obj, _key, label, _value, locked = entry
+            item = QtWidgets.QTreeWidgetItem([obj.Label, label, shown(entry, name, mm, self.decimals)
+                                              + ("  (expression)" if locked else "")])
             item.setFlags(item.flags() | QtCore.Qt.ItemIsUserCheckable)
             item.setCheckState(0, QtCore.Qt.Unchecked if locked else QtCore.Qt.Checked)
             if locked:
@@ -205,10 +252,16 @@ class FindModifyWindow(QtWidgets.QDialog):
             return
         doc.openTransaction(TITLE)
         try:
-            count = modify(items, self.how.currentData(), self.amount.value())
+            count = modify(items, self.how.currentData(), self.amount.value(), self.unit()[1])
             doc.recompute()
-        finally:
-            doc.commitTransaction()
+        except Exception as error:
+            # a size the part cannot have: none is changed
+            doc.abortTransaction()
+            doc.recompute()
+            self.refresh()
+            self.summary.setText("No size changed: %s" % error)
+            return
+        doc.commitTransaction()
         self.refresh()
         self.summary.setText("%d sizes changed." % count)
 

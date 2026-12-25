@@ -205,6 +205,8 @@ def merges(t):
 
 def _store_merges(t, ranges):
     if "SWMerges" not in t.PropertiesList:
+        if not ranges:
+            return
         t.addProperty("App::PropertyStringList", "SWMerges", "FreeCAD", "merged cells r0,c0,r1,c1 (logical)")
     t.SWMerges = ranges
 
@@ -503,9 +505,9 @@ def delete_row(t, r):
 def delete_table(t):
     doc = t.Document
     sheet = t.Source
-    for o in list(doc.Objects):
-        if getattr(o, "SWTagOf", "") == t.Name:
-            doc.removeObject(o.Name)
+    from . import drawtabletags
+    for o in drawtabletags.marks_of(t):
+        doc.removeObject(o.Name)
     doc.removeObject(t.Name)
     if sheet is not None and not sheet.InList:
         doc.removeObject(sheet.Name)
@@ -944,6 +946,24 @@ def header(t, bottom):
     write(t, rs, None, hs, m)
 
 
+def _typed_header(t, c, titles, text):
+    """A header typed into a BOM is its column's title from now on: an update keeps it, and what is typed over or locked in
+    that column stays with it. (Not with quantities by configuration, whose columns are made anew each time.)"""
+    if not getattr(t, "SWBomColumns", "") and list(getattr(t, "SWBomConfigurations", []) or []):
+        return
+    cols, old = DT.columns_of(t), titles[c]
+    if len(cols) != len(titles) or text == old:
+        return
+    cols[c] = dict(cols[c], title=text)
+    DT.store_columns(t, cols)
+    for name in (OVERRIDES, CELL_LOCKS):
+        kept = _json(t, name, {}) or {}
+        moved = {text + k[len(old):]: v for k, v in kept.items() if k.startswith(old + "|")}
+        if moved:
+            alone = titles.count(old) == 1
+            setattr(t, name, json.dumps(dict({k: v for k, v in kept.items() if not (alone and k.startswith(old + "|"))}, **moved)))
+
+
 def edit_cell(t, r, c, text):
     """A cell's text typed in. A locked cell is left as it is (False). On a BOM, a value typed over one that
     the model gives (item number, part number, quantity, a property) is an overridden value: an update keeps
@@ -962,6 +982,8 @@ def edit_cell(t, r, c, text):
         else:
             ov[k] = {"value": text, "original": original}
         _store_json(t, OVERRIDES, ov, "BOM cells typed over the model's values")
+    if r == 0 and _is_bom(t) and c < len(rs[0]):
+        _typed_header(t, c, list(rs[0]), text)
     rs[r][c] = text
     write(t, rs, None, _row_heights(t), merges(t))
     paint_overrides(t)

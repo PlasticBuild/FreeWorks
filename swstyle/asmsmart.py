@@ -39,6 +39,7 @@ from PySide import QtCore, QtWidgets
 
 from . import asmcore as ac
 from . import asmfeature as af
+from . import refplane
 
 SMART_TYPE = "SWStyle::SmartComponent"
 LAST = {}
@@ -200,8 +201,6 @@ def make_smart(asm, smart, comps, feats, auto_size=False, sizes=()):
     obj.AutoSize = bool(auto_size)
     obj.Sizes = [json.dumps({"config": c, "min": float(lo), "max": float(hi)}) for c, lo, hi in sizes or ()]
     doc.recompute()
-    if doc.FileName:
-        doc.save()
     return obj
 
 
@@ -335,7 +334,7 @@ class _Panel:
             return
         obj = self.asm.Document.getObject(name)
         if obj is not None:
-            QtCore.QTimer.singleShot(0, lambda: self.pick(obj))
+            QtCore.QTimer.singleShot(0, lambda: self.pick(refplane.resolve_placed(obj, sub)[0]))
 
     def _comp(self, obj):
         names = {c.Name for c in ac.components(self.asm)}
@@ -384,9 +383,10 @@ class MakeSmartPanel(_Panel):
         lay.addWidget(self.info)
         lay.addStretch(1)
         self.form = form
-        for s in Gui.Selection.getSelectionEx(asm.Document.Name):
-            self.pick(s.Object)
-        Gui.Selection.addObserver(self)
+        for s in Gui.Selection.getSelectionEx(asm.Document.Name, 0):
+            for sub in s.SubElementNames or [""]:
+                self.pick(refplane.resolve_placed(s.Object, sub)[0])
+        Gui.Selection.addObserver(self, 0)      # 0: the pick as the assembly sees it, not as the part's own file does
         OPEN.append(self)
         self._sync_auto()
 
@@ -523,9 +523,10 @@ class SmartFeaturesPanel(_Panel):
         self.diameter = None
         lay.addStretch(1)
         self.form = form
-        for s in Gui.Selection.getSelectionEx(asm.Document.Name):
-            self.pick(s.Object)
-        Gui.Selection.addObserver(self)
+        for s in Gui.Selection.getSelectionEx(asm.Document.Name, 0):
+            for sub in s.SubElementNames or [""]:
+                self.pick(refplane.resolve_placed(s.Object, sub)[0])
+        Gui.Selection.addObserver(self, 0)      # 0: the pick as the assembly sees it, not as the part's own file does
         OPEN.append(self)
         self._sync_auto()
 
@@ -534,7 +535,7 @@ class SmartFeaturesPanel(_Panel):
             return
         obj = self.asm.Document.getObject(name)
         if obj is not None:
-            from . import safe_later as _sl; _sl.later(0, lambda: self.pick(obj, sub), self, "auto")
+            from . import safe_later as _sl; _sl.later(0, lambda: self.pick(*refplane.resolve_placed(obj, sub)), self, "auto")
 
     def _sync_auto(self):
         on = self.smart is not None and bool(sizes_of(self.smart))

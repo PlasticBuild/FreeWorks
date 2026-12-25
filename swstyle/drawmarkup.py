@@ -29,6 +29,7 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
 from . import drawings as D
+from . import symbolbox
 
 PARAM = "User parameter:BaseApp/Preferences/Mod/FreeWorks/Drawings"
 
@@ -91,10 +92,8 @@ def text_items(page):
 
 
 def _on_page(o, page):
-    try:
-        return o.findParentPage() == page
-    except Exception:
-        return False
+    from . import drawings as D
+    return D.page_of(o) == page
 
 
 def misspelled(text, words, ignore=()):
@@ -355,8 +354,8 @@ def border_svg(w, h, rows=4, cols=8, margins=(10.0, 10.0, 10.0, 10.0), thickness
         cy = (ys[j] + ys[j + 1]) / 2.0
         for cx in ((x0 + ix0) / 2.0, (ix1 + x1) / 2.0):
             out.append('<text x="%g" y="%g" %s>%s</text>' % (cx, cy + text * 0.35, font, t))
-    return ('<svg xmlns="http://www.w3.org/2000/svg" width="%gmm" height="%gmm" viewBox="0 0 %g %g">%s</svg>'
-            % (w, h, w, h, "".join(out)))
+    return symbolbox.whole('<svg xmlns="http://www.w3.org/2000/svg" width="%gmm" height="%gmm" viewBox="0 0 %g %g">%s</svg>'
+                           % (w, h, w, h, "".join(out)))
 
 
 def _zones_shared():

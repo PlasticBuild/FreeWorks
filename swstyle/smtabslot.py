@@ -38,6 +38,7 @@ import Part
 
 from . import naming
 from . import smlive
+from .facemerge import tidy
 
 COMMAND = "SWStyle_SMTabAndSlot"
 TITLE = "Tab and Slot"
@@ -289,7 +290,7 @@ def _to_local(shape, body):
 def _find_edge(shape, pts):
     a, b = V(*pts[0]), V(*pts[1])
     for e in shape.Edges:
-        if e.Curve.TypeId != "Part::GeomLine":
+        if e.Degenerated or e.Curve.TypeId != "Part::GeomLine":
             continue
         p, q = _line_of(e)
         if ((p - a).Length < 1e-5 and (q - b).Length < 1e-5) or ((p - b).Length < 1e-5 and (q - a).Length < 1e-5):
@@ -346,6 +347,7 @@ def layouts(doc, groups, linked):
 
 
 # ================================================================ features
+REFS = ("FWGroupsRefs", "FWGroupsAt")       # links to what was picked, and where that was then
 _LAST = None        # the open Tab and Slot PropertyManager
 
 
@@ -380,6 +382,7 @@ class SWTabAndSlot:
             raise ValueError("Tab and Slot: needs a part")
         body = _body_of(obj)
         shape = _global(base)
+        _follow(obj)
         tabs, slots = [], []
         for g, lay, tab_obj, slot_obj in layouts(obj.Document, self.groups(obj), obj.LinkGroups):
             if _body_of(tab_obj) is not body:
@@ -390,16 +393,72 @@ class SWTabAndSlot:
         if slots:
             shape = shape.cut(slots)
         if tabs:
-            shape = shape.fuse(tabs).removeSplitter()
+            shape = tidy(shape.fuse(tabs))
         if len(shape.Solids) == 1:
             shape = shape.Solids[0]
         obj.Shape = _to_local(shape, body)
+
+    def onDocumentRestored(self, obj):
+        from . import pointrefs
+        pointrefs.restored(obj, _follow)
 
     def dumps(self):
         return None
 
     def loads(self, state):
         return None
+
+
+def _follow(obj):
+    """The picked edges, faces and points follow an edit of their parts before the tabs and slots. They are kept in the
+    document's coordinates, so they follow a part that is moved too."""
+    from . import pointrefs
+    try:
+        groups = obj.Proxy.groups(obj)
+        picks = [(g, k) for g in groups for k in ("Edge", "TabFace", "SlotFace", "Start", "End") if g.get(k)]
+        owners = [_obj(obj.Document, g[k]) for g, k in picks]
+        if None in owners or any(o.Shape.isNull() for o in owners):
+            return
+        if REFS[0] not in obj.PropertiesList:
+            obj.addProperty("App::PropertyLinkSubListGlobal", REFS[0], "FreeCAD", "The picked edges, faces and points")
+            obj.addProperty("App::PropertyString", REFS[1], "FreeCAD", "The picks when they were linked")
+            for n in REFS:
+                obj.setEditorMode(n, 2)
+        at = lambda: json.dumps([[g[k][0], g[k][2]] for g, k in picks])
+        refs = pointrefs._flat(getattr(obj, REFS[0]))
+        shapes = [_global(o) for o in owners]
+        if len(refs) != len(picks) or getattr(obj, REFS[1]) != at():
+            names = []
+            for (g, k), o, s in zip(picks, owners, shapes):
+                p = [V(*q) for q in g[k][2]]
+                if k == "Edge":
+                    e = _find_edge(s, g[k][2])
+                    names.append(next(("Edge%d" % i for i, x in enumerate(s.Edges, 1) if x.isSame(e)), ""))
+                else:
+                    found = pointrefs._find(s, p[0], "face", p[1]) if len(p) > 1 else pointrefs._find(s, p[0], "vertex")
+                    names.append(found[0] if found else "")
+            setattr(obj, REFS[0], list(zip(owners, names)))
+            setattr(obj, REFS[1], at())
+            return
+        for (g, k), (_o, name), s in zip(picks, refs, shapes):
+            if not name or name.startswith("?"):
+                continue
+            el, p = s.getElement(name), [V(*q) for q in g[k][2]]
+            if k == "Edge":
+                now = list(_line_of(el))
+                now = now if (now[1] - now[0]).dot(p[1] - p[0]) >= 0 else now[::-1]
+            elif len(p) > 1:
+                q = pointrefs.on_face(el, p[0])
+                now = [q, pointrefs._normal(el, q)]
+            else:
+                now = [el.Point]
+            if any((a - b).Length > 1e-6 for a, b in zip(now, p)):
+                g[k][1:3] = [name, [tuple(q) for q in now]]
+        if getattr(obj, REFS[1]) != at():
+            obj.Groups = json.dumps(groups)
+            setattr(obj, REFS[1], at())
+    except Exception as _fw_err:
+        _fw_log("smtabslot.py:follow", _fw_err)
 
 
 def copies(body):
@@ -731,10 +790,10 @@ class Panel:
         self.normal = QtWidgets.QCheckBox("Normal Cut")
         self.normal.setObjectName("SWSMSlotNormal")
         f.addRow(self.normal)
-        self.length_offset = _spin("SWSMSlotLengthOffset", 0.1, 0.0, 1000.0, decimals=3, step=0.05)
+        self.length_offset = _spin("SWSMSlotLengthOffset", 0.1, 0.0, 1000.0, step=0.05)
         self.length_offset.setToolTip("Slot length offset")
         f.addRow("Length offset:", self.length_offset)
-        self.width_offset = _spin("SWSMSlotWidthOffset", 0.1, 0.0, 1000.0, decimals=3, step=0.05)
+        self.width_offset = _spin("SWSMSlotWidthOffset", 0.1, 0.0, 1000.0, step=0.05)
         self.width_offset.setToolTip("Slot width offset")
         f.addRow("Width offset:", self.width_offset)
         self.equal_offset = QtWidgets.QCheckBox("Equal offset")
@@ -952,7 +1011,7 @@ class Panel:
         active = next((k for k, w in self.lists.items() if w is self.active), "Edge")
         kind = sub.rstrip("0123456789")
         if kind == "Edge":
-            edge = _nearest([e for e in shape.Edges if e.Curve.TypeId == "Part::GeomLine"], at)
+            edge = _nearest([e for e in shape.Edges if not e.Degenerated and e.Curve.TypeId == "Part::GeomLine"], at)
             if edge is None:
                 self.pick_error = "The tab edge must be a straight edge."
                 self._report()

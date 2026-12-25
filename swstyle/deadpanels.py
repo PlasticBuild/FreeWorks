@@ -123,10 +123,17 @@ def sweep():
 
 
 def _later(ms=400):
-    if _PENDING[0]:
+    # FreeCADCmd also loads this observer, without a GUI or Qt event loop.
+    if _PENDING[0] or not App.GuiUp or QtCore.QCoreApplication.instance() is None:
+        return
+    if QtCore.QCoreApplication.closingDown():
         return
     _PENDING[0] = True
-    QtCore.QTimer.singleShot(ms, sweep)     # through safetimer's pool (quit-aware), as every FreeWorks singleShot
+    try:
+        QtCore.QTimer.singleShot(ms, sweep)
+    except Exception:
+        _PENDING[0] = False
+        raise
 
 
 class _Observer:

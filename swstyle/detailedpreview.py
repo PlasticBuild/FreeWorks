@@ -213,17 +213,12 @@ class DetailedPreview(QtWidgets.QWidget):
             return
         try:
             from . import filletpm
-            self.overlay = filletpm.Overlay()
+            self.overlay = filletpm.Overlay(feature)        # stands where the feature's body stands
             changed = changed_faces(feature, base)
             guides = getattr(self, "_rib_guides", None)
             if guides is not None and guides.obj is feature and shape.countElement("Face") <= 256:
-                body = feature.getParentGeoFeatureGroup()
-                place = body.getGlobalPlacement()
-                marked = []
-                for face in shape.Faces:
-                    rgb = (1., 0., 1.) if any(face.isSame(f) for f in changed) else (1., 1., .51)
-                    face.Placement = place.multiply(face.Placement)
-                    marked.append((face, rgb))
+                marked = [(face, (1., 0., 1.) if any(face.isSame(f) for f in changed) else (1., 1., .51))
+                          for face in shape.Faces]
                 self.overlay.show_paint(marked, flat=True)
             else:
                 self.overlay.show_preview(changed)

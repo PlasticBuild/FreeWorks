@@ -39,7 +39,7 @@ import FreeCADGui as Gui
 
 from PySide import QtCore, QtGui, QtWidgets
 
-from .vec import sub, length
+from .vec import sub, mul, length, Gauge, FLAT
 from . import inference as I
 from . import snap as S
 from . import relations as R
@@ -226,6 +226,10 @@ def preselected_subs(sketch):
             owner = objects[-1] if objects else pre.ObjectName
             if owner == sketch.Name and parts[-1]:
                 out.append(parts[-1])
+        if out:
+            from . import leftbehind
+            if leftbehind.drop(sketch, out[0]):     # the pointer has moved on
+                return []
         return out
     except Exception:
         return []
@@ -234,7 +238,8 @@ def preselected_subs(sketch):
 def prune_unused_references(sketch, before):
     """A model edge referenced for an automatic relation the solver then refused: the reference
     goes again (SolidWorks keeps no copy of an edge no relation uses). before: ExternalGeo count
-    before the references were made; nothing is done when none was added."""
+    before the references were made; nothing is done when none was added. Only at the end of a step:
+    a reference taken away renumbers the ones after it."""
     try:
         if len(sketch.ExternalGeo) > before:
             from . import references
@@ -419,6 +424,15 @@ def midpoint_wake_on():
         return True
 
 
+def previous_line_lit_on():
+    """Mod/Sketcher/Snap FwPreviousLineLit (default on): the segment a chain goes on from stays lit while the next one
+    is drawn, as in SolidWorks."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/Snap").GetBool("FwPreviousLineLit", True)
+    except Exception:
+        return True
+
+
 def length_unit():
     """(mm per unit, symbol) of the document's length unit, the one the status bar shows: inches in an
     IPS part. FreeCAD's US customary schema changes unit with the size (thou below a tenth of an inch,
@@ -499,6 +513,14 @@ class ViewMath:
             return 0.0
         return length(sub(b, a)) / 10.0 * self.ratio
 
+    def gauge(self, x, y):
+        """Distances as they look around device pixel (x, y): vec.Gauge."""
+        o, a, b = self.plane_point(x, y), self.plane_point(x + 10, y), self.plane_point(x, y + 10)
+        if o is None or a is None or b is None:
+            return FLAT
+        k = self.ratio / 10.0
+        return Gauge(mul(sub(a, o), k), mul(sub(b, o), k))
+
     def _view_box(self):
         w, h = self.view.getSize()
         corners = [self.plane_point(0, 0), self.plane_point(w, 0), self.plane_point(0, h), self.plane_point(w, h)]
@@ -522,12 +544,42 @@ class ViewMath:
         return self.plane_point(x, y), self.pixel_size(x, y)
 
 
+def sketch_point(sketch, view, x, y):
+    """The place in the sketch (z = 0) that is seen at device pixel (x, y), also in a view that is tilted and
+    in a part edited inside its assembly. view.getPoint alone is a point in front of the sketch."""
+    p, d = view.getPoint(int(x), int(y)), view.getViewDirection()
+    back = None
+    try:
+        gdoc = Gui.ActiveDocument
+        vp = gdoc.getInEdit() if gdoc is not None else None
+        if vp is not None and vp.Object is sketch:
+            back = gdoc.EditingTransform.inverse()
+    except Exception as _fw_err:
+        _fw_log("fwsketch/toolbase.py:sketch_point", _fw_err)
+    if back is None:
+        back = sketch.getGlobalPlacement().inverse().toMatrix()
+    a, b = back.multVec(p), back.multVec(p + d)
+    along = b - a
+    if abs(along.z) > 1e-9 * max(along.Length, 1e-300):
+        a = a - along * (a.z / along.z)
+    return App.Vector(a.x, a.y, 0)
+
+
 def _ensure_cursor(viewport, cursor):
     # setCursor dispatches CursorChange even for the same crosshair.
     # Check the live widget so that a temporary replacement or an
     # inherited cursor is corrected on the very next move.
     if not viewport.testAttribute(QtCore.Qt.WA_SetCursor) or viewport.cursor() != cursor:
         viewport.setCursor(cursor)
+
+
+def tell(text):
+    """One line in the status bar: why a click did nothing. The report view alone is not seen."""
+    try:
+        import FreeCADGui
+        FreeCADGui.getMainWindow().statusBar().showMessage(text, 6000)
+    except Exception as err:
+        _fw_log("toolbase.py:tell", err)
 
 
 class SketchTool(QtCore.QObject, ViewMath):
@@ -546,6 +598,7 @@ class SketchTool(QtCore.QObject, ViewMath):
         self.tail = None
         self.decision = None         # of the last move
         self.suggestions = []        # of the last move
+        self.seen = FLAT             # distances as they look around the pointer (vec.Gauge)
         self.created = []            # geo ids this tool added
         self.placements = []         # the geo ids of each placement (paramedit: Parameters boxes)
         self.log = []                # (winner, position, suggestion keys, crossing) per move, for tests
@@ -1076,12 +1129,13 @@ class SketchTool(QtCore.QObject, ViewMath):
             self.end()
             return
         if at is None:
-            p, px = self.pointer()
+            x, y = self.view.getCursorPos()
         else:
             # Clicks are queued. Read the recorded position, even if the
             # system pointer has already moved on to the next corner.
             x, y = self.event_pixel(at)
-            p, px = self.plane_point(x, y), self.pixel_size(x, y)
+        p, px = self.plane_point(x, y), self.pixel_size(x, y)
+        self.seen = self.gauge(x, y)
         if p is None:
             if at is not None:
                 self.decision = None
@@ -1097,7 +1151,7 @@ class SketchTool(QtCore.QObject, ViewMath):
 
     def snap(self, p, px, allow_point=True, allow_edge=True, allow_angle=True, allow_grid=True):
         """Snap the pointer and remember the decision."""
-        self.decision = self.snapper.snap(p, px, allow_point, allow_edge, allow_angle, allow_grid)
+        self.decision = self.snapper.snap(p, px, allow_point, allow_edge, allow_angle, allow_grid, gauge=self.seen)
         return self.decision
 
     def seek(self, position, direction, target=R.VERTEX):
@@ -1111,19 +1165,31 @@ class SketchTool(QtCore.QObject, ViewMath):
         sc.lines("snaps", snaps)
         hints, act = self.snapper.markers(d)
         wake = self._midpoint_wake(d)
-        if wake is not None:
+        at_middle = wake is not None
+        if wake is None:
+            wake = self._previous_line_lit(d)
+        if at_middle:
             # midsnap r1: SolidWorks' look replaces the orange outline and the orange dot on that midpoint
             act = [p for p in act if length(sub(p, wake[2])) > 1e-6 * (1.0 + length(wake[2]))]
+        if "middles" in getattr(sc, "markers", ()) and previous_line_lit_on():
+            # the middle of the line under the pointer has the yellow square of a lit line (shots 33 to 36), like
+            # the yellow diamonds on the quadrants of a circle
+            sc.points("middle_edges", hints)
+            sc.points("middles", hints)
+            hints = []
         sc.points("hints", hints)
         sc.points("quadrants", getattr(self.snapper, "quadrant_marks", []))
         sc.points("active", act)
-        sc.lines("hover", self._hovered_curves(d) if wake is None else [])
+        sc.lines("hover", self._hovered_curves(d) if not at_middle else [])
         self._draw_wake(wake)
         glyphs = glyphs_for(self.suggestions) if not S.inference_suppressed() else []
         for g in getattr(self, "preview_glyphs", ()):     # what the segment itself is (a tangent arc's Tangent)
             if g not in glyphs:
                 glyphs.insert(0, g)
+        glyphs += [g for g in getattr(self, "preview_glyphs_after", ()) if g not in glyphs]
         white = list(getattr(self, "preview_alignments", ()))
+        first = [g for g in getattr(self, "center_alignments", ()) if g not in glyphs]
+        white += [g for g in first if g not in white]
         h, v = self.snapper.last_alignments_at(d.position)
         ah, av = self.snapper.axis_alignment_at(d, self.suggestions) if not S.inference_suppressed() else (False, False)
         h = h or (ah and HORIZONTAL not in glyphs)
@@ -1135,9 +1201,29 @@ class SketchTool(QtCore.QObject, ViewMath):
         try:
             _ensure_cursor(self.viewport, self.cursor.cursor())
             if getattr(self, "tail", None) is not None:
+                self.tail.lead = tuple(first)
                 self.tail.show(glyphs, white)
         except RuntimeError as _fw_err:
             _fw_log("fwsketch/toolbase.py:822", _fw_err)
+
+    def center_level(self, d, center):
+        """The white Horizontal or Vertical symbol while the pointer is level with, or straight above or below, the
+        center of the circle or polygon being drawn. It places the point and adds no relation: SolidWorks 2024
+        (T1 read 5 and snap read 02 G18: a white Vertical, then the yellow Tangent; G21: Horizontal at a
+        polygon's corner). Switch: Mod/Sketcher/Snap FwCenterLevelSymbol."""
+        try:
+            if d is None or center is None or d.winner in (S.FREE, S.SUPPRESSED, S.DISABLED) \
+                    or not param_bool("User parameter:BaseApp/Preferences/Mod/Sketcher/Snap", "FwCenterLevelSymbol", True):
+                return ()
+            dx, dy = sub(d.position, center)
+            n = length((dx, dy))
+            tiny = 1e-7 * (1.0 + n)
+            if n <= tiny:
+                return ()
+            return (HORIZONTAL,) if abs(dy) <= tiny else (VERTICAL,) if abs(dx) <= tiny else ()
+        except Exception as _fw_err:
+            _fw_log("fwsketch/toolbase.py:center_level", _fw_err)
+            return ()
 
     ON_CURVE = (S.SKETCH_CURVE, S.MIDPOINT, S.QUADRANT, S.TANGENT_POINT, S.NORMAL_POINT, S.INTERSECTION)
 
@@ -1146,10 +1232,11 @@ class SketchTool(QtCore.QObject, ViewMath):
         SolidWorks shows it (shots 33, 35). None otherwise, or with Mod/Sketcher/Snap FwMidpointWakeSW off."""
         if d is None or d.winner != S.MIDPOINT or S.inference_suppressed() or not midpoint_wake_on():
             return None
-        if getattr(self, "state", None) == getattr(self, "FIRST", object()) and \
-                param_bool("User parameter:BaseApp/Preferences/Mod/Sketcher/Snap", "FwMidpointHoverOrange", True):
-            # SolidWorks 2024 (T1 read 2): hovering a line's middle before the first click turns the line orange with
-            # the Midpoint tile; the pale dotted wake (shots 33, 35) is while a segment is placed.
+        if param_bool("User parameter:BaseApp/Preferences/Mod/Sketcher/Snap", "FwMidpointHoverOrange", True) and \
+                (previous_line_lit_on() or getattr(self, "state", None) == getattr(self, "FIRST", object())):
+            # SolidWorks 2024 (T1 read 2, snap read 02 G12): hovering a line's middle turns the line orange with the
+            # Midpoint tile, as every line under the pointer. The pale dotted line of shots 33 to 36 is the segment
+            # drawn just before, with the pointer far from it: _previous_line_lit.
             return None
         geo = getattr(d, "geo", I.GEO_UNDEF)
         if geo in (None, I.GEO_UNDEF):
@@ -1164,25 +1251,44 @@ class SketchTool(QtCore.QObject, ViewMath):
         except Exception:
             return None
 
+    def _previous_line_lit(self, d):
+        """(start, end, middle) of the line segment drawn just before in the running chain: SolidWorks 2024 shows it
+        pale and dotted, with blue squares on its ends and a yellow one on its middle, while the next segment is
+        drawn (shots 33 to 36). None while the pointer snaps onto that line, which turns it orange."""
+        if d is None or getattr(self, "previous_curve", -1) < 0 or getattr(self, "first_segment", True) \
+                or getattr(self, "state", None) == getattr(self, "FIRST", object()) or not previous_line_lit_on():
+            return None
+        if d.winner in self.ON_CURVE and self.previous_curve in (d.geo, getattr(d, "geo2", I.GEO_UNDEF)):
+            return None
+        try:
+            import Part
+            g = self.snapper.geometry(self.previous_curve)
+            if not isinstance(g, Part.LineSegment):
+                return None
+            a, b = (g.StartPoint.x, g.StartPoint.y), (g.EndPoint.x, g.EndPoint.y)
+            return a, b, ((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0)
+        except Exception as _fw_err:
+            _fw_log("fwsketch/toolbase.py:_previous_line_lit", _fw_err)
+            return None
+
     def _draw_wake(self, wake):
         sc = self.scene
         if sc is None or not hasattr(sc, "markers") or "wake_mid" not in sc.markers:
             return
-        if wake is None:
-            if getattr(self, "_wake_shown", False):
-                sc.lines("wake_base", [])
-                sc.lines("wake_dots", [])
-                for name in ("wake_edges", "wake_ends", "wake_mid"):
-                    sc.points(name, [])
-                self._wake_shown = False
-            return
-        a, b, m = wake
-        sc.lines("wake_base", [[a, b]])
-        sc.lines("wake_dots", [[a, b]])
-        sc.points("wake_edges", [a, b, m])
-        sc.points("wake_ends", [a, b])
-        sc.points("wake_mid", [m])
-        self._wake_shown = True
+        px = self.snapper.pixel_size
+        shown = None if wake is None else (wake, px, previous_line_lit_on())
+        if shown == sc.lit:
+            return                  # it stays the same from one pointer move to the next
+        sc.lit = shown
+        a, b, m = wake if wake is not None else (None, None, None)
+        sc.lines("wake_base", [] if wake is None else [[a, b]])
+        sc.lines("wake_dots", [] if wake is None else [[a, b]])
+        sc.points("wake_edges", [] if wake is None else [a, b, m])
+        sc.points("wake_ends", [] if wake is None else [a, b])
+        sc.points("wake_mid", [] if wake is None else [m])
+        if "wake_ticks" in getattr(sc, "sets", ()):
+            from .scene import middle_ticks
+            sc.lines("wake_ticks", middle_ticks(m, px) if shown is not None and shown[2] and px > 0.0 else [])
 
     def _hovered_curves(self, d):
         """The entity (or both, at a crossing) the pointer snaps onto, outlined in the preselection
@@ -1228,8 +1334,14 @@ class SketchTool(QtCore.QObject, ViewMath):
         doc.openTransaction(name)
         before = len(self.created)
         R.still_solved(self.sketch)   # forget an older note
+        references = len(self.sketch.ExternalGeo)
+        self._relating = True
         try:
             result = body()
+            # not after each point's relations: with an edge left over from a deleted line still referenced, the
+            # first point's relations dropped that reference and gave its number to another edge, so the line's
+            # other end jumped to the wrong edge
+            prune_unused_references(self.sketch, references)
             if getattr(self, "typed", None):
                 self._add_typed_dimensions(self.created[before:])      # in the same undo step
             doc.commitTransaction()
@@ -1239,6 +1351,8 @@ class SketchTool(QtCore.QObject, ViewMath):
         except Exception:
             doc.abortTransaction()
             raise
+        finally:
+            self._relating = False
         if App.ParamGet(SKETCHER_GROUP).GetBool("AutoRecompute", False):
             doc.recompute()
         else:
@@ -1290,7 +1404,8 @@ class SketchTool(QtCore.QObject, ViewMath):
             helpers.lock_new_arc_midpoints(self.sketch, suggestions, geo, pos, n0)
         except Exception as _fw_err:
             _fw_log("fwsketch/toolbase.py: arc midpoint", _fw_err)
-        prune_unused_references(self.sketch, e0)
+        if not getattr(self, "_relating", False):
+            prune_unused_references(self.sketch, e0)        # else transaction() does it after the last relation
         return added
 
     def select_new(self, geos):

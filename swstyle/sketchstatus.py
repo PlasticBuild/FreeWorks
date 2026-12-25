@@ -391,9 +391,15 @@ class SketchStatus(QtCore.QObject):
                 index = model.index(row, 0, parent)
                 if not index.isValid():
                     continue
-                self._fix(index, on, docs, sketches)
+                # a few rows (one more component of a pattern): each is looked up by itself, FreeCAD's label lookup;
+                # reading the names of the whole file for each new row made a big pattern slow
+                count = [0]
+                def known():
+                    count[0] += 1
+                    return sketches if count[0] > 12 or last - first > 12 else None
+                self._fix(index, on, docs, known())
                 for sub in rows(model, index, depth + 1):
-                    self._fix(sub, on, docs, sketches)
+                    self._fix(sub, on, docs, known())
         except Exception as _fw_err:
             _fw_log("sketchstatus.py:396", _fw_err)
         finally:

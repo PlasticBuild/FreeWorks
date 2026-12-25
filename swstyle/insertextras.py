@@ -9,6 +9,7 @@ Tolerance... (in a part), Object..., Hyperlink...
 File: Publish to 3D Viewer (a web page anyone opens in a browser), Share... (a copy to send).
 """
 
+from . import viewpixel
 _FW_SEEN = set()
 
 
@@ -212,13 +213,14 @@ def insert_imported(doc, path):
     try:
         if ext in (".stl", ".obj"):
             import Mesh
+            from . import optionsextras2
             mesh = Mesh.Mesh(path)
-            shape = Part.Shape()
-            shape.makeShapeFromMesh(mesh.Topology, 0.05)
-            try:
-                shape = Part.makeSolid(shape)
-            except Exception as _fw_err:
-                _fw_log("insertextras.py:212", _fw_err)
+            factor = optionsextras2.mesh_unit_factor()      # Options > Import > Mesh body options > Unit
+            if factor != 1.0:
+                size = App.Matrix()
+                size.scale(factor, factor, factor)
+                mesh.transform(size)
+            shape = optionsextras2.mesh_to_body(mesh, True)
         else:
             shape = Part.read(path)
         obj = doc.addObject("Part::Feature", "Imported")
@@ -832,8 +834,8 @@ def derive_part(source_doc=None, edit=True):
             QtWidgets.QMessageBox.Save | QtWidgets.QMessageBox.Cancel)
         if answer != QtWidgets.QMessageBox.Save:
             return None, None
-        App.setActiveDocument(src.Name)
-        Gui.runCommand("Std_SaveAs", 0)
+        from . import savefirst
+        savefirst.save(src)
     if not src.FileName:
         return None, None
     from . import insertpart, newdoc, surfacefeatures
@@ -923,38 +925,33 @@ def _interp(pts):
 
 
 # --------------------------------------------------------------------- DXF / DWG
-def _import_2d(doc, path):
-    """The objects a DXF / DWG import adds to doc, as plain shapes."""
-    before = set(o.Name for o in doc.Objects)
-    ext = os.path.splitext(path)[1].lower()
-    grp = App.ParamGet("User parameter:BaseApp/Preferences/Mod/Draft")
-    keep = (grp.GetBool("dxfShowDialog", True), grp.GetInt("DxfImportMode", 2),
-            grp.GetBool("dxfImportAsShapes", False), grp.GetBool("dxfImportAsDraft", False))
-    grp.SetBool("dxfShowDialog", False)       # no importer pop-up: plain shapes, the sketch takes them
-    grp.SetInt("DxfImportMode", 2)
-    grp.SetBool("dxfImportAsShapes", True)
-    grp.SetBool("dxfImportAsDraft", False)
-    try:
-        if ext == ".dwg":
-            import importDWG
-            importDWG.insert(path, doc.Name)
-        else:
-            import importDXF
-            importDXF.insert(path, doc.Name)
-    finally:
-        grp.SetBool("dxfShowDialog", keep[0])
-        grp.SetInt("DxfImportMode", keep[1])
-        grp.SetBool("dxfImportAsShapes", keep[2])
-        grp.SetBool("dxfImportAsDraft", keep[3])
-    return [o for o in doc.Objects if o.Name not in before]
+def _read_2d(path, method):
+    from . import dxfimport, dxfread
+    reading = dxfimport.Reading(path)
+    rest = reading.not_brought(method)
+    if rest:
+        App.Console.PrintWarning("%s: %s not brought in.\n" % (os.path.basename(path), dxfread.left_out_text(rest)))
+    return reading
+
+
+def _import_2d(path):
+    """The edges and points of a DXF / DWG, in mm (File > Open reads it the same way)."""
+    reading = _read_2d(path, "sketch")
+    return reading.edges(set(reading.order), reading.file_unit())
 
 
 def insert_dxf_drawing(doc, path, page=None):
-    """On a drawing: the file's geometry as a view on the sheet (SolidWorks puts it on the sheet)."""
-    made = _import_2d(doc, path)
-    shapes = [o for o in made if getattr(o, "Shape", None) is not None and not o.Shape.isNull()]
-    if not shapes:
+    """On a drawing: the file's geometry as a view on the sheet (SolidWorks puts it on the sheet), with its notes and
+    dimensions."""
+    reading = _read_2d(path, "drawing")
+    unit = reading.file_unit()
+    edges = reading.edges(set(reading.order), unit)
+    if not edges:
         return None
+    src = doc.addObject("Part::Feature", "DxfGeometry")
+    src.Label = os.path.splitext(os.path.basename(path))[0] + " geometry"
+    src.Shape = Part.Compound(edges)
+    shapes = [src]
     page = page or next(o for o in doc.Objects if o.isDerivedFrom("TechDraw::DrawPage"))
     view = doc.addObject("TechDraw::DrawViewPart", "DXF")
     view.Label = os.path.splitext(os.path.basename(path))[0]
@@ -966,17 +963,17 @@ def insert_dxf_drawing(doc, path, page=None):
         for o in shapes:
             o.ViewObject.Visibility = False
     doc.recompute()
+    if App.GuiUp and reading.read is not None:
+        from . import drawings, dxfsheet
+        middle, (x, y) = src.Shape.BoundBox.Center, drawings.view_position(view)
+        m = reading.matrix(unit, (x - middle.x, y - middle.y))
+        dxfsheet.fill(page, view, reading, reading.order, m, reading.drawn(reading.order, m))
     return view
 
 
 def insert_dxf(doc, path, body=None, plane="Front"):
     """The file's 2D geometry as a sketch on a plane of the part."""
-    made = _import_2d(doc, path)
-    edges = []
-    for o in made:
-        shape = getattr(o, "Shape", None)
-        if shape is not None and not shape.isNull():
-            edges += shape.Edges
+    edges = _import_2d(path)
     sk = body.newObject("Sketcher::SketchObject", "Sketch") if body is not None else \
         doc.addObject("Sketcher::SketchObject", "Sketch")
     sk.Label = os.path.splitext(os.path.basename(path))[0]
@@ -990,20 +987,8 @@ def insert_dxf(doc, path, body=None, plane="Front"):
                 sk.MapMode = "FlatFace"
     else:
         sk.Placement = App.Placement(V(0, 0, 0), App.Rotation(V(0, 0, 1), normal))
-    geos = []           # added in one call: one at a time took 15 s for a 1500-entity file (fix152)
-    for e in edges:
-        try:
-            if e.Curve.TypeId == "Part::GeomLine":
-                a, b = e.Vertexes[0].Point, e.Vertexes[-1].Point
-                geos.append(Part.LineSegment(V(a.x, a.y, 0), V(b.x, b.y, 0)))
-            elif e.Curve.TypeId == "Part::GeomCircle" and e.isClosed():
-                geos.append(Part.Circle(V(e.Curve.Center.x, e.Curve.Center.y, 0), V(0, 0, 1), e.Curve.Radius))
-            else:
-                pts = [V(p.x, p.y, 0) for p in e.discretize(24)]
-                geos.append(_interp(pts))
-        except Exception as _fw_err:
-            _fw_log("insertextras.py:951", _fw_err)
-            continue
+    from . import dxfimport
+    geos = dxfimport._sketch_geometry(edges, 0)     # added in one call: one at a time took 15 s for a 1500-entity file (fix152)
     if geos:
         try:
             sk.addGeometry(geos)
@@ -1013,11 +998,6 @@ def insert_dxf(doc, path, body=None, plane="Front"):
                     sk.addGeometry(g)
                 except Exception as _fw_err:
                     _fw_log("insertextras.py:956", _fw_err)
-    for o in made:                               # the importer's own temporaries go: the sketch holds it all
-        try:
-            doc.removeObject(o.Name)
-        except Exception as _fw_err:
-            _fw_log("insertextras.py:961", _fw_err)
     doc.recompute()
     return sk
 
@@ -1393,6 +1373,8 @@ c.onwheel=e=>{e.preventDefault();zm*=e.deltaY<0?1.1:1/1.1;draw()};onresize=draw;
 
 def publish_viewer(doc, path):
     """A web page with the model in 3D (turn, zoom, pan in any browser; no add-on needed)."""
+    from . import exportguard
+    exportguard.require(_shared(doc))
     meshes = []
     try:
         from . import publishview       # fh244: what the full viewer shows (components; a Body once, no datums)
@@ -1421,18 +1403,28 @@ def publish_viewer(doc, path):
     return path
 
 
+def _shared(doc):
+    """What a copy to send holds: the part's bodies, or the assembly (it has no body of its own)."""
+    from . import saveas
+    return saveas.whole(doc)
+
+
 def share_copy(doc, folder, kind="zip"):
     """A copy to send: the part file zipped with a STEP, in folder. Returns the path."""
     import zipfile
+    from . import exportguard, saveas
+    exportguard.require(_shared(doc))
     base = os.path.join(folder, doc.Label or doc.Name)
     step = base + ".step"
-    shapes = [o for o in _solids(doc)]
-    if shapes:
-        Part.export(shapes, step)
+    if _shared(doc):
+        saveas.write_one(doc, step)
+    elif kind == "step":
+        raise RuntimeError("%s has no body to share." % (doc.Label or doc.Name))
     if kind == "step":
         return step
     fc = base + ".FCStd"
-    doc.saveCopy(fc)
+    with saveas._NoEdit():
+        doc.saveCopy(fc)
     out = base + ".zip"
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         for f in (fc, step):
@@ -1976,7 +1968,7 @@ if Gui is not None:
                 new.recompute()
             else:
                 mirror_part(doc, src, normal, base, transfer=transfer)
-            Gui.SendMsgToActiveView("ViewFit")
+            viewpixel.fit_active()
             return True
 
     def _picked_plane():
@@ -2206,6 +2198,9 @@ if Gui is not None:
 
         def accept(self):
             doc = _doc()
+            from . import exportguard
+            if exportguard.blocked("Share", _shared(doc)):
+                return
             folder = self.folder.text()
             i = self.kind.currentIndex()
             if i == 2:
@@ -2231,7 +2226,7 @@ if Gui is not None:
             obj = insert_imported(_doc(), p)
             Gui.Selection.clearSelection()
             Gui.Selection.addSelection(obj)
-            Gui.SendMsgToActiveView("ViewFit")
+            viewpixel.fit_active()
 
     def _explode_line():
         doc = _doc()
@@ -2282,6 +2277,9 @@ if Gui is not None:
 
     def _publish():
         doc = _doc()
+        from . import exportguard
+        if exportguard.blocked("Publish to 3D Viewer", _shared(doc)):
+            return
         default = os.path.join(os.path.dirname(doc.FileName) if doc.FileName else os.path.expanduser("~"),
                                (doc.Label or doc.Name) + ".html")
         p = _ask_file("Publish to 3D Viewer", "Web page (*.html)", save=True, default=default)
@@ -2414,6 +2412,11 @@ def register():
         featuredates.install()
     except Exception as error:
         App.Console.PrintLog("FreeCAD: feature dates not kept: %s\n" % error)
+    try:
+        from . import unitkeep      # the document in front keeps its units when another open one changes
+        unitkeep.install()
+    except Exception as error:
+        App.Console.PrintLog("FreeCAD: unit systems not watched: %s\n" % error)
     for name, text, tip, active, run in COMMANDS:
         try:
             if name not in Gui.listCommands():

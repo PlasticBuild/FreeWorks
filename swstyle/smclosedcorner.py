@@ -8,9 +8,8 @@ and both are extended or trimmed to close the corner, as in SolidWorks:
   Underlap (the other flange runs over the picked flange's end).
 - Gap distance between the two flanges; Overlap/underlap ratio: how far across the other flange's
   thickness the covering flange runs (1 = all the way).
-- Open bend region: only the flat walls close, the bend ends stay open. On by default (SolidWorks has
-  it off): with the bend ends closed too, the two bends' corner pieces overlap in the flat, so Flatten
-  and Unfold cannot lay the part flat.
+- Open bend region: only the flat walls close, the bend ends stay open. Off (as in SolidWorks), the bend ends close
+  on the corner's diagonal, and the bend of a flange that runs under the other ends with its wall.
 - Coplanar faces: faces in the plane of a picked face that touch it are extended with it.
 - Narrow corner (with Open bend region off): the bend ends close up to the gap distance. Off, the gap
   between the bend ends is wider by the inside bend radius, as large radii need.
@@ -44,6 +43,7 @@ from . import smlive
 from .smbaseflange import _box, _spin
 from .smedgeflange import _radio, error_label
 from .smunfold import _DeleteKey, _body_of, _icon, _list, _sheet_body
+from .facemerge import tidy
 
 COMMAND = "SWStyle_SMClosedCorner"
 TITLE = "Closed Corner"
@@ -103,6 +103,18 @@ def coplanar(shape, face):
     return out
 
 
+def _length(face, way):
+    along = [v.Point.dot(way) for v in face.Vertexes]
+    return max(along) - min(along)
+
+
+def _foot(shape, wall):
+    """The face is not a side of its flange but the foot of a wall that is wider than its bend (or the top of it)."""
+    axes = [g.Surface.Axis for e in wall["big"].Edges for g in shape.ancestorsOfType(e, Part.Face)
+            if g.Surface.TypeId == "Part::GeomCylinder" and abs(g.Surface.Axis.dot(wall["m"])) < 1e-3]
+    return bool(axes) and all(abs(a.dot(wall["n"])) < 0.5 for a in axes)
+
+
 def match(shape, face, wall):
     """The end face of the flange this end runs into: (face, its wall), else None."""
     n, c = wall["n"], face.CenterOfMass
@@ -113,17 +125,48 @@ def match(shape, face, wall):
             continue
         nb = face_normal(g)
         cb = g.CenterOfMass
-        if abs(nb.dot(n)) > 0.99 or (cb - c).dot(n) <= 0 or (cb - c).Length > reach:
+        if abs(nb.dot(n)) > 0.99 or (cb - c).Length > reach:
             continue
         wb = wall_of(shape, g)
-        if wb is None or abs(wb["T"] - wall["T"]) > 1e-4:
+        if wb is None or abs(wb["T"] - wall["T"]) > 1e-4 or _foot(shape, wb):
             continue
-        if abs(wb["m"].dot(n)) < 0.5 or abs(wall["m"].dot(nb)) < 0.5:
+        if abs(wb["m"].dot(n)) < 0.25 or abs(wall["m"].dot(nb)) < 0.25:        # 15 to 165 degrees
             continue
-        dist = face.distToShape(g)[0]
+        # each end is the one its flange has near the other flange: it can be past it, where it covers it already or
+        # two flanges lean into each other, but by less than half its own length
+        if any(max((other[k] - at.CenterOfMass).dot(other["m"]) / way.dot(other["m"]) for k in ("pa", "pb"))
+               < -0.5 * _length(own["big"], way) for own, other, at, way in ((wall, wb, face, n), (wb, wall, g, nb))):
+            continue
+        dist = _between(face, g)
         if best is None or dist < best[0]:
             best = (dist, g, wb)
     return (best[1], best[2]) if best else None
+
+
+def _between(a, b):
+    """The distance between two faces. OpenCASCADE has no answer for two that share an edge or lie along one."""
+    try:
+        return a.distToShape(b)[0]
+    except Exception:
+        return min((v.Point - w.Point).Length for v in a.Vertexes for w in b.Vertexes)
+
+
+def _wall_and_bend(shape, g, wall):
+    """[(part of the end face g, True for a flat wall's end, False for a bend's)]: a later cut that refines the part
+    joins the two in one face."""
+    arcs = [e.Curve for e in g.Edges if e.Curve.TypeId == "Part::GeomCircle"]
+    if not arcs:
+        return [(g, True)]
+    if wall_of(shape, g) is None:
+        return [(g, False)]
+    along = wall["n"].cross(wall["m"]).normalize()
+    if (g.CenterOfMass - arcs[0].Center).dot(along) < 0:
+        along = along * -1
+    over = _halfspace(arcs[0].Center, along, shape.BoundBox.DiagonalLength * 4 + 100)
+    flat, bent = g.common(over), g.cut(over)
+    if flat.Area < 1e-6 or bent.Area < 1e-6:
+        return [(g, flat.Area >= bent.Area)]
+    return [(f, True) for f in flat.Faces] + [(f, False) for f in bent.Faces]
 
 
 def _inner(wall, other):
@@ -200,10 +243,10 @@ def corners(shape, faces, matches=None, auto=True):
     return out
 
 
-def bend_radius(shape, faces):
-    """The inside radius of the bends whose end faces are among faces (0 when none)."""
-    radii = [e.Curve.Radius for g in faces if wall_of(shape, g) is None for e in g.Edges
-             if e.Curve.TypeId == "Part::GeomCircle"]
+def bend_radius(shape, faces, wall):
+    """The inside radius of the bends whose ends are among the end faces of a wall (0 when none)."""
+    radii = [e.Curve.Radius for g in faces for part, flat in _wall_and_bend(shape, g, wall) if not flat
+             for e in part.Edges if e.Curve.TypeId == "Part::GeomCircle"]
     return min(radii) if radii else 0.0
 
 
@@ -211,24 +254,26 @@ def close(shape, pairs, kind="Overlap", gap=0.1, ratio=1.0, open_bend=False, cop
     """The shape with each corner closed."""
     size = shape.BoundBox.DiagonalLength * 4 + 100
     adds, cuts = [], []
+    under = {"Overlap": 1, "Underlap": 0}.get(kind)
     for fa, A, fb, B in pairs:
         walls = limits(A, B, kind, gap, ratio)
         # the bend ends close on the corner's diagonal whatever the corner type, so the two bends
         # never run into each other; without Narrow corner their gap is wider by the bend radius
         bend_gap = gap
         if not open_bend and not narrow:
-            ends = (coplanar(shape, fa) if coplanar_faces else [fa]) + (coplanar(shape, fb) if coplanar_faces else [fb])
-            bend_gap = gap + bend_radius(shape, ends)
+            radii = [bend_radius(shape, coplanar(shape, f) if coplanar_faces else [f], w) for f, w in ((fa, A), (fb, B))]
+            bend_gap = gap + min([r for r in radii if r] or [0.0])
         bends = limits(A, B, "Diagonal", bend_gap, ratio)
-        for wall, f0, lw, lb in ((A, fa, walls[0], bends[0]), (B, fb, walls[1], bends[1])):
+        for which, (wall, f0, lw, lb) in enumerate(((A, fa, walls[0], bends[0]), (B, fb, walls[1], bends[1]))):
             group = coplanar(shape, f0) if coplanar_faces else [f0]
             n = wall["n"]
-            for g in group:
-                flat = g.isSame(f0) or wall_of(shape, g) is not None
+            for g, flat in [part for face in group for part in _wall_and_bend(shape, face, wall)]:
                 if not flat and open_bend:
                     continue
                 q, k = lw if flat else lb
                 keep = _halfspace(q, k, size)
+                if not flat and which == under:
+                    keep = keep.common(_halfspace(*lw, size))       # never beneath the flange that covers it
                 den = n.dot(k)
                 t = (q - g.CenterOfMass).dot(k) / den if abs(den) > 1e-9 else 0.0
                 length = abs(t) + 4 * wall["T"] + 10
@@ -241,7 +286,7 @@ def close(shape, pairs, kind="Overlap", gap=0.1, ratio=1.0, open_bend=False, cop
     for a in adds:
         if a.Volume > 1e-9:
             out = out.fuse(a)
-    return out.removeSplitter()
+    return tidy(out)
 
 
 def face_at(shape, p, normal=None):
@@ -270,6 +315,13 @@ def inside_point(face):
 _LAST = None        # the open Closed Corner PropertyManager
 
 
+def _follow(obj):
+    """The picked faces follow an edit before the corner."""
+    from . import pointrefs
+    pointrefs.follow(obj, obj.BaseFeature, "ExtendPoints", "face")
+    pointrefs.follow(obj, obj.BaseFeature, "MatchPoints", "face")
+
+
 class SWClosedCorner:
     def __init__(self, obj):
         add = obj.addProperty
@@ -288,7 +340,7 @@ class SWClosedCorner:
         obj.CornerType = "Overlap"
         obj.GapDistance = 0.1
         obj.OverlapRatio = 1.0
-        obj.OpenBendRegion = True      # closed bend ends cannot be flattened yet
+        obj.OpenBendRegion = False
         obj.CoplanarFaces = True
         obj.AutoPropagation = True
         obj.Proxy = self
@@ -297,14 +349,17 @@ class SWClosedCorner:
         base = obj.BaseFeature
         if base is None:
             raise ValueError("Closed Corner: needs a sheet metal part")
-        from . import pointrefs        # the picked faces follow an edit before the corner
-        pointrefs.follow(obj, base, "ExtendPoints", "face")
-        pointrefs.follow(obj, base, "MatchPoints", "face")
+        from . import simplefeature        # take: a part begun on the Front Plane has a Placement, the step gets it too
+        _follow(obj)
         shape, kept = smedgegeom.corner_base(base)
         if not obj.ExtendPoints:
-            obj.Shape = smedgegeom.corner_result(obj, shape, shape, kept)
+            simplefeature.take(obj, smedgegeom.corner_result(obj, shape, shape, kept))
             return
-        obj.Shape = smedgegeom.corner_result(obj, shape, closed(obj, shape), kept)
+        simplefeature.take(obj, smedgegeom.corner_result(obj, shape, closed(obj, shape), kept))
+
+    def onDocumentRestored(self, obj):
+        from . import pointrefs
+        pointrefs.restored(obj, _follow)
 
     def dumps(self):
         return None
@@ -456,8 +511,7 @@ class Panel:
         f.addRow("Overlap/underlap ratio:", self.ratio)
         self.open_bend = QtWidgets.QCheckBox("Open bend region")
         self.open_bend.setObjectName("SWSMCornerOpenBend")
-        self.open_bend.setToolTip("Off: the bend ends close on the corner's diagonal too, but the part can no "
-                                  "longer be flattened.")
+        self.open_bend.setToolTip("On: only the flat walls close. Off: the bend ends close on the corner's diagonal too.")
         self.coplanar = QtWidgets.QCheckBox("Coplanar faces")
         self.coplanar.setObjectName("SWSMCornerCoplanar")
         self.narrow = QtWidgets.QCheckBox("Narrow corner")
@@ -546,6 +600,7 @@ class Panel:
             from . import safe_later as _sl; _sl.later(0, lambda: self._picked(doc, name, sub, at), self, "auto")
 
     def _picked(self, doc_name, name, sub, at):
+        at = smedgegeom.click(doc_name, name, sub, at)
         try:
             Gui.Selection.clearSelection()
         except Exception as _fw_err:
@@ -595,12 +650,29 @@ class Panel:
         obj.OpenBendRegion = self.open_bend.isChecked()
         obj.CoplanarFaces = self.coplanar.isChecked()
         obj.NarrowCorner = self.narrow.isChecked()
+        if obj.AutoPropagation and not self.auto.isChecked():
+            self._keep_matches()
         obj.AutoPropagation = self.auto.isChecked()
         smlive.row(self.ratio, obj.CornerType != "Butt")      # hidden where it doesn't apply, never greyed
         smlive.row(self.narrow, not obj.OpenBendRegion)
         if self.auto.isChecked() and self.active is self.match:
             self.set_active(self.extend)
         self._apply()
+
+    def _keep_matches(self):
+        """Auto propagation goes off: the faces it found stay in Faces to match, to change by hand."""
+        obj = self.obj
+        if len(obj.MatchPoints) >= len(obj.ExtendPoints):
+            return                      # picked by hand before
+        try:
+            base = obj.BaseFeature
+            shape = smedgegeom.trimmed_shape(base)
+            found = [corners(shape, [f])[0][2] for f in _faces(shape, obj.ExtendPoints, base.Shape)]
+            names = {f.hashCode(): "Face%d" % i for i, f in enumerate(shape.Faces, 1)}
+            obj.FacesToMatch = [names[f.hashCode()] for f in found]
+            obj.MatchPoints = [inside_point(f) for f in found]
+        except Exception as _fw_err:    # no match for one of them: picked by hand as before
+            _fw_log("smclosedcorner.py:keep_matches", _fw_err)
 
     def _apply(self):
         self.obj.touch()

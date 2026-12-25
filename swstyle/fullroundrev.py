@@ -19,6 +19,7 @@ filletkinds.py is not edited: its full_round is wrapped at start-up (filletkinds
 import math
 
 import FreeCAD as App
+from .facemerge import tidy
 
 PARAM = "FullRoundRevolved"
 ORIGINAL = {}
@@ -219,7 +220,7 @@ def revolved(base, side1, center, side2):
     removed = solids[0] if len(solids) == 1 else solids[0].fuse(solids[1:])
     result = base.cut(removed) if sec["s"] > 0 else base.fuse(removed)
     try:
-        result = result.removeSplitter()
+        result = tidy(result)
     except Exception:
         pass
     if len(result.Solids) == 1:

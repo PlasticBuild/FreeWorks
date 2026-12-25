@@ -27,8 +27,11 @@ import FreeCADGui as Gui
 import Part
 from PySide import QtCore, QtWidgets
 
+from . import arcfillet
 from . import naming
+from . import ownframe
 from . import pmboxes
+from .facemerge import tidy
 
 COMMAND = "SWStyle_SurfaceFillet"
 TITLE = "Fillet"
@@ -57,7 +60,7 @@ def constant(shape, edges, radius):
     if not edges:
         raise RuntimeError("Pick the edges to round")
     try:
-        out = shape.makeFillet(radius, edges)
+        out = arcfillet.make(shape, radius, edges)
     except Exception as error:
         raise RuntimeError("The edges could not be rounded at this radius (%s)" % error)
     if out.isNull() or not out.isValid():
@@ -162,7 +165,7 @@ def full_round(shell, side1, center, side2):
     from . import sewtol
     out = sewtol.sewn(keep + arc, 1e-4)
     try:
-        out = out.removeSplitter()
+        out = tidy(out)
     except Exception as _fw_err:
         _fw_log("surfacefillet.py:full-round-refine", _fw_err)
     if out.isNull() or not out.isValid():
@@ -187,6 +190,8 @@ def face_fillet(face1, face2, radius, reverse1=False, reverse2=False):
 
 
 class SurfaceFillet:
+    FRAME_FROM = ("Edges", "Face1", "CenterFace", "Face2")
+
     def __init__(self, obj):
         obj.addProperty("App::PropertyEnumeration", "FilletType", "Fillet", "Constant Size or Face Fillet")
         obj.FilletType = KINDS
@@ -200,6 +205,10 @@ class SurfaceFillet:
         _radii_prop(obj)
         obj.Proxy = self
 
+    def mustExecute(self, obj):
+        return ownframe.left_behind(obj)
+
+    @ownframe.worked
     def execute(self, obj):
         r = obj.Radius.Value
         if obj.FilletType == "Full Round":
@@ -207,12 +216,12 @@ class SurfaceFillet:
             if any(l is None for l in links):
                 obj.Shape = Part.Shape()
                 return
-            shape = Part.getShape(links[0][0])
+            shape = ownframe.shape(links[0][0])
             faces = []
             for l in links:
                 sub = l[1][0] if isinstance(l[1], (list, tuple)) else l[1]
                 faces.append(shape.getElement(sub))       # from the one shape: isSame finds them in it
-            obj.Shape = full_round(shape, faces[0], faces[1], faces[2])
+            ownframe.put(obj, full_round(shape, faces[0], faces[1], faces[2]))
             return
         if obj.FilletType == "Variable Size":
             groups = {}
@@ -229,12 +238,12 @@ class SurfaceFillet:
             out = []
             at = 0
             for source, subs in groups.values():
-                shape = Part.getShape(source)
+                shape = ownframe.shape(source)
                 edges = [shape.getElement(sb) for sb in subs]
                 pairs = [(ends[2 * k], ends[2 * k + 1]) for k in range(at, at + len(subs))]
                 out.append(variable(shape, edges, pairs))
                 at += len(subs)
-            obj.Shape = out[0] if len(out) == 1 else Part.makeCompound(out)
+            ownframe.put(obj, out[0] if len(out) == 1 else Part.makeCompound(out))
             return
         if obj.FilletType == "Constant Size":
             groups = {}
@@ -251,14 +260,14 @@ class SurfaceFillet:
             out = []
             at = 0
             for source, subs in groups.values():
-                shape = Part.getShape(source)
+                shape = ownframe.shape(source)
                 edges = [shape.getElement(s) for s in subs]
                 if per is None:
                     out.append(constant(shape, edges, r))
                 else:
                     out.append(multi(shape, edges, per[at:at + len(subs)]))
                 at += len(subs)
-            obj.Shape = out[0] if len(out) == 1 else Part.makeCompound(out)
+            ownframe.put(obj, out[0] if len(out) == 1 else Part.makeCompound(out))
             return
         if obj.Face1 is None or obj.Face2 is None:
             obj.Shape = Part.Shape()
@@ -266,8 +275,8 @@ class SurfaceFillet:
         faces = []
         for link in (obj.Face1, obj.Face2):
             subs = link[1]
-            faces.append(Part.getShape(link[0]).getElement(subs[0] if isinstance(subs, (list, tuple)) else subs))
-        obj.Shape = face_fillet(faces[0], faces[1], r, obj.Reverse1, obj.Reverse2)
+            faces.append(ownframe.shape(link[0]).getElement(subs[0] if isinstance(subs, (list, tuple)) else subs))
+        ownframe.put(obj, face_fillet(faces[0], faces[1], r, obj.Reverse1, obj.Reverse2))
 
     def onDocumentRestored(self, obj):
         _radii_prop(obj)

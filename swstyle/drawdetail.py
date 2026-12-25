@@ -37,6 +37,8 @@ import zlib
 import FreeCAD as App
 from PySide import QtCore, QtGui, QtWidgets
 
+from . import savenote
+
 PROP = "SWDetailCache"
 OPTION = "detail_cache"
 SUFFIX = "_Detailing"
@@ -115,7 +117,7 @@ def store(doc):
             v.setPropertyStatus(PROP, ["Hidden", "Output"])
         text = encode(lines)
         if getattr(v, PROP) != text:
-            setattr(v, PROP, text)
+            savenote.note(v, PROP, text)
         n += 1
     return n
 
@@ -170,8 +172,8 @@ def store_dimensions(doc):
             if PROP not in o.PropertiesList:
                 o.addProperty("App::PropertyString", PROP, "FreeCAD", "Detailing mode data: how it was drawn")
                 o.setPropertyStatus(PROP, ["Hidden", "Output"])
-            setattr(o, PROP, encode({"rect": [r.x(), r.y(), r.width(), r.height()],
-                                     "svg": base64.b64encode(svg).decode()}))
+            savenote.note(o, PROP, encode({"rect": [r.x(), r.y(), r.width(), r.height()],
+                                          "svg": base64.b64encode(svg).decode()}))
             n += 1
     return n
 

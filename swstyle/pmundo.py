@@ -4,6 +4,13 @@ or the last value typed on the page (not a document step, which SolidWorks block
 open); Ctrl+Y (or Ctrl+Shift+Z) puts it back. The Fillet / FilletXpert and Draft / DraftXpert pages
 show SolidWorks' Undo and Redo buttons in the header; every page answers the keys.
 
+The Undo and Redo buttons, their drop-down lists and the Edit menu do the same while a page is open
+(take, below): a document step under an open page changed the part and left the page with its old
+values, and Cancel then no longer put the part back.
+
+The pages of the sketch tools that show their work in the sketch (Offset, the patterns, Move ...) do the same for
+the values typed on them: a document step took the preview away under the page, and OK then made nothing.
+
 The stack is per open page: value changes are seen through the page's fields (spin boxes, text,
 lists, check boxes), picks through the selection, and it empties when the page closes.
 """
@@ -20,6 +27,8 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import sys
+
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
@@ -34,6 +43,8 @@ _watchers = {}
 
 
 def clear():
+    if _sketch_page() is not None:
+        return          # no feature page is open, but a sketch tool's: the steps are its own
     del _undo[:]
     del _redo[:]
     _watchers.clear()
@@ -120,8 +131,11 @@ class _Watch(QtCore.QObject):
             w.toggled.connect(self.changed)
 
     def eventFilter(self, watched, event):
-        if isinstance(event, QtCore.QEvent) and event.type() in (QtCore.QEvent.MouseButtonRelease, QtCore.QEvent.Wheel):
-            QtCore.QTimer.singleShot(0, self.changed)
+        if isinstance(event, QtCore.QEvent):
+            if event.type() in (QtCore.QEvent.MouseButtonRelease, QtCore.QEvent.Wheel):
+                QtCore.QTimer.singleShot(0, self.changed)
+            elif event.type() == QtCore.QEvent.FocusIn and _alive(self.w):
+                self.last = _get(self.w)     # a drag or a click in the view may have set it since
         return False
 
     def changed(self, *args):
@@ -162,7 +176,7 @@ def install(view):
 # --------------------------------------------------------------------------- picks
 class _Picks:
     def addSelection(self, doc, name, sub, pnt):
-        if _busy[0] or not _open():
+        if _busy[0] or not _page_open():        # a sketch tool's page does not take a pick out when it is picked again
             return
         _undo.append(("pick", doc, name, sub))
         del _redo[:]
@@ -175,13 +189,34 @@ class _Picks:
         pass
 
 
-def _open():
+def _page_open():
     try:
         from . import pmconfirm
         return pmconfirm.open()
     except Exception as _fw_err:
         _fw_log("pmundo.py:183", _fw_err)
         return False
+
+
+def _sketch_page():
+    """The open page of a sketch tool that shows its work in the sketch, else None. With the pages of the drawing
+    tools (Line, Circle ...) and of a dimension, Undo stays the sketch's own: it takes back the last curve."""
+    try:
+        module = sys.modules.get(__package__ + ".sketchtoolpm")
+        page = module.current() if module is not None else None
+        return page if page is not None and module.shows_work(page) and not module.elsewhere(page) else None
+    except Exception as _fw_err:
+        _fw_log("pmundo.py:sketch page", _fw_err)
+        return None
+
+
+def _open():
+    return _page_open() or _sketch_page() is not None
+
+
+def page_open():
+    """A PropertyManager page is open: Undo and Redo are its own."""
+    return _open()
 
 
 def _pick(entry, add):
@@ -238,6 +273,66 @@ def redo():
     return True
 
 
+# --------------------------------------------------------------------------- the Undo and Redo commands
+COMMANDS = {"Std_Undo": (undo, "undo"), "Std_Redo": (redo, "redo")}
+
+
+def _leave_picked(command):
+    """A pick on a drawing opened the page, not a command: as in SolidWorks, Undo takes back the last step of the drawing
+    (the drag or the paste of that item) once nothing typed on the page is left to take back. The page closes first."""
+    drawings = sys.modules.get(__package__ + ".drawings")
+    if drawings is None or any(entry[0] == "value" for entry in (_undo if command == "Std_Undo" else _redo)):
+        return False
+    if drawings.picked_pm() is not None:
+        return drawings.end_picked()
+    if not drawings.VIEW_PM or not drawings.VIEW_PM[0].form.property("swKeepKeys"):
+        return False                            # no page of a picked view or dimension
+    from . import drawselect
+    drawselect.close_open()
+    return True
+
+
+def take(command):
+    """Std_Undo / Std_Redo while a page is open: the page's own step. False: no page, FreeCAD's command runs."""
+    if command not in COMMANDS or not _open() or _leave_picked(command):
+        return False
+    step, word = COMMANDS[command]
+    if not step():
+        say = "Nothing to %s on this page. OK or Cancel closes it." % word
+        try:
+            Gui.getMainWindow().statusBar().showMessage(say, 5000)
+        except Exception as _fw_err:
+            _fw_log("pmundo.py:take", _fw_err)
+    return True
+
+
+def names(which):
+    """What the Undo / Redo drop-down lists while a page is open, the newest first; None: no page is open."""
+    if not _open():
+        return None
+    rows = []
+    for entry in reversed(_undo if which == "Undo" else _redo):
+        if entry[0] == "value":
+            rows.append("Change on this page")
+        else:
+            rows.append("Pick %s" % (entry[3] or entry[2]))
+    return rows
+
+
+def _hook_command():
+    """Every way that runs the commands by name (touch bar, gestures, drop-down, search)."""
+    original = Gui.runCommand
+    if getattr(original, "swstyle_undo", False):
+        return
+
+    def run_command(name, *args, **kw):
+        if name in COMMANDS and take(name):
+            return None
+        return original(name, *args, **kw)
+    run_command.swstyle_undo = True
+    Gui.runCommand = run_command
+
+
 # --------------------------------------------------------------------------- keys and buttons
 _buttons = []
 
@@ -267,6 +362,14 @@ def shows_buttons(title):
     return any(title == t or title.startswith(t) for t in BUTTON_TITLES)
 
 
+def _in_text(key):
+    """The keyboard is in a page's text box, which takes back its own typing."""
+    w = QtWidgets.QApplication.focusWidget()
+    if not isinstance(w, (QtWidgets.QPlainTextEdit, QtWidgets.QTextEdit)) or w.isReadOnly():
+        return False
+    return w.document().isUndoAvailable() if key == Qt.Key_Z else w.document().isRedoAvailable()
+
+
 class Keys(QtCore.QObject):
     """Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z while a page is open: the page's own undo, not the document's."""
 
@@ -276,15 +379,16 @@ class Keys(QtCore.QObject):
         key, mods = event.key(), event.modifiers()
         if not (mods & Qt.ControlModifier) or key not in (Qt.Key_Z, Qt.Key_Y):
             return False
-        if mods & Qt.AltModifier or not _open():
+        if mods & Qt.AltModifier or not _open() or _in_text(key):
             return False
         if event.type() == QtCore.QEvent.ShortcutOverride:
             event.accept()          # keeps Std_Undo's shortcut off; the KeyPress follows
             return True
-        if key == Qt.Key_Y or (mods & Qt.ShiftModifier):
-            redo()
+        command = "Std_Redo" if key == Qt.Key_Y or (mods & Qt.ShiftModifier) else "Std_Undo"
+        if _leave_picked(command):
+            Gui.runCommand(command, 0)
         else:
-            undo()
+            COMMANDS[command][0]()
         return True
 
 
@@ -301,3 +405,4 @@ def start():
     if _picks is None:
         _picks = _Picks()
         Gui.Selection.addObserver(_picks)
+        _hook_command()

@@ -313,7 +313,9 @@ def annotate_legacy(tree: dict, streams: dict[str, bytes], version: int | None) 
     filled = []
     stream = _legacy_stream(streams)
     if stream is not None:
-        filled += _fill_from(tree, streams[stream], raw_only=False)
+        filled += _fill_from(tree, streams[stream], raw_only=False, allow_signed=(
+            version == 17000 and stream == CONFIG and
+            sum(bool(_CONFIG_STREAM.fullmatch(k.replace(chr(92), "/"))) for k in streams) == 1))
     # The same raw point tables, with their own point tag, also occur in ResolvedFeatures itself
     # (nut_plunger Head Sketch): read them there for a sketch that has its plane but no geometry.
     resolved = [name for name in streams if _RESOLVED_STREAM.fullmatch(name.replace("\\", "/"))]
@@ -375,7 +377,7 @@ def _origin_circles(tree: dict) -> list[str]:
     return filled
 
 
-def _fill_from(tree: dict, payload: bytes, raw_only: bool) -> list[str]:
+def _fill_from(tree: dict, payload: bytes, raw_only: bool, allow_signed=False) -> list[str]:
     """Fill the tree's empty sketches from one stream; raw_only reads only raw point tables and
     only for sketches that already have their plane."""
     empty = [item for item in tree.get("features", ())
@@ -429,7 +431,10 @@ def _fill_from(tree: dict, payload: bytes, raw_only: bool) -> list[str]:
         block = _legacy_block(payload, [record_list], record_list.first,
                               max(record_list.points + record_list.curves) + 1)
         item, start, end, _ = bare[0]
-        if block is not None and _fits(item, block) and _lengths_fit(item, block):
+        if block is not None and _fits(item, block) and (
+                _lengths_fit(item, block) or
+                (allow_signed and start is None and len(lists)==1 and len(empty)==1 and
+                 _signed_rectangle(payload,record_list,names,item,block,tree=tree))):
             found[found.index(bare[0])] = (item, start, end, block)
     for item, start, end, block in found:
         if block is None or not _fits(item, block):
@@ -446,6 +451,8 @@ def _fill_from(tree: dict, payload: bytes, raw_only: bool) -> list[str]:
             item["parents"] = list(frame.get("parents", []))
             item["sketch"] = sketch
         sketch["segments"] = block["segments"]
+        if 'slot_driver' in block:
+            sketch['slot_driver']=block['slot_driver']
         sketch["points"] = block["points"]
         sketch["native_raw_sketch" if raw_only else "native_config_sketch"] = True
         filled.append(item["name"])
@@ -585,3 +592,107 @@ def annotate_legacy_features(tree: dict, streams: dict[str, bytes], version: int
 
 
 __all__ = ["annotate", "annotate_legacy", "annotate_legacy_features"]
+
+def _circular_slot_candidate(tree, item):
+    """Only admit the off-axis candidate for a dual-variable circular split.
+
+    This is not proof of ownership. The subsequent converted-cap check still
+    has to match the two saved producers and the actual oriented arc and line.
+    """
+    features = [f for f in (tree or {}).get('features', ()) if f.get('type') != 'RefPlane']
+    if [f.get('type') for f in features] != [
+            'ProfileFeature', 'Extrusion', 'ProfileFeature', 'Cut', 'ProfileFeature', 'Extrusion']:
+        return False
+    stock_sk, stock, slot, cut, cap, pad = features
+    if slot is not item or any(f.get('suppressed') for f in features):
+        return False
+    if (stock.get('parents') != [stock_sk.get('name')] or cut.get('parents') != [slot.get('name')]
+            or pad.get('parents') != [cap.get('name'), cut.get('name')]):
+        return False
+    stock_edges = (stock_sk.get('sketch') or {}).get('segments', ())
+    cap_edges = (cap.get('sketch') or {}).get('segments', ())
+    return (len(stock_edges)==1 and stock_edges[0].get('kind')=='arc'
+            and stock_edges[0].get('full_circle') is True
+            and [g.get('kind') for g in cap_edges]==['line', 'arc'])
+
+
+def _signed_rectangle(payload, record, names, item, block, *, tree=None):
+    """Limited evidence for a single unnamed, equation-driven XY slot in Config-0."""
+    if not item.get('name') or (item.get('sketch') or {}).get('to_model') != {
+            'rotation': [1,0,0,0,1,0,0,0,1], 'origin': [0,0,0], 'scale': 1}:
+        return False
+    edges = block.get('segments', ())
+    if len(edges) != 4 or any(e.get('kind') != 'line' or e.get('construction') for e in edges):
+        return False
+    points = [tuple(e[k]) for e in edges for k in ('start', 'end')]
+    if any(len(p)!=3 or p[2]!=0 or not all(map(math.isfinite,p)) for p in points):
+        return False
+    xs, ys = (sorted({p[i] for p in points}) for i in (0,1))
+    if len(xs)!=2 or len(ys)!=2 or xs[1]<=0 or not ys[0]<0<ys[1]:
+        return False
+    corners = [(x,y,0) for x in xs for y in ys]
+    required = {frozenset((p,q)) for p in corners for q in corners
+                if p!=q and (p[0]==q[0] or p[1]==q[1])}
+    if {frozenset((tuple(e['start']),tuple(e['end']))) for e in edges} != required:
+        return False
+    dims = item.get('dimensions', ())
+    if len(dims)!=4:
+        return False
+    def close(a,b):
+        return abs(a-b)<1e-7
+    def key(i):
+        return 'D%d@%s' % (i,item['name'])
+    values = {row.get('name'):str(row.get('text','')) for row in dims}
+    measures = (xs[1]-xs[0],ys[1]-ys[0],xs[1],-ys[0])
+    for i,measure in enumerate(measures,1):
+        text = values.get(key(i),'')
+        if not re.fullmatch(r'[0-9]+(?:[.][0-9]+)?',text) or not close(float(text),measure):
+            return False
+    if not close(ys[0],-ys[1]):
+        return False
+    # Whitelist the two literal mm records. Never evaluate native expression strings.
+    equations = [(m.start(),m.group().decode('utf-16le')) for m in
+                 re.finditer(rb'(?:[ -~]\x00){2,}',payload) if m.group().startswith(b'"\x00') and b'=\x00' in m.group()]
+    if xs[0] >= 0 and (len(equations)!=4 or not _circular_slot_candidate(tree, item)):
+        return False
+    if len(equations)==4:
+        # This layout stores the width binding before the sketch and the
+        # right-wall binding after its four dimension labels.
+        labels = [n for n in names if n.object_id is None and re.fullmatch(r'D[0-9]+', n.value)
+                  and n.offset > record.first]
+        if [n.value for n in labels] != ['D1', 'D2', 'D3', 'D4']:
+            return False
+        if not (equations[2][0] < record.first < labels[0].offset and
+                max(n.offset for n in labels) < equations[3][0]):
+            return False
+        if len({n.offset for n in labels}) != 4 or len(values) != 4:
+            return False
+        # Accept only the two numeric globals and the exact observed bindings.
+        # No expression text from the file is forwarded to the solver.
+        cx = re.fullmatch(r'"Cx"= (-?[0-9]+(?:[.][0-9]+)?)mm', equations[0][1])
+        width = re.fullmatch(r'"W"= ([0-9]+(?:[.][0-9]+)?)mm', equations[1][1])
+        if not cx or not width or equations[2][1] != '"D1@Sketch2"= "W"' or (
+                equations[3][1] != '"D3@Sketch2"= "Cx" + "W" / 2' or item['name'] != 'Sketch2'):
+            return False
+        x, w = float(cx[1]), float(width[1])
+        if not (w > 0 and close(w, measures[0]) and close(x, (xs[0]+xs[1])/2)
+                and close(x+w/2, measures[2])):
+            return False
+        block['slot_driver'] = dict(name='Cx', value=x, width=w, dimensions=measures)
+        return True
+    if len(equations)!=2 or equations[1][0]>=record.first:
+        return False
+    driver = re.fullmatch(r'"([A-Za-z][A-Za-z0-9_]*)"\s*=\s*(-?[0-9]+(?:[.][0-9]+)?)mm',equations[0][1])
+    if not driver:
+        return False
+    binding = re.fullmatch(r'"'+re.escape(key(3))+r'"\s*=\s*([0-9]+(?:[.][0-9]+)?)mm\s*\+\s*"'
+                           +re.escape(driver[1])+r'"',equations[1][1])
+    if not binding or not close(float(binding[1]),measures[0]/2) or not close(
+            float(driver[2]),(xs[0]+xs[1])/2):
+        return False
+    labels = [n.value for n in names if record.first<n.offset and n.object_id is None
+              and re.fullmatch(r'D[0-9]+',n.value)]
+    if labels!=['D1','D2','D3','D4'] or driver[1]!='Cx':
+        return False
+    block['slot_driver']=dict(name=driver[1],value=float(driver[2]),base=float(binding[1]),dimensions=measures)
+    return True

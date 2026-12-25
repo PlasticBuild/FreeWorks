@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-"""Construction Geometry with nothing picked (Sketcher/General FwConstructionNeedsPick, off by default).
+"""Construction Geometry with nothing picked (Sketcher/General FwConstructionNeedsPick, on by default).
 
 In an open sketch, FreeCAD's Construction Geometry (Sketcher_ToggleConstruction) with nothing picked switches a
 hidden creation mode that FreeWorks' own sketch tools (Line, Circle, Arc, ...) do not use, so the click showed

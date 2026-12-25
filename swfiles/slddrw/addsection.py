@@ -42,7 +42,7 @@ from ..sldasm import container
 from . import adddetail, addview, caches, delview
 from .mfc import insert, renumber
 
-ENABLED = True                  # drwsect-e2e-05 PASS (4 parts, h and v); set False to refuse section views again
+ENABLED = False                 # drwsect-e2e-05 passed (4 parts, h and v), all with a parent at 1:1: see adddetail.ENABLED
 DEFINITION = "Contents/Definition"
 HEADER2 = "Header2"
 TEMPLATE = Path(__file__).with_name("data") / "section_w14.json"

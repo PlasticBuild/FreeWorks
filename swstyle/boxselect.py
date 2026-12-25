@@ -36,6 +36,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+from . import viewpixel
 import math
 
 import FreeCAD as App
@@ -253,7 +254,7 @@ class Picker:
         self.picks = 0
 
     def screen(self, p):
-        x, y = self.view.getPointOnViewport(p)
+        x, y = viewpixel.on_screen(self.view, p)
         return (float(x), float(y))
 
     def info(self, xy):
@@ -905,7 +906,7 @@ def select_sketch_region(view, sketch, region, mode="replace"):
     pl = sketch.getGlobalPlacement()
 
     def screen(p):
-        x, y = view.getPointOnViewport(pl.multVec(p))[:2]
+        x, y = viewpixel.on_screen(view, pl.multVec(p))[:2]
         return (float(x), float(y))
 
     names = []

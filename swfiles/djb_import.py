@@ -78,6 +78,17 @@ def insert(filename, docname):
     return doc
 
 
+def _all_stored_bodies():
+    """AllStoredBodies (default on) / FW_ALL_STORED_BODIES=0: show every imported body of a part
+    that stores them one by one, not only the first."""
+    if os.environ.get("FW_ALL_STORED_BODIES") in ("0", "1"):
+        return os.environ["FW_ALL_STORED_BODIES"] == "1"
+    try:
+        return FreeCAD.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("AllStoredBodies", True)
+    except Exception:
+        return True
+
+
 def _import(filename, doc):
     ext = os.path.splitext(filename)[1].lower()
     try:
@@ -97,26 +108,40 @@ def _import(filename, doc):
 CACHE_OPTIONS = {"sew_tolerance": 0.01, "keep_duplicates": False}
 
 
+class _PartialBodies(list):
+    """A conversion lost faces. Aggregate stats cannot identify a safe subset."""
+    incomplete_import = True
+
+
+def mark_incomplete(obj, bodies):
+    if getattr(bodies, "incomplete_import", False):
+        obj.addProperty("App::PropertyBool", "FwIncompleteImport", "FreeWorks",
+                        "The source conversion failed to rebuild one or more faces", 1)
+        obj.FwIncompleteImport = True
+
+
 def _convert(path):
     """[(label, shape, appearance)] for a part file, from the disk cache when
     this exact file was converted before."""
-    hit = _cache.load(path, CACHE_OPTIONS)
+    options = dict(CACHE_OPTIONS, all_bodies=_all_stored_bodies())
+    hit = _cache.load(path, options)
     if hit is not None:
         bodies, warnings, st = hit
     else:
-        results, log = convert(path, verbose=False, **CACHE_OPTIONS)
+        results, log = convert(path, verbose=False, **options)
         apps = list(getattr(log, "appearances", []))
         apps += [None] * (len(results) - len(apps))
         bodies = [(label, shape, kind, app)
                   for (label, shape, kind), app in zip(results, apps)]
         warnings, st = log.warnings, getattr(log, "stats", {})
-        _cache.store(path, CACHE_OPTIONS, bodies, warnings, st)
+        _cache.store(path, options, bodies, warnings, st)
     for w in warnings:
         _warn(w)
     if st.get("failed_faces"):
         _warn("%s: %d of %d faces could not be rebuilt"
               % (os.path.basename(path), st["failed_faces"], st["faces"]))
-    return [(label, shape, app) for label, shape, _, app in bodies]
+    rows = [(label, shape, app) for label, shape, _, app in bodies]
+    return _PartialBodies(rows) if st.get("failed_faces") else rows
 
 
 def _add_bodies(doc, bodies, container=None, visible=True):
@@ -124,6 +149,7 @@ def _add_bodies(doc, bodies, container=None, visible=True):
     for label, shape, app in bodies:
         obj = doc.addObject("Part::Feature", _doc_name(label))
         obj.Label = label
+        mark_incomplete(obj, bodies)
         obj.Shape = shape
         if container is not None:
             container.addObject(obj)
@@ -335,6 +361,31 @@ def _placement(m):
     return FreeCAD.Placement(fm)
 
 
+# The colour of a part nobody coloured in SOLIDWORKS. It shows there as FreeWorks' own default part does.
+_PLAIN = (0xCA / 255.0, 0xD1 / 255.0, 0xEE / 255.0)
+# In SOLIDWORKS's own pictures (the previews in its files) a face turned away from the light has 0.40 of the part's colour,
+# whatever the colour: #cad1ee gives #51545f.
+_SHADOW = 0.401
+
+
+def _look(vo, rgb, transparency):
+    """The material of one colour from the file. FreeCAD's own (grey shadow, bright shine) made an orange part pale with grey
+    sides, and a plain part white on top. Before FreeCAD 26.3 the lights are others, and it stays."""
+    mat = FreeCAD.Material()
+    mat.DiffuseColor = rgb
+    if tuple(map(int, FreeCAD.Version()[:2])) >= (26, 3):
+        new = vo.ShapeAppearance[0]          # as the theme makes a new part
+        mat.SpecularColor, mat.Shininess = new.SpecularColor, new.Shininess
+        if all(abs(a - b) < 0.003 for a, b in zip(rgb, _PLAIN)):
+            default = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/View").GetUnsigned("DefaultShapeColor", 0x8F94AAFF)
+            mat.DiffuseColor = tuple(((default >> k) & 255) / 255.0 for k in (24, 16, 8))
+            mat.AmbientColor = new.AmbientColor
+        else:
+            mat.AmbientColor = tuple(_SHADOW * c for c in rgb)
+    mat.Transparency = transparency
+    return mat
+
+
 def _apply_appearance(obj, app, visible=True):
     ""
     if not FreeCAD.GuiUp:
@@ -352,13 +403,11 @@ def _apply_appearance(obj, app, visible=True):
     if not cols:
         return
     try:
-        mats = []
+        made = {}
         for rgb in cols:
-            mat = FreeCAD.Material()
-            mat.DiffuseColor = tuple(rgb[:3])
-            mat.Transparency = trans
-            mats.append(mat)
-        vo.ShapeAppearance = mats          # FreeCAD 1.0+
+            if tuple(rgb[:3]) not in made:
+                made[tuple(rgb[:3])] = _look(vo, tuple(rgb[:3]), trans)
+        vo.ShapeAppearance = [made[tuple(rgb[:3])] for rgb in cols]          # FreeCAD 1.0+
     except Exception:
         try:                               # FreeCAD 0.21
             vo.DiffuseColor = [tuple(rgb[:3]) + (trans,) for rgb in cols]

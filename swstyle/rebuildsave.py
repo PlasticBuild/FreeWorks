@@ -49,6 +49,128 @@ def needs_rebuild(doc):
     return False
 
 
+def _marked(doc):
+    return [o for o in doc.Objects if "Touched" in o.State]
+
+
+def _due(doc):
+    """The names of the marked features that a rebuild would work out anew."""
+    names = {o.Name for o in _marked(doc)}
+    return names - (_LEFT.get(doc.Name, set()) - _DUE.get(doc.Name, set()))
+
+
+def worth_asking(doc):
+    """Is there anything that a rebuild would work out anew? A feature that failed stays marked, and so does all that uses
+    it, however often it is rebuilt: ask_errors() warns about those, and the question here would come at every save."""
+    if _due(doc):
+        return True
+    # a component or a view that waits for a part with an error: does the part have something new?
+    parts = {u.Document.Name: u.Document for o in _marked(doc) for u in o.OutListRecursive if u.Document != doc}
+    return any(name in _LEFT and _due(part) for name, part in parts.items())
+
+
+_LEFT = {}          # document -> names of the objects that were still marked after its last rebuild
+_DUE = {}           # document -> names of the objects that got something new and were not worked out since
+_RUNS = {}          # document -> what FreeCAD has begun to work out in its rebuild that is running: {(document, object)}
+OWN = ("Label", "Label2", "Visibility", "_GroupTouched", "SuppressedShape")     # nothing in these to work out
+
+
+def settled(doc):
+    """All of doc was rebuilt just now: what is still marked waits for a fault to be cured."""
+    _DUE[doc.Name] = set()
+    _LEFT[doc.Name] = {o.Name for o in _marked(doc)}
+
+
+def _rebuild(doc):
+    """As Ctrl+B does it: in an assembly its own holes and cuts too. A part moved into a hole's way was saved uncut."""
+    doc.recompute()
+    try:
+        from . import asmrebuild
+        asmrebuild.rebuilt(doc)
+    except Exception as _fw_err:
+        _fw_log("rebuildsave.py:assembly", _fw_err)
+
+
+def rebuild(doc):
+    """Rebuild, before a save. The features after a failed one are worked out at once: FreeCAD's own rebuild stops there, and
+    rebuildretry goes on only when the program is idle, which is after the file is written."""
+    _rebuild(doc)
+    from . import rebuildretry
+    rebuildretry.carry_on(doc)
+    settled(doc)
+
+
+class _Watch:
+    """Keeps _LEFT and _DUE."""
+    def slotDeletedDocument(self, doc):
+        for table in (_LEFT, _DUE, _RUNS):
+            table.pop(doc.Name, None)
+
+    def slotBeforeRecomputeDocument(self, doc):
+        _RUNS[doc.Name] = set()
+        _DUE.setdefault(doc.Name, set()).update(_due(doc))
+
+    def slotRecomputedDocument(self, doc):
+        here = {used.Name for used in doc.getDependentDocuments()}      # (doc itself, and the files of its parts)
+        for file, name in _RUNS.pop(doc.Name, ()):      # (a rebuild of an assembly works out what waits in its parts, too)
+            o = App.getDocument(file).getObject(name)
+            if o is None:
+                continue
+            tried = [o] + (o.InListRecursive if "Invalid" in o.State else [])   # it failed: what uses it was left out
+            for t in tried:
+                if t.Document.Name in here:
+                    _DUE.get(t.Document.Name, set()).discard(t.Name)
+        due, marked = _DUE.setdefault(doc.Name, set()), {o.Name for o in _marked(doc)}
+        due &= marked               # (doc alone was perhaps not all rebuilt: only what waits for nothing but a fault is left)
+        _LEFT[doc.Name] = marked - due
+
+    def slotRecomputedObject(self, obj):
+        due = _DUE.get(obj.Document.Name)
+        if due is None:
+            return
+        if _carried_on(obj.Document):
+            if "Touched" in obj.State and obj.Name not in due:
+                _LEFT.setdefault(obj.Document.Name, set()).add(obj.Name)
+            return
+        due.discard(obj.Name)
+        due.update(user.Name for user in obj.InList if user.Document == obj.Document)
+
+    def slotChangedObject(self, obj, prop):
+        doc = obj.Document
+        due = _DUE.get(doc.Name) if doc is not None else None
+        if due is None or prop in OWN:
+            return
+        if _RUNS and "Recompute" in obj.State:
+            for run in _RUNS.values():
+                run.add((doc.Name, obj.Name))
+        elif obj.Name not in due and doc.Name not in _RUNS and not _carried_on(doc) and \
+                not {"Output", "NoRecompute"}.intersection(obj.getTypeOfProperty(prop)):
+            due.add(obj.Name)
+
+    def slotCreatedObject(self, obj):
+        if obj.Document.Name in _DUE:
+            _DUE[obj.Document.Name].add(obj.Name)
+
+    def slotDeletedObject(self, obj):
+        if obj.Document.Name in _DUE:
+            _DUE[obj.Document.Name].update(user.Name for user in obj.InList)
+
+
+def _carried_on(doc):
+    """rebuildretry works out what comes after a failed feature: nothing new for the features themselves."""
+    from . import rebuildretry
+    return doc.Name in rebuildretry._busy
+
+
+_WATCH = []
+
+
+def install():
+    if not _WATCH:
+        _WATCH.append(_Watch())
+        App.addDocumentObserver(_WATCH[0])
+
+
 ERRORS_PAGE, ERRORS_TEXT = "Messages/Errors/Warnings", "Warn me when saving documents with rebuild errors"
 ERRORS_HOOK = []        # checks: callables(doc, bad) -> True (save) / False (cancel) / None (show the box)
 
@@ -132,13 +254,13 @@ ASKED = []
 
 def ask(doc):
     """True to go on with the save (rebuilt or not), False to cancel."""
-    if not needs_rebuild(doc):
+    if not worth_asking(doc):
         return True
     p = App.ParamGet(PARAM)
     kept = p.GetInt("RebuildOnSave", 0)
     if kept in (1, 2):
         if kept == 1:
-            doc.recompute()
+            rebuild(doc)
         return True
     box = QtWidgets.QDialog(Gui.getMainWindow())
     box.setWindowTitle("FreeCAD")
@@ -188,5 +310,5 @@ def ask(doc):
     if again.isChecked():
         p.SetInt("RebuildOnSave", v)
     if v == 1:
-        doc.recompute()
+        rebuild(doc)
     return True

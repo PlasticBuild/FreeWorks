@@ -21,11 +21,12 @@ def _fw_log(site, err):
     except Exception:
         return
 
+from . import viewpixel
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
-from . import naming, paths, smallowance, smedgegeom, smflatten, smtear
+from . import naming, paths, smallowance, smbuild, smedgegeom, smedgemerge, smflatten, smrelief, smtear
 from . import pmboxes
 from .smbaseflange import NOT_YET, RELIEFS, ALLOWANCES, _box, _spin, _active_body
 
@@ -80,18 +81,29 @@ def _root(obj):
         root = None
     if root is None and type(getattr(obj, "Proxy", None)).__name__ == "SMBaseBend":
         root = obj
+    if root is None:        # a part a Swept Flange starts: that holds the sheet metal values
+        root = next((o for o in [obj] + list(getattr(obj, "OutListRecursive", []))
+                     if type(getattr(o, "Proxy", None)).__name__ == "SWSweptFlange" and o.BaseFeature is None), None)
     return root
 
 
 def _edge_on(base, edge):
-    """The base object's edge matching an edge picked on another shape (the preview), else None."""
+    """The base object's edge matching an edge picked on another shape (the preview), else None. Beside a flange that is
+    there already the preview's edge is shorter: then it is the edge of the base object that it is a part of."""
     for i, e in enumerate(base.Shape.Edges, 1):
         if abs(e.Length - edge.Length) < 1e-6 and e.CenterOfMass.distanceToPoint(edge.CenterOfMass) < 1e-6:
+            return "Edge%d" % i
+    import Part
+    first, last = edge.FirstParameter, edge.LastParameter
+    spots = [Part.Vertex(edge.valueAt(first + (last - first) * k)) for k in (0.0, 0.3, 0.5, 1.0)]
+    for i, e in enumerate(base.Shape.Edges, 1):
+        if e.Length > edge.Length and all(e.distToShape(spot)[0] < 1e-6 for spot in spots):
             return "Edge%d" % i
     return None
 
 
-def make(base, edges):
+def make(base, edges, build=True):
+    """A new Edge Flange. The page builds it itself, with its own settings."""
     doc = base.Document
     engine = _engine()
     body = None
@@ -113,16 +125,10 @@ def make(base, edges):
                 obj.radius = root.Radius
             except Exception as _fw_err:
                 _fw_log("smedgeflange.py:101", _fw_err)
-            if hasattr(root, "SWReliefRatio"):
-                obj.UseReliefFactor = bool(root.SWUseReliefRatio)
-                obj.ReliefFactor = root.SWReliefRatio
-                obj.reliefType = RELIEF_TYPES.get(root.SWAutoRelief) or "Rectangle"
-                if root.SWAutoRelief == "Tear":
-                    obj.UseReliefFactor = False
-                    obj.reliefw = smtear.TEAR_WIDTH
-                    obj.reliefd = smtear.depth("Rip", float(obj.radius), smedgegeom.thickness(obj))
+            smrelief.put(obj, smrelief.default(root), float(obj.radius), smedgegeom.thickness(obj))
         smedgegeom.ensure(obj)
         smedgegeom.mark_live(obj)
+        smedgegeom.mark_clears(obj)
         obj.angle = 90.0
         obj.LengthSpec = "Outer Sharp"
         obj.BendType = "Material Inside"
@@ -131,7 +137,8 @@ def make(base, edges):
             base.ViewObject.Visibility = False
         except Exception as _fw_err:
             _fw_log("smedgeflange.py:119", _fw_err)
-        doc.recompute()
+        if build:
+            doc.recompute()
         return obj
     except BaseException:
         try:
@@ -240,7 +247,7 @@ def _near_edge(doc_name, name, sub, point):
         face = obj.Shape.getElement(sub)
         p = App.Vector(*point)
         view = Gui.ActiveDocument.ActiveView
-        x, y = view.getPointOnViewport(p) if hasattr(view, "getPointOnViewport") else view.getPointOnScreen(p)
+        x, y = viewpixel.on_screen(view, p) if hasattr(view, "getPointOnViewport") else viewpixel.on_screen(view, p)
         tol = (view.getPoint(int(x) + NEAR_PX, int(y)) - view.getPoint(int(x), int(y))).Length
         best, best_d = None, None
         for e in face.Edges:
@@ -325,7 +332,7 @@ class EdgePicks:
         if self.obj is None:
             if not subs:
                 return
-            self.obj = self.make(self.base, subs)
+            self.obj = self.make(self.base, subs, build=False)
             self._changed()
             return
         if subs:
@@ -361,7 +368,8 @@ class EdgePicks:
 
     def accept(self):
         self._changed()
-        if not self._report():
+        fine = self._report()
+        if smallowance.report(self) or not fine:        # an allowance out of range is the reason to show
             return False
         self.obj.Document.commitTransaction()
         self._close()
@@ -455,6 +463,14 @@ class Panel(EdgePicks):
         self.vertex.installEventFilter(self._del)
         if obj is not None and getattr(obj, "SWLengthVertex", None) is not None:
             self.vertex.addItem(self._ref_text(obj.SWLengthVertex))
+        self.merge = QtWidgets.QListWidget()
+        self.merge.setObjectName("SWSMLengthMerge")
+        self.merge.setMaximumHeight(28)
+        self.merge.setStyleSheet("QListWidget { background: #e6d6ff; }")
+        self.merge.setToolTip("The parallel edge of another body the flange goes up to. Pick it; Delete removes it.")
+        self.merge.installEventFilter(self._del)
+        if obj is not None and getattr(obj, "SWMergeEdge", None) is not None:
+            self.merge.addItem(self._ref_text(obj.SWMergeEdge))
         self.vertex_box = QtWidgets.QWidget()
         QtWidgets.QVBoxLayout(self.vertex_box).setContentsMargins(0, 0, 0, 0)
         self.vertex_modes = []
@@ -489,6 +505,7 @@ class Panel(EdgePicks):
         f.addRow(self.lengths)
         f.addRow(self.vertex)
         f.addRow(self.vertex_box)
+        f.addRow(self.merge)
         self.specs = QtWidgets.QButtonGroup(length)
         current = obj.LengthSpec if obj else "Outer Sharp"
         from . import pmpics
@@ -507,6 +524,12 @@ class Panel(EdgePicks):
         self.positions = QtWidgets.QButtonGroup(position)
         current = obj.BendType if obj else "Material Inside"
         ours = getattr(obj, "SWPosition", "") if obj is not None else ""
+        # Offset: from the position kept beside it; in an older flange from Bend Outside
+        offset_on = obj is not None and bool(getattr(obj, "SWOffsetOn", False))
+        old = obj is not None and not offset_on and current == "Offset" and not ours
+        if offset_on or old:
+            ours = "Bend Outside" if old else obj.SWOffsetFrom
+            offset_on = True
         row = QtWidgets.QHBoxLayout()               # SolidWorks: a row of five pictures (T5)
         for i, (text, value) in enumerate(POSITIONS):
             b = pmpics.button("SWSMPosition" + text.replace(" ", ""), "flange_position", text,
@@ -524,10 +547,33 @@ class Panel(EdgePicks):
         self.trim.setChecked(bool(getattr(obj, "SWTrimSideBends", False)) if obj is not None else True)
         self.offset_on = QtWidgets.QCheckBox("Offset")
         self.offset_on.setObjectName("SWSMOffsetOn")
-        self.offset_on.setChecked(current == "Offset" and not ours)
-        self.offset = _spin("SWSMOffset", obj.offset.Value if obj else 0.0, -100000.0, 100000.0)
+        self.offset_on.setToolTip("Moves the flange off its position, along the sheet")
+        self.offset_on.setChecked(offset_on)
+        self.offset_end = QtWidgets.QComboBox()
+        self.offset_end.setObjectName("SWSMOffsetEnd")
+        self.offset_end.setToolTip("Offset End Condition")
+        self.offset_end.addItems(smedgegeom.OFFSET_ENDS)
+        self.offset_end.setCurrentText(getattr(obj, "SWOffsetEnd", "Blind") if obj is not None else "Blind")
+        self.offset_reverse = QtWidgets.QCheckBox("Reverse Direction")
+        self.offset_reverse.setIcon(pmvalues.reverse_icon())
+        self.offset_reverse.setObjectName("SWSMOffsetReverse")
+        self.offset_reverse.setChecked(bool(getattr(obj, "SWOffsetReverse", False)) if obj is not None else False)
+        self.offset_ref = QtWidgets.QListWidget()
+        self.offset_ref.setObjectName("SWSMOffsetRef")
+        self.offset_ref.setMaximumHeight(28)
+        self.offset_ref.setStyleSheet("QListWidget { background: #ffd6ec; }")
+        self.offset_ref.setToolTip("The vertex, face or plane the offset goes up to. Pick it; Delete removes it.")
+        self.offset_ref.installEventFilter(self._del)
+        if obj is not None and getattr(obj, "SWOffsetRef", None):
+            self.offset_ref.addItem(self._ref_text(obj.SWOffsetRef))
+        dist = obj.offset.Value if old else obj.SWOffsetDistance.Value if offset_on else 0.0
+        self.offset = _spin("SWSMOffset", dist, -100000.0, 100000.0)
+        self.offset.setToolTip("Offset Distance")
         f.addRow(self.trim)
         f.addRow(self.offset_on)
+        f.addRow(self.offset_end)
+        f.addRow(self.offset_ref)
+        f.addRow(self.offset_reverse)
         f.addRow(self.offset)
 
         allowance = _box("Custom Bend Allowance")
@@ -546,18 +592,19 @@ class Panel(EdgePicks):
         root_k = getattr(root, "SWKFactor", 0.5) if root is not None else 0.5
         self.custom_k.setChecked(k is not None and k >= 0 and abs(k - root_k) > 1e-9)
         self.kfactor = _spin("SWSMKFactor", k if k is not None and k >= 0 else root_k, 0.0, 1.0,
-                             suffix="", decimals=4, step=0.05)
+                             suffix="", step=0.05)
         self.root_k = root_k
         f.addRow(self.custom_k)
         f.addRow(self.allowance)
         f.addRow("K", self.kfactor)
         self.custom = smallowance.CustomAllowance(self.allowance, self.kfactor, f, obj, self._changed)
-        self.custom_k.setChecked(self.custom_k.isChecked() or self.custom.kind() != "K-Factor")
+        self.custom_k.setChecked(self.custom.was_on(self.custom_k.isChecked()))
 
         relief = _box("Custom Relief Type")
         f = relief.layout()
         self.custom_relief = QtWidgets.QCheckBox("Custom Relief Type")
         self.custom_relief.setObjectName("SWSMCustomRelief")
+        smrelief.show_custom(self, obj, root)
         self.relief = QtWidgets.QComboBox()
         self.relief.setObjectName("SWSMRelief")
         self.relief.addItems(RELIEFS)
@@ -567,7 +614,7 @@ class Panel(EdgePicks):
         self.ratio_on = QtWidgets.QCheckBox("Use relief ratio")
         self.ratio_on.setObjectName("SWSMReliefRatioOn")
         self.ratio_on.setChecked(bool(obj.UseReliefFactor) if obj else True)
-        self.ratio = _spin("SWSMReliefRatio", obj.ReliefFactor if obj else 0.5, 0.05, 2.0, suffix="", decimals=2, step=0.05)
+        self.ratio = _spin("SWSMReliefRatio", obj.ReliefFactor if obj else 0.5, 0.05, 2.0, suffix="", step=0.05)
         self.relief_w = _spin("SWSMReliefWidth", obj.reliefw.Value if obj else 1.0, 0.0, 1000.0)
         self.relief_w.setToolTip("Relief width")
         self.relief_d = _spin("SWSMReliefDepth", obj.reliefd.Value if obj else 1.0, 0.0, 1000.0)
@@ -591,6 +638,8 @@ class Panel(EdgePicks):
         params.setProperty("swstyle_pm_title", title)
         params.setProperty("swstyle_pm_icon", "SheetMetal_AddWall")
         self.form = [params, angle, length, position, allowance, relief]
+        self.angle_box = angle
+        self._merge_choice()
 
         if obj is not None:
             for sub in obj.baseObject[1]:
@@ -602,19 +651,24 @@ class Panel(EdgePicks):
         for w in (self.radius, self.gap, self.angle, self.length, self.offset, self.kfactor, self.ratio,
                   self.relief_w, self.relief_d):
             w.valueChanged.connect(self._changed)
-        for w in (self.default_radius, self.invert, self.offset_on, self.custom_k, self.custom_relief, self.ratio_on,
+        for w in (self.default_radius, self.invert, self.offset_on, self.offset_reverse, self.custom_k, self.custom_relief, self.ratio_on,
                   self.trim, self.multi):
             w.toggled.connect(self._changed)
         self.specs.buttonClicked.connect(self._changed)
         self.positions.buttonClicked.connect(self._changed)
         self.relief.currentIndexChanged.connect(self._changed)
         self.end.currentIndexChanged.connect(self._changed)
+        self.offset_end.currentIndexChanged.connect(self._offset_end_changed)
+        self.box = None             # the selection box used last: the next pick goes there
+        self.end.activated.connect(self._end_chosen)
+        self.offset_end.activated.connect(lambda *_: self._use_box(self.offset_ref))
         for b in self.angle_modes + self.vertex_modes:
             b.toggled.connect(self._changed)
         self.pick_error = ""
         self._fill_lengths()
         self._show()
         self.busy = False
+        self.opened_as = smedgegeom.settings(obj)
         if obj is None and not edges:
             self._report()      # the hint: which edge to pick
         Gui.Selection.clearSelection()
@@ -741,22 +795,39 @@ class Panel(EdgePicks):
         _row(self.angle, not face)            # a face picked sets the angle
         for b in self.angle_modes:
             b.setVisible(face)
-        tangent = POSITIONS[max(0, self.positions.checkedId())][0] == "Tangent to Bend" and not self.offset_on.isChecked()
+        tangent = POSITIONS[max(0, self.positions.checkedId())][0] == "Tangent to Bend"
         self.angle.blockSignals(True)
         self.angle.setMinimum(90.0 if tangent else 0.01)      # SolidWorks: Tangent to Bend needs 90 or more
         self.angle.blockSignals(False)
         profile = obj is not None and getattr(obj, "SWProfile", None) is not None
-        self.profile.setVisible(obj is not None and self.edges.count() == 1)
+        self._merge_choice()
+        merge = self.end.currentText() == smedgemerge.END and not profile
+        self.profile.setVisible(obj is not None and self.edges.count() == 1 and not merge)
         vertex = self.end.currentText() == "Up To Vertex"
         self.end.setVisible(not profile)      # an edited flange profile sets the length
-        _row(self.length, not vertex and not profile)
-        many = self.edges.count() > 1 and not vertex and not profile
+        _row(self.length, not vertex and not profile and not merge)
+        many = self.edges.count() > 1 and not vertex and not profile and not merge
         self.multi.setVisible(many)
         self.lengths.setVisible(many and self.multi.isChecked())
         self.vertex.setVisible(vertex)
         self.vertex_box.setVisible(vertex)
+        # Up To Edge And Merge: where the two edges lie sets the wall's angle and length
+        from .filletpm import box_visible
+        self.merge.setVisible(merge)
+        box_visible(self.angle_box, not merge)
+        _row(self.gap, not merge)
+        for w in [self.invert, self.trim, self.offset_on] + self.specs.buttons():
+            w.setVisible(not merge)
+        for i, b in enumerate(self.positions.buttons()):
+            b.setVisible(not merge or POSITIONS[i][0] in smedgemerge.POSITIONS)
+        if merge and POSITIONS[max(0, self.positions.checkedId())][0] not in smedgemerge.POSITIONS:
+            self.positions.button(0).setChecked(True)
         self.tear.show(True)
-        self.offset.setVisible(self.offset_on.isChecked())
+        on, end = self.offset_on.isChecked() and not merge, self.offset_end.currentText()
+        self.offset_end.setVisible(on)
+        self.offset_ref.setVisible(on and end != "Blind")
+        for w in (self.offset, self.offset_reverse):
+            w.setVisible(on and end in ("Blind", "Offset From Surface"))
         self.custom.show(True)
         tear = self.relief.currentText() == "Tear"
         self.ratio_on.setVisible(not tear)
@@ -764,6 +835,37 @@ class Panel(EdgePicks):
         _row(self.ratio, ratio and not tear)
         _row(self.relief_w, not ratio and not tear)
         _row(self.relief_d, not ratio and not tear)
+
+    def _merge_choice(self):
+        """Up To Edge And Merge is offered when the part has another body to go to."""
+        chosen = self.obj is not None and getattr(self.obj, "SWLengthEnd", "") == smedgemerge.END
+        bodies = len(self.base.Shape.Solids) if self.base is not None else 0
+        if self.end.findText(smedgemerge.END) < 0 and (bodies > 1 or chosen):
+            self.end.blockSignals(True)
+            self.end.addItem(smedgemerge.END)
+            if chosen:
+                self.end.setCurrentText(smedgemerge.END)
+            self.end.blockSignals(False)
+
+    def _end_chosen(self, *_args):
+        if self.end.currentText() != smedgemerge.END:
+            self._use_box(self.vertex)
+            return
+        self._use_box(self.merge)
+        if self.merge.count() == 0 and self.edges.count() > 1:      # both edges were picked before the end condition
+            sub = self.edges.takeItem(1).text()
+            while self.edges.count() > 1:
+                self.edges.takeItem(1)
+            self._apply_edges()
+            self._merge_to(sub)
+
+    def _merge_to(self, sub):
+        obj = self.obj
+        smedgegeom.ensure(obj)
+        obj.SWMergeEdge = (self.base, [sub])
+        self.merge.clear()
+        self.merge.addItem(self._ref_text(obj.SWMergeEdge))
+        self._changed()
 
     def _turn_on(self, check, on=True):
         """A box used by hand turns its option on (Use default radius off for a radius typed, and so on)."""
@@ -795,10 +897,18 @@ class Panel(EdgePicks):
         for w in (self.relief_w, self.relief_d):
             w.valueChanged.connect(lambda *_: (self._turn_on(self.custom_relief), self._turn_on(self.ratio_on, False)))
 
-        def position(b):
-            if POSITIONS[self.positions.id(b)][1] is not None:
-                self._turn_on(self.offset_on, False)        # a position Offset can't use: Offset off
-        self.positions.buttonClicked.connect(position)
+    def _use_box(self, box):
+        self.box = box
+
+    def _offset_end_changed(self, *args):
+        """Another end condition: a reference of the other kind goes (a vertex for a face, a face for a vertex)."""
+        end, obj = self.offset_end.currentText(), self.obj
+        if not self.busy and obj is not None and getattr(obj, "SWOffsetRef", None):
+            vertex = obj.SWOffsetRef[1] and obj.SWOffsetRef[1][0].startswith("Vertex")
+            if end != "Blind" and bool(vertex) != (end == "Up To Vertex"):
+                obj.SWOffsetRef = None
+                self.offset_ref.clear()
+        self._changed()
 
     def _changed(self, *args):
         if self.busy:
@@ -825,27 +935,24 @@ class Panel(EdgePicks):
         obj.SWTrimSideBends = self.trim.isChecked()
         obj.SWMultiLength = self.multi.isChecked()
         obj.SWEdgeLengths = self.edge_lengths()
-        if self.offset_on.isChecked():
-            obj.SWPosition = ""
-            obj.BendType = "Offset"
-            obj.offset = self.offset.value()
-        else:
-            text, value = POSITIONS[max(0, self.positions.checkedId())]
-            obj.SWPosition = "" if value is not None else text
-            obj.BendType = value or "Offset"
+        text, value = POSITIONS[max(0, self.positions.checkedId())]
+        obj.SWOffsetOn = self.offset_on.isChecked()
+        obj.SWOffsetFrom = text
+        obj.SWOffsetEnd = self.offset_end.currentText()
+        obj.SWOffsetReverse = self.offset_reverse.isChecked()
+        obj.SWOffsetDistance = self.offset.value()
+        obj.SWPosition = "" if value is not None or obj.SWOffsetOn else text
+        obj.BendType = "Offset" if obj.SWOffsetOn else value or "Offset"
         try:
-            obj.kfactor = smallowance.k_for(self, obj, self.angle.value()) if self.custom_k.isChecked() else self.root_k
-            self.custom.save(obj)
+            angle = smedgemerge.angle(obj) if smedgemerge.is_on(obj) else self.angle.value()
+            obj.kfactor = smallowance.k_for(self, obj, angle) if self.custom_k.isChecked() else self.root_k
+            self.custom.save(obj, self.custom_k.isChecked())
         except Exception as _fw_err:
             _fw_log("smedgeflange.py:777", _fw_err)
-        if self.custom_relief.isChecked():
-            obj.reliefType = RELIEF_TYPES.get(self.relief.currentText()) or "Rectangle"
-            obj.UseReliefFactor = self.ratio_on.isChecked()
-            obj.ReliefFactor = self.ratio.value()
-            obj.reliefw = self.relief_w.value()
-            obj.reliefd = self.relief_d.value()
-            self.tear.apply(obj, float(obj.radius), smedgegeom.thickness(obj))
-        obj.Document.recompute()
+        smrelief.apply(self, obj, _root(self.base), smedgegeom.thickness(obj))
+        if smedgegeom.page_changed(self, obj):
+            smedgegeom.mark_clears(obj)
+        smbuild.rebuild(self, obj, () if obj.SWMultiLength else ("SWEdgeLengths",))
         self._place_profile()
         self._report()
         smallowance.report(self)
@@ -903,6 +1010,30 @@ class Panel(EdgePicks):
             return EdgePicks.addSelection(self, doc, name, sub, point)
         from . import safe_later as _sl; _sl.later(0, lambda: self._picked_other(doc, name, sub), self, "angle_face")
 
+    def _picked(self, doc_name, name, sub):
+        """An edge: with Up To Edge And Merge the flange has one edge, the next one is where it goes."""
+        obj, picked = self.obj, App.getDocument(doc_name).getObject(name)
+        if obj is None or picked is None or self.edges.count() == 0 or self.end.currentText() != smedgemerge.END:
+            EdgePicks._picked(self, doc_name, name, sub)
+            return
+        try:
+            Gui.Selection.clearSelection()
+        except Exception as _fw_err:
+            _fw_log("smedgeflange.py:merge", _fw_err)
+        if picked is not self.base:
+            sub = _edge_on(self.base, picked.Shape.getElement(sub))
+        if sub is not None and sub != self.edges.item(0).text():
+            self._merge_to(sub)
+
+    def _report(self):
+        """Without the second edge there is nothing to make yet."""
+        good = EdgePicks._report(self)
+        if good and self.end.currentText() == smedgemerge.END and self.merge.count() == 0:
+            self.error.setText("Select a parallel edge of the other body.")
+            self.error.setVisible(True)
+            return False
+        return good
+
     def _picked_other(self, doc_name, name, sub):
         try:
             Gui.Selection.clearSelection()
@@ -924,7 +1055,11 @@ class Panel(EdgePicks):
                 return
         smedgegeom.ensure(obj)
         plane = not sub and "Plane" in picked.TypeId
-        if sub.startswith("Face") or plane:
+        if self._takes_offset(sub, plane):
+            obj.SWOffsetRef = (picked, [sub or ""])
+            self.offset_ref.clear()
+            self.offset_ref.addItem(self._ref_text(obj.SWOffsetRef))
+        elif sub.startswith("Face") or plane:
             obj.AngleFaceReference = (picked, [sub or ""])
             self.angle_face.clear()
             self.angle_face.addItem(self._ref_text(obj.AngleFaceReference))
@@ -941,6 +1076,23 @@ class Panel(EdgePicks):
         else:
             return
         self._changed()
+
+    def _takes_offset(self, sub, plane):
+        """The pick is for the offset's box: one of its kind, and no other box that takes it was used after it."""
+        end = self.offset_end.currentText()
+        if not self.offset_on.isChecked() or end == "Blind":
+            return False
+        if end == "Up To Vertex":
+            if not sub.startswith("Vertex"):
+                return False
+            other, wanted = self.vertex, self.end.currentText() == "Up To Vertex"
+        else:
+            if not (sub.startswith("Face") or plane):
+                return False
+            other, wanted = self.angle_face, True
+        if self.box is self.offset_ref or not wanted:
+            return True
+        return self.box is not other and self.offset_ref.count() == 0
 
     def _on_base(self, item, sub):
         if item is None or self.base is None:
@@ -968,6 +1120,16 @@ class Panel(EdgePicks):
             self.vertex.clear()
             if obj is not None:
                 obj.SWLengthVertex = None
+            self._changed()
+        elif self.merge.hasFocus():
+            self.merge.clear()
+            if obj is not None:
+                obj.SWMergeEdge = None
+            self._changed()
+        elif self.offset_ref.hasFocus():
+            self.offset_ref.clear()
+            if obj is not None and "SWOffsetRef" in obj.PropertiesList:
+                obj.SWOffsetRef = None
             self._changed()
         else:
             EdgePicks.remove_current(self)
@@ -1169,6 +1331,8 @@ class _DeleteKey(QtCore.QObject):
         if event.type() == QtCore.QEvent.KeyPress and event.key() in (QtCore.Qt.Key_Delete, QtCore.Qt.Key_Backspace):
             self.panel.remove_current()
             return True
+        if event.type() == QtCore.QEvent.FocusIn and hasattr(self.panel, "_use_box"):
+            self.panel._use_box(watched)
         return False
 
 
@@ -1221,6 +1385,7 @@ def register():
     if COMMAND not in Gui.listCommands():
         Gui.addCommand(COMMAND, Command())
     smedgegeom.patch()
+    smrelief.patch()
     view = _engine().SMViewProviderTree
     if "setEdit" not in _patched:
         _patched["setEdit"] = view.setEdit

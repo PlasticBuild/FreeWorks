@@ -26,6 +26,7 @@ def _fw_log(site, err):
         return
 
 import re
+import sys
 
 import FreeCAD as App
 
@@ -205,17 +206,43 @@ def _restoring(doc):
 class _Observer:
     def __init__(self):
         self.busy = False
+        self.fresh = {}         # features made in this turn of the event loop: (document, name) -> label
 
     def slotCreatedObject(self, obj):
         prefix = FEATURE_NAMES.get(obj.TypeId)
         if prefix is None or self.busy:
             return
         doc = obj.Document
-        # A fresh object carries its Name as Label; anything else came from a
-        # file, a paste or an undo and keeps what it has.
-        if _restoring(doc) or obj.Label != obj.Name or not _default_label(obj):
+        # A fresh object carries its Name as Label, or on FreeCAD 26.3 the first free label of its kind:
+        # the second sketch is Sketch001 and reads "Sketch", because the first one reads Sketch1 by then.
+        # Anything else came from a file, a paste or an undo and keeps what it has.
+        if _restoring(doc) or getattr(doc, "Transacting", False) or not self._fresh_label(obj, prefix):
             return
-        self._set(obj, next_label(doc, prefix))
+        label = next_label(doc, prefix)
+        self._set(obj, label)
+        if QtCore is not None:
+            if not self.fresh:
+                QtCore.QTimer.singleShot(0, self.fresh.clear)
+            self.fresh[(doc.Name, obj.Name)] = label
+
+    @staticmethod
+    def _fresh_label(obj, prefix):
+        """FreeCAD's own label, or the bare word a page of this add-on makes the feature with (Mirror, LPattern)."""
+        return _default_label(obj) or (re.sub(r"\d+$", "", obj.Name) == prefix and obj.Label in (prefix, obj.Name))
+
+    def _keep_fresh(self, obj):
+        """FreeCAD 26.3's own commands write a label right after they make a feature ("Sketch" for
+        Sketch001, once the first one reads Sketch1): the running number goes back. A command's lines run
+        as "<string>"; a label written by a macro or an importer stays."""
+        label = self.fresh.get((obj.Document.Name, obj.Name))
+        if label is None or obj.Label == label or not self._fresh_label(obj, FEATURE_NAMES[obj.TypeId]):
+            return
+        try:
+            where = sys._getframe(2).f_code.co_filename
+        except ValueError:
+            where = "<string>"      # no Python on the stack: FreeCAD wrote it itself
+        if where == "<string>":
+            self._set(obj, label)
 
     def slotActivateDocument(self, doc):
         # FreeCAD 1.1 tells Python observers nothing when a file finishes opening; an opened
@@ -228,6 +255,8 @@ class _Observer:
     def slotChangedObject(self, obj, prop):
         # FreeCAD gives a new origin's planes their label ("XY-plane") and then
         # their Role right after creating them; rename once both are set.
+        if prop == "Label" and self.fresh and not self.busy:
+            self._keep_fresh(obj)
         if prop not in ("Label", "Role") or self.busy or obj.TypeId != "App::Plane":
             return
         name = PLANE_NAMES.get(getattr(obj, "Role", ""))

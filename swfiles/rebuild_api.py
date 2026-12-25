@@ -15,10 +15,13 @@ import Part
 import Sketcher
 
 try:
-    from . import rebuild as rb
+    from . import filletguard, kept_tolerances, named_fillet, rebuild as rb
     from .slot_bores import build_slot_bores, selected_slot_profile
 except ImportError:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.environ.get("SWA_DIR", "."))
+    import filletguard  # noqa: E402
+    import kept_tolerances  # noqa: E402
+    import named_fillet  # noqa: E402
     import rebuild as rb  # noqa: E402  (shared helpers: variants, mismatch, dress-ups)
     from slot_bores import build_slot_bores, selected_slot_profile
 
@@ -65,6 +68,18 @@ def common_shape(a, b):
         except Exception:
             pass
     return a.common(b)
+
+
+def slab_volume(shape, bb, a, b):
+    """The volume of shape (bb: its bounding box) between the heights a and b. OpenCASCADE can return nothing, without an
+    error, for a slab whose faces lie exactly in faces of the shape (AX-103B Boss-Extrude3: 0 of 17,498 mm3). What lies
+    below and above is measured too, and all three must add up to the whole; ValueError when they don't."""
+    ends = [bb.ZMin - 1, max(a, bb.ZMin - 1), min(b, bb.ZMax + 1), bb.ZMax + 1]
+    parts = [common_shape(shape, Part.makeBox(bb.XLength + 2, bb.YLength + 2, high - low, V(bb.XMin - 1, bb.YMin - 1, low))).Volume
+             if high - low > 1e-7 else 0.0 for low, high in zip(ends, ends[1:])]
+    if abs(sum(parts) - shape.Volume) > 1e-3 * shape.Volume:
+        raise ValueError("the slabs of a solid don't add up")
+    return parts[1]
 
 
 _VALID_SEEN = {}       # (hashCode, ShapeType) -> (the shape itself, kept alive so its TShape cannot be reused; its tolerances)
@@ -165,7 +180,8 @@ def _points_stop(rebuilder):
     """pointstop r1: the point count over the stored solid's lattice runs one Python inside-test per point and
     did not look at the clock (SyringePart1 tree on 26.3: one feature's count ran 837 s past a 240 s part
     budget). Checked once per lattice slab; past the part budget the count stops and the boolean's own answer
-    stands. Switch Mod/FreeWorks/SolidWorksFiles PointCountStopsAtBudget (FW_POINTS_STOP=0/1)."""
+    stands. So does a count that takes POINTS_WAIT seconds, and there is no other one for the part: AX-122A spent all
+    its time in one, 250 s, to open as a plain body. Switch Mod/FreeWorks/SolidWorksFiles PointCountStopsAtBudget (FW_POINTS_STOP=0/1)."""
     env = os.environ.get("FW_POINTS_STOP")
     on = env == "1" if env in ("0", "1") else True
     if env not in ("0", "1"):
@@ -176,7 +192,14 @@ def _points_stop(rebuilder):
             on = True
     if not on:
         return lambda: False
-    return rebuilder.over_budget
+    import time
+    until = time.monotonic() + rebuilder.POINTS_WAIT
+
+    def stop():
+        if time.monotonic() > until:
+            rebuilder._points_late = True
+        return rebuilder.__dict__.get("_points_late", False) or rebuilder.over_budget()
+    return stop
 
 
 def _full_round_on():
@@ -242,6 +265,42 @@ def _chamfer_per_edge_flip():
             "ChamferPerEdgeFlip", True)
     except Exception:
         return False
+
+
+def _end_on_next(o, side=""):
+    """Up To Next: up to all faces of the solid before it, so every part of the profile stops where it first meets
+    that solid. FreeCAD's Up To First takes one face ahead for the whole profile, and goes past a hollow solid or
+    finds none (pin Extrude2, over the ring's bore). The number of faces is kept on the feature: by it swstyle.upbody
+    knows this end, and names the faces again whenever that solid is rebuilt."""
+    base = o.BaseFeature
+    if base is None or "UpToShape" + side not in o.PropertiesList:
+        raise ValueError("no solid to end on")
+    faces = tuple("Face%d" % (i + 1) for i in range(len(base.Shape.Faces)))
+    o.addProperty("App::PropertyInteger", "FwUpToNext" + side, "Part Design", "Up To Next: the faces in Up To Shape",
+                  0, False, True)
+    setattr(o, "FwUpToNext" + side, len(faces))
+    setattr(o, "Type" + side, "UpToShape")
+    setattr(o, "UpToShape" + side, [(base, faces)])
+
+
+def _is_a(piece, kind):
+    """The face or edge is of this kind. One that FreeCAD does not wrap is of none: the point of a ball corner and an
+    offset curve raise "undefined curve type"."""
+    try:
+        return isinstance(piece.Surface if piece.ShapeType == "Face" else piece.Curve, kind)
+    except Exception:
+        return False
+
+
+def _file_end_walls_on():
+    value = os.environ.get("FW_FILE_END_WALLS")
+    if value is not None:
+        return value != "0"
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks/SolidWorksFiles").GetBool(
+            "FileEndWhenWallsStand", True)
+    except Exception:
+        return True
 
 
 def refine_tolerance_guard_on():
@@ -316,11 +375,51 @@ class TreeTimeout(Exception):
     """The feature tree rebuild ran past its time budget: the part opens as an imported body instead."""
 
 
+def _build_in_window(doc):
+    """Makes the FreeCAD window ready for building a tree in this document. Returns the call that puts it back.
+
+    1. A pattern or Mirror being tried stands past the Tip. In the window that is the place under the rollback bar, where
+       nothing is rebuilt, so every one of them failed and the part opened as a plain body.
+    2. FreeCAD draws the progress bar in its status bar again at every step of every cut. The thousands of trial cuts of
+       a tree then took two to three times as long as without a window."""
+    hold = sys.modules.get("swstyle.rollbackhold")
+    building = getattr(hold, "building", set())
+    first = doc.Name not in building
+    building.add(doc.Name)
+    still = []
+    if App.GuiUp:
+        try:
+            import FreeCADGui as Gui
+            from PySide import QtWidgets
+            still = [bar for bar in Gui.getMainWindow().statusBar().findChildren(QtWidgets.QProgressBar) if bar.updatesEnabled()]
+            for bar in still:
+                bar.setUpdatesEnabled(False)
+        except Exception:
+            pass
+
+    def back():
+        if first:
+            building.discard(doc.Name)
+        for bar in still:
+            try:
+                bar.setUpdatesEnabled(True)
+            except Exception:  # the window was closed
+                pass
+    return back
+
+
+def _slow_faces(shape):
+    """The shape has a face on which OCC can stay for ever when it meets one that is nearly the same."""
+    return any(face.Surface.TypeId not in ("Part::GeomPlane", "Part::GeomCylinder") for face in shape.Faces)
+
+
 class ApiRebuilder(rb.Rebuilder):
     # Time budgets (seconds). A part inside an assembly must not freeze FreeCAD (food_processor.sldasm
     # hung > 600 s in an extrude's variant search). Past FEATURE_BUDGET (90 s: 1.Piston Mirror1 needs more than 30 s to reach 0 %) a feature keeps the best variant
     # built so far; past TREE_BUDGET the rebuild stops and the part opens as an imported body.
     TREE_BUDGET = float(os.environ.get("FW_TREE_BUDGET", "240"))
+    # with the window of import_wait open, where the person sees how far it is and can stop it, a tree may take longer
+    WAIT_BUDGET = float(os.environ.get("FW_WAIT_BUDGET", "900"))
     FEATURE_BUDGET = float(os.environ.get("FW_FEATURE_BUDGET", "90"))
     # one variant slower than this (build + recompute + score) ends the search once something has built
     SLOW_VARIANT = float(os.environ.get("FW_SLOW_VARIANT", "30"))
@@ -328,6 +427,10 @@ class ApiRebuilder(rb.Rebuilder):
     # the time of the washers and pins opened after them (food_processor r18: gears/base plate used
     # ~390 of 420 s, the 6 simple parts after them got 0 s and opened imported)
     ASM_PART_BUDGET = float(os.environ.get("FW_ASM_PART_BUDGET", "60"))
+    # when the part will open as an imported body whatever comes (see tree_lost)
+    LOST_SHARE = 0.20
+    LOST_SECONDS = 20.0
+    LOST_NEAR = 2.0
 
     def part_budget(self):
         """Seconds this part's rebuild may use: TREE_BUDGET alone, or inside tree_deadline its share of
@@ -345,6 +448,8 @@ class ApiRebuilder(rb.Rebuilder):
             share = left / max(1, total - started) if total else left / 2.0
             budget = min(budget, self.ASM_PART_BUDGET, share)
             _SHARED_PARTS["started"] = started + 1
+        elif self.__dict__.get("_wait") is not None:
+            budget = max(budget, self.WAIT_BUDGET)
         self._part_budget = budget
         return budget
 
@@ -356,6 +461,9 @@ class ApiRebuilder(rb.Rebuilder):
         now = time.monotonic()
         t0 = self.__dict__.setdefault("_tree_t0", now)
         shared = _SHARED_DEADLINE[0]
+        wait = self.__dict__.get("_wait")
+        if wait is not None and wait.look():
+            return True
         if self.__dict__.get("_stop_invalid"):
             return True   # vtrefine r2: see _note_validity
         return now - t0 > self.part_budget() or (shared is not None and now > shared)
@@ -374,6 +482,8 @@ class ApiRebuilder(rb.Rebuilder):
         except Exception:
             return self._checked_common(shape)
         known = self._same_shape_common(shape)
+        if known is None and self._lines_first():
+            known = self._lined_far(shape)
         if known is not None:
             return known
         hint = self.__dict__.get("_local_hint")
@@ -562,7 +672,7 @@ class ApiRebuilder(rb.Rebuilder):
         if _syr_switch("FW_SLIVER_PIECE", "SliverPieceSkip") and min(abs(a.Volume), abs(b.Volume)) <= tiny:
             self._sliver_pieces = self.__dict__.get("_sliver_pieces", 0) + 1
             return 0.0
-        raw = common_volume(a, b)
+        raw = self._occ_common(a, b)
         if os.environ.get("FW_PIECE_NUDGE", "1") == "0":
             return raw
         if os.environ.get("FW_NUDGE_SKIP_FULL", "1") != "0":
@@ -578,7 +688,7 @@ class ApiRebuilder(rb.Rebuilder):
                 moved = a.copy()
                 d = self.NUDGE * sign
                 moved.translate(V(d, 0.7 * d, 0.4 * d))
-                best = max(best, common_volume(moved, b))
+                best = max(best, self._occ_common(moved, b))
             least = min(abs(a.Volume), abs(b.Volume))
             return min(best, least)
         except Exception:
@@ -660,6 +770,17 @@ class ApiRebuilder(rb.Rebuilder):
         (mismatch and choice_score then refuse the shape). The cuts are not used instead: on these shapes
         OpenCascade's cut can run for minutes."""
         self._booleans = self.__dict__.get("_booleans", 0) + 1
+        if self._torn(shape):
+            lined = self._lined_common(shape)
+            self._remember_common(shape, lined or 0.0)
+            return lined or 0.0
+        if self._lines_first():
+            lined = self._lined_far(shape)
+            if lined is None and self._is_stored(shape):
+                lined = min(abs(shape.Volume), self.ref_vol)
+                self._remember_common(shape, lined)
+            if lined is not None:
+                return lined
         if self.__dict__.get("_coarse_fuzz", 0) >= self.COARSE_FIRST_AFTER:
             # sgcommon r1: the stored solid has already given a wrong 0 that the coarse pair corrected this many
             # times (shaft gear: every later feature's booleans, about 3 s each), so the coarse common is asked first
@@ -668,16 +789,183 @@ class ApiRebuilder(rb.Rebuilder):
             if first is not None:
                 self._remember_common(shape, first)
                 return first
-        common = common_volume(shape, self.ref)
+        common = self._occ_common(shape, self.ref)
         if (common <= 1e-9 * max(1.0, self.ref_vol) or self._near_zero_common(shape, common)) \
                 and not self._thin_box_overlap(shape):
-            again = self._coarse_fuzz_common(shape)
+            self._empty = self.__dict__.get("_empty", 0) + 1
+            if self.__dict__.get("_slow_common") and self._lines_first() and self._lined_common(shape) is None:
+                # neither way can measure it, and all that follows asks OCC again: 150 s for one trial round of pipe
+                # conector. A shape like that is mostly broken; it counts as sharing nothing
+                self._remember_common(shape, common)
+                return common
+            again = min(abs(shape.Volume), self.ref_vol) if self._is_stored(shape) else self._lined_common(shape)
+            if again is None:
+                again = self._coarse_fuzz_common(shape)
             common = max(common, again if again is not None else self._nudged_common(shape, common))
+        else:
+            self._empty = 0
+            common = self._believed(shape, common)
         least = min(abs(shape.Volume), self.ref_vol)
         if least < common <= least + 5e-3 * max(1.0, self.ref_vol):
             common = least
         self._remember_common(shape, common)
         return common
+
+    TORN = 0.1                # mm; the corners of a good fillet have up to 0.02
+
+    def _torn(self, shape):
+        """True when a corner of the shape is only held together by a wide tolerance: OCC has bridged a tear there and calls it valid. Its
+        common volume with the stored solid can then take minutes and more (AX 116 A Fillet1), so it is never asked for."""
+        return max((vertex.Tolerance for vertex in shape.Vertexes), default=0.0) > self.TORN
+
+    LINED_AGREE = 3e-3        # share of the stored solid that OCC's common may be away from the one along lines
+    AGREED_PER_FEATURE = 4
+
+    def _believed(self, shape, common):
+        """OCC's common, or the one along lines where the two are further apart than LINED_AGREE. OCC can answer with a
+        wrong volume and no error where faces coincide: the whole solid (AX-103B, every trial of its fillets), or
+        anything else (pipe conector: 6.8 % off for 26.0 %, so its mirrored boss and its hole looked wrong).
+        Checked until OCC was right AGREED_PER_FEATURE times in one feature; an answer of a whole solid always is."""
+        least = min(abs(shape.Volume), self.ref_vol)
+        held = self.__dict__.get("_occ_agreed")
+        if not held or held[0] != len(self.log):
+            held = self._occ_agreed = [len(self.log), 0]
+        if held[1] >= self.AGREED_PER_FEATURE and abs(common - least) > 1e-5 * least:
+            return common
+        lined = self._lined_common(shape)
+        if lined is None or abs(lined - common) <= self.LINED_AGREE * self.ref_vol:
+            held[1] += 1
+            return common
+        if not self.__dict__.get("_occ_wrong"):
+            self._occ_wrong = True
+            self.note("part", "overlap measured along lines", kind="search", common=round(lined, 3),
+                      opencascade=round(common, 3))
+        return lined
+
+    EMPTY_IN_A_ROW = 3
+    SLOW_COMMON = 4.0
+    LINED_NEAR = 0.025        # more than part.DETAIL_TOLERANCE, so OCC has the last word on a tree close to that limit
+
+    def _lined_common(self, shape, finer=1):
+        """The common volume with the stored solid measured along 40000 lines (overlap.py), to about 0.05 %, in about a
+        second. For the solids whose common OCC gives as 0: asking it again with other tolerances and counting points
+        took 70 to 90 % of the time of the slowest parts, up to a minute each time. None: the old ways decide."""
+        from . import overlap
+        try:
+            if not shape.BoundBox.intersect(self.ref.BoundBox):
+                return None
+            return overlap.common(shape, self.ref, self.__dict__.setdefault("_ref_mesh_%d" % finer, []), finer,
+                                  self.__dict__.get("_threaded", 0.0))
+        except Exception:
+            return None
+
+    def _is_stored(self, shape):
+        """True when the shape is the stored solid: points inside every face of each lie on the other. A finished part is
+        where OCC does worst: on AX132 C one common took 134 s, came out wrong, and the right fillet was thrown away."""
+        from . import overlap
+        try:
+            return overlap.same(shape, self.ref)
+        except Exception:
+            return False
+
+    def final_mismatch(self, shape):
+        """mismatch of the finished solid. One that was measured along lines and lies within 0.15 % of a limit of part.py
+        is measured again along four times as many, on finer meshes (AX-103A: 2.008 % off, and 1.99 % in truth). Not
+        for the trials before: two of them can only be compared when both are measured alike."""
+        import time
+        from .part import DETAIL_TOLERANCE, TOLERANCE
+        err = self.mismatch(shape)
+        if shape is None or not self.ref_vol:
+            return err
+        if min(abs(err / self.ref_vol - limit) for limit in (TOLERANCE, DETAIL_TOLERANCE)) > 0.0015:
+            return err
+        start = time.monotonic()
+        if self._lined_err(shape) != err or time.monotonic() - start > 3.0:
+            return err              # OCC measured it, or the finer meshes take a minute and more (AX-149B)
+        finer = self._lined_err(shape, 4)
+        return err if finer is None else finer
+
+    def _lined_err(self, shape, finer=1):
+        """mismatch of the shape measured along lines, or None."""
+        common = self._lined_common(shape, finer)
+        if common is None:
+            return None
+        return max(0.0, abs(shape.Volume) + self.ref_vol - 2 * min(common, abs(shape.Volume), self.ref_vol))
+
+    def _measured_alike(self, shape, err, base, before):
+        """(err, before), the mismatch of the shape and of its base, both along lines when OCC could measure the base
+        only. The two ways differ by up to 0.09 %, more than a small fillet changes (AX-149B Fillet4: 0.279 % by OCC
+        without it, 0.375 % along lines with it, and 0.367 % along lines without it)."""
+        if base is None or not before < err < before + 3e-3 * self.ref_vol or self._lined_err(shape) != err:
+            return err, before
+        lined = self._lined_err(base)
+        return err, (before if lined is None else lined)
+
+    def _occ_common(self, a, b):
+        """common_volume(a, b); one that takes SLOW_COMMON seconds is remembered for _lines_first."""
+        import time
+        if b is self.ref and (self.__dict__.get("_common_hangs") or self.__dict__.get("_named_round") and self._free_form(a)):
+            # a Fillet on edges that the file names: OCC doesn't come back from some of them (CrutchPart4 Fillet4)
+            common = None if self.__dict__.get("_common_hangs") else self._common_in_time(a)
+            if common is None:
+                self._common_hangs = True
+                common = self._lined_common(a)
+            if common is not None:
+                return common
+        start = time.monotonic()
+        common = common_volume(a, b)
+        if time.monotonic() - start > self.SLOW_COMMON:
+            self._slow_common = True
+        return common
+
+    @staticmethod
+    def _free_form(shape):
+        return any(type(face.Surface).__name__ == "BSplineSurface" for face in shape.Faces)
+
+    COMMON_WAIT = 20.0
+
+    def _common_in_time(self, shape):
+        """The volume this shape has in common with the stored solid, by OCC in a process of its own, or None when that
+        takes too long. With 51 rounds of 1 mm on model mania 2006 it had not come back after four minutes."""
+        from . import cut_in_time
+        try:
+            both = cut_in_time.common(shape, self.ref, self.COMMON_WAIT, COMMON_FUZZ if fuzzy_common_on() else None)
+        except Exception:
+            both = None
+        return None if both is None else abs(both.Volume)
+
+    def _lines_first(self):
+        """True when OCC is not the first to be asked for a common volume with the stored solid: its last
+        EMPTY_IN_A_ROW answers were 0, or one took SLOW_COMMON seconds (the parts that run out of time spend 10 to
+        30 s on each)."""
+        return self.__dict__.get("_empty", 0) >= self.EMPTY_IN_A_ROW or self.__dict__.get("_slow_common", False) \
+            or self.__dict__.get("_occ_wrong", False)
+
+    def _lined_far(self, shape):
+        """_lined_common of a shape that is more than LINED_NEAR away from the stored solid, else None: closer than
+        that OCC decides, because whether a chamfer fits can depend on 0.01 %. Not while a boss, a cut or another
+        feature of the main shape is built, or a fillet on edges that the file names (_lines_do): its variants are
+        measured along the same lines, so what they have in common counts alike for each, and OCC takes 10 s for every
+        one (Model mania 2003 ran out of time)."""
+        main = self.__dict__.get("_lines_do", False) or self.__dict__.get("_threaded", 0.0)
+        if main:
+            for held, lined in self.__dict__.get("_near_memo", ()):
+                if held.isSame(shape):
+                    return lined
+        else:
+            near = self.__dict__.get("_lined_near")
+            if near is not None and near.isSame(shape):
+                return None
+        lined = self._lined_common(shape)
+        if lined is not None and abs(shape.Volume) + self.ref_vol - 2 * lined > self.LINED_NEAR * self.ref_vol:
+            self._remember_common(shape, lined)
+            return lined
+        if main and lined is not None:
+            # kept apart from _remember_common: a fillet after it compares with what OCC says of this shape
+            self._near_memo = [(shape, lined)] + self.__dict__.get("_near_memo", [])[:self.SAME_SHAPE_MEMO - 1]
+            return lined
+        self._lined_near = shape
+        return None
 
     THIN_OVERLAP = 0.03
     COARSE_FUZZ = (1e-4, 1e-3)   # mm
@@ -852,6 +1140,7 @@ class ApiRebuilder(rb.Rebuilder):
             held = self._ref_inside = (self.ref, {})
         return held[1]
 
+    POINTS_WAIT = 30.0      # seconds that one count may take
     POINTS_TRUST = 0.15  # the lattice must count the stored solid's own volume within this share
     # r135: off by default (FW_POINTS_MESH=1 on). On 51 parts it made ValveBluePart1's scoring fast and right, but the
     # tessellation is slow on gear patterns: shaft gear "tooth copies" 211 s -> 459 s (14.6 -> 47.7 %), middle-gear
@@ -1080,6 +1369,68 @@ class ApiRebuilder(rb.Rebuilder):
         v = abs(shape.Volume)
         return max(self.ref_vol - v, 0.0) + 2 * max(v - self.ref_vol, 0.0) - 2e-6 * self.ref_vol
 
+    def _shapes(self, g):
+        """True when feature g gives the part its main shape: no sketch or plane, no fillet, chamfer or thread."""
+        from .part import DETAIL_KINDS
+        kind = g.get("kind") or ("sketch" if "sketch" in g else None)
+        return not (g.get("suppressed") or kind in ("sketch", "plane") or kind in DETAIL_KINDS
+                    or g.get("type") in ("RefPlane", "ProfileFeature", "SweepThread")
+                    or kind is None and str(g.get("type")).endswith("Folder"))
+
+    def tree_lost(self, f):
+        """Why the part will open as an imported body whatever the features from f on do, or "".
+
+        part.py keeps a tree within 0.5 % of the file's body, or within 2 % when only fillets, chamfers and threads are
+        missing. So the time still to be spent is lost in three cases:
+        - Only fillets, chamfers and threads are left and they can't close the gap (_detail_reach).
+        - A feature that makes the main shape could not be built. The rest gets LOST_SECONDS more, no matter how many
+          features are left: a small part still finishes, where a later feature may cover what is missing. While the
+          solid is within LOST_NEAR % the part has all its time (AX.106 C: Loft2 makes what Loft1 did not).
+          At a Shell it ends at once: that is one call that nothing can stop (model mania 2006: 7 minutes and more).
+        - Any feature failed in a part that part.py only keeps when every face matches (saddle)."""
+        import time
+        if os.environ.get("FW_TREE_LOST", "1") == "0" or self.ref is None or self.ref.isNull():
+            return ""
+        features = self.tree["features"]
+        at = next(i for i, g in enumerate(features) if g is f)
+        known = ("Shell", "Dome", "HoleWzd", "Sweep", "SweepCut", "ExtruThin", "CutThin", "ExtrusionThin", "MirrorSolid")
+        if any(row.get("status") in ("failed", "not rebuilt") for row in self.log) and (
+                any(row.get("stock_boundary") for row in self.log) or any("end_cap_owner" in g for g in features)):
+            return "a feature is missing in a part that must come out exactly"
+        missing = {g["name"] for g in features[:at] if self._shapes(g) and g["name"] not in self.made
+                   and (g.get("kind") or g.get("type") in known)}
+        from .part import DETAIL_KINDS
+        missing &= {row.get("feature") for row in self.log if row.get("status") in ("failed", "not rebuilt")
+                    and str(row.get("kind", "")).lower() not in DETAIL_KINDS}
+        if missing and not self.__dict__.get("_lost_budget") and not self.__dict__.get("_near"):
+            self._lost_budget = self.part_budget()
+            self._part_budget = min(self._lost_budget, time.monotonic() - self._tree_t0 + self.LOST_SECONDS)
+        if missing and "Shell" in (f.get("type"), (f.get("kind") or "").title()) and not self.__dict__.get("_near"):
+            return "a feature is missing before the Shell"      # FreeCAD can take minutes over one Shell of a wrong solid
+        if self.made and not any(self._shapes(g) for g in features[at:]):
+            from .part import DETAIL_TOLERANCE
+            off = self.mismatch(self.tip_shape()) / self.ref_vol
+            if self._detail_reach(features[at:]) + DETAIL_TOLERANCE < off < float("inf"):
+                return "%.0f %% off with only fillets, chamfers and threads left" % (100 * off)
+        return ""
+
+    def _detail_reach(self, features):
+        """The share of the volume that these fillets and chamfers change at most: the largest of them along every edge
+        of the solid, at 0.5 r^2 (0.21 r^2 for a round square corner, more for a sharper one). In the parts that open as
+        a tree they change a quarter of that at most. LOST_SHARE when a thread is left or the file gives no size."""
+        largest = 0.0
+        for f in features:
+            if f.get("suppressed") or not f.get("kind"):
+                continue
+            size = f.get("radius") or f.get("distance")
+            if f["kind"] not in ("fillet", "chamfer") or not size:
+                return self.LOST_SHARE
+            lengths = [1000.0 * d["system_value"] for d in f.get("dimensions") or ()
+                       if d.get("type") == 2 and d.get("system_value")]
+            steep = math.tan(min(f.get("angle") or 0.0, 1.4))
+            largest = max([largest, size, size * steep] + lengths)
+        return 0.5 * largest ** 2 * sum(edge.Length for edge in self.tip_shape().Edges) / self.ref_vol
+
     def projected_overrun(self, f):
         """Give up early when the solid features built so far show the whole tree cannot finish in time
         (food_processor: gear- caddy has ~65 solid features at 5-7 s per variant; it used its whole 240 s
@@ -1087,6 +1438,9 @@ class ApiRebuilder(rb.Rebuilder):
         least 4 solid features and 20 s: average time per solid feature x the ones left, against the time
         left (own budget or the shared deadline, whichever is sooner). Returns the reason, or ""."""
         import time
+        lost = self.tree_lost(f)
+        if lost:
+            return lost
         now = time.monotonic()
         t0 = self.__dict__.setdefault("_tree_t0", now)
         solids = [g for g in self.tree["features"] if not g.get("suppressed")
@@ -1229,6 +1583,7 @@ class ApiRebuilder(rb.Rebuilder):
                     obj.Refine = False
                     self.__dict__.setdefault("_refine_after", set()).add(obj.Name)
                 if self.recompute_ok(obj):
+                    self._unrefine_if_loose(name, obj)
                     shape = obj.Shape
                     lost = self._additive_lost(obj, shape)
                     if lost:
@@ -1368,6 +1723,10 @@ class ApiRebuilder(rb.Rebuilder):
         called on ApiRebuilder.__new__): it starts its own log instead of failing with "no attribute 'log'"."""
         if "log" not in self.__dict__:
             self.log = []
+        if status == "rebuilt" and kw.get("mismatch") is not None:
+            self._near = kw["mismatch"] <= self.LOST_NEAR
+            if self._near and self.__dict__.get("_lost_budget"):      # see tree_lost
+                self._part_budget, self._lost_budget = self._lost_budget, None
         return super().note(feature, status, **kw)
 
     def __init__(self, tree, ref, *, document=None):
@@ -1465,11 +1824,15 @@ class ApiRebuilder(rb.Rebuilder):
             index = {}
             infer_more = False
             stored_tangents = False
+            from .twin_segments import later
+            twins = later(s["segments"])
+            if twins:
+                self.note(f["name"], "%d sketch segment(s) drawn twice, the second made construction" % len(twins))
             for seg in s["segments"]:
                 g = self.segment(seg)
                 if g is None:
                     continue
-                index[seg["index"]] = sk.addGeometry(g, bool(seg.get("construction")))
+                index[seg["index"]] = sk.addGeometry(g, bool(seg.get("construction")) or seg["index"] in twins)
                 if seg.get("construction") and seg.get("construction_by_count"):
                     # r89: construction only by the reader's count rule (paddle Sketch1: the line that closes the
                     # outline); sketch_regions also tries it as a boundary
@@ -1489,6 +1852,8 @@ class ApiRebuilder(rb.Rebuilder):
             elif "native_shared_line_joins" in s:
                 sk.addConstraint([Sketcher.Constraint("Coincident", index[a], 2, index[b], 1)
                                   for a, b in s["native_shared_line_joins"]])
+            elif "converted_cap_source" in s or "converted_cap_issue" in s:
+                pass  # External geometry is bound after attachment, without inferred constraints.
             elif "native_obround_drivers" in s:
                 self.native_obround_constraints(sk, s, index)
             elif "native_d_profile_drivers" in s:
@@ -1503,7 +1868,9 @@ class ApiRebuilder(rb.Rebuilder):
                     infer_more = True
                 else:
                     stored_tangents = True
-            self.api_relations(sk, s, index)
+            from . import stored_dimensions
+
+            self.api_relations(sk, stored_dimensions.without_mirrored(s), index)
             if stored_tangents:
                 # r42: the stored edge-to-edge Tangent of a line-arc joint conflicts with the joint's
                 # Coincident and is refused; the joint still gets its endpoint Tangent
@@ -1527,10 +1894,16 @@ class ApiRebuilder(rb.Rebuilder):
                 from .yoke_slot_profile import add_dimensions
 
                 add_dimensions(sk, *s["native_yoke_slot_dimensions"])
+            if (infer_more or stored_tangents) and "rim_proof" not in s and "slot_driver" not in s:
+                # (rim_link and signed_slot give these two kinds of sketch a fixed set of constraints of their own)
+                stored_dimensions.add(self, sk, s, index)
             if infer_more:
                 # after the file's own dimensions, so a dimension SOLIDWORKS drives is never lost to an inferred
                 # relation that would make it redundant (the relation is refused instead)
-                self.infer_relations(sk)
+                driver = s.get("slot_driver") or {}
+                # A driven wall may pass through the origin without being anchored there.
+                driven = driver.get("verified_cap") is True and "width" in driver and not s.get("relations")
+                self.infer_relations(sk, infer_origin_midpoint=not driven)
         datum_support = s.get("native_wrap_support", s.get("native_plane_support"))
         if datum_support is not None:
             sk.AttachmentSupport = (self.made[datum_support], [""])
@@ -1576,6 +1949,16 @@ class ApiRebuilder(rb.Rebuilder):
                        "face search" if s.get("face_plane_search") else
                        "on reference plane %s" % next((p for p in f.get("parents", []) if self.plane_feature(p)), "?"))
             self.note(f["name"], "sketch placed, not attached", reason="not checked: " + skipped)
+        if "slot_driver" in s:
+            from . import signed_slot
+            signed_slot.install(sk,s["slot_driver"])
+        if 'rim_proof' in s or 'rim_issue' in s:
+            from . import rim_link
+            rim_link.install(sk,s.get('rim_proof'),self.made)
+        elif "converted_cap_source" in s or "converted_cap_issue" in s:
+            sk.Document.recompute()
+            from . import converted_cap_link
+            converted_cap_link.install(sk, self.made.get(s.get("converted_cap_source")), self.body.Tip)
         if os.environ.get("FW_FOLLOW_MIDPOINTS") == "1":
             # off by default (r19b): the mid-length relation is a guess (not decoded from the file), and the
             # bound circle changes with the Pad, so the first-Pad depth writer no longer sees "only the Pad
@@ -2238,7 +2621,7 @@ class ApiRebuilder(rb.Rebuilder):
                 continue
         return made
 
-    def infer_relations(self, sk, tol=1e-7):
+    def infer_relations(self, sk, tol=1e-7, *, infer_origin_midpoint=True):
         """More of SOLIDWORKS' automatic relations, read off the exact geometry (the 2025 files' own relations
         are not decoded): Perpendicular where two lines meet at a right angle (not an already horizontal +
         vertical pair), Concentric arcs/circles, Equal radius between arcs of the same radius (sketch fillets,
@@ -2297,6 +2680,8 @@ class ApiRebuilder(rb.Rebuilder):
             if (geo[a].EndPoint - geo[a].StartPoint).Length <= tol:
                 continue
             if m.Length <= tol:
+                if not infer_origin_midpoint:
+                    continue
                 add("midpoint", Sketcher.Constraint("Symmetric", a, 1, a, 2, -1, 1))
                 continue
             for b in lines:
@@ -2373,6 +2758,10 @@ class ApiRebuilder(rb.Rebuilder):
           - "origin" (or -1 in the point forms): the sketch origin.
         A relation that cannot be expressed, or that would move the sketch, is left out (as before)."""
         cons = self.relation_constraints(sk, s, index)
+        # Two lines drawn on one another get the same relation twice (vertical, for example). While one relation too
+        # many is in the sketch, FreeCAD refuses every relation of the file.
+        while cons and sk.solve() == -2 and sk.RedundantConstraints:
+            sk.delConstraint(max(sk.RedundantConstraints) - 1)
         for c in cons:
             before = self.geometry_points(sk)
             try:
@@ -2487,6 +2876,8 @@ class ApiRebuilder(rb.Rebuilder):
                     out.append(C("Symmetric", segs[0], 1, segs[0], 2, pts[0][0], pts[0][1]))
                 elif t == "symmetric" and len(pts) == 2 and len(segs) == 1:
                     out.append(C("Symmetric", pts[0][0], pts[0][1], pts[1][0], pts[1][1], segs[0]))
+                elif t == "symmetric" and len(segs) == 3:
+                    out.extend(self._symmetric_curves(sk, *segs))
                 elif t == "intersection" and len(pts) == 1 and len(segs) == 2:
                     out.append(C("PointOnObject", pts[0][0], pts[0][1], segs[0]))
                     out.append(C("PointOnObject", pts[0][0], pts[0][1], segs[1]))
@@ -2497,6 +2888,20 @@ class ApiRebuilder(rb.Rebuilder):
             except Exception:
                 continue
         return out
+
+    @staticmethod
+    def _symmetric_curves(sk, a, b, axis):
+        """Two whole curves symmetric about a line: their centres and equal radii, or the ends that mirror each other."""
+        line, one, two = sk.Geometry[axis], sk.Geometry[a], sk.Geometry[b]
+        way = line.EndPoint - line.StartPoint
+        def mirrored(p):
+            foot = line.StartPoint + way * ((p - line.StartPoint).dot(way) / way.dot(way))
+            return foot * 2 - p
+        C = Sketcher.Constraint
+        if hasattr(one, "Radius") and hasattr(two, "Radius"):
+            return [C("Symmetric", a, 3, b, 3, axis), C("Equal", a, b)]
+        return [C("Symmetric", a, i, b, k, axis) for i in (1, 2) for k in (1, 2)
+                if (mirrored(sk.getPoint(a, i)) - sk.getPoint(b, k)).Length < 1e-6]
 
     # ------------------------------------------------------ sketch regions
     # SolidWorks extrudes the regions a sketch encloses: lines may end on a circle without
@@ -2565,8 +2970,9 @@ class ApiRebuilder(rb.Rebuilder):
         return True
 
     def sketch_regions(self, sk):
-        if sk.Name in self.regions:
-            return self.regions[sk.Name]
+        kept = (sk.Name, sk.ID)  # a sketch made after a trial copy was deleted gets its name again (AX108B Sketch15)
+        if kept in self.regions:
+            return self.regions[kept]
         edges = self.profile_edges(sk)
         maybe = self.__dict__.get("_maybe_solid", {}).get(sk.Name, ())
         if maybe and os.environ.get("FW_MAYBE_SOLID", "1") != "0":
@@ -2585,7 +2991,7 @@ class ApiRebuilder(rb.Rebuilder):
                 faces = [fc for fc in split.Faces if fc.distToShape(frame)[0] > 1e-7]
             except Exception:
                 faces = []
-        self.regions[sk.Name] = faces
+        self.regions[kept] = faces
         return faces
 
     @staticmethod
@@ -2675,8 +3081,14 @@ class ApiRebuilder(rb.Rebuilder):
                 if tipl is not None and self._empty_by_mistake(tipl, col, tipcol.Volume):
                     return None
                 if tipcol is not None and tipcol.Volume > 1e-12:
-                    ucol = refcol.fuse(tipcol) if refcol.Volume > 1e-12 else tipcol
-                    gain = refcol.cut(tipcol) if refcol.Volume > 1e-12 else None
+                    if refcol.Volume > 1e-12 and _slow_faces(refcol) and _slow_faces(tipcol):
+                        # two shells of nearly equal cones: OCC never came back from the fuse (SyringePart1
+                        # Boss-Extrude3). Without it in time, the loose floor below serves
+                        from .cut_in_time import joined
+                        ucol, gain = joined(refcol, tipcol, 10) or (None, None)
+                    else:
+                        ucol = refcol.fuse(tipcol) if refcol.Volume > 1e-12 else tipcol
+                        gain = refcol.cut(tipcol) if refcol.Volume > 1e-12 else None
                 else:
                     ucol, gain = refcol, refcol
                 ubb = ucol.BoundBox if ucol is not None and ucol.Volume > 1e-12 else None
@@ -2686,7 +3098,7 @@ class ApiRebuilder(rb.Rebuilder):
         def floor(var):
             cut, rev, mode, start = var[:4]
             if cut or (len(var) > 4 and var[4]) or (isinstance(mode, str) and mode.startswith(("up_to", "through_all"))) \
-                    or mode in ("two_up_to_first",):
+                    or mode in ("two_up_to_first", "two_up_to_next"):
                 # a Pad "through all" is not a length FreeCAD runs out to (table Extrude2): no floor
                 return 0.0
             a, b = self.interval(cut, rev, mode, f)
@@ -2695,18 +3107,14 @@ class ApiRebuilder(rb.Rebuilder):
             if ucol is not None:
                 covered = added = 0.0
                 if ubb is not None and b > ubb.ZMin and a < ubb.ZMax:
-                    slab = Part.makeBox(ubb.XLength + 2, ubb.YLength + 2, min(b, ubb.ZMax + 1) - max(a, ubb.ZMin - 1),
-                                        V(ubb.XMin - 1, ubb.YMin - 1, max(a, ubb.ZMin - 1)))
-                    covered = common_shape(ucol, slab).Volume
-                    added = common_shape(gain, slab).Volume if gain is not None and gain.Volume > 1e-12 else 0.0
+                    covered = slab_volume(ucol, ubb, a, b)
+                    added = slab_volume(gain, ubb, a, b) if gain is not None and gain.Volume > 1e-12 else 0.0
                 extra = (tip_vol - c_tip) + max(area * (b - a) - covered, 0.0)
                 missing = max(self.ref_vol - c_tip - added, 0.0)
                 return (2.0 * extra + missing) * (1 - 1e-6) - 2e-6 * self.ref_vol
             inside = 0.0
             if bb is not None and b > bb.ZMin and a < bb.ZMax:
-                slab = Part.makeBox(bb.XLength + 2, bb.YLength + 2, min(b, bb.ZMax + 1) - max(a, bb.ZMin - 1),
-                                    V(bb.XMin - 1, bb.YMin - 1, max(a, bb.ZMin - 1)))
-                inside = common_shape(refcol, slab).Volume
+                inside = slab_volume(refcol, bb, a, b)
             # extra: the boss's own material outside the stored solid, or the tip's, whichever is more;
             # missing: the most the boss can add to the common is the stored solid's column slab
             extra = max(area * (b - a) - inside, tip_vol - c_tip, 0.0)
@@ -2750,14 +3158,12 @@ class ApiRebuilder(rb.Rebuilder):
         def slab_vol(shape, a, b):
             if shape is None or bb is None or b <= bb.ZMin or a >= bb.ZMax:
                 return 0.0
-            a, b = max(a, bb.ZMin - 1), min(b, bb.ZMax + 1)
-            return common_shape(shape, Part.makeBox(bb.XLength + 2, bb.YLength + 2, b - a,
-                                             V(bb.XMin - 1, bb.YMin - 1, a))).Volume
+            return slab_volume(shape, bb, a, b)
 
         def floor(var):
             cut, rev, mode, start = var[:4]
             if not cut or (len(var) > 4 and var[4]) or (isinstance(mode, str) and mode.startswith("up_to")) \
-                    or mode in ("two_up_to_first",):
+                    or mode in ("two_up_to_first", "two_up_to_next"):
                 return 0.0
             a, b = self.interval(cut, rev, mode, f)
             shift = start if b > 0 else -start
@@ -2808,7 +3214,7 @@ class ApiRebuilder(rb.Rebuilder):
             cut, rev, mode, start = var[:4]
             key = None
             if not (len(var) > 4 and var[4]) and not (isinstance(mode, str) and mode.startswith("up_to")) \
-                    and mode not in ("two_up_to_first",):
+                    and mode not in ("two_up_to_first", "two_up_to_next"):
                 try:
                     a, b = self.interval(cut, rev, mode, f)
                     shift = start if b > 0 else -start
@@ -2860,15 +3266,21 @@ class ApiRebuilder(rb.Rebuilder):
             a, b = -f["depth"] / 2, f["depth"] / 2
         elif mode == "two":
             a, b = -f.get("depth2", f["depth"]), f["depth"]
-        elif mode == "through_all":
+        elif mode in ("through_all", "up_to_next"):
             a, b = 0.0, big
+        elif mode == "blind_then_through_all":
+            a, b = -big, f["depth"]
         elif mode == "through_all_then_blind":
             a, b = -f["depth2"], big
-        elif mode == "two_up_to_first":     # the second side stops where FreeCAD finds the first face
+        elif mode in ("two_up_to_first", "two_up_to_next"):     # the second side stops at the solid before it
             a, b = 0.0, f["depth"]
         elif mode == "through_all_both":
             a, b = -big, big
-        elif mode in ("up_to_first", "up_to_face", "up_to_curved") or (
+        elif mode == "up_to_offset":
+            a, b = 0.0, f["end_length"]
+        elif mode == "up_to_named" and f.get("_named_reach"):
+            a, b = 0.0, abs(f["_named_reach"])
+        elif mode in ("up_to_first", "up_to_face", "up_to_curved", "up_to_named", "up_to_sheet") or (
                 isinstance(mode, str) and mode.startswith("up_to_plane:")):  # stops at a face (r114: a plane) ahead
             a, b = 0.0, big
         else:
@@ -2977,7 +3389,11 @@ class ApiRebuilder(rb.Rebuilder):
             wires = [Part.Wire(es) for es in Part.sortEdges(self.profile_edges(sk))]
             faces = Part.makeFace(wires, "Part::FaceMakerBullseye").Faces
         label = "%s (%s)" % (sk.Label, f["name"]) + (" offset %g" % shift if shift else "")
-        return self.profile_sketch(sk, faces, label, shift)
+        from .picked_areas import outline       # areas that touch: 1.SLDPRT's first cut, 10 mm3 instead of its half
+        profile = self.profile_sketch(sk, outline(faces), label, shift)
+        if not shift:                   # picked_areas.link may put the feature back on sk
+            self.__dict__.setdefault("_region_copies", {})[profile.Name] = (profile.Label, sk, list(faces))
+        return profile
 
     @staticmethod
     def set_extent(o, cut, mode, f, big):
@@ -2993,6 +3409,8 @@ class ApiRebuilder(rb.Rebuilder):
             else:
                 o.Midplane = True
             o.Length = f["depth"]
+        elif mode == "up_to_next":
+            _end_on_next(o)
         elif mode == "two":
             if sides:
                 o.SideType = "Two sides"
@@ -3004,25 +3422,20 @@ class ApiRebuilder(rb.Rebuilder):
             o.Length2 = f.get("depth2", f["depth"])
         elif mode == "up_to_first":
             o.Type = "UpToFirst"
+        elif mode == "up_to_named":
+            _end_on_named(o, f["_named_end"], big)
+        elif mode == "up_to_sheet":
+            _end_on_sheet(o, f["_named_sheet"])
+        elif mode == "up_to_offset":
+            from .offset_end import attach
+            attach(o, cut, f)
         elif isinstance(mode, str) and mode.startswith("up_to_plane:"):
             # r114: up to a slanted flat face of the stored solid, taken as its whole plane (arm left Boss-Extrude1:
             # SOLIDWORKS stops on the arm's slanted end face; FreeCAD's up-to-face found no single face ahead, and the
             # best length left a 1.9 % wedge past the face)
             vals = [float(x) for x in mode.split(":", 1)[1].split(",")]
             at, n = V(*vals[:3]), V(*vals[3:6])
-            plane = Part.Plane(at, n).toShape(-big, big, -big, big)
-            patch = o.Document.addObject("Part::Feature", "UpToPlane")
-            patch.Label = "%s up-to plane" % o.Label
-            patch.Shape = plane
-            patch.Visibility = False
-            body = o.getParentGeoFeatureGroup()
-            binder = body.newObject("PartDesign::ShapeBinder", "UpToPlaneBinder")
-            binder.Label = "%s up to plane" % o.Label
-            binder.Support = [(patch, ("Face1",))]
-            binder.Visibility = False
-            binder.recompute()
-            o.Type = "UpToFace"
-            o.UpToFace = (binder, ["Face1"])
+            _end_on_patch(o, Part.Plane(at, n).toShape(-big, big, -big, big), "plane")
         elif mode in ("up_to_face", "up_to_curved"):
             # r101: up_to_curved: the first ROUND face ahead (piston male Boss-Extrude2: up to Boss-Extrude1's outer
             # R47.5 cylinder; the first face ahead stopped it short, 10.1 % missing)
@@ -3034,17 +3447,7 @@ class ApiRebuilder(rb.Rebuilder):
             o.UpToFace = (o.BaseFeature, [face])
             if not o.recompute(True) or o.Shape.isNull():
                 # the face has a hole the profile crosses: extrude up to its surface instead
-                patch = o.Document.addObject("Part::Feature", "UpToSurface")
-                patch.Label = "%s up-to surface" % o.Label
-                patch.Shape = _surface_patch(o.BaseFeature.Shape.getElement(face), hits)
-                patch.Visibility = False
-                body = o.getParentGeoFeatureGroup()
-                binder = body.newObject("PartDesign::ShapeBinder", "UpToSurfaceBinder")  # keeps the link in the body
-                binder.Label = "%s up to surface" % o.Label
-                binder.Support = [(patch, ("Face1",))]
-                binder.Visibility = False
-                binder.recompute()
-                o.UpToFace = (binder, ["Face1"])
+                _end_on_patch(o, _surface_patch(o.BaseFeature.Shape.getElement(face), hits), "surface")
         elif mode == "two_up_to_first":
             if not sides:
                 raise ValueError("An up-to-next second side requires two-sided Pad/Pocket support")
@@ -3052,6 +3455,20 @@ class ApiRebuilder(rb.Rebuilder):
             o.Type = "Length"
             o.Length = f["depth"]
             o.Type2 = "UpToFirst"
+        elif mode == "two_up_to_next":
+            if not sides:
+                raise ValueError("An up-to-next second side requires two-sided Pad/Pocket support")
+            o.SideType = "Two sides"
+            o.Type = "Length"
+            o.Length = f["depth"]
+            _end_on_next(o, "2")
+        elif mode == "blind_then_through_all":
+            if not sides or not cut:
+                raise ValueError("Through All on the second side requires two-sided Pocket support")
+            o.SideType = "Two sides"
+            o.Type = "Length"
+            o.Length = f["depth"]
+            o.Type2 = "ThroughAll"
         elif mode == "through_all_then_blind":
             if not sides or not cut:
                 raise ValueError("A through-all cut with a blind second side requires two-sided Pocket support")
@@ -3094,6 +3511,24 @@ class ApiRebuilder(rb.Rebuilder):
         else:
             o.Length = f["depth"]
 
+    def _named_end(self, f, sk):
+        """(stored face, distance to it) for an extrusion whose end face the file names (sldtree/end_face.py), or
+        None. The distance runs along the sketch normal and is None when the face is not parallel to the sketch."""
+        if not f.get("end_face") or os.environ.get("FW_NAMED_END", "1") == "0":
+            return None
+        try:
+            from . import named_face
+            faces = named_face.stored(self.tree.get("source_path"), f["end_face"])
+        except Exception as exc:
+            self.note(f["name"], "named end face failed", error="%s: %s" % (type(exc).__name__, exc))
+            return None
+        if not faces:
+            return None
+        surface, normal = faces[0].Surface, sk.Placement.Rotation.multVec(V(0, 0, 1))
+        if type(surface).__name__ == "Plane" and surface.Axis.cross(normal).Length < 1e-9:
+            return faces[0], (surface.Position - sk.Placement.Base).dot(normal)
+        return faces[0], None
+
     @staticmethod
     def geometry_points(sk):
         pts = []
@@ -3115,12 +3550,22 @@ class ApiRebuilder(rb.Rebuilder):
         # pdfuzzy r1: FreeCAD 26.3 changed PartDesign FuzzyTolerance's default from -1 (automatic fuzzy, 1.1.4)
         # to 0 (no fuzzy). Some SOLIDWORKS parts then cut wrongly (hook Cut-Extrude4: 48283.873 vs 49119.818).
         # While this part rebuilds, new PartDesign features that still say 0 get -1, the 1.1.4 behaviour.
+        self._with_thread()
         obs = _AutoFuzzyObserver(self.doc) if auto_fuzzy_pd_on() else None
         if obs is not None:
             App.addDocumentObserver(obs)
+        window_back = _build_in_window(self.doc)
+        if _SHARED_DEADLINE[0] is None:
+            from . import import_wait
+            self._wait = import_wait.CURRENT[0]
+        opening = getattr(self._swstyle("multishell"), "OPENING", [0])
+        opening[0] += 1
         try:
             return self._run_body()
         finally:
+            opening[0] -= 1
+            self._lines_do = False        # the finished part is measured by OCC again
+            window_back()
             if obs is not None:
                 try:
                     App.removeDocumentObserver(obs)
@@ -3139,7 +3584,9 @@ class ApiRebuilder(rb.Rebuilder):
                 _SHARED_PARTS.get("total") or "?"))
             sys.stderr.flush()
         hole_sketches = []
-        for f in self.tree["features"]:
+        for number, f in enumerate(self.tree["features"], 1):
+            if self.__dict__.get("_wait") is not None:
+                self._wait.step(f.get("name") or "", number, len(self.tree["features"]))
             if trace:
                 # FW_TREE_TRACE=1: one line per feature, flushed, so a hang shows the part and the feature
                 sys.stderr.write("[tree %.1fs] %s: %s\n" % (time.monotonic() - self._tree_t0,
@@ -3205,6 +3652,7 @@ class ApiRebuilder(rb.Rebuilder):
             t_feat = time.monotonic()
             b_feat = self.__dict__.get("_booleans", 0)
             rows_before = len(self.log)
+            self._lines_do = self._shapes(f) and os.environ.get("FW_LINES_NEAR") != "0"
             if kind not in ("sketch", "plane", None) and os.environ.get("FW_INVALID_UNREFINE", "1") != "0":
                 # r122: the solid this feature starts from must be valid (hook Fillet2: Cut-Extrude4's Refine
                 # broke the solid only after it was built and checked; every fillet trial then failed)
@@ -3222,6 +3670,10 @@ class ApiRebuilder(rb.Rebuilder):
             except Exception as exc:
                 # r52: some OCC errors have no text (clamp Cut-Extrude4 was "failed" with no reason)
                 self.note(f["name"], "failed", kind=kind, error=(str(exc) or type(exc).__name__)[:200])
+            self._waiting_fillet(f["name"])
+            if f.get("picked_areas"):
+                from . import picked_areas
+                picked_areas.tidy(self)
             if f.get("type") == "SMBaseFlange" and f["name"] in self.made:
                 self.tag_sheet_metal(f)
             if f.get("merge") is False and f["name"] in self.made:
@@ -3229,6 +3681,10 @@ class ApiRebuilder(rb.Rebuilder):
                     self.start_new_body(f)
                 except Exception as exc:
                     self.note(f["name"], "new body not split", error=str(exc)[:200])
+            else:
+                self._keep_apart(f)
+                self._pattern_apart(f)
+                self._keep_pieces(f)
             if kind not in ("sketch", "plane", None):
                 self.__dict__.setdefault("_solid_times", []).append(time.monotonic() - t_feat)
                 if os.environ.get("FW_INVALID_UNREFINE", "1") != "0" and f["name"] not in self.made:
@@ -3256,6 +3712,7 @@ class ApiRebuilder(rb.Rebuilder):
                     row.setdefault("seconds", round(time.monotonic() - t_feat, 2))
                     row.setdefault("booleans", self.__dict__.get("_booleans", 0) - b_feat)
                     break
+        self._waiting_fillet()
         if os.environ.get("FW_INVALID_UNREFINE", "1") != "0":
             self._final_unrefine()
         if self.__dict__.get("_stale_hits"):
@@ -3306,9 +3763,9 @@ class ApiRebuilder(rb.Rebuilder):
         tools = []
         for g in self.tree["features"]:
             o = self.made.get(g.get("name"))
-            t = getattr(o, "AddSubShape", None) if o is not None else None
             try:
-                if t is not None and not t.isNull() and t.Volume > 0:
+                t = _tool_of(o)
+                if t is not None and t.Volume > 0:
                     tools.append((g["name"], t))
             except Exception:
                 continue
@@ -3690,7 +4147,8 @@ class ApiRebuilder(rb.Rebuilder):
         if f["sketch"].get("face_plane_search") and f["name"] in self.made:
             # sw2025-planes: a sketch on a model face, stored with no frame
             sk = self.made[f["name"]]
-            candidates = self.face_plane_candidates(f["sketch"])
+            # with the face of the sketch from the file there is nothing to search
+            candidates = [] if f["sketch"].get("face_frame") else self.face_plane_candidates(f["sketch"])
             if (f["sketch"].get("stored_transform_frame") and f["sketch"].get("to_model")
                     and os.environ.get("FW_STORED_SKETCH_FRAME", "1") != "0"):
                 # r102: the reader took the frame stored in the sketch's region (reader050-ah); build_sketch placed
@@ -3710,6 +4168,11 @@ class ApiRebuilder(rb.Rebuilder):
             if self.log and self.log[-1].get("feature") == f["name"]:
                 self.log[-1]["face_plane_candidates"] = len(candidates)
 
+    def ref_circles(self):
+        """(centre, radius, axis) of every circular edge of the stored solid."""
+        found = [c for c in map(_curve, self.ref.Edges) if isinstance(c, Part.Circle)]
+        return [(V(c.Center), c.Radius, V(c.Axis).normalize()) for c in found]
+
     def face_plane_candidates(self, s, limit=8, depth=None):
         """Placements on planar faces of the stored solid at which every arc of the sketch lies on a
         circular edge of the stored solid with the same radius, and every line on a straight edge.
@@ -3717,11 +4180,10 @@ class ApiRebuilder(rb.Rebuilder):
         the in-plane axes are tried along the model axes."""
         if self.ref is None or self.ref.isNull():
             return []
-        circles = [(V(e.Curve.Center), e.Curve.Radius, V(e.Curve.Axis).normalize())
-                   for e in self.ref.Edges if isinstance(e.Curve, Part.Circle)]
+        circles = self.ref_circles()
         lines = []
         for e in self.ref.Edges:
-            if isinstance(e.Curve, (Part.Line, Part.LineSegment)) and len(e.Vertexes) == 2:
+            if isinstance(_curve(e), (Part.Line, Part.LineSegment)) and len(e.Vertexes) == 2:
                 p0, p1 = V(e.Vertexes[0].Point), V(e.Vertexes[1].Point)
                 if (p1 - p0).Length > 1e-9:
                     lines.append((p0, (p1 - p0).normalize()))
@@ -3956,7 +4418,19 @@ class ApiRebuilder(rb.Rebuilder):
         return any((g.get("type") == "Combine" or str(g.get("kind", "")).startswith("combine"))
                    and str(g.get("operation", "")).lower() == "common" for g in later)
 
+    def _engraves_text(self, f):
+        """True, with a note, for a cut or boss whose sketch has only a text (brazo1): the letters are not drawn."""
+        for name in f.get("parents") or ():
+            row = next((x["sketch"] for x in self.tree["features"] if x["name"] == name and "sketch" in x), None)
+            if row and row.get("text") and all(part.get("construction") for part in row["segments"]):
+                self.note(f["name"], "not rebuilt", kind="engraved text",
+                          error="the text %s (%s) is not drawn" % tuple(row["text"][0]))
+                return True
+        return False
+
     def a_extrude(self, f):
+        if self._engraves_text(f):
+            return
         sk = self.profile(f)
         candidates = getattr(self, "plane_candidates", {}).get(sk.Name) if sk is not None else None
         if sk is not None and f.get("depth") and sk.Name in getattr(self, "face_search_sketches", {}) \
@@ -4005,6 +4479,7 @@ class ApiRebuilder(rb.Rebuilder):
             sk.Placement = placement
             self.doc.recompute()
             err = float("inf")
+            in_place = False
             if pin:
                 # r111: each sketch face gets half the feature's budget of its own (r108 summed every pass, so the
                 # later faces were tried with one variant each: clamp Extrude2, 6.0 found on face 5, then lost)
@@ -4016,12 +4491,15 @@ class ApiRebuilder(rb.Rebuilder):
                 if f["name"] in self.made and self.made[f["name"]] is not made.get(f["name"]):
                     err = self.mismatch(self.tip_shape())
                     won_var[number] = self.__dict__.get("_extrude_var", {}).get(f["name"])
+                    in_place = number == 0 and self._stored_place_stands(f, sk, base_tip, self.made[f["name"]], err)
             except Exception:
                 pass
             self._drop_new(before, base_tip)
             self.made = dict(made)
             del self.log[log:]
             results.append((err, number))
+            if in_place:
+                break
         err, number = min(results)
         sk.Placement = candidates[number]
         self.doc.recompute()
@@ -4048,6 +4526,10 @@ class ApiRebuilder(rb.Rebuilder):
             self.note(f["name"], "not rebuilt", kind="extrude",
                       error="its sketch %s did not rebuild" % missing if missing else "no sketch")
             return
+        drawn = sk
+        if f.get("picked_areas"):       # Selected Contours: only the areas the file names
+            from . import picked_areas
+            sk = picked_areas.profile_for(self, f, sk)
         if "selected_vertex" in f:
             from .body_transform import rotation_vertex_name
             selection = f["selected_vertex"]
@@ -4155,12 +4637,18 @@ class ApiRebuilder(rb.Rebuilder):
 
         if f.get("thin"):
             return self.a_thin(f)
+        if f.get("flip_side_to_cut") and ops == (True,) and f.get("start") in (None, 0) and self.a_flipped_cut(f, drawn, sk):
+            return
 
         def make(var):
             cut, rev, mode, start = var[:4]
             taper = var[4] if len(var) > 4 else 0
             a, b = self.interval(cut, rev, mode, f)
             shift = start if b > 0 else -start  # the start offset runs the way the extrusion goes
+            if mode == "up_to_sheet":
+                edges = self.profile_edges(sk)
+                a, b = (a, _reach(sk, edges, f["_named_sheet"], shift, b)) if b > 0 else (
+                    _reach(sk, edges, f["_named_sheet"], shift, a), b)
             prof = self.region_profile(f, sk, cut, a, b, shift)
             o = self.body.newObject("PartDesign::Pocket" if cut else "PartDesign::Pad", "Feature")
             o.Label = f["name"]
@@ -4191,8 +4679,29 @@ class ApiRebuilder(rb.Rebuilder):
                 f = dict(f, depth=apex * (1 - 1e-5))
                 self.note(f["name"], "draft stops at its apex", draft=round(f["draft"], 6), depth=f["depth"])
         modes = self.extrude_modes(f, sk)
+        named = self._named_end(f, sk) if end in ("up_to_surface", "offset_from_surface") else None
+        if named is not None and end == "offset_from_surface":
+            from .offset_end import round_ends_on, stored_radius
+            radius = stored_radius(self.ref, named[0], float(f["end_offset"])) if (
+                f.get("end_offset") and not f.get("translate_surface") and round_ends_on()) else None
+            f, named = dict(f, _named_end=named[0], _end_radius=radius), None
+            if radius:          # the end is a face of the stored part, so a length is no choice
+                modes = [m for m in modes if m == "up_to_offset"] or modes
+        if named is not None:
+            f = dict(f, _named_end=named[0], _named_reach=named[1])
+            # The length to a face parallel to the sketch does the same. So does the length to the farthest point on
+            # another face when all behind it is inside the body: OCC can't end on a round face that the profile only
+            # just reaches (AX108C: a boss as wide as the ball it ends in)
+            reach = _farthest_hit(sk, named[0].Surface) if named[1] is None else named[1]
+            own = ["up_to_named"] + ([abs(reach)] if reach else [])
+            modes = own + [m for m in modes if m not in own]
+        elif end == "up_to_surface" and f.get("end_face"):
+            from . import named_face
+            sheet = named_face.sheet(self.tree.get("source_path"), f["end_face"])
+            if sheet is not None:
+                f, modes = dict(f, _named_sheet=sheet), ["up_to_sheet"]
         # up to a face: a length that stops a hair past a round face scores the same; the file's end condition wins
-        tie = 2e-5 * self.ref_vol if any(m in ("up_to_face", "up_to_first", "up_to_curved") or (
+        tie = 2e-5 * self.ref_vol if any(m in ("up_to_face", "up_to_first", "up_to_curved", "up_to_offset") or (
             isinstance(m, str) and m.startswith("up_to_plane:")) for m in modes) else 1e-9
         want = bool(f.get("reverse"))
         before = self.mismatch(self.tip_shape())
@@ -4215,15 +4724,71 @@ class ApiRebuilder(rb.Rebuilder):
             senses = (want,)
         variants = [(c, r, m, s) + ((t,) if t is not None else ()) for s in offsets for c in ops for m in modes
                     for t in tapers for r in senses]
+        # an end that is the same on both sides is the same solid reversed: which one scored better was noise, and OCC rounds
+        # the edges of one of the two only (part2_sldprt Boss-Extrude3, 2.182 and 2.187 %)
+        variants = [v for v in variants if v[1] == senses[0] or v[3] or v[2] not in ("mid_plane", "through_all_both")]
         variants = self._same_cut_variants(f, sk, variants)
-        self._pre_floor = self._boss_past_floor(f, sk) if not any(ops) else (
-            self._cut_floor(f, sk) if all(ops) else None)
-        variants = self._floor_order(variants, tie)
+        next_boss = named is None and ops == (False,) and end == "through_next" and _file_end_walls_on()
+        if next_boss:
+            # its own end in the file's direction first: when that leaves almost nothing over, a length can't do better
+            # (model mania 2006 Boss-Extrude2: 30 s for 16 lengths)
+            obj, err, var = self.try_variants(
+                f["name"], make, [v for v in variants if isinstance(v[2], str) and v[1] == want], tie)
+            next_boss = obj is not None and err < before and self.pct(err) < self.NEXT_END_PCT
+            if obj is not None and not next_boss:
+                self._drop_new(set(o.Name for o in self.doc.Objects) - self.new_names(obj), obj.BaseFeature)
+        if not next_boss:
+            obj = None
+            self._pre_floor = self._boss_past_floor(f, sk) if not any(ops) else (
+                self._cut_floor(f, sk) if all(ops) else None)
+            variants = self._floor_order(variants, tie)
         try:
-            obj, err, var = self.try_variants(f["name"], make, variants, tie)
+            if named is None and ops == (True,) and end == "through_next" and _file_end_walls_on():
+                # the ends themselves first: a length only stands in for one that FreeCAD can't build
+                # (ValveTransparentPart2: 24 lengths, 18 s for each of its two cuts)
+                obj, err, var = self.try_variants(f["name"], make, [v for v in variants if isinstance(v[2], str)], tie)
+                if obj is not None and err >= before - 1e-6 * self.ref_vol:
+                    self._drop_new(set(o.Name for o in self.doc.Objects) - self.new_names(obj), obj.BaseFeature)
+                    obj = None
+            for end_mode in own if named is not None else ():
+                # the file names the end face: other ends are tried only when that one doesn't build or help
+                mine = [v for v in variants if v[2] == end_mode and (not reach or (v[1] == v[0]) == (reach > 0))]
+                obj, err, var = self.try_variants(f["name"], make, mine, tie)
+                if obj is not None and err < before - 1e-6 * self.ref_vol and (
+                        named[1] is not None or end_mode == "up_to_named" or _stops_before(obj, named[0].Surface)):
+                    break
+                self.note(f["name"], "named end face not used", end=end_mode, errors=self.variant_errors[:4],
+                          mismatch=self.pct(err) if obj is not None else None)
+                if obj is not None:
+                    self._drop_new(set(o.Name for o in self.doc.Objects) - self.new_names(obj), obj.BaseFeature)
+                    obj = None
+            if obj is None:
+                obj, err, var = self.try_variants(f["name"], make, variants, tie)
         finally:
             self._pre_floor = None
+        no_offset_end = [e for e in self.variant_errors if "up_to_offset" in e]
         skip_offsets = False
+        if ((obj is None or err >= before - 1e-6 * self.ref_vol or self._loose_piece_outside(obj))
+                and self._areas_unread(f, sk)):
+            # The whole sketch changes nothing, or leaves a loose piece that the stored solid does not have, and it has
+            # several closed areas: SOLIDWORKS used only some of them, and the file did not say which (ValveBluePart1
+            # Cut-Extrude18: a 0.7 circle in a converted 1.0 one, the ring between them was cut and not the bore;
+            # Boss-Extrude4: four arrows, one of them beside the part)
+            plain = var if obj is not None else None
+            if obj is not None:
+                self._drop_new(set(o.Name for o in self.doc.Objects) - self.new_names(obj), obj.BaseFeature)
+            self.contour_sketches.add(sk.Label)
+            obj2, err2, var2 = self.try_variants(f["name"], make, variants, tie)
+            if obj2 is not None and err2 < min(before, err) - 1e-6 * self.ref_vol:
+                obj, err, var = obj2, err2, var2
+                self.note(f["name"], "areas of the sketch chosen", mismatch=self.pct(err), before=self.pct(before))
+            else:
+                if obj2 is not None:
+                    self._drop_new(set(o.Name for o in self.doc.Objects) - self.new_names(obj2), obj2.BaseFeature)
+                self.contour_sketches.discard(sk.Label)
+                obj, err = None, float("inf")
+                if plain is not None:
+                    obj, err, var = self.try_variants(f["name"], make, [plain], tie)
         if (obj is not None and err >= before - 1e-6 * self.ref_vol and var[1] != want and len(senses) == 2
                 and var[2] == "blind" and not var[3] and os.environ.get("FW_EXTRUDE_CAP_FACE", "1") != "0"
                 and os.environ.get("FW_CAP_BEFORE_OFFSETS", "1") != "0"):
@@ -4250,7 +4815,7 @@ class ApiRebuilder(rb.Rebuilder):
                         self._drop_new(keep, obj2.BaseFeature)
                     obj, err, var = self.try_variants(f["name"], make, [var], tie)
         if (not skip_offsets and (obj is None or err >= before - 1e-6 * self.ref_vol)
-                and not (obj is not None and len(senses) == 1)):
+                and not (obj is not None and (len(senses) == 1 or self._starts_on_sketch(f, sk)))):
             # Nothing helps from the sketch plane: try starting at an offset (not in the export),
             # at the distances of the exact solid's faces that are parallel to the sketch
             starts = [s for s in self.reach_lengths(sk) if s < self.scale][:6]
@@ -4335,6 +4900,10 @@ class ApiRebuilder(rb.Rebuilder):
         if (obj is not None and not var[0] and end in ("up_to_surface", "through_next")
                 and not isinstance(var[2], str) and os.environ.get("FW_UPTO_OVERSHOOT", "1") != "0"):
             obj, err, var = self._upto_overshoot(f, make, obj, err, var, modes, tie, before)
+        if obj is not None and not var[0]:
+            obj, err, var = self._file_end_kept(f, sk, make, obj, err, var, modes, tapers, start0, want, tie, before)
+        if obj is not None and var[0] and end == "through_next" and var[2] == "through_all":
+            obj, err, var = self._next_only(f, make, obj, err, var, modes, tie)
         if (f.get("draft") and not ops[0] and not f.get("thin")
                 and (obj is None or err >= before - 1e-6 * self.ref_vol)):
             # F2d: a drafted one-circle boss that brought nothing (weldarm Extrude5 on r118: the tapered pad to
@@ -4356,6 +4925,9 @@ class ApiRebuilder(rb.Rebuilder):
             sw_errs = [e for e in getattr(self, "variant_errors", []) if e.startswith("(%s, %s," % (var[0], want))]
             if sw_errs:
                 self.note(f["name"], "file direction failed", errors=sw_errs[:4])
+        if obj is not None and end == "offset_from_surface" and var[2] != "up_to_offset":
+            self.note(f["name"], "offset end replaced by a length", length=var[2],
+                      errors=no_offset_end[:4])
         if obj is not None and f.get("end") in ("up_to_surface", "through_next") and not isinstance(var[2], str):
             # r76: a length won over the file's up-to end: say why the up-to modes lost (for the log)
             ups = [e for e in getattr(self, "variant_errors", []) if "up_to_" in e]
@@ -4375,11 +4947,30 @@ class ApiRebuilder(rb.Rebuilder):
                 return
         if obj is not None:
             self.__dict__.setdefault("_extrude_var", {})[f["name"]] = var   # r111: what this build ended as
+            if f.get("picked_areas"):
+                picked_areas.link(self, f, obj, drawn, sk)
+            elif obj.TypeId in ("PartDesign::Pad", "PartDesign::Pocket") and obj.Profile:
+                from . import picked_areas
+                label, source, faces = self.__dict__.get("_region_copies", {}).get(obj.Profile[0].Name, (None, None, ()))
+                if label == obj.Profile[0].Label and source is drawn:
+                    picked_areas.link(self, f, obj, drawn, obj.Profile[0], faces)
         self.note(f["name"], "rebuilt" if err < float("inf") else "failed", kind="cut" if var[0] else "boss",
                   end=f.get("end"), built_as=(var[2] if obj is not None else None),
                   direction_as_solidworks=(var[1] == want), mismatch=self.pct(err),
                   **({"start_offset": var[3]} if var[3] else {}),
                   **({"draft_sign": var[4]} if len(var) > 4 else {}))
+
+    def _starts_on_sketch(self, f, sk):
+        """True when the file says From: Sketch Plane, and where the sketch lies. Then no other start is tried when the
+        extrusion doesn't bring the part closer yet, because a later feature trims it (Model mania 2003 Boss-Extrude4: 14
+        tries, 82 of the 240 s)."""
+        if os.environ.get("FW_FILE_START") == "0" or "start" not in f or f["start"] != 0:
+            return False
+        row = next((g for g in self.tree["features"] if g.get("name") == sk.Label and "sketch" in g), None)
+        if row is None:
+            return False
+        planes = {g["name"] for g in self.tree["features"] if g.get("kind") == "plane"}
+        return bool(row["sketch"].get("face_frame") or planes.intersection(row.get("parents") or ()))
 
     @staticmethod
     def draft_cone_spec(sk, deg):
@@ -4450,6 +5041,236 @@ class ApiRebuilder(rb.Rebuilder):
     UPTO_EXTRA_RATIO = 0.15    # r94: or a tenth-ish of the longer one's, when that is 2 % or more
     UPTO_EXTRA_RATIO_FROM = 0.02
 
+    def _areas_unread(self, f, sk):
+        """True for a sketch used whole that has more than one closed area. FW_AREAS_UNREAD=0: never."""
+        if os.environ.get("FW_AREAS_UNREAD", "1") == "0" or self.ref is None or f.get("selected_areas") \
+                or f.get("picked_areas"):
+            return False
+        try:
+            return not self.needs_regions(sk) and 1 < len(self.sketch_regions(sk)) <= 12
+        except Exception:
+            return False
+
+    def _loose_piece_outside(self, obj):
+        """True when a boss leaves a solid of its own that has nothing in common with the stored solid."""
+        base = getattr(obj, "BaseFeature", None)
+        if base is None or self.ref is None or len(obj.Shape.Solids) <= len(base.Shape.Solids):
+            return False
+        return any(common_volume(solid, self.ref) < 1e-3 * solid.Volume for solid in obj.Shape.Solids
+                   if solid.distToShape(base.Shape)[0] > 1e-6 * self.scale)
+
+    def _own_body(self, f):
+        """True when the stored part keeps what this boss adds as a body of its own beside the one it stands on:
+        'Merge result' was off, which older files do not tell the reader (ValveBluePart1 Boss-Extrude5 and 7).
+        Switch: Mod/FreeWorks/SolidWorksFiles BodiesAsStored (default on), FW_BODIES_AS_STORED=0/1 wins."""
+        flag = os.environ.get("FW_BODIES_AS_STORED")
+        if flag == "0" or f.get("merge") is not None or self.ref is None or len(self.ref.Solids) < 2 or self._is_cut(f):
+            return False
+        if flag is None and not App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks/SolidWorksFiles").GetBool(
+                "BodiesAsStored", True):
+            return False
+        obj = self.made.get(f["name"])
+        base = getattr(obj, "BaseFeature", None)
+        if base is None or obj is not self.body.Tip or not hasattr(obj, "AddSubShape") or not base.Shape.Solids:
+            return False
+        from .body_flow import feature_piece
+        piece = feature_piece(obj)
+        if not piece.Solids or piece.Volume < 1e-6 * self.ref_vol:
+            return False
+        stands_on = [solid for solid in base.Shape.Solids if solid.distToShape(piece)[0] < 1e-6 * self.scale]
+        least = 1e-6 * self.ref_vol
+        mine, theirs = set(), set()
+        for index, stored in enumerate(self.ref.Solids):
+            if common_volume(piece, stored) > least:
+                mine.add(index)
+            if any(common_volume(solid, stored) > least for solid in stands_on):
+                theirs.add(index)
+        apart = bool(mine and theirs) and not mine & theirs
+        self._bodies_as_stored = apart or self.__dict__.get("_bodies_as_stored", False)
+        return apart
+
+    def _bodies_joined(self, f):
+        """True when a boss after one that _own_body set apart melted bodies that only touch each other."""
+        obj = self.made.get(f["name"])
+        base = getattr(obj, "BaseFeature", None)
+        return bool(self.__dict__.get("_bodies_as_stored") and base is not None and obj is self.body.Tip
+                    and hasattr(obj, "AddSubShape") and len(obj.Shape.Solids) < len(base.Shape.Solids))
+
+    def _keep_apart(self, f):
+        """Sets the bodies apart that the stored part keeps apart at this boss. A failure leaves the tree as built."""
+        try:
+            own = f["name"] in self.made and self._own_body(f)
+            if own or self._bodies_joined(f):
+                self.start_new_body(f, join=not own)
+        except Exception as exc:
+            self.note(f["name"], "bodies not kept apart", error=(str(exc) or type(exc).__name__)[:200])
+
+    def _pattern_apart(self, f):
+        """Sets the bodies apart that a pattern melted, when the stored part has more bodies than the pattern leaves."""
+        obj = self.made.get(f["name"])
+        base = getattr(obj, "BaseFeature", None)
+        if (obj is None or obj is not self.body.Tip or base is None or self.ref is None or not hasattr(obj, "Originals")
+                or not obj.Originals or not len(obj.Shape.Solids) < min(len(base.Shape.Solids), len(self.ref.Solids))):
+            return
+        from .body_flow import PatternBodies
+        feature = self.body.newObject("PartDesign::FeaturePython", "PatternBodies")
+        feature.Label = f["name"] + " (bodies)"
+        PatternBodies(feature, obj, base)
+        self.body.Tip = feature
+        if self.recompute_ok(feature):
+            self.note(f["name"], "bodies kept apart", bodies=len(feature.Shape.Solids))
+            return
+        error = self.status_text(feature)
+        self._drop_new(set(o.Name for o in self.doc.Objects) - {feature.Name}, obj)
+        self.note(f["name"], "bodies not kept apart", error=error)
+
+    def _keep_pieces(self, f):
+        """SOLIDWORKS asks which bodies to keep when a cut takes the part into pieces, and shows no feature for the ones it
+        deletes; the file only has the number of bodies the cut leaves. When there are more here, and just that many have
+        anything in common with the stored part, the others go with a Body-Delete/Keep behind the cut, as in FreeWorks'
+        own Bodies to Keep (AX-122C Cut-Revolve1). FW_KEEP_PIECES=0: never."""
+        obj = self.made.get(f["name"])
+        base = getattr(obj, "BaseFeature", None)
+        if (not f.get("bodies_made") or os.environ.get("FW_KEEP_PIECES") == "0" or self.ref is None or base is None
+                or obj is not self.body.Tip or len(base.Shape.Solids) != 1):
+            return
+        pieces = obj.Shape.Solids
+        if len(pieces) <= f["bodies_made"]:
+            return
+        stay = [index for index, solid in enumerate(pieces) if common_volume(solid, self.ref) > 1e-3 * solid.Volume]
+        if len(stay) != f["bodies_made"]:
+            self.note(f["name"], "more bodies than in the file", bodies=len(pieces), of_the_file=f["bodies_made"],
+                      in_the_stored_part=len(stay))
+            return
+        before = {o.Name for o in self.doc.Objects}
+        try:
+            from swstyle import bodycheck
+            keep = bodycheck.keep(obj, stay)
+            if not keep.isValid() or len(keep.Shape.Solids) != len(stay) or self.body.Tip is not keep:
+                raise ValueError("the bodies to keep are not left")
+        except Exception as exc:
+            self._drop_new(before, obj)
+            self.note(f["name"], "bodies not deleted", error=(str(exc) or type(exc).__name__)[:200])
+            return
+        self.note(f["name"], "bodies to keep", bodies=len(stay), deleted=len(pieces) - len(stay),
+                  mismatch=self.pct(self.mismatch(self.tip_shape())))
+
+    def _stored_place_stands(self, f, sk, base, obj, err):
+        """True when a boss on the sketch place that the file itself stores (not one guessed from the faces) brings
+        the part closer and its side walls stand on or in the stored solid: no other face is tried then.
+
+        A part made of two like halves has a second place where the same boss scores better (clamp Extrude2 fills a
+        groove of the half it is on; on the other half, a moved copy that is not there yet, it adds more).
+        Switch: as _file_end_kept."""
+        if (self._is_cut(f) or self.ref is None or base is None or base.Shape.isNull() or not _file_end_walls_on()
+                or sk.Name not in self.__dict__.get("stored_sketch_frames", {})
+                or not sk.Placement.isSame(self.stored_sketch_frames[sk.Name], 1e-6)
+                or err >= self.mismatch(base.Shape) - 1e-6 * self.ref_vol):
+            return False
+        return self._walls_stand(sk, obj, base.Shape)[0] >= 0.9
+
+    @staticmethod
+    def _is_cut(f):
+        return f.get("operation") == "cut" or f.get("type") == "Cut"
+
+    def _file_end_kept(self, f, sk, make, obj, err, var, modes, tapers, start0, want, tie, before):
+        """The end the file gives a boss (Up To Next, or its depth) instead of the length or the way round that
+        scored better, when the walls of that boss stand on or in the stored solid.
+
+        A hole or cut that comes later takes the core of a boss away, so the full boss scores worse than a stub
+        (pin Extrude2: Up To Next is 7 long with a 5.5 hole through it, and 1.0 won) or than none at all
+        (ValveBluePart1 Boss-Extrude12: a 1.0 rod that a 0.7 cut makes a tube, and 0.67 won). Its walls stay.
+        A second side read off the stored solid is not questioned: it adds what the file's end lacks (middle-gear).
+        Switch: Mod/FreeWorks/SolidWorksFiles FileEndWhenWallsStand (default on), FW_FILE_END_WALLS=0/1 wins."""
+        end = f.get("end")
+        mode = "up_to_first" if end == "through_next" else "blind" if end in (None, "blind") and f.get("depth") else None
+        if (mode is None or mode not in modes or self.ref is None or tapers != (None,) or f.get("both_directions")
+                or isinstance(var[2], tuple)
+                or (var[2] in (mode, "up_to_next") and var[1] == want and not (end is None and err >= before - 1e-6 * self.ref_vol))
+                or not _file_end_walls_on()):
+            return obj, err, var
+        base = getattr(obj, "BaseFeature", None)
+        if base is None or base.Shape.isNull():
+            return obj, err, var
+        volume, tried = abs(obj.Shape.Volume), []
+        ways = [(way, mode) for way in ((want, not want) if end is None else (want,))]     # not read: either way round
+        ways += [(want, "up_to_next")] if end == "through_next" and "up_to_next" in modes else []
+        self._drop_new(set(o.Name for o in self.doc.Objects) - self.new_names(obj), base)
+        for way, stop in ways:
+            mine = (var[0], way, stop, start0)
+            obj2, err2, var2 = self.try_variants(f["name"], make, [mine], tie)
+            if obj2 is None:
+                tried.append("%s: not built" % (mine,))
+                continue
+            stand, points = self._walls_stand(sk, obj2, base.Shape)
+            tried.append("%s: %.2f of %d wall points" % (mine, stand, points))
+            if stand >= 0.9 and abs(abs(obj2.Shape.Volume) - volume) > 1e-5 * self.ref_vol:
+                self.note(f["name"], "end of the file kept", reason="the walls of the boss stand on the stored solid",
+                          instead_of=str(var), built=str(mine), score_winner=self.pct(err), mismatch=self.pct(err2),
+                          tried=tried)
+                return obj2, err2, var2
+            self._drop_new(set(o.Name for o in self.doc.Objects) - self.new_names(obj2), base)
+        self.note(f["name"], "end of the file not kept", tried=tried)
+        return self.try_variants(f["name"], make, [var], tie)
+
+    def _next_only(self, f, make, obj, err, var, modes, tie):
+        """A cut Through Next takes away the next wall only. Through all can score better while what a later feature cuts
+        out of a wall further on is still there (ValveTransparentPart2 Cut-Extrude10: 24.5 of the 52.8 mm3 of the far wall
+        stay in SOLIDWORKS). The end of the file is taken when it cuts at all and a fifth of the rest stays in the stored
+        solid. Switch: as _file_end_kept."""
+        base = getattr(obj, "BaseFeature", None)
+        if self.ref is None or base is None or base.Shape.isNull() or not _file_end_walls_on():
+            return obj, err, var
+        whole = obj.Shape.copy()
+        self._drop_new(set(o.Name for o in self.doc.Objects) - self.new_names(obj), base)
+        for stop in ("up_to_next", "up_to_first"):
+            if stop not in modes:
+                continue
+            mine = (var[0], var[1], stop) + tuple(var[3:])
+            obj2, err2, var2 = self.try_variants(f["name"], make, [mine], tie)
+            if obj2 is None:
+                continue
+            taken = abs(base.Shape.Volume) - abs(obj2.Shape.Volume)
+            more = abs(obj2.Shape.Volume) - abs(whole.Volume)
+            try:
+                rest = obj2.Shape.cut(whole)
+                stays = abs(rest.common(self.ref).Volume) if rest.Volume > 0.5 * more else 0.0
+            except Exception:
+                stays = 0.0
+            if min(taken, more) > 1e-5 * self.ref_vol and stays >= 0.2 * more:
+                self.note(f["name"], "end of the file kept", reason="the wall behind the next one stands in the stored solid",
+                          instead_of=str(var), built=str(mine), score_winner=self.pct(err), mismatch=self.pct(err2),
+                          stays="%.3f of %.3f" % (stays, more))
+                return obj2, err2, var2
+            self._drop_new(set(o.Name for o in self.doc.Objects) - self.new_names(obj2), base)
+        return self.try_variants(f["name"], make, [var], tie)
+
+    def _walls_stand(self, sk, obj, base):
+        """(share, number) of points on a boss's side walls that lie on or in the stored solid; points inside the
+        solid before it do not count."""
+        n = sk.Placement.Rotation.multVec(V(0, 0, 1))
+        tol = 1e-4 * max(1.0, self.scale)
+        good = count = 0
+        tool = obj.AddSubShape.copy()       # kept in the feature's own placement
+        tool.Placement = obj.Placement.multiply(tool.Placement)
+        for face in tool.Faces:
+            try:
+                u0, u1, v0, v1 = face.ParameterRange
+                middle = face.normalAt(0.5 * (u0 + u1), 0.5 * (v0 + v1))
+                if abs(middle.dot(n)) > 0.999 and type(face.Surface).__name__ == "Plane":
+                    continue        # an end face: a later cut may move it
+                for i in range(4):
+                    for j in range(5):
+                        u, v = u0 + (u1 - u0) * (i + 0.5) / 4, v0 + (v1 - v0) * (j + 0.5) / 5
+                        point = face.valueAt(u, v)
+                        if not face.isPartOfDomain(u, v) or base.isInside(point, tol, True):
+                            continue
+                        count += 1
+                        good += self.ref.isInside(point, tol, True)
+            except Exception:
+                continue
+        return (good / count if count >= 5 else 0.0), count
+
     def _upto_overshoot(self, f, make, obj, err, var, modes, tie, before):
         """r93: an up-to-next / up-to-surface boss whose winning length adds material the stored solid does not
         have (over UPTO_EXTRA_WON of it) is tried again with the stop modes and the shorter lengths, scored so
@@ -4472,7 +5293,7 @@ class ApiRebuilder(rb.Rebuilder):
             return obj, err, var
         if won_extra <= self.UPTO_EXTRA_WON * self.ref_vol:
             return obj, err, var
-        shorter = [m for m in modes if m in ("up_to_first", "up_to_face", "up_to_curved")
+        shorter = [m for m in modes if m in ("up_to_first", "up_to_next", "up_to_face", "up_to_curved")
                    or (not isinstance(m, str) and m < var[2] - 1e-9)]
         seen = self.__dict__.get("_seen_vc", {})
         best = clean = None
@@ -4767,6 +5588,59 @@ class ApiRebuilder(rb.Rebuilder):
         self.note(f["name"], "placeholder", kind="sketch",
                   error="sketch geometry not read; no feature uses it")
 
+    def a_flipped_cut(self, f, drawn, sk):
+        """Flip side to cut: everything outside the sketch goes. True when it is built. drawn: the sketch of the file,
+        sk: the same, or the outline of the areas picked in it."""
+        from swstyle import flipside
+
+        def make(var):
+            o = self.body.newObject("PartDesign::Pocket", "Feature")
+            o.Label = f["name"]
+            o.Profile = sk
+            o.Refine = True
+            o.Reversed = var[1]
+            self.set_extent(o, True, var[0], f, 2 * self.scale)
+            if f.get("draft"):
+                o.TaperAngle = var[2] * f["draft"]
+            flipside.set_flipped(o, True)
+            return o
+
+        if not self.face_ok(sk):
+            return False
+        kept, base = set(o.Name for o in self.doc.Objects), self.body.Tip
+        sk.recompute()          # the outline is taken over as external geometry: not from a sketch that is touched
+        want = bool(f.get("reverse"))
+        variants = [(mode, sense, taper) for mode in self.extrude_modes(f, sk) for taper in ((-1, 1) if f.get("draft") else (0,))
+                    for sense in (want, not want)]
+        obj, err, var = self.try_variants(f["name"], make, variants)
+        if obj is None:
+            self.note(f["name"], "flip side to cut not built", errors=self.variant_errors[:3])
+            return False
+        self.made[f["name"]] = obj
+        if drawn is not sk and not self._flip_on_picks(f, obj, drawn, sk):
+            del self.made[f["name"]]
+            self._drop_new(kept, base)
+            raise ValueError("Flip side to cut on the picked areas gives another solid")
+        drawn.Visibility = False
+        self.note(f["name"], "rebuilt", kind="cut", end=f.get("end"), built_as=var[0], flip_side_to_cut=True,
+                  direction_as_solidworks=var[1] == want, mismatch=self.pct(err))
+        return True
+
+    def _flip_on_picks(self, f, pocket, drawn, sk):
+        """The flipped cut on the areas picked in the file's own sketch, or still on their copied outline when these
+        don't make the same cut. False when flipping it again gives another solid."""
+        from swstyle import flipside
+        from . import picked_areas
+
+        before = pocket.Shape.copy()
+        flipside.set_flipped(pocket, False)
+        pocket.recompute()
+        if pocket.isValid():
+            picked_areas.link(self, f, pocket, drawn, sk)
+        flipside.set_flipped(pocket, True)
+        self.doc.recompute()
+        return pocket.isValid() and picked_areas._same_shape(before, pocket.Shape)
+
     def a_open_boundary_cut(self, f, sketch, keep_if_closer=False):
         from .open_cut_profile import OpenBoundaryCut
 
@@ -4896,12 +5770,14 @@ class ApiRebuilder(rb.Rebuilder):
         prof = getattr(obj, "Profile", None)
         prof = prof[0] if isinstance(prof, tuple) else prof
         if prof is not None and prof not in self.made.values():
-            out.add(prof.Name)
+            from . import picked_areas
+            if not picked_areas.is_profile(self, prof):
+                out.add(prof.Name)
         face = getattr(obj, "UpToFace", None)
         binder = face[0] if isinstance(face, tuple) else face
-        if binder is not None and binder.Name.startswith("UpToSurfaceBinder"):
+        if binder is not None and binder.Name.startswith(("UpToSurfaceBinder", "UpToPlaneBinder")):
             out.add(binder.Name)
-            out.update(o.Name for o, _ in binder.Support if o.Name.startswith("UpToSurface"))
+            out.update(o.Name for o, _ in binder.Support if o.Name.startswith(("UpToSurface", "UpToPlane")))
         return out
 
     @staticmethod
@@ -4965,7 +5841,15 @@ class ApiRebuilder(rb.Rebuilder):
         elif f.get("both_directions") and end == "blind" and f.get("end2") in ("through_next", "up_to_surface"):
             # pin.sldprt Extrude3: blind, then "up to next" the other way; the second length is
             # read off the exact solid's faces parallel to the sketch
-            modes = ["two_up_to_first"] + [("two", d) for d in self.reach_lengths(sk)]
+            modes = (["two_up_to_first"]
+                     + (["two_up_to_next"] if f["end2"] == "through_next" and _file_end_walls_on() else [])
+                     + [("two", d) for d in self.reach_lengths(sk)])
+        elif (f.get("both_directions") and end == "blind"
+              and f.get("end2") == "through_all" and f.get("operation") == "cut"):
+            depth = f.get("depth")
+            if type(depth) not in (int, float) or not math.isfinite(depth) or depth <= 0:
+                raise ValueError("A blind first direction requires a positive finite depth")
+            modes = ["blind_then_through_all"]
         elif f.get("both_directions") and end == "blind":
             modes = ["two"]
         elif f.get("both_directions") and end == "through_all" and f.get("end2") == "blind":
@@ -4973,6 +5857,13 @@ class ApiRebuilder(rb.Rebuilder):
                 raise ValueError("A blind second direction requires a positive depth")
             modes = ["through_all_then_blind"]
         elif end in ("through_all", "mid_plane"):
+            modes = [end]
+        elif end == "offset_from_surface" and f.get("end_length"):
+            # the face with the file's offset; else the length SOLIDWORKS evaluated
+            modes = ["up_to_offset", float(f["end_length"])]
+        elif end == "through_all_both" and f.get("operation") == "join":
+            # the file says both, so one side is not tried: AX-103C lost half of its arm, because what a later flipped
+            # cut trims off counted as too much
             modes = [end]
         elif end in ("other", "through_all_both"):  # 9 = through all, both directions
             modes = ["through_all_both", "through_all"]
@@ -4993,12 +5884,17 @@ class ApiRebuilder(rb.Rebuilder):
                 # surface is round it leaves an edge SOLIDWORKS does not have (1.Piston Boss-Extrude1).
                 # They come first and win a near tie (see tie in a_extrude): a length that pokes a hair through
                 # a round wall scores the same.
-                stops = ["up_to_face", "up_to_first"] if end == "up_to_surface" else ["up_to_first", "up_to_face"]
+                stops = ["up_to_face", "up_to_first"] if end == "up_to_surface" else (
+                    ["up_to_first", "up_to_next", "up_to_face"] if _file_end_walls_on() else ["up_to_first", "up_to_face"])
                 if end == "up_to_surface" and os.environ.get("FW_UPTO_CURVED", "1") != "0":
                     stops.append("up_to_curved")
                 if end == "up_to_surface" and os.environ.get("FW_UPTO_PLANE", "1") != "0":
                     stops += self.ref_plane_stops(sk)
                 modes = stops + modes
+                if end == "through_next" and self._is_cut(f) and self._outline_off_the_body(sk):
+                    # SOLIDWORKS goes through the next material there is. FreeCAD's up to first stops where that begins, so
+                    # the cut takes nothing away (AX 116 A Cut-Extrude1 and 2, drawn 120 mm below the body)
+                    modes.insert(0, "through_all")
             if end is None and not f.get("depth"):
                 # end condition not read at all: a cut from a mid plane through a round part (food_processor
                 # drive shaft pin hole) is "through all, both directions", which no single length gives
@@ -5006,6 +5902,17 @@ class ApiRebuilder(rb.Rebuilder):
                 modes += ["through_all", "through_all_both"]
         return modes
 
+    def _outline_off_the_body(self, sk):
+        """True when no point of the sketch's outline lies in or on the body so far."""
+        tip = self.tip_shape()
+        try:
+            return tip is not None and not tip.isNull() and not any(
+                tip.isInside(edge.valueAt(edge.FirstParameter + part * (edge.LastParameter - edge.FirstParameter)), 1e-4, True)
+                for edge in sk.Shape.Edges for part in (0.02, 0.35, 0.65))
+        except Exception:
+            return False
+
+    NEXT_END_PCT = 1.0      # % mismatch at which a boss Up To Next keeps that end without trying lengths
     FLOOR_EXACT_PCT = 0.01   # % mismatch at which a floor-first length ends the search (FW_FLOOR_EXACT_STOP=0: off)
 
     def _floor_lengths_first(self, f, sk, modes):
@@ -5076,6 +5983,15 @@ class ApiRebuilder(rb.Rebuilder):
             return
         cut = f["type"] in ("CutThin", "Cut-Thin") or f["name"].lower().startswith("cut")
         thin = f.get("thin") or {}
+        if thin.get("points") and "two_wall" not in thin and "corner_radius" not in thin:
+            from . import thin_extrude
+            try:
+                return thin_extrude.build(self, f, sk, cut)
+            except (ValueError, RuntimeError) as exc:       # the search against the stored solid below
+                self.note(f["name"], "thin wall not read", error=str(exc)[:200])
+        if "two_wall" in thin:
+            from .sldtree.two_wall import build
+            return build(self, f, sk, thin["two_wall"])
         if "corner_radius" in thin:
             from .rounded_thin_profile import RoundedThinProfile
 
@@ -5187,12 +6103,19 @@ class ApiRebuilder(rb.Rebuilder):
     # tree walk does not see. So the holes are read off the exact solid: what it lacks
     # compared with the current Tip, split into coaxial cavities, each read as a simple,
     # counterbore or countersink hole.
+    CAVITIES_WAIT = 20.0        # seconds
+
     def hole_cavities(self):
         tip = self.tip_shape()
         if tip is None:
             return []
         out = []
-        for s in tip.cut(self.ref).Solids:
+        if self._lines_first():         # OCC was wrong or slow on this part already
+            from .cut_in_time import cut
+            lacking = cut(tip, self.ref, self.CAVITIES_WAIT)
+        else:
+            lacking = tip.cut(self.ref)
+        for s in lacking.Solids if lacking is not None else ():
             h = self.read_hole(s, tip, ref=self.ref)
             if h is not None:
                 h["spec"] = self.hole_spec(h)
@@ -5529,7 +6452,10 @@ class ApiRebuilder(rb.Rebuilder):
                 return
             self.log.pop()
             self.undo_profile_holes(f)
-        cavs = self.hole_cavities()
+        from . import hole_sections
+        cavs = hole_sections.build(self, f, self.hole_cavities())
+        if cavs is None:                        # built from the section and the positions the file stores
+            return
         if not cavs:
             earlier = self.__dict__.get("_cavity_holes", [])
             if earlier and self.body.Tip is not None and not f.get("hole_positions"):
@@ -5629,6 +6555,8 @@ class ApiRebuilder(rb.Rebuilder):
             # as through, but SW's hole stopped there (blind 25.4 through a 25.4 boss): Through All also drilled the
             # lug 75 mm further along (0.968 % missing). Through All stays first and wins a tie.
             variants = (False, True, (False, "blind"), (True, "blind"))
+            if self._drills_too_far(seeds):
+                variants = variants[2:]
         obj, err, var = self.try_variants(f["name"], make, variants)
         if obj is None or err >= before - 1e-6 * self.ref_vol:
             if obj is not None:
@@ -5640,6 +6568,24 @@ class ApiRebuilder(rb.Rebuilder):
         self.note(f["name"], "rebuilt", kind="hole", holes=len(seeds), hole=dims,
                   at=[[round(c, 4) for c in s["entry"]] for s in seeds], mismatch=self.pct(err))
         return True
+
+    def _drills_too_far(self, seeds):
+        """True when Through All would take away material past the end of the hole that the file still has there.
+        clamp: the 5.5 mm hole goes through the upper jaw, and 2 mm further on is the lower jaw with a tapped 4.2 mm
+        hole. The jaws are moved later, so nothing fits the file at this step and the volume says little.
+        FW_HOLE_TOO_FAR=0: never."""
+        if os.environ.get("FW_HOLE_TOO_FAR") == "0" or self.ref is None:
+            return False
+        try:
+            tip = self.tip_shape()
+            reach = 2.0 * max(tip.BoundBox.DiagonalLength, 1.0)
+            radius = 0.49 * seeds[0]["spec"]["diameter"]        # a little thinner, so that no two faces coincide
+            rods = Part.makeCompound([Part.makeCylinder(radius, reach, c["entry"] + c["axis"] * (c["depth"] + 0.01), c["axis"])
+                                      for c in seeds])
+            past = tip.common(rods)
+            return past.Volume > 1e-7 * self.ref_vol and past.common(self.ref).Volume > 1e-7 * self.ref_vol
+        except Exception:
+            return False
 
     def build_groove_holes(self, f, cavs):
         """Fallback: one Groove per cavity, revolving its profile (radius against depth). r62: a Groove is kept only
@@ -5695,6 +6641,9 @@ class ApiRebuilder(rb.Rebuilder):
         self.note(f["name"], "rebuilt", kind="hole (revolved profile)", holes=len(cavs), mismatch=self.pct(err))
 
     def a_revolve(self, f):
+        if f.get("thin_revolve"):
+            from .thin_revolve import build
+            return build(self, f)
         if f.get("revolution_axis_error"):
             self.note(f["name"], "not rebuilt", kind="revolve", error=f["revolution_axis_error"])
             return
@@ -5708,8 +6657,7 @@ class ApiRebuilder(rb.Rebuilder):
                 and not getattr(self, "plane_candidates", {}).get(sk.Name) \
                 and self.ref is not None and not self.ref.isNull():
             # r43: a revolve profile with no stored frame: place it on the stored circles about its centerline
-            circles = [(V(e.Curve.Center), e.Curve.Radius, V(e.Curve.Axis).normalize())
-                       for e in self.ref.Edges if isinstance(e.Curve, Part.Circle)]
+            circles = self.ref_circles()
             frames = revolve_frames(circles, self.face_search_sketches[sk.Name], f.get("angle", 2 * math.pi))
             principal = False
             if not frames and os.environ.get("FW_REVOLVE_PRINCIPAL", "1") != "0":
@@ -5772,6 +6720,13 @@ class ApiRebuilder(rb.Rebuilder):
         other_refs += [(sk, ["Edge%d" % (i + 1)]) for i, g in enumerate(sk.Geometry)
                        if isinstance(g, Part.LineSegment) and not sk.getConstruction(i)]
         other_refs += [(a, [""]) for a in self.body.Origin.OriginFeatures if a.TypeId == "App::Line"]
+        turn_axis = None if native_axis else f.get("turn_axis")
+        if turn_axis:
+            named = self._on_turn_axis(sk, axes, refs, other_refs, turn_axis)
+            if named:
+                refs, other_refs = named[:1], []
+            self.note(f["name"], "axis of the file" if named else "axis of the file is not in the sketch", kind="search",
+                      placed=sk.Name not in getattr(self, "face_search_sketches", {}))
         if not native_axis and not refs:
             refs, other_refs = other_refs, []
         # Older exports used a numeric Type and lacked the native Boolean operation.
@@ -5780,36 +6735,142 @@ class ApiRebuilder(rb.Rebuilder):
         else:
             cut = f["type"] == "RevCut" or f["name"].lower().startswith("cut")
         angle = math.degrees(f.get("angle", 2 * math.pi))
+        angle2 = math.degrees(f["angle2"]) if f.get("angle2") else 0.0   # revolve2dir r1: Direction 2
+        told = bool(native_axis)
+        if angle2 and not native_axis:
+            # revolve2dir r3: the file's two angle dimensions show which side D1 drives
+            witnessed = self._revolve_drawn_sides(f, sk, refs, angle, angle2)
+            told = len(witnessed) == 1
+            if not told and (abs(angle - angle2) < 1e-6 or angle + angle2 > 360.0 - 1e-6):
+                # both senses give the stored solid: never guess
+                self.note(f["name"], "not rebuilt", kind="revolve", error="Direction 1 and Direction 2 cannot be told apart")
+                return
+        from . import picked_areas
+        outline = picked_areas.profile_for(self, f, sk, axes=True)      # Selected Contours
 
         def make(var):
-            ax, rev = var
+            ax, rev = self._shape_edge(var[0], sk), var[1]
             o = self.body.newObject("PartDesign::Groove" if cut else "PartDesign::Revolution", "Feature")
             o.Label = f["name"]
-            o.Profile = sk
-            o.ReferenceAxis = ax
+            o.Profile = outline
+            o.ReferenceAxis = picked_areas.axis_for(ax, sk, outline)
+            if angle2:
+                o.SideType = "Two sides"
+                o.Type = o.Type2 = "Angle"
+                o.Angle2 = angle2
+            elif turn_axis and turn_axis["mid_plane"]:
+                o.SideType = "Symmetric"
             o.Angle = min(angle, 360.0)
             o.Reversed = rev
             o.Refine = True
             return o
 
-        senses = (False, True) if angle < 359.99 else (False,)
-        variants = witnessed if native_axis else [(a, r) for a in refs for r in senses]
+        senses = (False, True) if angle < 359.99 and not (turn_axis and turn_axis["mid_plane"]) else (False,)
+        variants = witnessed if told else [(a, r) for a in refs for r in senses]
         obj, err, var = self.try_variants(f["name"], make, variants)
         axis_note = {}
-        if obj is None and not native_axis and other_refs:
+        if obj is None and not told and other_refs:
             # Every centerline failed (CrutchPart3 Revolve1: its centerline crosses the profile;
             # SOLIDWORKS revolved about a profile line). Try the sketch's lines and the origin axes.
             obj, err, var = self._revolve_other_axes(f, sk, make, other_refs, senses)
             if obj is not None:
                 axis_note = {"axis_from": "profile line or origin axis",
                              "axis": "%s:%s" % (var[0][0].Label, var[0][1][0] if var[0][1] else "")}
+        if obj is not None and angle2 and not native_axis and not (
+                self._revolve_turned(obj, var) > err - 1e-6 * self.ref_vol if told else
+                self._revolve_side_shown(obj, sk, var, err, angle, angle2, cut)):
+            keep = set(o.Name for o in self.doc.Objects) - self.new_names(obj)
+            self._drop_new(keep, obj.BaseFeature)
+            self.note(f["name"], "not rebuilt", kind="revolve", error="Direction 1 and Direction 2 cannot be told apart")
+            return
         if obj is not None:
             self.made[f["name"]] = obj
+            picked_areas.link(self, f, obj, sk, outline)
+            if angle > 359.99 and self._seam_aside(obj, cut):
+                err = self.mismatch(obj.Shape)
+                axis_note = dict(axis_note, turned="to both sides of the sketch")
         plane = self.__dict__.get("_principal_revolves", {}).get(f["name"])
         if plane is not None and not getattr(self, "_revolve_frame_trial", False):
             axis_note = dict(axis_note, sketch_plane="origin plane " + plane[0])
         self.note(f["name"], "rebuilt" if err < float("inf") else "failed", kind="revolve", mismatch=self.pct(err),
                   **axis_note)
+
+    def _seam_aside(self, obj, cut):
+        """turn-axis r1: a full turn made to both sides of its sketch when OCC joined it to the body wrongly. The seam of the
+        turned faces lies on the sketch; AX132 B's Revolve1 lost 27,000 of 171,000 mm3 because it met the body there."""
+        def wrong():
+            body, turned = obj.BaseFeature.Shape, _prism(obj)
+            both = body.common(turned).Volume
+            return abs(obj.Shape.Volume - (body.Volume - both if cut else body.Volume + turned.Volume - both)) > 1e-3 * self.ref_vol
+        try:
+            if obj.BaseFeature is None or not wrong():
+                return False
+            obj.SideType = "Symmetric"
+            if self.recompute_ok(obj) and not wrong():
+                return True
+        except Exception:
+            pass
+        obj.SideType = "One side"
+        self.recompute_ok(obj)
+        return False
+
+    def _shape_edge(self, ref, sk):
+        """turn-axis r1: "Edge<n>" here is the n-th curve of the sketch. FreeCAD numbers the edges of the sketch's shape
+        otherwise: wire by wire, without construction lines."""
+        if ref[0] is not sk or not ref[1] or not ref[1][0].startswith("Edge"):
+            return ref
+        if not sk.Shape.Edges:
+            self.doc.recompute()
+        line = sk.Geometry[int(ref[1][0][4:]) - 1]
+        ends = [sk.Placement.multVec(point) for point in (line.StartPoint, line.EndPoint)]
+        for number, edge in enumerate(sk.Shape.Edges, 1):
+            found = [vertex.Point for vertex in edge.Vertexes]
+            if len(found) == 2 and isinstance(edge.Curve, Part.Line) and any(
+                    (a - ends[0]).Length < 1e-6 and (b - ends[1]).Length < 1e-6 for a, b in (found, found[::-1])):
+                return sk, ["Edge%d" % number]
+        return ref
+
+    def _on_turn_axis(self, sk, axes, refs, other_refs, stored):
+        """turn-axis r1: the references among refs (the construction lines axes of sk) and other_refs that lie on the line
+        the file names as the axis of this revolve."""
+        point, direction = V(*stored["origin"]), V(*stored["direction"])
+        found = []
+        for number, ref in enumerate([*refs, *other_refs]):
+            line = self._axis_line((sk, ["Edge%d" % (axes[number] + 1)]) if number < len(refs) else ref, sk)
+            if line is not None and line[1].cross(direction).Length < 1e-6 and (point - line[0]).cross(line[1]).Length < 1e-4:
+                found.append(ref)
+        return found
+
+    def _revolve_drawn_sides(self, f, sk, refs, angle, angle2):
+        """revolve2dir r3: the (axis, reversed) of the construction lines that fit the file's two angle dimensions."""
+        from .revolve_ends import drawn
+        lines = [i for i, g in enumerate(sk.Geometry) if isinstance(g, Part.LineSegment) and sk.getConstruction(i)]
+        normal = sk.getGlobalPlacement().Rotation.multVec(V(0, 0, 1))
+        return [(ref, rev) for ref, index in zip(refs, lines) if ref[0] is sk and ref[1][0].startswith("Axis")
+                for rev in (False, True)
+                if drawn(f.get("turn_points"), normal, self._axis_line((sk, ["Edge%d" % (index + 1)]), sk), rev, angle, angle2)]
+
+    def _revolve_side_shown(self, obj, sk, var, err, angle, angle2, cut):
+        """revolve2dir r2: the stored solid shows which side Direction 1 turns: it has an end face of this revolve
+        and the opposite side does not fit as well (a groove right through a wall fits both ways)."""
+        from .revolve_ends import shown
+        try:
+            axis = var[0]
+            if axis[0] is sk and axis[1][0].startswith("Axis"):       # the k-th construction line, as Edge<n>
+                lines = [i for i, g in enumerate(sk.Geometry) if isinstance(g, Part.LineSegment) and sk.getConstruction(i)]
+                axis = (sk, ["Edge%d" % (lines[int(axis[1][0][4:])] + 1)])
+            if not shown(self.ref, sk, self._axis_line(axis, sk), var[1], angle, angle2, cut):
+                return False
+            return self._revolve_turned(obj, var) > err + 1e-6 * self.ref_vol
+        except Exception:
+            return False
+
+    def _revolve_turned(self, obj, var):
+        """How far the stored solid is from the revolve turned the other way round (obj is left as it was)."""
+        obj.Reversed = not var[1]
+        turned = self.mismatch(obj.Shape) if self.recompute_ok(obj) else float("inf")
+        obj.Reversed = var[1]
+        return turned if self.recompute_ok(obj) else -1.0
 
     def _axis_line(self, ref, sk):
         """(point, unit direction) of a revolve axis reference in model space, or None."""
@@ -5896,8 +6957,229 @@ class ApiRebuilder(rb.Rebuilder):
         self.recompute_ok(obj)
         return obj, err, var
 
+    def sweep_along_helix(self, f):
+        """A Sweep whose path is a Helix/Spiral, as FreeCAD's own helix with the pitch and height of the file: the profile
+        turns about the axis of the helix's circle while it runs along it. Whole turns don't tell which way round, so
+        both are compared with the stored solid."""
+        row = f["sweep_helix"]
+        if "centre" in row:
+            return self.thread_along_helix(f, row)
+        prof, circle = self.made.get(row["profile"]), self.made.get(row["circle"])
+        if prof is None or circle is None:
+            self.note(f["name"], "not rebuilt", kind="sweep", error="its profile or the circle of its helix is missing")
+            return
+        cut = self.sweep_is_cut(f)
+        self.doc.recompute()
+        ring = next(("Edge%d" % (i + 1) for i, e in enumerate(circle.Shape.Edges) if type(e.Curve).__name__ == "Circle"), None)
+        if ring is None:
+            self.note(f["name"], "not rebuilt", kind="sweep", error="the sketch of its helix holds no circle")
+            return
+        axis = self.body.newObject("PartDesign::Line", "HelixAxis")
+        axis.Label = row["name"]
+        axis.AttachmentSupport = [(circle, ring)]
+        axis.MapMode = "AxisOfCurvature"
+        axis.Visibility = False
+        self.doc.recompute()
+        line = axis.Placement.Rotation.multVec(V(0, 0, 1))
+        wanted = circle.Placement.Rotation.multVec(V(0, 0, row["along"]))
+        backwards = line.dot(wanted) < 0
+
+        def make(left):
+            o = self.body.newObject("PartDesign::SubtractiveHelix" if cut else "PartDesign::AdditiveHelix", "Feature")
+            o.Label = f["name"]
+            o.Profile = prof
+            o.ReferenceAxis = (axis, [""])
+            o.Mode = "pitch-height-angle"
+            o.Pitch, o.Height = row["pitch"], row["height"]
+            o.LeftHanded, o.Reversed = left, backwards
+            o.Refine = False
+            return o
+
+        known = row.get("left_handed")
+        self._lines_do = True           # OCC takes minutes for two solids with nearly the same thread
+        try:
+            obj, err, left = self.try_variants(f["name"], make, [False, True] if known is None else [known])
+        finally:
+            self._lines_do = False
+        if obj is not None:
+            self.made[f["name"]] = obj
+        else:
+            self.doc.removeObject(axis.Name)
+        self.note(f["name"], "rebuilt" if err < float("inf") else "failed", kind="sweep", helix=row["name"], left_handed=left,
+                  mismatch=self.pct(err))
+
+    def _with_thread(self):
+        """Prepares for a part with a modelled thread: OCC takes 5 to 60 s for one common volume with such a solid, and can
+        have its volume wrong, so everything is measured along lines (overlap.py), with the volume of the mesh."""
+        if self.ref is None or self.ref.isNull() or not any(
+                "centre" in (f.get("sweep_helix") or ()) for f in self.tree.get("features", ())):
+            return
+        from . import overlap
+        try:
+            self._threaded = volume = overlap.volume(self.ref)
+        except Exception:
+            return
+        self._slow_common = True
+        if abs(volume - self.ref_vol) > overlap.CLOSE * volume:
+            self.ref_vol = volume
+
+    def thread_along_helix(self, f, row):
+        """A Thread of the file: its own profile sketch along a helix about the edge it begins on. The profile stands in the
+        material where the thread is cut, and in the air where it is added."""
+        self.doc.recompute()
+        prof, tip = self.made.get(row["profile"]), self.tip_shape()
+        if prof is None or tip is None or not prof.Shape.Edges:
+            self.note(f["name"], "not rebuilt", kind="thread", error="its profile is missing")
+            return
+        face = Part.Face(Part.Wire(Part.sortEdges(prof.Shape.Edges)[0]))
+        centre, along = V(*row["centre"]), V(*row["axis"])
+        axis = self.body.newObject("PartDesign::Line", "HelixAxis")
+        axis.Label = f["name"] + " axis"
+        edge = self._circle_edge(tip, centre, along, row["radius"])
+        if edge:
+            axis.AttachmentSupport = [(self.body.Tip, edge)]
+            axis.MapMode = "AxisOfCurvature"
+        else:
+            axis.MapMode = "Deactivated"
+            axis.Placement = App.Placement(centre, App.Rotation(V(0, 0, 1), along))
+        axis.Visibility = False
+        self.doc.recompute()
+        line = axis.Placement.Rotation.multVec(V(0, 0, 1))
+
+        def make(var):
+            left, way, height, cut = var
+            o = self.body.newObject("PartDesign::SubtractiveHelix" if cut else "PartDesign::AdditiveHelix", "Feature")
+            o.Label = f["name"]
+            o.Profile = prof
+            o.ReferenceAxis = (axis, [""])
+            o.Mode = "pitch-height-angle"
+            o.Pitch, o.Height = row["pitch"], height
+            o.LeftHanded, o.Reversed = left, line.dot(along) * way < 0
+            o.Refine = False
+            return o
+
+        ways = [row["along"]] if row.get("along") else [1, -1]
+        variants = [(left, way, height) for left in (False, True) for way in ways
+                    for height in row.get("heights", [row["height"]])]
+        variants = [var for var in self._thread_in_file(variants, tip, face.CenterOfMass, centre, along, row)
+                    if self._outline_in_file(var, tip, face, centre, along, row)]
+        variants = self._ending_in_file(variants, tip, face.CenterOfMass, centre, along, row)
+        if not variants:
+            self.doc.removeObject(axis.Name)
+            self.note(f["name"], "not rebuilt", kind="thread", error="the solid of the file has no such thread there")
+            return
+        self._lines_do = True           # OCC takes minutes for two solids with nearly the same thread
+        try:
+            obj, err, var = self.try_variants(f["name"], make, variants)
+        finally:
+            self._lines_do = False
+        if obj is not None:
+            self.made[f["name"]] = obj
+        else:
+            self.doc.removeObject(axis.Name)
+        self.note(f["name"], "rebuilt" if err < float("inf") else "failed", kind="thread", cut=var and var[3], left_handed=var and var[0],
+                  mismatch=self.pct(err))
+
+    def _thread_in_file(self, variants, tip, middle, centre, along, row):
+        """[(left-handed, way, height, cut)] whose groove or ridge is in the stored solid: the middle of the profile, taken
+        along the helix, runs through the material before the Thread and through the air after it (cut), or the other way
+        round (added), and half a pitch further on it is not so. All of them when there is no solid to compare with."""
+        good, others = [], []
+
+        def inside(shape, spots):
+            return [shape.isInside(spot, 1e-6, True) for spot in spots]
+
+        for left, way, height in variants:
+            turns = height / row["pitch"]
+            spots = self._along_thread([middle], left, way, [turns * (k + 0.5) / self.THREAD_SPOTS for k in range(self.THREAD_SPOTS)],
+                                       centre, along, row)
+            filled = inside(tip, spots)
+            cut = 2 * sum(filled) > len(spots)
+            others.append((left, way, height, cut))
+            changed = [spot for spot, solid in zip(spots, filled) if solid == cut]
+            if self.ref is None or not changed:
+                continue
+            beside = [spot + along * (0.5 * row["pitch"]) for spot in changed]
+            if (inside(self.ref, changed).count(cut) <= len(changed) // 10
+                    and 2 * inside(self.ref, beside).count(cut) > len(beside)):
+                good.append(others[-1])
+        return others if self.ref is None else good
+
+    THREAD_SPOTS = 40
+
+    @staticmethod
+    def _along_thread(points, left, way, turns, centre, along, row):
+        """These points of the profile after so many turns along the helix."""
+        spots = []
+        for turn in turns:
+            spin = App.Rotation(along, math.degrees(2 * math.pi * turn) * way * (-1 if left else 1))
+            spots += [centre + spin.multVec(point - centre) + along * (way * turn * row["pitch"]) for point in points]
+        return spots
+
+    def _outline_in_file(self, variant, tip, face, centre, along, row):
+        """Whether the groove or ridge of the stored solid has the outline of the profile: a little inside the middle of each
+        edge the Thread changed the solid, a little outside it did not. The thread of a large part is a thousandth of its
+        volume, so a mirrored or a smaller profile does not show in the volume."""
+        if self.ref is None:
+            return True
+        left, way, height, cut = variant
+        step, normal = 0.1 * math.sqrt(face.Area), face.normalAt(0, 0)
+        within, beside = [], []
+        for edge in face.Edges:
+            half = (edge.FirstParameter + edge.LastParameter) / 2.0
+            middle, side = edge.valueAt(half), edge.tangentAt(half).cross(normal).normalize() * step
+            for point in (middle + side, middle - side):
+                (within if face.isInside(point, 1e-6, True) else beside).append(point)
+        turns = [height / row["pitch"] * (k + 0.5) / self.THREAD_PLACES for k in range(self.THREAD_PLACES)]
+        count = wrong = 0
+        for points, changed in ((within, True), (beside, False)):
+            for spot in self._along_thread(points, left, way, turns, centre, along, row):
+                if tip.isInside(spot, 1e-6, True) == cut:       # (elsewhere the Thread has nothing to change)
+                    count += 1
+                    wrong += (self.ref.isInside(spot, 1e-6, True) != cut) != changed
+        return count > 0 and wrong <= count // 10
+
+    THREAD_PLACES = 12
+
+    def _ending_in_file(self, variants, tip, middle, centre, along, row):
+        """Those that end where the thread of the stored solid does, by its last half turn and the half turn after it. A Thread
+        that begins off the part has two possible lengths, and on a large part the volume can't tell them apart. None when it
+        goes on after the end: its length is not what the record was taken for."""
+        if self.ref is None:
+            return variants
+        found = []
+        for var in variants:
+            left, way, height, cut = var
+            end, off, further = height / row["pitch"], 0, 0
+            for part in (-0.45, -0.35, -0.25, -0.15, -0.05, 0.05, 0.15, 0.25, 0.35, 0.45):
+                spot, = self._along_thread([middle], left, way, [end + part], centre, along, row)
+                if tip.isInside(spot, 1e-6, True) != cut:
+                    continue
+                changed = self.ref.isInside(spot, 1e-6, True) != cut
+                # (a relief groove or a face there changes the solid half a pitch beside it as well)
+                goes_on = part > 0 and changed and self.ref.isInside(spot + along * (0.5 * row["pitch"]), 1e-6, True) == cut
+                off += goes_on if part > 0 else not changed
+                further += goes_on
+            if further < 5:
+                found.append((off, var))
+        least = min((off for off, _var in found), default=0)
+        return [var for off, var in found if off == least]
+
+    @staticmethod
+    def _circle_edge(shape, centre, axis, radius):
+        """"EdgeN" of the only edge of shape on this circle, else None."""
+        found = [n for n, e in enumerate(shape.Edges, 1) if type(e.Curve).__name__ == "Circle"
+                 and abs(e.Curve.Radius - radius) < 1e-4 and (e.Curve.Center - centre).Length < 1e-4
+                 and e.Curve.Axis.cross(axis).Length < 1e-6]
+        return "Edge%d" % found[0] if len(found) == 1 else None
+
     def a_sweep(self, f):
-        sks = [self.made[p] for p in f.get("parents", []) if p in self.made
+        if f.get("sweep_helix") and os.environ.get("FW_SWEEP_HELIX") != "0":
+            return self.sweep_along_helix(f)
+        if f.get("thread"):
+            self.note(f["name"], "not rebuilt", kind="thread", error="where it begins and ends can't be read from the file")
+            return
+        sks = [self.made[p] for p in (f.get("sweep_sketches") or f.get("parents", [])) if p in self.made
                and self.made[p].TypeId == "Sketcher::SketchObject"]
         if len(sks) == 1 and f.get("circular_profile"):
             path = sks[0]
@@ -5910,25 +7192,53 @@ class ApiRebuilder(rb.Rebuilder):
                 return
             self.note(f["name"], "not rebuilt", kind="sweep", error="needs a profile and a path sketch")
             return
+        elif f.get("sweep_sketches"):
+            prof, path = sks            # as the file names them
+            self.doc.recompute()        # the path's Shape is empty until then
         else:
             closed = [k for k in sks if k.Shape.Wires and k.Shape.Wires[0].isClosed()]
             prof = closed[0] if closed else sks[0]
             path = [k for k in sks if k is not prof][0]
         cut = self.sweep_is_cut(f)
+        spines = self._sweep_paths(path.Shape.Edges)
+        if not spines:
+            self.note(f["name"], "not rebuilt", kind="sweep", error="its path sketch also holds a guide curve")
+            return
 
         def make(var):
+            turn, spine = var
             o = self.body.newObject("PartDesign::SubtractivePipe" if cut else "PartDesign::AdditivePipe", "Feature")
             o.Label = f["name"]
             o.Profile = prof
-            o.Spine = (path, ["Edge%d" % (i + 1) for i in range(len(path.Shape.Edges))])
-            o.Transition = var
+            o.Spine = (path, spine)
+            o.Transition = turn
             o.Refine = True
             return o
 
-        obj, err, var = self.try_variants(f["name"], make, ("Transformed", "Right corner", "Round corner"))
+        obj, err, var = self.try_variants(f["name"], make, [(turn, spine) for spine in spines
+                                                             for turn in ("Transformed", "Right corner", "Round corner")])
         if obj is not None:
             self.made[f["name"]] = obj
         self.note(f["name"], "rebuilt" if err < float("inf") else "failed", kind="sweep", mismatch=self.pct(err))
+
+    @staticmethod
+    def _sweep_paths(edges):
+        """[the edges of a path] of a path sketch, each a way to sweep. A second curve in it is the guide. Where the
+        shorter one keeps its distance to the other all along, the profile stays as it is, so either is the path; any
+        other guide would be lost: []."""
+        whole = [["Edge%d" % (i + 1) for i in range(len(edges))]]
+        chains = Part.sortEdges(edges) if len(edges) > 1 else []
+        if len(chains) < 2:
+            return whole
+        wires = [Part.Wire(chain) for chain in chains]
+        away = [[other.distToShape(Part.Vertex(p))[0] for p in wire.discretize(25)] for wire, other in (wires[:2], wires[1::-1])]
+        if len(wires) != 2 or any(wire.isClosed() for wire in wires) or min(max(row) - min(row) for row in away) > 1e-3:
+            return []
+        paths = []
+        for wire in sorted(wires, key=lambda wire: -wire.Length):
+            paths.append([name for name, edge in zip(whole[0], edges)
+                          if wire.distToShape(Part.Vertex(edge.valueAt(0.5 * (edge.FirstParameter + edge.LastParameter))))[0] < 1e-6])
+        return paths
 
     def sweep_around_circle(self, f, sks):
         """A sweep with a profile sketch and no path: the path can be an earlier sketch that is one circle
@@ -6426,7 +7736,7 @@ class ApiRebuilder(rb.Rebuilder):
             return []
         out = []
         for e in tip.Edges:
-            cv = e.Curve
+            cv = _curve(e)
             if not isinstance(cv, Part.Circle) or abs(cv.Radius - dia / 2.0) > 1e-4 or not e.isClosed():
                 continue
             key = (round(cv.Center.x, 4), round(cv.Center.y, 4), round(cv.Center.z, 4))
@@ -6687,10 +7997,17 @@ class ApiRebuilder(rb.Rebuilder):
         return True
 
     def a_fillet(self, f):
+        if "rim_round_circle" in f:
+            from .annular_history import select
+            edge = select(self.body.Tip.Shape, f["rim_round_circle"])
+            self._api_dressup(f, "PartDesign::Fillet", [edge], lambda o: setattr(o, "Radius", f["radius"]))
+            return
         if self.dressup_on_unbuilt(f, "fillet"):
             return
         if not f.get("radius") and not f.get("native_shaft_dressup") and not f.get("native_combine_fillet_stock") \
                 and not f.get("native_bore_rim_fillet"):
+            if f.get("full_round") and self._full_round_named(f):
+                return
             # base_plunger Fillet1 (2005 file): the radius is not in the export ('radius' KeyError in r43).
             # The stored solid's round faces the part does not have yet give the candidates; the one whose
             # rolling ball finds the most edges is used.
@@ -6727,6 +8044,17 @@ class ApiRebuilder(rb.Rebuilder):
             return
         edges = self.edges_matching(f.get("edges", []))
         guessed = not edges
+        decoded = self._decoded_edges(f) if not edges and f.get("radius") else None
+        try:
+            unnamed = self._rounds_not_named(f, decoded) if decoded else []
+        except Exception:
+            unnamed = []        # an extra: the fillet is built without it
+        if decoded and self._fillet_named(f, decoded):
+            if unnamed:
+                self._round_unnamed(f, unnamed)
+            return
+        if not decoded and self._fillet_partly_named(f):
+            return
         if not edges and f.get("radius"):
             # No usable native edge points (2025 withholds them; older years when the edge-to-solid
             # join is unproven): edges whose rolling ball of this radius touches the stored solid.
@@ -6746,7 +8074,6 @@ class ApiRebuilder(rb.Rebuilder):
             # edges rounded over only part of their length (a later feature split or trimmed them)
             loose = fillet_signature(self.tip_shape(), self.ref, f["radius"], (0.1, 0.3, 0.5, 0.7, 0.9), min_hits=2,
                                      deadline=stop)
-            decoded = self._decoded_edges(f)
             taken = getattr(self, "signature_fillets", {})
             if edges or loose or decoded:
                 want = self.native_edge_count(f)
@@ -6771,8 +8098,318 @@ class ApiRebuilder(rb.Rebuilder):
         if not edges:
             # SolidWorks gave no usable edge points: fall back to finding them from the final shape
             edges = self.dressup_edges(f["radius"], "fillet")
+        # with fewer edges than SOLIDWORKS lists, a sharp one only means that the guess is wrong
+        sharp = guessed and len(edges) == self.native_edge_count(f) and self._edges_still_sharp(edges)
         self._api_dressup(f, "PartDesign::Fillet", edges, lambda o: setattr(o, "Radius", f["radius"]),
-                          guessed=guessed)
+                          guessed=guessed and not sharp)
+        if sharp:
+            self._suppress_absent_round(f)
+
+    NAMED_FILLET_WAIT = 40.0
+
+    def _full_round_named(self, f):
+        """The Full Round Fillet on the three faces that the file names (AX-122A Fillet2: the end of a slot in a Shell).
+        It has no radius. False, with nothing left behind, when a face isn't found for sure or the round can't be made."""
+        from . import open_faces
+        base, rows = self.body.Tip, [f["full_round"]["sides"][0], f["full_round"]["center"], f["full_round"]["sides"][1]]
+        if base is None or os.environ.get("FW_FULL_ROUND_NAMED") == "0":
+            return False
+        faces = [(open_faces.walls_of if row["hops"] else open_faces.numbers_of)(self, row)
+                 if len(row["hops"]) < 2 else [] for row in rows]
+        if any(len(numbers) != 1 for numbers in faces):
+            self.note(f["name"], "faces of the full round not found", kind="fillet", faces=[len(numbers) for numbers in faces])
+            return False
+
+        def setup(obj, _var):
+            for name, numbers in zip(("SideFace1", "CenterFace", "SideFace2"), faces):
+                setattr(obj, name, [(base, ["Face%d" % numbers[0]])])
+            if hasattr(obj, "TangentPropagation"):
+                obj.TangentPropagation = False      # the faces of the file, no others (AX-122A: they'd meet around the slot)
+        make = self._sf_feature(f, "filletkinds", "FULL_ROUND_FILLET", setup)
+        obj = make(None) if make is not None else None
+        if obj is None:
+            return False
+        if not self.recompute_ok(obj) or obj.Shape.isNull() or not obj.Shape.isValid():
+            self.body.removeObject(obj)
+            self.doc.removeObject(obj.Name)
+            self.body.Tip = base
+            return False
+        self.made[f["name"]] = obj
+        self.note(f["name"], "rebuilt", kind="fillet", full_round=True, mismatch=self.pct(self.mismatch(obj.Shape)))
+        return True
+
+    def _rounds_not_named(self, f, decoded):
+        """The straight edges that the file does not name although the stored solid has this fillet's round on them
+        (clamp Fillet4: 5 of its 6 edges are named; the sixth is a mirrored one).
+
+        Only when some of the file's references found no edge, no other fillet has this radius, and nothing copies
+        this one: then the round can come from nowhere else. FW_ROUNDS_NOT_NAMED=0: never any."""
+        if (os.environ.get("FW_ROUNDS_NOT_NAMED") == "0" or self.ref is None
+                or max(self.native_edge_count(f) or 0, len(f["edge_paths"])) <= len(decoded)):
+            return []
+        for g in self.tree["features"]:
+            if g is f or g.get("suppressed"):
+                continue
+            if str(g.get("kind", "")).lower().endswith("fillet") and abs((g.get("radius") or f["radius"]) - f["radius"]) < 1e-6:
+                return []
+            if f["name"] in g.get("parents", ()) and ("attern" in str(g.get("type")) or "irror" in str(g.get("type"))):
+                return []
+        rounds = [(V(face.Surface.Center), V(face.Surface.Axis).normalize(), face) for face in self.ref.Faces
+                  if _is_a(face, Part.Cylinder) and abs(face.Surface.Radius - f["radius"]) < 1e-6 * f["radius"]]
+        shape, more = self.tip_shape(), []
+        for index, edge in enumerate(shape.Edges, 1):
+            name = "Edge%d" % index
+            if name in decoded or not _is_a(edge, Part.Line):
+                continue
+            sides = shape.ancestorsOfType(edge, Part.Face)
+            if len(sides) != 2 or not all(_is_a(face, Part.Plane) for face in sides):
+                continue
+            middle = edge.valueAt(0.5 * (edge.FirstParameter + edge.LastParameter))
+            along = (edge.Vertexes[-1].Point - edge.Vertexes[0].Point).normalize()
+            one, two = (face.normalAt(*face.Surface.parameter(middle)) for face in sides)
+            half = 0.5 * one.getAngle(two)
+            if not 1e-3 < half < 0.5 * math.pi - 1e-3:
+                continue
+            inward = (one + two).normalize() * (-f["radius"] / math.cos(half))
+            for centre in (middle + inward, middle - inward):       # an outer corner, an inner one
+                if any(abs(abs(axis.dot(along)) - 1) < 1e-9 and (centre - point).cross(axis).Length < 1e-6 * self.scale
+                       and face.distToShape(Part.Vertex(centre))[0] < 1.001 * f["radius"] for point, axis, face in rounds):
+                    more.append(name)
+                    break
+        return more
+
+    def _round_unnamed(self, f, edges):
+        """Adds these edges to the fillet that was just built. They stay only when the part comes closer to the stored
+        solid (hook Fillet2: its corner is made as a web, and the round found beside it is that web's)."""
+        named = self._round_more(f, edges)
+        if named:
+            self.note(f["name"], "rounds the file does not name", kind="fillet", edges=edges, named=named)
+
+    def _round_more(self, f, edges):
+        """The number of edges the fillet that was just built had, when these are added to it because that brings the part
+        closer to the stored solid; else 0, and the fillet is as it was."""
+        obj = self.made.get(f["name"])
+        if obj is None or obj is not self.body.Tip or obj.TypeId != "PartDesign::Fillet":
+            return 0
+        from . import named_fillet
+        base, named = obj.Base
+        found = named_fillet.best(base.Shape, [obj.Radius.Value], list(named) + [edge for edge in edges if edge not in named],
+                                  self.NAMED_FILLET_WAIT, whole=True)
+        if not found or not found[1]:
+            return 0
+        self._lines_do = os.environ.get("FW_LINES_NEAR") != "0"
+        try:
+            off = self.mismatch(obj.Shape)
+            obj.Base = (base, found[1])
+            if self.recompute_ok(obj) and self.mismatch(obj.Shape) < off - 1e-6 * self.ref_vol:
+                return len(named)
+        finally:
+            self._lines_do = False
+        obj.Base = (base, list(named))
+        self.recompute_ok(obj)
+        return 0
+
+    MOST_DOUBTFUL = 4
+    MANY_FACES = 80
+
+    def _fillet_partly_named(self, f):
+        """The Fillet on the edges that the file names for sure, when that is most of them. For the search all edges of
+        the part are candidates again: it took 120 s to find nothing for Model mania 2003 Fillet2, where 30 of 31
+        references give their edge. An edge that a doubtful reference can mean is added when the part comes closer to the
+        stored solid with it. The fillet is noted as partial when some references are left."""
+        sure, doubtful = self.__dict__.get("_named_partly", {}).pop(f["name"], (None, ()))
+        if not sure or 2 * len(doubtful) > len(f["edge_paths"]) or os.environ.get("FW_FILLET_PARTLY_NAMED") == "0":
+            return False
+        base = self.body.Tip
+        if not self._fillet_named(f, sure):
+            return False
+        if f["name"] not in self.made:      # left for after the next Fillet; its edges are read again then
+            return True
+        first = next((o for o in self.body.Group if getattr(o, "BaseFeature", None) is base), None)
+        row = next((r for r in reversed(self.log) if r["feature"] == f["name"] and r["status"] == "rebuilt"), {})
+        tries, left, unsure = self.MOST_DOUBTFUL, len(doubtful), len(doubtful)
+        # all that the stored solid has a round on, in one go: one after the other took 78 s for model mania 2006
+        found = self._round_searched(f) if left and self.made[f["name"]] is first and not self.over_budget() else 0
+        if found:
+            named = first.Base[1]
+            known = [any(all(edge in named for edge in chain) for chain in chains) for chains in doubtful]
+            doubtful = [chains for chains, there in zip(doubtful, known) if not there]
+            left -= min(left, max(found, sum(known)))
+        before = left
+        for chains in doubtful if left else ():
+            for chain in chains:
+                if tries and not self.over_budget():
+                    tries -= 1
+                    if (self.made[f["name"]] is first and self._round_more(f, chain)) or self._round_in_steps(f, first, chain):
+                        left -= 1
+                        break
+        # once more when the fillet has changed since (base linkage Fillet1)
+        searched = found or (self._round_searched(f) if 0 < left < before and not self.over_budget() else 0)
+        left = left if found else max(0, left - searched)
+        if searched or left < unsure:
+            tip = self.made[f["name"]]
+            if self._same_shape_common(tip.Shape) is None and len(tip.Shape.Faces) > self.MANY_FACES:
+                # OCC hadn't answered after four minutes for the 54 edges of model mania 2006
+                common = self._lined_common(tip.Shape)
+                self._common_hangs = common is not None
+                if common is None:
+                    common = self._common_in_time(tip.Shape)
+                if common is not None:
+                    self._remember_common(tip.Shape, common)
+            row.update(edges=len(tip.Base[1]), mismatch=self.pct(self.mismatch(tip.Shape)))
+        if left:
+            row["partial"] = (row.get("partial") or 0) + left
+        self.note(f["name"], "edges partly named", kind="fillet", sure=len(sure), doubtful=unsure,
+                  searched=searched, left=left)
+        return True
+
+    PARTLY_NAMED_SEARCH = 10.0
+
+    def _round_searched(self, f):
+        """The number of edges added to the fillet that was just built because the stored solid has its round on them:
+        for references that gave no edge at all. The search stops after PARTLY_NAMED_SEARCH seconds."""
+        import time
+        obj = self.made.get(f["name"])
+        if obj is None or obj is not self.body.Tip or obj.TypeId != "PartDesign::Fillet":
+            return 0
+        base, named = obj.Base
+        more = fillet_signature(base.Shape, self.ref, f["radius"], deadline=time.monotonic() + self.PARTLY_NAMED_SEARCH)
+        more = [edge for edge in more or [] if edge not in named]
+        return len(obj.Base[1]) - len(named) if more and self._round_more(f, more) else 0
+
+    def _fillet_named(self, f, edges):
+        """The Fillet on the edges the file itself names. The search for them on the stored solid takes up to 195 s a
+        part (Phase1) and is not needed then: the only question is which of them OCC can round together. False, with
+        nothing left behind, when none can be, or the solid ends up further from the stored one: the search decides
+        as before. When it is fewer than half of them, the next Fillet is made first."""
+        from . import named_fillet
+        base = self.body.Tip
+        if base is None or base.Shape.isNull():
+            return False
+        # AX132 C: 84 edges take 15 s, and more than 40 s on a busy computer; the search after that takes 180 s
+        wait = self.NAMED_FILLET_WAIT + 0.5 * len(edges)
+        found = named_fillet.best(base.Shape, [f["radius"], *self.eased_radii(f["radius"])], edges, wait)
+        if not found:
+            return False
+        sharp = self._edges_still_sharp(edges)
+        radius, kept = found
+        if 2 * len(kept) < len(edges) and not sharp and self._next_fillet_first(f, edges):
+            return True
+        rows = len(self.log)
+        if radius != f["radius"]:
+            self.note(f["name"], "radius eased", radius=f["radius"], used=radius)
+        self._lines_do = os.environ.get("FW_LINES_NEAR") != "0"     # nothing to choose from: only, is it worse?
+        self._named_round = True
+        try:
+            self._api_dressup(f, "PartDesign::Fillet", edges, lambda o: setattr(o, "Radius", radius),
+                              guessed=not sharp and not self._combine_ahead(f), kept=kept)
+        finally:
+            self._lines_do = self._named_round = False
+        if f["name"] in self.made:
+            if sharp:
+                self._suppress_absent_round(f)
+            return True
+        del self.log[rows:]
+        return False
+
+    def _next_fillet_first(self, f, edges):
+        """True when this Fillet, of whose edges OCC rounds fewer than half, is left for after the next one: OCC may take
+        the same edges in the other order (phase 1: 2 of the 14 of Redondeo3, all of them after Redondeo4). Only when the
+        next feature is a Fillet too, the file names all its edges and they are others, and nothing copies either of them.
+        FW_FILLET_TURN=0: never."""
+        if os.environ.get("FW_FILLET_TURN") == "0" or f["name"] in self.__dict__.setdefault("_turned_fillets", set()):
+            return False
+        rows = [g for g in self.tree["features"] if not g.get("suppressed")]
+        at = next((i for i, g in enumerate(rows) if g["name"] == f["name"]), len(rows))
+        later = rows[at + 1] if at + 1 < len(rows) else {}
+        if later.get("kind") != "fillet" or not later.get("radius") or any(
+                {f["name"], later["name"]} & set(g.get("parents", ())) and ("attern" in str(g.get("type")) or "irror" in str(g.get("type")))
+                for g in rows[at + 2:]):
+            return False
+        others = self._decoded_edges(later)
+        self.__dict__.get("_named_partly", {}).pop(later["name"], None)
+        if not others or set(others) & set(edges):
+            return False
+        self._turned_fillets.add(f["name"])
+        self._fillet_waits = (later["name"], f)
+        self.note(f["name"], "made after the next Fillet", kind="fillet", edges=len(edges), next=later["name"])
+        return True
+
+    def _waiting_fillet(self, after=None):
+        """Makes the Fillet that _next_fillet_first left for after this feature. after None: at the end of the tree, when
+        that feature was never reached."""
+        name, f = self.__dict__.get("_fillet_waits") or (None, None)
+        if f is None or after not in (None, name):
+            return
+        self._fillet_waits = None
+        try:
+            if after is None or getattr(self, "timed_out", None):
+                raise TreeTimeout("feature tree rebuild out of time")
+            self.a_fillet(f)
+        except TreeTimeout as exc:
+            self.timed_out = getattr(self, "timed_out", None) or f["name"]
+            self.note(f["name"], "not rebuilt", kind="fillet", error=str(exc)[:200])
+        except Exception as exc:
+            self.note(f["name"], "failed", kind="fillet", error=(str(exc) or type(exc).__name__)[:200])
+
+    def _combine_ahead(self, f):
+        """True when a Combine that keeps only a part of the body comes after this feature. Until then the body is far
+        larger than the stored one, and a right fillet can bring it further away (AX-122A Fillet1 adds to a corner that the
+        Combine cuts off later)."""
+        features = self.tree["features"]
+        after = features[next(n for n, g in enumerate(features) if g["name"] == f["name"]) + 1:]
+        return any(g.get("kind") == "combine_bodies" and g.get("operation") != "add" for g in after)
+
+    def _edges_still_sharp(self, edges):
+        """True when every one of these edges is still an edge of SOLIDWORKS' own finished body, so that body
+        has no round on any of them. AbsentRoundSuppressed / FW_ABSENT_ROUND=0 turns the test off."""
+        flag = os.environ.get("FW_ABSENT_ROUND")
+        try:
+            if flag == "0" or (flag != "1" and not App.ParamGet(
+                    "User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("AbsentRoundSuppressed", True)):
+                return False
+            shape = self.tip_shape()
+            stored = Part.makeCompound(self.ref.Edges)
+            for name in edges:
+                edge = shape.getElement(name)
+                span = edge.LastParameter - edge.FirstParameter
+                for part in (0.25, 0.5, 0.75):
+                    if stored.distToShape(Part.Vertex(edge.valueAt(edge.FirstParameter + part * span)))[0] > 1e-3:
+                        return False
+            return bool(edges)
+        except Exception:
+            return False
+
+    def incomplete_fillets(self, err):
+        """The fillets that leave an edge sharp where SOLIDWORKS' body has a round of their radius. `err` is
+        what the finished part is off; a part this close to the file has none (every open would pay for the search)."""
+        import time
+        if not self.ref_vol or err < 1e-4 * self.ref_vol or not getattr(self, "signature_fillets", None):
+            return []
+        if any(row.get("kind") == "fillet" and row["status"] in ("failed", "not rebuilt") for row in self.log):
+            return []             # the sharp edges can be that one's, and it is named already
+        names, stop = [], time.monotonic() + 10.0
+        for radius, name in self.signature_fillets.items():
+            try:
+                if name in self.made and fillet_signature(self.tip_shape(), self.ref, radius, deadline=stop):
+                    names.append(name)
+            except Exception:
+                pass
+        return names
+
+    def _suppress_absent_round(self, f):
+        """robotlink2 Fillet4: SOLIDWORKS lists the fillet, but its own body is sharp on every edge it can be on.
+        The feature stays in the tree, suppressed, and the shape stays SOLIDWORKS'."""
+        fillet = self.made.get(f["name"])
+        if fillet is None or fillet is not self.body.Tip or fillet.TypeId != "PartDesign::Fillet":
+            return
+        fillet.Suppressed = True
+        if self.recompute_ok(fillet):
+            self.note(f["name"], "kept suppressed", kind="fillet",
+                      reason="SOLIDWORKS' own body has no round on these edges")
+        else:
+            fillet.Suppressed = False
+            self.recompute_ok(fillet)
 
     def cap_edge_groups(self, f, limit=8, most=60):
         """Edge-name loops of the flat faces square to a parent Pad/Pocket's sketch normal within reach of its
@@ -6824,7 +8461,7 @@ class ApiRebuilder(rb.Rebuilder):
 
     def _decoded_edges(self, f):
         """filletedges r1: the edges SOLIDWORKS' own references name (swfiles/fwedges.py), or None.
-        Off unless FilletDecodedEdges / FW_FILLET_DECODED_EDGES=1."""
+        On unless FilletDecodedEdges is off or FW_FILLET_DECODED_EDGES=0."""
         if not f.get("edge_paths"):    # r3: the reader adds edge_paths only when FilletDecodedEdges is on
             return None
         try:
@@ -6835,13 +8472,45 @@ class ApiRebuilder(rb.Rebuilder):
                 want = self.native_edge_count(f)
             except Exception:
                 want = None
-            got = fwedges.decode(self.tip_shape(), self.tree.get("source_path"), f["edge_paths"], want=want)
+            doubtful, made, drafted = [], None, None
+            if self.__dict__.get("_drafted_walls"):
+                from . import named_faces
+                drafted = lambda name: named_faces.drafted_walls(self, name)
+            if os.environ.get("FW_NAMED_FACES") != "0" and self.tree.get("named_faces"):
+                from . import named_faces
+                made = lambda name: named_faces.find(self, name)
+            got = fwedges.decode(self.tip_shape(), self.tree.get("source_path"), f["edge_paths"], want=want,
+                                 names={tuple(name) for other in self.tree["features"] for path in other.get("edge_paths") or ()
+                                        for name in path}, doubtful=doubtful, made=made, drafted=drafted)
+            if doubtful:
+                self.__dict__.setdefault("_named_partly", {})[f["name"]] = got, doubtful
+                got = None
         except Exception as exc:
-            self.note(f["name"], "decoded edges failed", kind="fillet", error=f"{type(exc).__name__}: {exc}")
+            self.note(f["name"], "decoded edges failed", kind=f.get("kind"), error=f"{type(exc).__name__}: {exc}")
             return None
-        self.note(f["name"], "decoded edges", kind="fillet", references=len(f["edge_paths"]),
-                  decoded=len(got) if got else 0)
+        if got and drafted is not None:
+            got = self._not_sharp(f, got)
+        self.note(f["name"], "decoded edges", kind=f.get("kind"), references=len(f["edge_paths"]),
+                  decoded=len(got) if got else 0, **({"partly": len(self._named_partly[f["name"]][0])} if doubtful else {}))
         return got
+
+    def _not_sharp(self, f, names):
+        """These edges without those that the stored solid still has: beside a Parting Line draft the references of a Fillet
+        also name the parting edges, which SOLIDWORKS did not round (AX-103C Fillet1: 15 of 73)."""
+        try:
+            sharp, shape = Part.Compound(self.ref.Edges), self.tip_shape()
+            left = []
+            for name in names:
+                edge = shape.getElement(name)
+                points = [edge.valueAt(edge.FirstParameter + (edge.LastParameter - edge.FirstParameter) * part) for part in (.3, .5, .7)]
+                if any(sharp.distToShape(Part.Vertex(point))[0] > 1e-3 for point in points):
+                    left.append(name)
+        except Exception as exc:
+            self.note(f["name"], "sharp edges not told", kind="fillet", error=str(exc)[:120])
+            return names
+        if len(left) < len(names):
+            self.note(f["name"], "edges that stay sharp", kind="fillet", edges=len(names) - len(left))
+        return left or names
 
     def _fillet_edges_best(self, f, signature, loose=(), extra=(), deadline=None, first=None):
         """The rolling-ball test can miss edges (8020-angle Fillet1: 1 of 3; servo_micro_longrunner_sg90
@@ -6860,9 +8529,10 @@ class ApiRebuilder(rb.Rebuilder):
             guess = [edge for edge in guess if edge not in claimed]
         signature = list(signature)
         wide = sorted(set(signature) | set(loose), key=order)
+        sides = self._fillet_sides(wide, want) if want and len(signature) != want else []
         candidates = []
         for edges in (first or [], signature, wide, sorted(set(signature) | set(guess), key=order),
-                      sorted(set(wide) | set(guess), key=order), guess, *extra):
+                      sorted(set(wide) | set(guess), key=order), guess, *sides, *extra):
             if edges and set(edges) not in [set(c) for c in candidates]:
                 candidates.append(list(edges))
         if len(candidates) <= 1:
@@ -6977,6 +8647,33 @@ class ApiRebuilder(rb.Rebuilder):
     FILLET_GREEDY_WIDE_SECONDS = float(os.environ.get("FW_FILLET_GREEDY_SECONDS", "120"))
 
     FILLET_RESEED_SECONDS = float(os.environ.get("FW_FILLET_RESEED_SECONDS", "120"))
+
+    def _fillet_sides(self, names, want):
+        """The edges `names` in sets that one fillet often takes: those where the round adds material, those where
+        it takes some away, and of each the faces that are rounded all around, with the edges that end there (a
+        pocket's floor and its corners). Two fillets of one radius can share a pocket, and OpenCASCADE cannot
+        round both at once (AX-149B: Fillet1 has the 16 inner edges of two pockets, Fillet4 their rims and the
+        feet of the bosses beside them). Only sets of about the `want` edges SOLIDWORKS lists: a much smaller one
+        sends the search that adds edges one by one off from a worse start (PhoneStand: 13 edges for 19)."""
+        try:
+            shape = self.tip_shape()
+            edges = {name: shape.getElement(name) for name in names}
+            inner = [name for name, edge in edges.items() if self.ref.isInside(
+                edge.valueAt(0.5 * (edge.FirstParameter + edge.LastParameter)), 1e-4, False)]
+            sets = []
+            for side in (inner, [name for name in names if name not in inner]):
+                index = {edges[name].hashCode(): name for name in side}
+                loops = set()
+                for face in shape.Faces:
+                    around = [index.get(edge.hashCode()) for edge in face.Edges]
+                    if len(around) > 1 and all(around):
+                        loops.update(around)
+                ends = [v.Point for name in loops for v in edges[name].Vertexes]
+                sets += [[name for name in side if name in loops or any(
+                    v.Point.isEqual(p, 1e-6) for v in edges[name].Vertexes for p in ends)], side]
+            return [found for found in sets if found and abs(len(found) - want) <= max(1, want // 8)]
+        except Exception:
+            return []
 
     def _fillet_greedy(self, f, base, shape, best, pool, deadline=None):
         """g2-F14 (PhoneStand Fillet1, R2 on 24 edges): every larger candidate set failed or lost its full check,
@@ -7303,8 +9000,7 @@ class ApiRebuilder(rb.Rebuilder):
             else:
                 base_common = self._common(base)
                 self._local_base = (base, base_common)
-            c_base = common_volume(base.common(box), ref_in)
-            c_new = common_volume(new.common(box), ref_in)
+            c_base, c_new = self._boxed_commons(base.common(box), new.common(box), ref_in)
             common = base_common - c_base + c_new
             least = min(abs(new.Volume), self.ref_vol)
             if common < -1e-6 * max(1.0, self.ref_vol) or common > least + 5e-3 * max(1.0, self.ref_vol):
@@ -7315,6 +9011,17 @@ class ApiRebuilder(rb.Rebuilder):
             return max(err, 0.0)
         except Exception:
             return None
+
+    def _boxed_commons(self, base, new, ref):
+        """The common volumes with ref of two solids that differ at a few edges only: by OCC, or along lines when it
+        is not asked first (one such call took it more than two minutes, Part1_sldprt Fillet1)."""
+        if self._lines_first():
+            from . import overlap
+            held = []
+            found = [overlap.common(shape, ref, held) for shape in (base, new)]
+            if None not in found:
+                return found
+        return self._occ_common(base, ref), self._occ_common(new, ref)
 
     def native_edge_count(self, f):
         """How many edges SOLIDWORKS rounded, when the reader decoded the edge references but withheld their
@@ -7392,6 +9099,8 @@ class ApiRebuilder(rb.Rebuilder):
         else:
             edges = self.edges_matching(f.get("edges", []))
             guessed = not edges
+            if not edges:
+                edges = self._decoded_edges(f) or []
             if not edges and f.get("distance"):
                 d2 = f["distance"] * math.tan(f["angle"]) if f.get("angle") else f.get("distance2")
                 edges = self.chamfer_signature_edges(f["distance"], d2)
@@ -7429,6 +9138,7 @@ class ApiRebuilder(rb.Rebuilder):
             self.chamfer_refit(f)
         if "end_cap_owner" in f and f["name"] in self.made:
             self.log[-1]["native_end_cap"] = True
+
 
     CHAMFER_PICK_MAX = 40
 
@@ -7792,7 +9502,7 @@ class ApiRebuilder(rb.Rebuilder):
     def ring_geometry(shape, e):
         """A circular edge where a cylinder of the same radius meets a plane square to its axis:
         (centre, axis towards the cylinder face, radius, radial side of the plane face)."""
-        cv = e.Curve
+        cv = _curve(e)
         if not isinstance(cv, Part.Circle):
             return None
         faces = [fc for fc in shape.Faces if any(e.isSame(x) for x in fc.Edges)]
@@ -7823,7 +9533,7 @@ class ApiRebuilder(rb.Rebuilder):
         """r129: a straight edge between two planar faces: (start, direction, length, tangent point 1, arc middle,
         tangent point 2, concave) of its fillet of radius r, in the plane square to the edge at its start. None for
         any other edge."""
-        cv = e.Curve
+        cv = _curve(e)
         if not isinstance(cv, Part.Line) or r <= 0:
             return None
         faces = [fc for fc in shape.Faces if any(e.isSame(x) for x in fc.Edges)]
@@ -7869,12 +9579,38 @@ class ApiRebuilder(rb.Rebuilder):
         mid = c + w * r
         return (p0, d, length, t1, mid, t2, concave)
 
+    @staticmethod
+    def _past_the_end(shape, end, way, section):
+        """How far an outside corner goes on past the end of its edge, way being the direction there: where a slanted flat
+        face ends it, the walls beside the edge are longer than the edge (AX-122A Fillet4: a wedge was left at both ends).
+        section: the corners of what is cut, seen from the edge. 0 when it ends square, or on another kind of face."""
+        vertex, reach = Part.Vertex(end), []
+        for face in shape.Faces:
+            if isinstance(face.Surface, Part.Plane) and face.distToShape(vertex)[0] < 1e-6:
+                normal = V(face.normalAt(0, 0))
+                if normal.dot(way) > 0.05:
+                    reach.append(max(-point.dot(normal) / normal.dot(way) for point in section))
+        return reach[0] + 0.01 if len(reach) == 1 and reach[0] > 1e-6 else 0.0
+
     def line_fillet(self, f, w):
         """r129: the fillet of a straight edge OpenCASCADE rolls into an invalid solid (hook Fillet2 Edge24: the
         R12.7 inside corner that ends on Cut-Extrude4's floor; OCC made the next wall's face unorientable),
         made as what it is: the web between the two walls and the ball's arc, padded along the edge (inside
         corner) or pocketed (outside edge). Kept only when the shape is valid and closer to SOLIDWORKS'.
         FW_LINE_FILLET=0 off."""
+        p0, d, length, t1, mid, t2, concave = w
+        if not concave and os.environ.get("FW_LINE_FILLET_PAST") != "0" and self.tip_shape() is not None:
+            front, back = (self._past_the_end(self.tip_shape(), p0 + d * at, d * way, (t1 - p0, mid - p0, t2 - p0))
+                           for at, way in ((0.0, -1.0), (length, 1.0)))
+            if front or back:       # the edge's own length after it, where the longer piece can't be made (PhoneStand)
+                made = self._line_piece(f, (p0 - d * front, d, length + front + back,
+                                            *(point - d * front for point in (t1, mid, t2)), concave))
+                if made is not None:
+                    return made
+        return self._line_piece(f, w)
+
+    def _line_piece(self, f, w):
+        """The web or the pocket of line_fillet, kept or taken back."""
         p0, d, length, t1, mid, t2, concave = w
         tip = self.tip_shape()
         if tip is None:
@@ -7967,6 +9703,31 @@ class ApiRebuilder(rb.Rebuilder):
         self._drop_new(before, base_tip)
         return None
 
+    PIECE_LINED = 0.01
+
+    def _lined_piece(self, piece, volume):
+        """What a piece shares with the stored solid, along lines, on a part where OCC is slow or wrong (_lines_first): one
+        common of a ring of pipe conector's Redondeo1 did not end in five minutes, and no time limit can stop it.
+        None for a piece under PIECE_LINED of the solid, where the lines are too coarse, or when they can't tell."""
+        if not self._lines_first() or volume < self.PIECE_LINED * self.ref_vol:
+            return None
+        return self._lined_common(piece)
+
+    def _piece_made(self, before, after, cut):
+        """What the feature at the tip takes from the body (cut) or adds to it. The difference of the whole solids before
+        and after is wrong now and then (cylindrical trunnion, two openings of three: all of the part, 87386 mm3 for 14),
+        and cutting that by the stored solid never ends. None when no way gives the volume that has changed."""
+        change = abs(after.Volume - before.Volume)
+        for whole in (False, True):
+            if whole:
+                piece = before.cut(after) if cut else after.cut(before)
+            else:
+                tool = _prism(self.body.Tip)
+                piece = tool.common(before) if cut else tool.cut(before)
+            if abs(abs(piece.Volume) - change) <= 0.5 * change + 1e-5 * abs(after.Volume):
+                return piece
+        return None
+
     def _piece_agrees(self, before, after, cut):
         """r133: the material a made-up dress-up piece removes (cut) or adds must agree with the stored solid: at
         most 25 % of it may be stored material (removed) or air in the stored solid (added). hook on r132: a ring
@@ -7975,11 +9736,15 @@ class ApiRebuilder(rb.Rebuilder):
         if os.environ.get("FW_PIECE_AGREE") == "0" or self.ref is None:
             return True
         try:
-            piece = before.cut(after) if cut else after.cut(before)
-            v = abs(piece.Volume)
+            piece = self._piece_made(before, after, cut)
+            v = abs(piece.Volume) if piece is not None else 0.0
             if v <= 1e-9:
                 return True
-            wrong = common_volume(piece, self.ref) if cut else abs(piece.cut(self.ref).Volume)
+            shared = self._lined_piece(piece, v)
+            if shared is not None:
+                wrong = shared if cut else max(v - shared, 0.0)
+            else:
+                wrong = common_volume(piece, self.ref) if cut else abs(piece.cut(self.ref).Volume)
             if os.environ.get("FW_TREE_TRACE"):
                 sys.stderr.write("[piece] cut=%s volume %.3f wrong %.3f\n" % (cut, v, wrong))
             return wrong <= 0.25 * v
@@ -8008,15 +9773,47 @@ class ApiRebuilder(rb.Rebuilder):
         solid, it is taken out again and the feature is left as a detail that did not rebuild.
         r88: also for edges SolidWorks named, past 1 % of the stored volume: a fillet or chamfer changes the part
         only near its edges (pin Chamfer1 on r85, one edge: 18.956 % -> 60.946 %, and it was kept)."""
-        err = self.mismatch(self.tip_shape())
-        slack = 1e-4 if guessed else 1e-2
+        err, err0 = self._measured_alike(self.tip_shape(), self.mismatch(self.tip_shape()), base.Shape, err0)
+        slack = 1e-4 if guessed else 5e-2 if self._combine_ahead(f) else 1e-2
         if err <= err0 + max(1e-6, slack * self.ref_vol):
+            return False
+        if self.__dict__.get("_named_round") and err <= err0 + 0.01 * self.ref_vol and (
+                self._shell_ahead(f) or self._round_fits(base.Shape, self.tip_shape())):
             return False
         self._drop_new(before_objects, base)
         self.note(f["name"], "not rebuilt", kind=tid.split("::")[1].lower(),
                   error=("guessed edges made the shape worse" if guessed else "the dress-up made the shape far worse"),
                   guessed_mismatch=self.pct(err), before=self.pct(err0))
         return True
+
+    def _shell_ahead(self, f):
+        """True when a later Shell hollows the solid: until then what a round adds in a hollow corner is not in the stored
+        solid, although the file names the edge (base plate, smooth contour fillet)."""
+        rows = [g for g in self.tree["features"] if not g.get("suppressed")]
+        at = next((i for i, g in enumerate(rows) if g["name"] == f["name"]), len(rows))
+        return any(g.get("kind") == "shell" for g in rows[at + 1:])
+
+    def _round_fits(self, base, shape):
+        """True when most of what a round took away is not in the stored solid, and most of what it added is. Asked before
+        a Fillet on edges that the file names is refused: OCC's volume of a free-form solid can be wrong by more than the
+        round is large (CrutchPart4: 0.47 %, and Fillet5 is 0.27 %)."""
+        from . import cut_in_time
+        better = known = 0.0
+        try:
+            for first, second, sign in ((base, shape, -1), (shape, base, 1)):
+                pieces = cut_in_time.cut(first, second, 10.0)
+                if pieces is None:
+                    return False
+                size = abs(pieces.Volume)
+                if size > 1e-7 * self.ref_vol:
+                    shared = cut_in_time.common(pieces, self.ref, 10.0)
+                    if shared is None:
+                        return False
+                    known += size
+                    better += sign * (2 * abs(shared.Volume) - size)
+        except Exception:
+            return False
+        return known > 0 and better > 0.5 * known
 
     def _dressup_none_built(self, f, kind, edges, guessed):
         """r52: none of the edges took the fillet (chamfer). Edges guessed from the exact solid (SOLIDWORKS'
@@ -8045,7 +9842,30 @@ class ApiRebuilder(rb.Rebuilder):
         out = [radius * (1 - k) for k in (1e-7, 1e-6, 1e-5)]
         return [r for r in out if r > old] + [old]
 
-    def _api_dressup(self, f, tid, edges, setup, guessed=False):
+    def _round_whole(self, f, o, base):
+        """Takes a hair less radius for a Fillet on named edges that came out broken. named_fillet tries the edges on a copy
+        of the solid, read from a file, and OCC can break on the original with the same edges: "valid", with a corner
+        152 mm wide for R2 (part2_sldprt Fillet1, in some runs only)."""
+        def broken():
+            shape = o.Shape
+            return (shape.isNull() or not shape.isValid() or not _fillet_sane(shape, base.Shape, f["radius"])
+                    or shape.getTolerance(1, Part.Vertex) > f["radius"])
+        used = o.Radius.Value
+        if not broken():
+            return
+        for radius in self.eased_radii(f["radius"]):
+            if radius < used:
+                o.Radius = radius
+                if self.recompute_ok(o) and not broken():
+                    self.note(f["name"], "radius eased", radius=f["radius"], used=radius)
+                    return
+        o.Radius = used
+        self.recompute_ok(o)
+
+    def _api_dressup(self, f, tid, edges, setup, guessed=False, kept=None):
+        """kept: those of edges that are known to work together (see _fillet_named)."""
+        if kept is not None and len(kept) == len(edges):
+            edges = kept        # the same ones, in the order in which OCC can round them
         base = self.body.Tip
         if not edges and base is not None and not f.get("edges"):
             done = self.__dict__.get("_dressups_done", {}).get(self._dressup_key(f, tid))
@@ -8066,10 +9886,13 @@ class ApiRebuilder(rb.Rebuilder):
         o.Base = (base, edges)
         setup(o)
         o.Refine = True
-        ok = self.recompute_ok(o) and o.Shape.isValid()
+        named = kept is not None
+        ok = not (named and len(kept) < len(edges)) and self.recompute_ok(o) and o.Shape.isValid()
+        if ok and named and f.get("radius") and tid == "PartDesign::Fillet":
+            self._round_whole(f, o, base)
         if ok and tid == "PartDesign::Fillet" and f.get("radius") and not _fillet_sane(o.Shape, base.Shape, f["radius"]):
             ok = False      # fillet sanity r1: "valid" but broken (CrutchPart1 Fillet3, 12 seams): scoring it hangs
-        if not ok and tid == "PartDesign::Fillet" and f.get("radius"):
+        if not ok and not named and tid == "PartDesign::Fillet" and f.get("radius"):
             # A full-round fillet (radius = half the wall) often fails in OCC at exactly R;
             # a hair less builds the same shape (CrutchPart1 R15 rounds, sw2025tree050-r10).
             # F3 (tiny-diff group): the leftover band is as thick as the ease (link_plunger R6.35 -> 6.349,
@@ -8116,7 +9939,8 @@ class ApiRebuilder(rb.Rebuilder):
         if not ok:
             self._remove(o)
             kind = tid.split("::")[1].lower()
-            kept = self._dressup_subset(f, tid, base, edges, setup) if len(edges) > 1 else []
+            if kept is None:
+                kept = self._dressup_subset(f, tid, base, edges, setup) if len(edges) > 1 else []
             # what each left-over edge looks like on the shape the dress-up was meant for
             rings = []
             webs = []
@@ -8124,13 +9948,15 @@ class ApiRebuilder(rb.Rebuilder):
                 shp = base.Shape
                 for name in edges:
                     if name not in kept:
-                        g = self.ring_geometry(shp, shp.getElement(name))
+                        # a ring is a whole circle: part of one in a chain of named edges is not
+                        g = (self.ring_geometry(shp, shp.getElement(name))
+                             if not named or len(shp.getElement(name).Vertexes) == 1 else None)
                         if g is not None:
-                            rings.append(g)
+                            rings.append((name, g))
                         elif os.environ.get("FW_LINE_FILLET") != "0":
                             w = self.line_geometry(shp, shp.getElement(name), f["radius"])
                             if w is not None:
-                                webs.append(w)
+                                webs.append((name, w))
             if not kept and not rings and not webs:
                 self._dressup_none_built(f, kind, edges, guessed)
                 return
@@ -8142,12 +9968,19 @@ class ApiRebuilder(rb.Rebuilder):
                 setup(o)
                 o.Refine = True
                 self.recompute_ok(o)
-            made = len(kept)
-            for g in rings:
-                if self.ring_fillet(f, g, f["radius"]) is not None:
+                if named and f.get("radius") and tid == "PartDesign::Fillet":
+                    self._round_whole(f, o, base)
+            done = self._round_in_steps(f, o, [name for name in edges if name not in kept]) if named and o is not None else ()
+            made = len(kept) + len(done)
+            for name, g in rings:
+                if self.over_budget():
+                    break
+                if name not in done and self.ring_fillet(f, g, f["radius"]) is not None:
                     made += 1
-            for w in webs:
-                if self.line_fillet(f, w) is not None:
+            for name, w in webs:
+                if self.over_budget():
+                    break
+                if name not in done and self.line_fillet(f, w) is not None:
                     made += 1
             if not made:
                 self._dressup_none_built(f, kind, edges, guessed)
@@ -8174,6 +10007,54 @@ class ApiRebuilder(rb.Rebuilder):
         self._dressup_record(f, tid)
         self.note(f["name"], "rebuilt", kind=tid.split("::")[1].lower(), edges=len(edges),
                   solidworks_edges=len(f.get("edges", [])), mismatch=self.pct(self.mismatch(o.Shape)))
+
+    MOST_FILLET_STEPS = 4
+
+    def _round_in_steps(self, f, first, left):
+        """The edges among left that got their round in Fillets of their own behind the first one. OpenCASCADE can't
+        always round edges together that it can round one after the other: phase 1 Redondeo2, 50 mm on both sides of a
+        20 mm wall. The radius of each step follows the first one's. A step stays only when the part comes closer to the
+        stored solid. FW_FILLET_STEPS=0: never any."""
+        from . import named_fillet
+        features = self.tree["features"]
+        if (os.environ.get("FW_FILLET_STEPS") == "0" or getattr(first, "TypeId", "") != "PartDesign::Fillet"
+                or any(f["name"] in g.get("parents", ()) and ("attern" in str(g.get("type")) or "irror" in str(g.get("type")))
+                       for g in features)):
+            return []
+        sharp = {name: first.BaseFeature.Shape.getElement(name) for name in left}
+        done, step = [], self.body.Group.index(self.body.Tip) - self.body.Group.index(first) + 1
+        while sharp and step < self.MOST_FILLET_STEPS and not self.over_budget():
+            base, step = self.body.Tip, step + 1
+            pieces = {}         # the edge of the part as it is now: the left-over edge it is, or is a piece of
+            for index, edge in enumerate(base.Shape.Edges, 1):
+                points = [Part.Vertex(edge.valueAt(edge.FirstParameter + part * (edge.LastParameter - edge.FirstParameter)))
+                          for part in (0.2, 0.5, 0.8)]
+                name = next((name for name, old in sharp.items()
+                             if all(old.distToShape(point)[0] < 1e-6 * self.scale for point in points)), None)
+                if name is not None:
+                    pieces["Edge%d" % index] = name
+            found = named_fillet.best(base.Shape, [first.Radius.Value], list(pieces), self.NAMED_FILLET_WAIT) if pieces else None
+            if not found or not found[1]:
+                break
+            before, off = {o.Name for o in self.doc.Objects}, self.mismatch(base.Shape)
+            fillet = self.body.newObject("PartDesign::Fillet", "Feature")
+            fillet.Label = "%s (%d)" % (f["name"], step)
+            fillet.Base = (base, found[1])
+            fillet.setExpression("Radius", "%s.Radius" % first.Name)
+            fillet.Refine = True
+            if not (self.recompute_ok(fillet) and fillet.Shape.isValid()
+                    and _fillet_sane(fillet.Shape, base.Shape, first.Radius.Value)
+                    and fillet.Shape.getTolerance(1, Part.Vertex) <= first.Radius.Value
+                    and self.mismatch(fillet.Shape) < off - 1e-6 * self.ref_vol):
+                self._drop_new(before, base)
+                break
+            rounded = {pieces[name] for name in found[1]} - {pieces[name] for name in pieces if name not in found[1]}
+            done += sorted(rounded)
+            sharp = {name: edge for name, edge in sharp.items() if name not in rounded}
+        if done:
+            self.made[f["name"]] = self.body.Tip
+            self.note(f["name"], "rounded in steps", kind="fillet", edges=done, left=len(sharp))
+        return done
 
     @staticmethod
     def _dressup_key(f, tid):
@@ -8272,6 +10153,8 @@ class ApiRebuilder(rb.Rebuilder):
 
     def keep_if_better(self, f, obj, err, before, kind):
         """A copy feature (pattern, mirror) that makes the shape worse is dropped."""
+        if obj is not None and obj.BaseFeature is not None:
+            err, before = self._measured_alike(obj.Shape, err, obj.BaseFeature.Shape, before)
         if obj is not None and err > before + 1e-6 * self.ref_vol:
             self._drop_new(set(o.Name for o in self.doc.Objects) - {obj.Name}, obj.BaseFeature)
             self.cleanup_datums()
@@ -8333,7 +10216,7 @@ class ApiRebuilder(rb.Rebuilder):
         for seeds, pl in variants:
             boxes = []
             for seed in seeds:
-                tool = getattr(seed, "AddSubShape", None)
+                tool = _tool_of(seed)
                 if getattr(seed, "TypeId", "") not in self._ADDING or tool is None:
                     boxes = None
                     break
@@ -8397,8 +10280,8 @@ class ApiRebuilder(rb.Rebuilder):
                     continue
                 inside = total = 0.0
                 for seed in seeds:
-                    tool = getattr(seed, "AddSubShape", None)
-                    if tool is None or tool.isNull():
+                    tool = _tool_of(seed)
+                    if tool is None:
                         return variants
                     copy = tool.mirror(at, n)
                     total += copy.Volume
@@ -8435,6 +10318,23 @@ class ApiRebuilder(rb.Rebuilder):
             return at, n
         except Exception:
             return None
+
+    def _file_mirror_plane(self, f):
+        """(the plane's object or None, (point, normal)) of the mirror plane that the file names, or whose place it stores
+        (a face), or None. The object only when it lies there: a plane that couldn't be read stands at the origin.
+        FW_NAMED_MIRROR_PLANE=0: never any."""
+        named, stored = f.get("named_plane"), self._stored_mirror_plane(f)
+        if os.environ.get("FW_NAMED_MIRROR_PLANE") == "0" or not (named or stored):
+            return None
+        if not named:
+            return None, stored
+        o = self.made.get(named["name"])
+        o = o if getattr(o, "TypeId", "") == "PartDesign::Plane" else None
+        there = None if o is None else (o.Placement.Base, o.Placement.Rotation.multVec(V(0, 0, 1)))
+        if named["normal"] is None:
+            return None if o is None or o.Placement.isIdentity() else (o, there)
+        plane = V(), V(*named["normal"])
+        return (o if there is not None and self._plane_in(there, [plane]) else None), plane
 
     def _named_mirror_planes(self, f):
         out = []
@@ -8480,6 +10380,24 @@ class ApiRebuilder(rb.Rebuilder):
     def _strict_choice_score(self, shape):
         return self._choice_score(shape, strict=True)
 
+    def _mirrored_at(self, f, make, variants, before):
+        """(the Mirror, how far the part is off with it) at the plane that the file names, or (None, None) when it brings the
+        part no closer to the stored solid. The plane is sure, so what a later cut takes away counts as much as what is
+        added right, not double as in a search (PIPE CONNECTOR Mirror1: holes go through the copy)."""
+        strict = "choice_score" in self.__dict__
+        if not strict:
+            self.choice_score = self.mismatch
+            self._score_floor = lambda shape: abs(abs(shape.Volume) - self.ref_vol) - 2e-6 * self.ref_vol
+        try:
+            obj, err, _variant = self.try_variants(f["name"], make, variants)
+        finally:
+            if not strict:
+                del self.choice_score, self._score_floor
+        if obj is None or err < before + 1e-6 * self.ref_vol:    # AX 106 B Mirror1: the part was even already
+            return obj, err
+        self._drop_new({o.Name for o in self.doc.Objects} - {obj.Name}, obj.BaseFeature)
+        return None, None
+
     def a_MirrorPattern(self, f):
         sets = self.seed_sets(f)
         if not sets:
@@ -8492,15 +10410,16 @@ class ApiRebuilder(rb.Rebuilder):
             def _has_base(s):
                 return any(getattr(o, "BaseFeature", 1) is None for o in s)
             sets = [s for s in sets if not _has_base(s)] + [s for s in sets if _has_base(s)]
-        planes = [(s, pl) for s in sets for pl in self.mirror_planes(f)]
-        planes = self._mirror_fits(f, planes)
+        told = self._file_mirror_plane(f)
 
         def make(var):
             seeds, pl = var
-            dp = self.body.newObject("PartDesign::Plane", "MirrorPlane")
-            dp.MapMode = "Deactivated"
-            dp.Placement = App.Placement(pl[0], App.Rotation(V(0, 0, 1), pl[1]))
-            dp.Visibility = False
+            dp = told[0] if told and pl is told[1] else None
+            if dp is None:
+                dp = self.body.newObject("PartDesign::Plane", "MirrorPlane")
+                dp.MapMode = "Deactivated"
+                dp.Placement = App.Placement(pl[0], App.Rotation(V(0, 0, 1), pl[1]))
+                dp.Visibility = False
             m = self.body.newObject("PartDesign::Mirrored", "Feature")
             m.Label = f["name"]
             m.Originals = seeds
@@ -8513,7 +10432,10 @@ class ApiRebuilder(rb.Rebuilder):
             # never cut back: rank such variants last (a crank web mirrored without the journal under it)
             self.choice_score = self._strict_choice_score
         try:
-            obj, err, var = self.try_variants(f["name"], make, planes)
+            obj, err = self._mirrored_at(f, make, [(s, told[1]) for s in sets], before) if told else (None, None)
+            if obj is None:
+                planes = self._mirror_fits(f, [(s, pl) for s in sets for pl in self.mirror_planes(f)])
+                obj, err, var = self.try_variants(f["name"], make, planes)
         finally:
             self.__dict__.pop("choice_score", None)
         self.cleanup_datums()
@@ -8522,7 +10444,8 @@ class ApiRebuilder(rb.Rebuilder):
         if obj is not None:
             self.made[f["name"]] = obj
             plane = obj.MirrorPlane[0] if isinstance(obj.MirrorPlane, tuple) and obj.MirrorPlane else None
-            if plane is not None and plane.TypeId == "PartDesign::Plane" and str(plane.MapMode) == "Deactivated":
+            if (plane is not None and plane.TypeId == "PartDesign::Plane" and str(plane.MapMode) == "Deactivated"
+                    and not (told and plane == told[0])):       # a plane of the file keeps its name and its place
                 # a mirror about a pad's end face moves with that face when the pad's depth changes
                 plane.Label = "MirrorPlane " + f["name"]
                 self.follow_pad_cap(plane)
@@ -8603,6 +10526,10 @@ class ApiRebuilder(rb.Rebuilder):
                 m.Occurrences2 = n2
                 m.Spacings2 = [-1.0] * (n2 - 1)
             m.Refine = True
+            # Diagnostic only. Make this newly created simple trial the active feature.
+            # try_variants captures the original tip and restores it for a failed trial.
+            if d2 is None and self.body.Tip != m:
+                self.body.Tip = m
             return m
         before = self.mismatch(self.tip_shape())
         preferred_seed = self.made.get(f.get("preferred_seed"))
@@ -8778,8 +10705,8 @@ class ApiRebuilder(rb.Rebuilder):
         good = total = own = 0
         self_skip = os.environ.get("FW_MOVED_FIT_OWN", "1") != "0"
         for o in seeds:
-            tool = getattr(o, "AddSubShape", None)
-            if tool is None or tool.isNull() or not tool.Solids:
+            tool = _tool_of(o)
+            if tool is None or not tool.Solids:
                 continue
             removed = any(k in o.TypeId for k in ("Pocket", "Subtractive", "Groove", "Hole"))
             sols = tool.Solids[:4]
@@ -9012,8 +10939,8 @@ class ApiRebuilder(rb.Rebuilder):
             if key not in cache:
                 cache[key] = False
                 try:
-                    tool = getattr(o, "AddSubShape", None)
-                    if tool is not None and not tool.isNull() and tool.Solids and abs(tool.Volume) > 1e-9:
+                    tool = _tool_of(o)
+                    if tool is not None and tool.Solids and abs(tool.Volume) > 1e-9:
                         turned = tool.copy()
                         turned.rotate(pt, d, step_deg)
                         a, b = tool.BoundBox, turned.BoundBox
@@ -9086,8 +11013,8 @@ class ApiRebuilder(rb.Rebuilder):
         rot = App.Rotation(d, step_deg)
         bb = ref.BoundBox
         for o in seeds:
-            tool = getattr(o, "AddSubShape", None)
-            if tool is None or tool.isNull() or not tool.Solids:
+            tool = _tool_of(o)
+            if tool is None or not tool.Solids:
                 continue
             removed = any(k in o.TypeId for k in ("Pocket", "Subtractive", "Groove", "Hole"))
             for sol in tool.Solids[:4]:
@@ -9193,6 +11120,8 @@ class ApiRebuilder(rb.Rebuilder):
             if len(var) > 3 and "Intersection" in o.PropertiesList:
                 o.Intersection = var[3]
             return o
+        if f.get("open_faces") and self._shell_named(f, make):
+            return
         joins = ("Intersection", "Arc") if faces else ("Intersection",)
         rev_first = (False, True) if faces else (True, False)  # SOLIDWORKS shells inward by default
         variants = [(r, j, c) for c in choices for j in joins for r in rev_first]
@@ -9200,7 +11129,33 @@ class ApiRebuilder(rb.Rebuilder):
             # OCC thickness on swept tubes may need the "Arc" join: try it for the off-surface set too
             variants += [(r, "Arc", off) for r in rev_first]
             variants += [(r, j, off, True) for j in ("Intersection", "Arc") for r in rev_first]
-        obj, err, var = self.try_variants(f["name"], make, variants)
+        if not faces and off and _syr_switch("FW_SHELL_OPEN_FIRST", "ShellOpenFirst"):
+            # The stored solid has nothing near the faces in off: the Shell opened them, or a later feature cut them away.
+            # One that opens a face whose wall the stored solid has lacks that wall. So those that open faces of off come
+            # first, and the others only when none of these comes near it (base plate: 56 Shells tried for one feature)
+            before, stands = self.mismatch(self.tip_shape()), {}
+            faces_now = {"Face%d" % (i + 1): face for i, face in enumerate(self.tip_shape().Faces)}
+            asked = set(n for v in variants for n in v[2])
+            asked.update(sorted(faces_now, key=lambda n: -faces_now[n].Area)[:20])     # they tell on which side the walls are
+            for name in asked - set(off):
+                for inward in (True, False):
+                    stands[name, inward] = self._wall_stands(faces_now[name], f["thickness"], inward)
+            sides = [sum(part for (_n, inward), part in stands.items() if inward is way) for way in (True, False)]
+            first = [v for v in variants if v[2] and (set(off) <= set(v[2]) or set(v[2]) <= set(off))
+                     and sides[not v[0]] > 0.3 * sides[bool(v[0])] and not any(stands.get((n, v[0]), 0.0) > 0.25 for n in v[2])]
+            obj, err, var = self.try_variants(f["name"], make, self._shells_in_time(f, first)[0]) if first else (None, 0, None)
+            if obj is None or not err < 0.25 * before:      # (0.16 for the base plate, 0.12 and 0.001 for others)
+                was = (err, variants.index(var), var) if obj is not None else None
+                if was:
+                    self._drop_new(set(o.Name for o in self.doc.Objects) - self.new_names(obj), obj.BaseFeature)
+                rest = self._shells_in_time(f, [v for v in variants if v not in first])[0]
+                obj, err, var = self.try_variants(f["name"], make, rest)
+                if was and (obj is None or was[:2] < (err, variants.index(var))):       # the first ones were better after all
+                    if obj is not None:
+                        self._drop_new(set(o.Name for o in self.doc.Objects) - self.new_names(obj), obj.BaseFeature)
+                    obj, err, var = self.try_variants(f["name"], make, [was[2]])
+        else:
+            obj, err, var = self.try_variants(f["name"], make, self._shells_in_time(f, variants)[0])
         bored = None
         if not faces and f.get("face_search") and (obj is None or err > 1e-3 * self.ref_vol):
             self._bore_took = False
@@ -9233,6 +11188,93 @@ class ApiRebuilder(rb.Rebuilder):
                 if errs:
                     extra["open_faces_error"] = errs[0][-160:]
         self.note(f["name"], "rebuilt" if err < float("inf") else "failed", kind="shell", mismatch=self.pct(err), **extra)
+
+    def _shell_named(self, f, make):
+        """Build the Shell open at the faces the file names. False when one isn't found or the solid gets worse."""
+        from . import open_faces
+        try:
+            chosen = open_faces.faces_for(self, f)
+        except Exception as exc:
+            self.note(f["name"], "named open faces failed", error="%s: %s" % (type(exc).__name__, exc))
+            return False
+        if not chosen:
+            self.note(f["name"], "named open faces not found")
+            return False
+        before = self.mismatch(self.tip_shape())
+        plain_make, multishell = make, self._swstyle("multishell")
+
+        def make(var):
+            o = plain_make(var)
+            if multishell is not None:
+                multishell.keep_as_saved(o, False)
+            return o
+        inward = open_faces.inward(self, f)
+        ways = (True, False) if inward is None else (inward,)
+        plain, lost, obj = [(r, j, chosen) for j in ("Intersection", "Arc") for r in ways], [], None
+        if ways == (True,) and multishell is not None and self._round_as_thick(f["thickness"]):
+            # FreeCAD can't move a round in by its own radius, FreeWorks' own Shell can (model mania 2006)
+            obj, err, var = self.try_variants(f["name"], lambda var: self._own_shell(f, *var), [(True, chosen)])
+        if obj is None:
+            plain, lost = self._shells_in_time(f, plain)
+            obj, err, var = self.try_variants(f["name"], make, plain)
+        if obj is None:         # OCC's other way of joining the walls (PIPE CONNECTOR)
+            across, _lost = self._shells_in_time(f, [(r, j, chosen, True) for j in ("Intersection", "Arc") for r in ways])
+            obj, err, var = self.try_variants(f["name"], make, across)
+        ways = [r for r in ways if r not in [way[0] for way in lost]]       # FreeWorks' own Shell asks FreeCAD for the same first
+        broken = (err, var) if obj is not None and not obj.Shape.isValid() else None    # AX-122B: no Fillet can follow
+        if (obj is None or broken) and ways and os.environ.get("FW_OWN_SHELL") != "0":
+            if broken:
+                self._drop_new(set(o.Name for o in self.doc.Objects) - self.new_names(obj), obj.BaseFeature)
+            obj, err, var = self.try_variants(f["name"], lambda var: self._own_shell(f, *var), [(r, chosen) for r in ways])
+            if obj is None and broken:
+                err, var = broken
+                obj = make(var)
+                self.recompute_ok(obj)
+        if obj is None or not err < before:
+            self.note(f["name"], "named open faces not used", faces=chosen, errors=self.variant_errors[:4], mismatch=self.pct(err))
+            if obj is not None:
+                self._drop_new(set(o.Name for o in self.doc.Objects) - self.new_names(obj), obj.BaseFeature)
+            return False
+        if obj.TypeId == "PartDesign::Thickness" and multishell is not None:
+            multishell.keep_as_saved(obj, True)
+        self.made[f["name"]] = obj
+        self.note(f["name"], "rebuilt", kind="shell", mismatch=self.pct(err), named=chosen, inward=bool(var[0]),
+                  told=inward is not None)
+        return True
+
+    def _round_as_thick(self, thickness):
+        """Whether the last feature is a Fillet with the radius of this wall."""
+        tip = self.body.Tip
+        return os.environ.get("FW_OWN_SHELL") != "0" and tip.TypeId == "PartDesign::Fillet" \
+            and abs(tip.Radius.Value - thickness) < 1e-6
+
+    SHELL_WAIT = 60.0
+
+    def _shells_in_time(self, f, ways):
+        """Those of ways (inward, join, open faces[, Intersection]) that FreeCAD can make, and those from which it does not
+        come back, see shell_in_time. FW_SHELL_TRIAL=0: all of them, untried."""
+        from . import shell_in_time
+        tried = None
+        if ways and os.environ.get("FW_SHELL_TRIAL") != "0" and not self.over_budget():
+            tried = shell_in_time.holding(self.body.Tip.Shape, f["thickness"], ways, self.SHELL_WAIT)
+        if tried is None:
+            return ways, []
+        if tried[1]:
+            self.note(f["name"], "shells given up", kind="shell", ways=[str(way) for way in tried[1]])
+        return tried
+
+    def _own_shell(self, f, inward, chosen):
+        """The Shell that FreeWorks' own page makes where FreeCAD's Thickness can't: AX-122A's walls are thicker than the
+        room between its outline and its bores, and Thickness only makes shells with one new face for each old one."""
+        from swstyle import multishell
+        base = self.body.Tip
+        o = multishell.new(self.body)
+        o.Label = f["name"]
+        o.Base = (base, chosen)
+        o.Value = f["thickness"]
+        o.Reversed = inward
+        o.SharpCorners = True
+        return o
 
     def tube_bore(self, f, base, err, obj):
         """A shell of round tubes swept along paths, open at the tube ends (CrutchPart2: two D20 sweeps,
@@ -9398,6 +11440,22 @@ class ApiRebuilder(rb.Rebuilder):
         except Exception:
             return 0.0
 
+    def _wall_stands(self, face, thickness, inward):
+        """The share of the points looked at where the stored solid has a wall behind the face (inward), or in front of it."""
+        u0, u1, v0, v1 = face.ParameterRange
+        there = seen = 0
+        way = -0.5 * thickness if inward else 0.5 * thickness
+        for i in range(1, 5):
+            for j in range(1, 5):
+                u, v = u0 + (u1 - u0) * i / 5.0, v0 + (v1 - v0) * j / 5.0
+                try:
+                    if face.isPartOfDomain(u, v):
+                        there += self.ref.isInside(face.valueAt(u, v) + face.normalAt(u, v) * way, 1e-6, True)
+                        seen += 1
+                except Exception:           # no normal at a cone's tip
+                    continue
+        return there / seen if seen else 0.0
+
     def shell_open_faces(self, shape, thickness, limit=12):
         """Faces of the unshelled solid that the stored solid has no surface near: those are the
         faces the shell removed (CrutchPart2: three end caps, none of them a single planar pick)."""
@@ -9416,6 +11474,13 @@ class ApiRebuilder(rb.Rebuilder):
             except Exception:
                 continue
         return out if 0 < len(out) <= limit and len(out) < len(shape.Faces) else []
+
+    def a_draft(self, f):
+        if not f.get("native_draft"):
+            self.note(f["name"], "not rebuilt", kind=f["type"])
+            return
+        from .native_draft import build
+        build(self, f)
 
     def a_Draft(self, f):
         faces = self.faces_matching(f.get("faces") or [])
@@ -9465,7 +11530,7 @@ class ApiRebuilder(rb.Rebuilder):
         """Loft through the selected profile sketches."""
         names = []
         for p in (f.get("loft_profiles") or f.get("parents", [])):
-            if p not in self.made and "<" in p and p.split("<")[0] in self.made:
+            if "<" in p and p.split("<")[0] in self.made and not getattr(self.made.get(p), "Geometry", None):
                 # "Sketch28<2>": a contour of an earlier sketch used again (ValveTransparentPart2 Loft4 starts
                 # from Sketch28's circle, which Boss-Extrude15 used first). A one-region sketch is that contour.
                 base = self.made[p.split("<")[0]]
@@ -9476,6 +11541,9 @@ class ApiRebuilder(rb.Rebuilder):
         sks = [self.made[p] for p in names if p in self.made
                and self.made[p].TypeId == "Sketcher::SketchObject"]
         cut = f["type"] == "BlendCut"
+        if f.get("loft_guides"):
+            self.guided_loft(f, sks, cut)
+            return
         if f.get("loft_profile_candidates") and self.loft_candidates(f, sks, cut):
             return
         if len(sks) == 1 and f.get("loft_face_profile"):
@@ -9537,6 +11605,35 @@ class ApiRebuilder(rb.Rebuilder):
             if len(sks) == 2 and var is not None and var[1] and not cut:
                 obj, err = self.loft_twist(f, obj, err, var[0])
         self.note(f["name"], "rebuilt" if err < float("inf") else "failed", kind="loft", mismatch=self.pct(err))
+
+    def guided_loft(self, f, sks, cut):
+        """A loft along guide curves, as the file names them: FreeWorks' own Loft (swstyle/guideloft.py)."""
+        self.doc.recompute()            # the Shape of a sketch is empty until then
+        guides, problem = [], ""
+        for name, count in f["loft_guides"]:
+            sketch = self.made.get(name)
+            edges = sketch.Shape.Edges if sketch is not None and sketch.TypeId == "Sketcher::SketchObject" else []
+            wires = [Part.Wire(chain) for chain in Part.sortEdges(edges)] if edges else []
+            if len(wires) != count or any(wire.isClosed() for wire in wires):
+                problem = "its guide curves are not clear"
+            guides.append((sketch, ["Edge%d" % (i + 1) for i in range(len(edges))], wires))
+        if len(sks) != 2 or problem:
+            self.note(f["name"], "not rebuilt", kind="loft", error=problem or "needs two profile sketches")
+            return
+        gap = max(wire.distToShape(sketch.Shape)[0] for sketch in sks for guide in guides for wire in guide[2])
+        if gap > 0.05 * min(sketch.Shape.Length for sketch in sks):
+            self.note(f["name"], "not rebuilt", kind="loft", error="a guide curve ends %.2f mm from a profile" % gap)
+            return
+
+        def setup(o, _var):
+            o.addProperty("App::PropertyFloat", "FwGuideGap", "SWStyle", "", 4)
+            o.FwGuideGap = max(1e-3, 1.001 * gap)
+            o.Profiles = [(sketch, [""]) for sketch in sks]
+            o.Guides = [guide[:2] for guide in guides]
+            o.GuideInfluence = "To Next Guide"
+            for used in sks + [guide[0] for guide in guides]:
+                used.Visibility = False
+        self._sf_run(f, "loft", self._sf_feature(f, "loftsweep", "CUT_LOFT" if cut else "LOFT", setup), [None])
 
     def loft_candidates(self, f, fixed, cut):
         """The reader names the profile it is sure of and lists the other possible ones
@@ -9743,7 +11840,39 @@ class ApiRebuilder(rb.Rebuilder):
                         and d.get("system_value")), None)
             if dim is not None:
                 f = dict(f, thickness=float(dim["system_value"]) * 1000.0)
-        return self.a_Rib(f)
+        lean = next((d["system_value"] for d in f.get("dimensions") or () if str(d.get("name", "")).startswith("D3@")
+                     and str(d.get("text", "")).endswith("\u00b0") and 0.0 < (d.get("system_value") or 0.0) < math.pi / 4), None)
+        if lean is None or "EnableDraft" in f or os.environ.get("FW_RIB_DRAFT") == "0":
+            return self.a_Rib(f)
+        return self._drafted_rib(f, lean)
+
+    def _drafted_rib(self, f, lean):
+        """A Rib whose walls lean (AX-110C Rib1: 4 degrees). The file gives the angle; which way the walls lean and from
+        where the thickness counts comes from the stored solid, once the side and direction are known."""
+        base, before = self.body.Tip, set(o.Name for o in self.doc.Objects)
+        rows = len(self.log)
+        self.a_Rib(f)
+        plain = self.made.get(f["name"])
+        if plain is None or getattr(plain, "DraftOn", None) is None:
+            return None
+        found = (plain.ThicknessSide, plain.Flip, plain.ExtrusionDirection == "Normal")
+        lines = sum(1 for edge in plain.Sketch.Shape.Edges if isinstance(edge.Curve, Part.Line))
+        plain_off = self.mismatch(plain.Shape)
+        del self.made[f["name"]], self.log[rows:]
+        self._drop_new(before, base)
+        self._rib_draft = [(outward, reference, index) for reference in ("At sketch plane", "At wall interface")
+                           for index in range(min(max(lines, 1), 3)) for outward in (False, True)]
+        try:
+            self.a_Rib(dict(f, DraftAngle=lean, found=found))
+        finally:
+            self._rib_draft = None
+        drafted = self.made.get(f["name"])
+        if drafted is None or self.mismatch(drafted.Shape) >= plain_off:
+            self.note(f["name"], "draft of the rib not found", kind="rib", angle=round(math.degrees(lean), 3))
+            self.made.pop(f["name"], None)
+            self._drop_new(before, base)
+            return self.a_Rib(f)
+        return None
 
     def a_Rib(self, f):
         """FreeWorks' own Rib (SWStyle_Rib) on the rib's open sketch; the side and fill direction
@@ -9770,7 +11899,7 @@ class ApiRebuilder(rb.Rebuilder):
         normals = [bool(f.get("ExtrusionDirection"))] if "ExtrusionDirection" in f else [False, True]
 
         def make(var):
-            side, flip, normal = var
+            side, flip, normal, *lean = var
             o = self.body.newObject(rib.TYPE, "Rib")
             rib.RibFeature(o)
             try:
@@ -9788,11 +11917,15 @@ class ApiRebuilder(rb.Rebuilder):
                 o.DraftOn = True
                 o.DraftAngle = math.degrees(f["DraftAngle"])
                 o.DraftOutward = bool(f.get("DraftOutward"))
+            if lean:
+                o.DraftOn, o.DraftAngle = True, math.degrees(f["DraftAngle"])
+                o.DraftOutward, o.DraftReference, o.DraftReferenceIndex = lean
             sk.Visibility = False
             return o
-        obj, err, var = self.try_variants(f["name"], make, [(sd, fl, nm) for nm in normals
-                                                             for sd in ("Both", "First", "Second")
-                                                             for fl in (False, True)])
+        ways = [(sd, fl, nm) for nm in normals for sd in ("Both", "First", "Second") for fl in (False, True)]
+        if self.__dict__.get("_rib_draft"):
+            ways = [(*f["found"], *lean) for lean in self._rib_draft]
+        obj, err, var = self.try_variants(f["name"], make, ways)
         if obj is not None:
             self.made[f["name"]] = obj
         self.note(f["name"], "rebuilt" if err < float("inf") else "failed", kind="rib", mismatch=self.pct(err))
@@ -10241,9 +12374,11 @@ class ApiRebuilder(rb.Rebuilder):
     STALE_VALID_TYPES = ("PartDesign::Fillet", "PartDesign::Chamfer", "PartDesign::Draft", "PartDesign::Thickness")
 
     def recompute_ok(self, obj):
-        ok = rb.Rebuilder.recompute_ok(self, obj)
+        if filletguard.ends_freecad(obj, self.__dict__.setdefault("_rounds_tried", {}), _fillet_sandbox):
+            return False    # OpenCASCADE would crash on this round, and FreeCAD with it
+        ok = self._recompute_kept(obj)
         if self._refresh_stale():
-            ok = rb.Rebuilder.recompute_ok(self, obj)   # the touched features and obj after them, again
+            ok = self._recompute_kept(obj)      # the touched features and obj after them, again
         if os.environ.get("FW_STALE_TOUCH", "1") != "0" and not self.__dict__.get("_refreshing"):
             try:
                 # r134: the validity check (slow on big bodies: middle-gear lost about 19 s to it and went over the
@@ -10254,8 +12389,31 @@ class ApiRebuilder(rb.Rebuilder):
             except Exception:
                 bad = False
             if bad and self._touch_invalid_chain(obj):
-                ok = rb.Rebuilder.recompute_ok(self, obj)
+                ok = self._recompute_kept(obj)
         return ok
+
+    def _recompute_kept(self, obj):
+        """Recompute, and a Fillet or Chamfer that fails leaves the solid below as it was: this is what made features
+        stale in _refresh_stale and _touch_invalid_chain. FW_KEEP_TOLERANCES=0 turns it off."""
+        kept = kept_tolerances.keep(obj) if os.environ.get("FW_KEEP_TOLERANCES") != "0" else None
+        ok = rb.Rebuilder.recompute_ok(self, obj)
+        kept_tolerances.put_back(kept)
+        return ok and self._ended_on_next(obj)
+
+    def _ended_on_next(self, obj):
+        """FreeCAD can hand the solid back unchanged for a boss that goes up to all its faces from a profile that lies
+        partly in it (model mania 2006, ribs drawn into the walls of its Shell). In the window swstyle.uptoends then makes
+        the boss once more; here it is asked to. False when it can't."""
+        if getattr(obj, "FwUpToNext", 0) <= 0 or obj.TypeId != "PartDesign::Pad" or obj.BaseFeature is None:
+            return True
+        before = obj.BaseFeature.Shape.Volume
+        if abs(obj.Shape.Volume - before) > 1e-9 * before:
+            return True
+        ends = self._swstyle("uptoends")
+        if ends is None or ends.check(obj) or abs(obj.Shape.Volume - before) <= 1e-9 * before:
+            return False
+        ends.install()          # without a window nobody would look after it at the next rebuild
+        return True
 
     def _touch_invalid_chain(self, obj):
         """r131: obj failed or is invalid: the features it stands on are checked, and any whose shape is invalid
@@ -10292,6 +12450,34 @@ class ApiRebuilder(rb.Rebuilder):
         rb.Rebuilder._remove(self, obj)
         self._refresh_stale()
 
+    def _unrefine_if_loose(self, name, obj):
+        """Refine off when it leaves a corner far wider than the solid before it had. Merging two pieces of a cylinder
+        can leave an edge 0.72 mm wide on a solid that still reads valid; its common volume with the stored solid is
+        then 0 (ValveBluePart1 Cut-Extrude24). Switch and limit: as _refine_tolerance_guard."""
+        def widest():
+            wide = obj.Shape.getTolerance(1, Part.Vertex)
+            limit = max(self.REFINE_TOL_FLOOR, self.REFINE_TOL_SHARE * obj.Shape.BoundBox.DiagonalLength,
+                        10 * base.Shape.getTolerance(1, Part.Vertex))
+            return wide if wide > limit else 0.0
+
+        try:
+            base = getattr(obj, "BaseFeature", None)
+            if (not getattr(obj, "Refine", False) or base is None or base.Shape.isNull() or obj.Shape.isNull()
+                    or not refine_tolerance_guard_on()):
+                return False
+            loose = widest()
+            if not loose:
+                return False
+            obj.Refine = False
+            if self.recompute_ok(obj) and not widest():
+                self.note(name, "refine turned off", kind="check", why="it left a corner %.3g mm wide" % loose)
+                return True
+            obj.Refine = True
+            self.recompute_ok(obj)
+        except Exception:
+            pass
+        return False
+
     def _unrefine_if_invalid(self, name, obj):
         """r121: the search's winner, built with Refine on, is checked; not valid -> Refine off when that makes it
         valid (hook Cut-Extrude4; the fillets after it failed on the invalid solid). FW_INVALID_UNREFINE=0 off."""
@@ -10300,7 +12486,7 @@ class ApiRebuilder(rb.Rebuilder):
         if self._fresh_if_invalid(obj):
             self.note(name, "recomputed fresh", kind="check", why="the kept shape was not valid")
             return
-        if not getattr(obj, "Refine", False):
+        if not getattr(obj, "Refine", False) or self._unrefine_if_loose(name, obj):
             return
         try:
             if obj.Shape.isNull() or _valid(obj.Shape):
@@ -10369,24 +12555,24 @@ class ApiRebuilder(rb.Rebuilder):
         tip = self.body.Tip
         return [] if tip is None or tip.Shape.isNull() else list(tip.Shape.Solids)
 
-    def start_new_body(self, f):
+    def start_new_body(self, f, join=False):
         """A boss with SOLIDWORKS 'Merge result' off: it was built and scored on the tree as usual (the
         compound of bodies and the fused result hold the same material); an AddBody after it keeps the
-        bodies before it and the boss's own solid as separate bodies."""
-        from .body_flow import AddBody
+        bodies before it and the boss's own solid as separate bodies. join: see JoinBody."""
+        from .body_flow import AddBody, JoinBody
         boss = self.made[f["name"]]
         previous = getattr(boss, "BaseFeature", None)
         if previous is None or boss != self.body.Tip:
             return  # the first body, or the boss did not end up as the tip
         feature = self.body.newObject("PartDesign::FeaturePython", "NewBody")
         feature.Label = f["name"] + " (body)"
-        AddBody(feature, boss, previous)
+        (JoinBody if join else AddBody)(feature, boss, previous)
         self.body.Tip = feature
         if not self.recompute_ok(feature):
             err = self.status_text(feature)
             self._drop_new(set(o.Name for o in self.doc.Objects) - {feature.Name}, boss)
             raise ValueError(err)
-        self.note(f["name"], "new body", bodies=len(feature.Shape.Solids))
+        self.note(f["name"], "bodies kept apart" if join else "new body", bodies=len(feature.Shape.Solids))
 
     def a_move_bodies(self, f):
         """Move/Copy Body in the middle of the tree with the stored transform (placed by mates or by
@@ -10576,13 +12762,15 @@ class ApiRebuilder(rb.Rebuilder):
         if self.body.Tip is None:
             self.note(f["name"], "not rebuilt", kind="mirror body", error="nothing to mirror")
             return
-        planes = self.mirror_planes(f)
+        told = self._file_mirror_plane(f)
 
         def make(pl):
-            dp = self.body.newObject("PartDesign::Plane", "MirrorPlane")
-            dp.MapMode = "Deactivated"
-            dp.Placement = App.Placement(pl[0], App.Rotation(V(0, 0, 1), pl[1]))
-            dp.Visibility = False
+            dp = told[0] if told and pl is told[1] else None
+            if dp is None:
+                dp = self.body.newObject("PartDesign::Plane", "MirrorPlane")
+                dp.MapMode = "Deactivated"
+                dp.Placement = App.Placement(pl[0], App.Rotation(V(0, 0, 1), pl[1]))
+                dp.Visibility = False
             m = self.body.newObject("PartDesign::Mirrored", "Feature")
             m.Label = f["name"]
             m.TransformMode = "Whole shape"
@@ -10590,7 +12778,9 @@ class ApiRebuilder(rb.Rebuilder):
             m.Refine = True
             return m
         before = self.mismatch(self.tip_shape())
-        obj, err, var = self.try_variants(f["name"], make, planes)
+        obj, err = self._mirrored_at(f, make, [told[1]], before) if told else (None, None)
+        if obj is None:
+            obj, err, var = self.try_variants(f["name"], make, self.mirror_planes(f))
         self.cleanup_datums()
         if not self.keep_if_better(f, obj, err, before, "mirror body"):
             return
@@ -10841,6 +13031,15 @@ def _boss_reach(o):
         return None
 
 
+def _curve(edge):
+    """The edge's curve, or None for one FreeCAD does not wrap ("undefined curve type": an offset curve, as a blend
+    that runs into another leaves). One such edge must not end a search over all of them."""
+    try:
+        return edge.Curve
+    except Exception:
+        return None
+
+
 def _face_axes(axes, z):
     """In-plane sketch x axes to try on a face with normal z: the model axes that lie in it (as before r71),
     then the other model axes projected onto it. r71 (SLDPRT thread, arm left Sketch6): on the arm's slanted top
@@ -10871,24 +13070,33 @@ def _fillet_sane(made, shape, radius):
         return True
 
 
-_FILLET_TRIAL_SCRIPT = r"""
+_FILLET_TRIAL_SCRIPT = named_fillet.TAKE_OVER + r"""
 import json, os, sys
 job = json.load(open(os.environ["FW_FILLET_JOB"]))
 out = open(job["out"], "a")
 def say(text):
     out.write(text + "\n"); out.flush(); os.fsync(out.fileno())
 try:
-    import Part
-    shape = Part.Shape()
-    shape.importBrep(job["brep"])
+    shape = take_over(job["brep"])
 except Exception as e:
     say("load failed %s" % e)
     os._exit(0)
 for k in job["todo"]:
     say("%d start" % k)
-    ok = False
+    ok = made = False
     try:
-        made = shape.makeFillet(job["radius"], [shape.getElement(n) for n in job["sets"][k]])
+        picks = job["sets"][k]
+        if isinstance(picks[0], str):
+            sizes = job["radius"] if isinstance(job["radius"], list) else [job["radius"]]     # or (at the start, at the end)
+            made = shape.makeFillet(*sizes, [shape.getElement(n) for n in picks])
+        else:       # (edge, radius at its start, at its end): only Part's own feature takes them
+            import FreeCAD
+            doc = FreeCAD.newDocument()
+            base, fillet = doc.addObject("Part::Feature", "Base"), doc.addObject("Part::Fillet", "Fillet")
+            base.Shape, fillet.Base = shape, base
+            fillet.Edges = [(int(n[4:]), a, b) for n, a, b in picks]
+            doc.recompute()
+            made = fillet.Shape
         ok = (not made.isNull()) and made.isValid() and made.Volume > 0
         if ok and os.environ.get("FW_FILLET_SANE", "1") != "0":
             # fillet sanity r1: OCCT can return a "valid" fillet that is garbage (CrutchPart1 Fillet3 on all 12
@@ -10897,7 +13105,7 @@ for k in job["todo"]:
             ok = abs(made.Volume - shape.Volume) < 0.5 * abs(shape.Volume)
     except Exception:
         ok = False
-    say("%d %s" % (k, "ok" if ok else "fail"))
+    say("%d %s" % (k, "ok" if ok else "bad" if made and not made.isNull() else "fail"))
 os._exit(0)
 """
 
@@ -10916,13 +13124,15 @@ def _freecad_cmd():
     return None
 
 
-def _fillet_sandbox(shape, radius, sets, wait=None, single=False):
+def _fillet_sandbox(shape, radius, sets, wait=None, single=False, lost=None, made=None):
     """r78: which candidate edge sets OCC can fillet, found in a separate freecadcmd so that a crash inside OCC
     (pin Fillet4: SIGSEGV in PartDesign::Fillet's recompute) takes down only that process. Each set is tried
     in turn; after a crash the run goes on in a new process from the set after the one that crashed.
     A list of True/False per set, or None when there is no freecadcmd or FW_FILLET_SANDBOX=0 (all built here
     as before). A run that takes longer than wait seconds is left to finish on its own (never stopped); the
-    sets it has not reported are treated as failed."""
+    sets it has not reported are treated as failed.
+    lost: a list that gets the number of each set that crashed or did not end in time.
+    made: one for the number of each set that OCC made, broken ones too."""
     if os.environ.get("FW_FILLET_SANDBOX", "1") == "0" or (len(sets) < 2 and not single):
         return None   # r106: single=True tests one set too (r99's hurry path passed one set and was never tested)
     exe = _freecad_cmd()
@@ -10933,7 +13143,7 @@ def _fillet_sandbox(shape, radius, sets, wait=None, single=False):
     folder = tempfile.mkdtemp(prefix="fw-fillet-")
     try:
         brep = os.path.join(folder, "base.brep")
-        shape.exportBrep(brep)
+        named_fillet.hand_over(shape, brep)
         script = os.path.join(folder, "fillet_trial.py")
         with open(script, "w") as fh:
             fh.write(_FILLET_TRIAL_SCRIPT)
@@ -10951,7 +13161,8 @@ def _fillet_sandbox(shape, radius, sets, wait=None, single=False):
             proc = subprocess.Popen([exe, script], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                     stdin=subprocess.DEVNULL, creationflags=flags)
             end = time.monotonic() + wait
-            while proc.poll() is None and time.monotonic() < end:
+            from .import_wait import asked
+            while proc.poll() is None and time.monotonic() < end and not asked():
                 time.sleep(0.05)
             finished = proc.poll() is not None
             started = None
@@ -10969,7 +13180,11 @@ def _fillet_sandbox(shape, radius, sets, wait=None, single=False):
                         started = k
                     else:
                         result[k] = bits[1] == "ok"
+                        if made is not None and bits[1] != "fail":
+                            made.append(k)
                         started = None
+            if started is not None and lost is not None:
+                lost.append(started)
             if not finished:
                 break                        # still running: what it has not reported counts as failed
             if started is not None:
@@ -10996,6 +13211,12 @@ def _decoded_subset(shape, radius, edges, rounds=8):
         if all(ok):
             return cur
         k = ok.index(False)
+        if cur == list(edges) and len(cur) > rounds:
+            # a long chain that fails as a whole takes more rounds than there are: leave out what fails by itself (AX-103C)
+            alone = _fillet_sandbox(shape, radius, [[edge] for edge in cur])
+            if alone and len(alone) == len(cur) and rounds < alone.count(False) < len(cur):
+                cur = [edge for edge, fine in zip(cur, alone) if fine]
+                continue
         if k == 0 and len(cur) == 1:
             return None
         cur.pop(k)
@@ -11051,6 +13272,152 @@ def _first_face_ahead(o, cut, big, curved_only=False):
         chosen.add(best[1])
         hits.append(best[2])
     return (chosen.pop(), hits) if len(chosen) == 1 else None
+
+
+def _end_on_patch(o, shape, what):
+    """End o at a face that is no face of the body: shape, carried into the body by a shape binder."""
+    patch = o.Document.addObject("Part::Feature", "UpTo%s" % what.capitalize())
+    patch.Label = "%s up-to %s" % (o.Label, what)
+    patch.Shape = shape
+    patch.Visibility = False
+    body = o.getParentGeoFeatureGroup()
+    binder = body.newObject("PartDesign::ShapeBinder", "UpTo%sBinder" % what.capitalize())
+    binder.Label = "%s up to %s" % (o.Label, what)
+    binder.Support = [(patch, ("Face1",))]
+    binder.Visibility = False
+    binder.recompute()
+    o.Type = "UpToFace"
+    o.UpToFace = (binder, ["Face1"])
+
+
+def _reach(sk, edges, sheet, start, far):
+    """How far an extrusion of the edges of sk that starts at start, on the side of far, goes until all of it is at
+    sheet; far where it doesn't get there. Distances along the normal of the sketch, from where it starts."""
+    normal, sense = sk.Placement.Rotation.multVec(V(0, 0, 1)), 1.0 if far > 0 else -1.0
+    ways = []
+    for edge in edges:
+        for i in range(8):
+            point = sk.Placement.multVec(edge.valueAt(edge.FirstParameter + (edge.LastParameter - edge.FirstParameter) * (i + 0.5) / 8))
+            apart, met, _info = Part.makeLine(point + normal * start, point + normal * (start + far)).distToShape(sheet)
+            if apart < 1e-6:
+                ways.append(min((pair[0] - point).dot(normal) * sense - start * sense for pair in met))
+    return sense * max(ways) if ways and max(ways) > 1e-6 else far
+
+
+def _end_on_sheet(o, sheet):
+    """End o at a surface body of the file, which a shape binder carries into the body."""
+    patch = o.Document.addObject("Part::Feature", "UpToSurface")
+    patch.Label = "%s up-to surface" % o.Label
+    patch.Shape = sheet
+    patch.Visibility = False
+    binder = o.getParentGeoFeatureGroup().newObject("PartDesign::ShapeBinder", "UpToSurfaceBinder")
+    binder.Label = "%s up to surface" % o.Label
+    binder.Support = [(patch, ("",))]
+    binder.Visibility = False
+    binder.recompute()
+    faces = tuple("Face%d" % number for number in range(1, len(sheet.Faces) + 1))
+    if len(faces) == 1:
+        o.Type, o.UpToFace = "UpToFace", (binder, list(faces))
+        return
+    o.Type = "UpToShape"
+    o.UpToShape = [(binder, faces)]
+    # these are meant as they are: swstyle.upbody would take them for a picked body
+    o.addProperty("App::PropertyInteger", "FwUpToSurface", "Part Design", "Up To Surface: the faces in Up To Shape", 0, False, True)
+    o.FwUpToSurface = len(faces)
+
+
+def _end_on_named(o, end, big):
+    """End o at the face of the body that lies on end, the stored face the file names. When the profile runs past
+    that face or the body has lost it, at the whole surface. OCC can stop somewhere else without an error (piston
+    female): the solid must have a face there."""
+    from . import named_face
+    base = o.BaseFeature
+    for name in named_face.on(base.Shape, end)[:3] if base is not None and not base.Shape.isNull() else ():
+        o.Type = "UpToFace"
+        o.UpToFace = (base, [name])
+        if o.recompute(True) and not o.Shape.isNull() and named_face.on(_prism(o), end):
+            return
+        # OCC can't end on a round face that the profile only just reaches (AX108C: a boss as wide as the ball). Together
+        # with the face beside it, it can
+        face = base.Shape.getElement(name)
+        beside = [number for number, other in enumerate(base.Shape.Faces, 1) if type(face.Surface).__name__ != "Plane"
+                  and not other.isSame(face) and any(a.isSame(b) for a in face.Edges for b in other.Edges)]
+        if beside:
+            o.Type = "UpToShape"
+            o.UpToShape = [(base, [name, "Face%d" % beside[0]])]
+            if o.recompute(True) and not o.Shape.isNull() and named_face.on(_prism(o), end):
+                # these two are meant as they are: swstyle.upbody would take them for a picked body
+                o.addProperty("App::PropertyInteger", "FwUpToSurface", "Part Design", "Up To Surface: the faces in Up To Shape",
+                              0, False, True)
+                o.FwUpToSurface = 2
+                return
+            o.UpToShape = []
+    if type(end.Surface).__name__ == "Plane":
+        shape = Part.Plane(end.Surface.Position, end.Surface.Axis).toShape(-big, big, -big, big)
+    else:
+        hits = [hit for _point, hit in _profile_hits(o.Profile[0], end.Surface)]
+        if not hits:
+            raise ValueError("the profile does not meet the named face")
+        shape = _surface_patch(end, hits)
+    _end_on_patch(o, shape, "surface")
+    if not (o.recompute(True) and named_face.on(_prism(o), end)):
+        raise ValueError("the extrusion does not end on the named face")
+
+
+def _profile_hits(profile, surface, steps=4):
+    """[(point, hit)]: where the lines through the profile along its normal meet surface."""
+    if not profile.Shape.Edges:
+        profile.recompute()
+    normal = profile.Placement.Rotation.multVec(V(0, 0, 1))
+    hits = []
+    for edge in profile.Shape.Edges:
+        for step in range(steps):
+            point = edge.valueAt(edge.FirstParameter + step / steps * (edge.LastParameter - edge.FirstParameter))
+            met = Part.Line(point, point + normal).intersect(surface)
+            points = [V(q.X, q.Y, q.Z) for q in (met[0] if met else ())]
+            if points:
+                hits.append((point, min(points, key=lambda q: (q - point).Length)))
+    return hits
+
+
+def _farthest_hit(profile, surface):
+    """How far along its normal the profile reaches the farthest point of surface, or None when surface lies on both
+    sides of the sketch."""
+    normal = profile.Placement.Rotation.multVec(V(0, 0, 1))
+    far = [(hit - point).dot(normal) for point, hit in _profile_hits(profile, surface, 16)]
+    return max(far, key=abs) if far and (min(far) > 1e-6 or max(far) < -1e-6) else None
+
+
+def _prism(o):
+    """What the feature o adds or takes away, in the coordinates of the body: o keeps it in its own placement. That is the
+    place of the body's first sketch, so it only makes no difference when that one lies on the Front Plane."""
+    shape = o.AddSubShape.copy()
+    shape.Placement = o.Placement.multiply(shape.Placement)
+    return shape
+
+
+def _tool_of(o):
+    """_prism of the feature o, or None when it adds and takes away nothing."""
+    tool = getattr(o, "AddSubShape", None)
+    return None if tool is None or tool.isNull() else _prism(o)
+
+
+def _stops_before(o, surface):
+    """True when nothing that the extrusion o adds to the body, or takes from it, lies past surface."""
+    profile, base = o.Profile[0], o.BaseFeature
+    if base is None or base.Shape.isNull() or o.AddSubShape.isNull():
+        return False
+    normal, at = profile.Placement.Rotation.multVec(V(0, 0, 1)), profile.Placement.Base
+    changed = _prism(o).common(base.Shape) if o.TypeId == "PartDesign::Pocket" else _prism(o).cut(base.Shape)
+    near = 1e-3 * max(1.0, changed.BoundBox.DiagonalLength)
+    for point in changed.tessellate(near)[0]:
+        far = (point - at).dot(normal)
+        met = Part.Line(point, point + normal).intersect(surface)
+        hits = [(V(q.X, q.Y, q.Z) - at).dot(normal) for q in (met[0] if met else ())]
+        hits = [abs(d) for d in hits if d * far > 0]
+        if hits and abs(far) > min(hits) + near:
+            return False
+    return True
 
 
 def _surface_patch(face, hits):

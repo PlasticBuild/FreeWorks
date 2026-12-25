@@ -5,9 +5,8 @@ graphics-only clip):
 - Section Method: Planar or Zonal. Planar with Section 2 and Section 3 on cuts away the region on
   the removed side of every plane at once (a corner cutaway). Zonal: the planes split the model into
   zones; tick the zones to remove (or click a zone in the view).
-- Section Options: Graphics-only section (the quick clip; off: the cut is worked out from the
-  solids, so the cut faces are real), Show cosmetic threads (the thread's diameter drawn where the
-  plane cuts it).
+- Section Options: Graphics-only section (with one plane both ways look the same), Show cosmetic
+  threads (the thread's diameter drawn where the plane cuts it).
 - Section 2 and Section 3: each with its plane (Front / Top / Right or a picked plane or flat
   face), Reverse Section Direction, Offset Distance, X Rotation and Y Rotation.
 - Section by Body (ticked in its header, as SolidWorks 2024): the bodies picked into its box, then
@@ -18,8 +17,9 @@ graphics-only clip):
   components picked into its box (Include selected, the default) or all the others (Exclude
   selected) keep their cut-away part on screen, see-through at the Transparency set (0.9).
 
-With more than one plane, zones, bodies picked or Graphics-only off, the view clips the whole model
-and draws the cut solids itself (still display only: no feature, nothing saved).
+With one plane the view clips the model itself, so its faces, edges and corners can be clicked. With
+more than one plane, zones or bodies picked the view clips the whole model away and draws the cut
+solids instead (still display only: no feature, nothing saved); nothing can be clicked in them.
 """
 
 _FW_SEEN = set()
@@ -35,6 +35,7 @@ def _fw_log(site, err):
         return
 
 import json
+import math
 
 import FreeCAD as App
 import FreeCADGui as Gui
@@ -149,8 +150,9 @@ def extra_sheets(section):
 
 
 def solid_mode(settings):
+    """The cut solids are drawn in place of the model: only for what one clip plane cannot show."""
     defaults(settings)
-    return bool(not settings.graphics_only or settings.method == "zonal" or by_body(settings)
+    return bool(settings.method == "zonal" or by_body(settings)
             or settings.trans_on or any(getattr(s, "enabled", False) for s in settings.extra))
 
 
@@ -314,11 +316,16 @@ def draw(node, shape, colour, cut_colour, frames, tol):
     from . import sectionview as sv
     groups = {}
     for face in shape.Faces:
-        key = tuple(cut_colour) if (cut_colour is not None and _on_plane(face, frames, tol * 5)) else tuple(colour)
-        groups.setdefault(key, []).append(face)
-    for col, faces in groups.items():
-        part = sv._base_color(col)
+        cap = cut_colour is not None and _on_plane(face, frames, tol * 5)
+        groups.setdefault((cap, tuple(cut_colour if cap else colour)), []).append(face)
+    for (cap, col), faces in groups.items():
+        if cap:
+            part = sv._base_color(col)
+        else:                                   # the model's own faces keep their light and shade
+            part = coin.SoSeparator()
+            part.addChild(sv._material(col))
         hints = coin.SoShapeHints()
+        hints.creaseAngle = 0.5
         hints.vertexOrdering = coin.SoShapeHints.UNKNOWN_ORDERING
         hints.shapeType = coin.SoShapeHints.UNKNOWN_SHAPE_TYPE
         part.addChild(hints)
@@ -370,9 +377,17 @@ def lines(node, edges, colour, tol, width=1.5):
 def has_threads(doc):
     """Whether the model has a cosmetic thread (Show cosmetic threads is offered only then)."""
     try:
-        return doc is not None and any(getattr(o, "ThreadInfo", "") for o in doc.Objects)
+        from . import asmthreads, holethreads
+        with holethreads.one_look():
+            return doc is not None and (any(holethreads.of(o) for o in doc.Objects) or bool(asmthreads.shown_in(doc)))
     except Exception:
         return False
+
+
+def _meets(point, normal, centre, direction, length, radius):
+    """Whether a plane comes near a thread (inside the ball around it): a pattern can have hundreds of them."""
+    middle = centre + direction * (length / 2.0)
+    return abs((middle - point).dot(normal)) <= math.hypot(length / 2.0, radius) * normal.Length + 1e-6
 
 
 def thread_edges(doc, frames):
@@ -382,23 +397,27 @@ def thread_edges(doc, frames):
     if doc is None:
         return out
     try:
-        from . import cosmeticthread as ct
+        from . import asmthreads, cosmeticthread as ct, holethreads
     except ImportError:
         return out
-    for obj in doc.Objects:
-        info = getattr(obj, "ThreadInfo", "")
-        if not info:
-            continue
+    shown = [(obj, None) for obj in holethreads.every(doc.Objects)] + asmthreads.shown_in(doc)
+    for obj, body in shown:
         try:
-            if not ct._Overlay._shown(obj):
+            if body is None and not ct._Overlay._shown(obj):
                 continue
-            g = json.loads(info)
-            centre, direction = App.Vector(*g["centre"]), App.Vector(*g["direction"])
+            g = json.loads(obj.ThreadInfo)
+            if body is None:
+                body = obj.getParentGeoFeatureGroup().getGlobalPlacement()   # the section planes are in the document's
+            centre = body.multVec(App.Vector(*g["centre"]))
+            direction = body.Rotation.multVec(App.Vector(*g["direction"]))
+            cutting = [(p, n) for p, n, _u, _v in frames if _meets(p, n, centre, direction, g["length"], g["other"])]
+            if not cutting:
+                continue
             cyl = Part.makeCylinder(g["other"], g["length"], centre, direction)
             side = [f for f in cyl.Faces if "Cylinder" in f.Surface.__class__.__name__]
         except Exception:
             continue
-        for p, n, u, v in frames:
+        for p, n in cutting:
             for f in side:
                 try:
                     out.extend(e for w in f.slice(n, n.dot(p)) for e in w.Edges)

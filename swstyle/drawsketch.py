@@ -21,6 +21,7 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
+from . import cosmeticsafe
 from . import drawings as D
 from . import drawviews as DV
 from . import drawannot as DA
@@ -39,6 +40,7 @@ def _entities(view):
 
 def _record(view, kind, tags, pts):
     ents = _entities(view)
+    pts = [cosmeticsafe.flat(view, V(p[0], p[1], 0)) for p in pts]
     ents.append("%s|%s|%s" % (kind, ",".join(t for t in tags if t),
                              ";".join("%.6g,%.6g" % (p[0], p[1]) for p in pts)))
     view.SWSketchEntities = ents
@@ -79,16 +81,12 @@ def show_points(view):
     the drawing sketch's points as cosmetic points of the view (SolidWorks shows them with the rows ticked)."""
     try:
         old = list(getattr(view, "SWSketchPoints", []) or [])
-        for tag in old:
-            try:
-                view.removeCosmeticVertex(tag)
-            except Exception as _fw_err:
-                _fw_log("drawsketch.py:points-off", _fw_err)
+        cosmeticsafe.drop_vertices(view, old)
         pts = _sketch_points(view, bool(_drawing_option("Display sketch arc centerpoints", False)),
                              bool(_drawing_option("Display sketch entity points", False)))
         if not old and not pts:
             return []
-        tags = [view.makeCosmeticVertex(V(p[0], p[1], 0)) for p in pts]
+        tags = [cosmeticsafe.point(view, V(p[0], p[1], 0)) for p in pts]
         if "SWSketchPoints" not in view.PropertiesList:
             view.addProperty("App::PropertyStringList", "SWSketchPoints", "FreeCAD", "drawing sketch points shown")
         view.SWSketchPoints = tags
@@ -113,14 +111,14 @@ def entities(view):
     out = []
     for s in list(getattr(view, "SWSketchEntities", []) or []):
         kind, tags, pts = (s.split("|") + ["", ""])[:3]
-        P = [tuple(float(c) for c in q.split(",")) for q in pts.split(";") if q]
-        out.append((kind, [t for t in tags.split(",") if t], P))
+        P = [cosmeticsafe.shown(view, V(*[float(c) for c in q.split(",")])) for q in pts.split(";") if q]
+        out.append((kind, [t for t in tags.split(",") if t], [(p.x, p.y) for p in P]))
     return out
 
 
 def line(view, a, b, style=SOLID):
     """A cosmetic line of view between geometry points a, b."""
-    tag = view.makeCosmeticLine(V(a[0], a[1], 0), V(b[0], b[1], 0))
+    tag = cosmeticsafe.line(view, V(a[0], a[1], 0), V(b[0], b[1], 0))
     return DA._styled(view, tag, style) if style != SOLID else tag
 
 
@@ -266,7 +264,7 @@ class CirclePanel(_SketchPanel):
         if self.view is not None:
             g = self.geo([c, e])
             rg = math.hypot(g[1][0] - g[0][0], g[1][1] - g[0][1])
-            tag = self.view.makeCosmeticCircle(V(g[0][0], g[0][1], 0), rg)
+            tag = cosmeticsafe.circle(self.view, V(g[0][0], g[0][1], 0), rg)
             _record(self.view, "Circle", [tag], g)
         else:
             _sheet_graphic(self.page, "Circle", [c], lambda rel: '<circle cx="0" cy="0" r="%g" fill="none" '
@@ -287,7 +285,7 @@ class ArcPanel(_SketchPanel):
         if self.view is not None:
             g = self.geo([c, s, e])
             rg = math.hypot(g[1][0] - g[0][0], g[1][1] - g[0][1])
-            tag = self.view.makeCosmeticCircleArc(V(g[0][0], g[0][1], 0), rg, a0, a1)
+            tag = cosmeticsafe.arc(self.view, V(g[0][0], g[0][1], 0), rg, a0, a1)
             _record(self.view, "Arc", [tag], g)
         else:
             sx, sy = s[0] - c[0], -(s[1] - c[1])
@@ -309,7 +307,7 @@ class PointPanel(_SketchPanel):
         p = pts[0]
         if self.view is not None:
             g = self.geo([p])
-            tag = self.view.makeCosmeticVertex(V(g[0][0], g[0][1], 0))
+            tag = cosmeticsafe.point(self.view, V(g[0][0], g[0][1], 0))
             _record(self.view, "Point", [tag], g)
         else:
             _sheet_graphic(self.page, "Point", [p], lambda rel: '<circle cx="0" cy="0" r="0.5" fill="#000"/>')
@@ -549,14 +547,9 @@ def consume(view, index):
     if not 0 <= index < len(ents):
         return
     kind, tags, _ = (ents[index].split("|") + ["", ""])[:3]
-    for tag in [t for t in tags.split(",") if t]:
-        try:
-            view.removeCosmeticEdge(tag)
-        except Exception:
-            try:
-                view.removeCosmeticVertex(tag)
-            except Exception as _fw_err:
-                _fw_log("drawsketch.py:498", _fw_err)
+    tags = [t for t in tags.split(",") if t]
+    cosmeticsafe.drop_edges(view, tags)
+    cosmeticsafe.drop_vertices(view, tags)
     del ents[index]
     view.SWSketchEntities = ents
     show_points(view)           # extapps84
@@ -695,7 +688,7 @@ def picked_lines():
     out = []
     for n in names:
         try:
-            e = view.getEdgeByIndex(int(n[4:]))
+            e = DA.edge(view, int(n[4:]))
         except Exception as _fw_err:
             _fw_log("drawsketch.py:639", _fw_err)
             return None

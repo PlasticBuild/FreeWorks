@@ -76,12 +76,17 @@ def _save_existing(doc):
     assembly = sys.modules.get(__package__ + ".asmpm")
     if assembly is not None and assembly.interrupted_first_save(doc):
         return assembly.save_held_as(doc, path, assembly.HELD[name], False)
-    with saveas._WriteWatch(doc) as watch:
-        saved = assembly.save_with_links(doc, path, doc.save) if assembly is not None else doc.save()
-        if (saved is False or App.listDocuments().get(name) is not doc
-                or not saveas._bound_to_file(doc, path)):
-            raise OSError("FreeCAD did not finish saving the document.")
-        watch.finish(path)
+    kept = saveas._look_alikes(path)
+    try:
+        with saveas._WriteWatch(doc) as watch:
+            saved = assembly.save_with_links(doc, path, doc.save) if assembly is not None else doc.save()
+            if (saved is False or App.listDocuments().get(name) is not doc
+                    or not saveas._bound_to_file(doc, path)):
+                raise OSError("FreeCAD did not finish saving the document.")
+            watch.finish(path)
+    except Exception:
+        saveas._check_cut_off(doc, path, kept)
+        raise
 
 
 def _modified(doc):
@@ -184,7 +189,14 @@ def save(doc=None, ask_dependents=True):
         # pkg125 relink), then the changed references, as SolidWorks orders it
         if not drawings.save_as_first(doc):
             return False
-        return not ask_dependents or _save_dependents(doc)
+        if not ask_dependents:
+            return True
+        clean = not _modified(doc)
+        if not _save_dependents(doc):
+            return False
+        # FreeCAD counts doc as changed when a file it links to is written: doc is written once more after them, or
+        # closing it asks to save it again
+        return not clean or not _modified(doc) or save(doc, ask_dependents=False)
     if ask_dependents and not _save_dependents(doc):
         return False
     try:
@@ -197,7 +209,8 @@ def save(doc=None, ask_dependents=True):
     except Exception as _fw_err:
         _fw_log("swsave.py:read-only", _fw_err)
     if doc.FileName:
-        from . import closeprompt
+        from . import closeprompt, pagesave
+        pagesave.before_save(doc)       # a page is open: its feature as OK would make it
         reviewed = closeprompt._ReviewedFiles()
         if not reviewed.record(doc):
             return False
@@ -222,7 +235,7 @@ def save(doc=None, ask_dependents=True):
             return False
         try:
             _save_existing(doc)
-        except (saveas._ReferenceRetryRequired, saveas._ReviewWrite) as error:
+        except (saveas._ReferenceRetryRequired, saveas._ReviewWrite, saveas._CutOffWrite) as error:
             from PySide import QtWidgets
             QtWidgets.QMessageBox.warning(Gui.getMainWindow(), "Save", str(error))
             return False

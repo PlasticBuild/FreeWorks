@@ -16,6 +16,7 @@ gear opens as its own part. The gear's teeth stay FreeCAD's parametric profile, 
 profile later in the part changes the teeth.
 """
 
+from . import viewpixel
 _FW_SEEN = set()
 
 
@@ -263,7 +264,6 @@ def part_file(spec):
     """The part file for this size, made the first time it is asked for (as Toolbox fasteners)."""
     from . import toolbox
     folder = os.path.join(toolbox.library_folder(spec.get("std", "ISO")), FOLDER, KINDS[spec["kind"]][0])
-    os.makedirs(folder, exist_ok=True)
     name = title(spec)
     extra = "" if spec.get("bore", 0) <= 0 else " %gB" % spec["bore"]
     extra += "" if spec.get("keyway", KEYWAYS[0]) == KEYWAYS[0] else " K"
@@ -278,7 +278,7 @@ def part_file(spec):
         doc = App.newDocument("Toolbox")
     try:
         build(doc, spec)
-        doc.saveAs(path)
+        toolbox.save_part(doc, path, name)
     finally:
         App.closeDocument(doc.Name)
         if keep is not None and keep.Name in App.listDocuments():
@@ -305,11 +305,15 @@ def place(spec, doc=None, point=None):
         if App.GuiUp:
             try:
                 Gui.ActiveDocument.ActiveView.setActiveObject("pdbody", body)
-                Gui.SendMsgToActiveView("ViewFit")
+                viewpixel.fit_active()
             except Exception as _fw_err:
                 _fw_log("powertrans.py:309", _fw_err)
         return body
-    path = part_file(spec)
+    try:
+        path = part_file(spec)
+    except toolbox.NotSaved as error:
+        toolbox.not_placed(error)
+        return None
     doc.openTransaction("Insert Toolbox Component")
     try:
         link, _t = toolbox._insert_part(asm, path, App.Placement(point or App.Vector(), App.Rotation()))

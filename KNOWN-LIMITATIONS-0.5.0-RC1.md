@@ -16,7 +16,7 @@ first and tell us what breaks. Most of the limits below are about **SOLIDWORKS f
 4. **With SOLIDWORKS installed** on the same computer, FreeCAD hands SOLIDWORKS files to SOLIDWORKS, which reads and
    writes the feature tree directly. This happens automatically, but it was not re-tested for 0.5.0. Without
    SOLIDWORKS, accuracy depends on the part.
-5. **Drawings were tested on test drawings only**, not on a large set of real-world drawings.
+5. **Saving changed drawings was checked on test drawings only**, not on a large set of real-world drawings.
 
 ## Before you start
 - RC1 is made for **stock FreeCAD 26.3 on Windows**. Most of the earlier testing was on FreeCAD 1.1.4. Linux was checked only by automated tests. macOS was not tested.
@@ -224,11 +224,8 @@ are written next to it too (checked in FreeCAD only).
   refused. That way the file still opens the same in SOLIDWORKS.
 
 ## SOLIDWORKS drawing files (.SLDDRW)
-- **Moving a view does not move the views projected from it,** as SOLIDWORKS does. The saved drawing opens normally in
-  SOLIDWORKS, but those views are no longer lined up with their parent. Move each projected view by the same amount
-  before saving to keep them aligned. The automatic fix is planned for 0.5.1.
-- **Tested on small test drawings only** (one part and one small assembly), saved by SOLIDWORKS 2024. No real-world
-  customer drawings and no other SOLIDWORKS versions were tested. Expect gaps on complex drawings.
+- **Changes were checked in SOLIDWORKS on small test drawings only** (one part and one small assembly, SOLIDWORKS 2024).
+  Opening was also compared with the PDFs of 14 real drawings. Expect gaps on complex drawings.
 
 ### Opening
 - **Opens:**
@@ -251,61 +248,14 @@ are written next to it too (checked in FreeCAD only).
 - **Two notes with the same text** can be mixed up. Give them different text before you move, edit or delete one.
 
 ### Saving back as SOLIDWORKS
-- **Saved:**
-  - moving and rescaling views, including views of assembly drawings (rescaling a view that has symbols or balloons
-    is not saved yet),
-  - moving a view moves its surface finish symbols, datum tags, geometric tolerance frames and balloons with it,
-  - changing a note's color on its own, and deleting a note's leader,
-  - moving notes and dimension text,
-  - editing, adding and deleting notes,
-  - editing dimension text,
-  - deleting dimensions, hiding dimensions and showing hidden ones again,
-  - adding a reference dimension on exactly the edges that another reference dimension of the same type in that
-    view already measures,
-  - adding some views: Top, Bottom, Left or Right views projected from the front view, Right and Isometric model
-    views, and detail views (not on a drawing that has a broken-out view),
-  - adding one straight section view on simple drawings (see below),
-  - deleting, hiding and turning views (their notes, leaders and dimensions turn with them),
-  - renaming views and changing detail or section letters,
-  - deleting a whole center mark or a center line,
-  - moving or deleting surface finish symbols, datum tags, geometric tolerance frames and balloons,
-  - changing a one-character balloon to another single digit (for example 1 to 7),
-  - editing symbol texts: surface finish symbols, datum tags (one or two capital letters) and geometric tolerance
-    frames, including the secondary datum letter,
-  - editing revision table text, adding or deleting a revision row, deleting a revision table,
-  - editing bill of materials header and cell text,
-  - editing the part itself (the part is saved next to the drawing).
-- **Drawings that have a broken-out view can't be saved as SOLIDWORKS drawings yet,** even if you changed nothing.
-  SOLIDWORKS doesn't open our saves of them. The save stops with a message and writes nothing, so save as a FreeCAD
-  file instead. This covers note, view, detail and section edits on those drawings.
-- **Refused (Save As stops and names each change):**
-  - adding any other dimension,
-  - adding a section view to most SOLIDWORKS drawings (it works only on some drawings, mainly ones whose title block matches the measured layout; others are refused with a message and the file is not changed). It saves only on simple drawings that are close to the
-    template (a straight cut through the middle of the front view), and never on a drawing that has a broken-out
-    view. On other drawings the save is refused with a
-    message, so save as a FreeCAD file instead (the general fix is planned for 0.5.1),
-  - adding a detail view to a drawing that has a broken-out view (save as a FreeCAD file instead),
-  - adding auxiliary, crop, break, broken-out or alternate position views,
-  - adding views in other directions, or views of an assembly or of a part the drawing doesn't use yet,
-  - changing a view's display style, tangent lines or caption,
-  - changing the sheet scale, adding, removing, renaming or reordering sheets,
-  - moving or resizing a detail circle, moving a section line,
-  - changing a note's font, size, bold or italic (or its color together with one of those),
-  - any other balloon text change (letters, two or more characters, empty balloons), or dragging a balloon's arrow
-    off its point (moving the balloon itself is saved),
-  - moving a datum tag on a slanted edge, or deleting a symbol's leader on its own,
-  - a datum label of more than two letters, or a symbol text of more than one line,
-  - moving or adding center marks, adding center lines or sketch lines,
-  - adding or changing section hatching,
-  - two revision tables on one sheet, or more than one revision row added at once,
-  - editing the bill of materials quantity (QTY.) header,
-  - moving a view on a drawing with balloons or symbols, when other annotations of that view would have to move with
-    it,
-  - emptying the last revision row's REV. text, or filling an empty REV. text (including adding a revision row with an
-    empty REV.),
-  - editing a table title that is shown (for example a BOM title); save as a FreeCAD file instead,
-  - about 70 view, note, dimension, balloon, symbol, table, leader and sheet property edits, such as dimension
-    tolerances, a dimension's number of decimal places, note wrap width and title block texts.
+- **An unchanged drawing** is saved as an exact copy of the original, also one with a broken-out view.
+- **Only changes that SOLIDWORKS has been seen to open are written:** some view moves, scales, turns and added views, notes,
+  dimensions deleted, hidden or given another text, center marks and center lines deleted, some symbol, balloon and table
+  texts. The list is in SOLIDWORKS-FILE-SUPPORT-0.5.0.md.
+- **With any other change Save As writes nothing** and names the change. Undo it, or save the drawing as a FreeCAD file,
+  which keeps it.
+- **A changed part is not written with its drawing.** The save stops and names the part.
+- **Most real drawings can be saved only unchanged,** because they hold objects FreeCAD can show but not write.
 
 ## With SOLIDWORKS installed
 If SOLIDWORKS is installed on the same computer, FreeCAD uses it automatically to read and write SOLIDWORKS files

@@ -360,6 +360,11 @@ def init():
     global _poll, _manipulator
     _warm_fem_first()       # femwarm-1127: before anything else of the add-on
     try:
+        from . import fcnames
+        fcnames.install()       # once more: now FreeCAD's window side is there too
+    except Exception as error:
+        _fw_log("startup.py:fcnames", error)
+    try:
         # fc263-grid: FreeCAD 26.3 shows the sketch grid (and the axes with it) in a new sketch by default;
         # 1.1 does not. Keep the old default unless the user has chosen one (a key that is set stays).
         _sk = App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General")
@@ -392,6 +397,18 @@ def init():
         doclist.install()
     except Exception as _fw_err:
         _fw_log("startup.py:doclist", _fw_err)
+    try:
+        # FreeCAD 26.3 calls a closed assembly at a workbench change and ends (asmleftcall.py): before any file opens
+        from . import asmleftcall
+        asmleftcall.install()
+    except Exception as _fw_err:
+        _fw_log("startup.py:asmleftcall", _fw_err)
+    try:
+        # a FreeCAD build we have not tested: are the faults we work around still there? (fcprobe.py; nothing on one we tested)
+        from . import fcprobe
+        fcprobe.install()
+    except Exception as _fw_err:
+        _fw_log("startup.py:fcprobe", _fw_err)
     try:
         # iconleak r1: Gui.getIcon leaks a little per call, and 47 kB per unknown name on 26.3 (cmdinfo.py)
         from . import cmdinfo
@@ -430,6 +447,12 @@ def init():
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: old settings not copied: %s\n" % error)
     try:
+        # a FreeCAD newer than the newest one we tested: said once, in a window that holds nothing up
+        from . import fcnew
+        fcnew.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: newer version: %s\n" % error)
+    try:
         # documents saved before the name left the interface: property group and tooltip say FreeCAD
         from . import fwnames
         fwnames.install()
@@ -453,6 +476,12 @@ def init():
         screenfit.install()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: screen fit: %s\n" % error)
+    try:
+        # a sketch dimension called W or H keeps its formula when the file is opened again
+        from . import formulanames
+        formulanames.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: dimension names: %s\n" % error)
     params = paths.params()
     Gui.addCommand("SWStyle_Toggle", ToggleCommand())
     try:
@@ -461,6 +490,15 @@ def init():
         multibody.install()
         from . import memtrim             # extapps/63: shape caches let go of a part when it closes
         memtrim.install()
+        from . import keptshapes          # an assembly with a failed mate is measured and written as it is now
+        keptshapes.install()
+        from . import deepshapes          # a shape in hundreds of layers closes FreeCAD
+        deepshapes.install()
+        try:
+            from . import gcmain          # Python's collector stays on the main thread while a worker thread runs
+            gcmain.install()
+        except Exception as _fw_err:
+            _fw_log("startup.py:gcmain", _fw_err)
         try:
             from . import gcquiet         # speed-gc: Python's full collection runs while the user is idle
             gcquiet.install()
@@ -633,6 +671,8 @@ def init():
         pmconfirm.install()      # Enter = OK, Esc = Cancel on every PropertyManager (pkg93)
         from . import pmundo
         pmundo.start()           # Ctrl+Z inside a PropertyManager (pkg96)
+        from . import pagesave
+        pagesave.install()       # a save while a page is open writes the finished part on the screen
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Instant3D and sketch text not added: %s\n" % error)
     try:
@@ -698,6 +738,18 @@ def init():
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: matte faces not set: %s\n" % error)
     try:
+        # keys and clicks made while the part rebuilds wait for its end (holdinput.py)
+        from . import holdinput
+        holdinput.install()
+    except Exception as _fw_err:
+        _fw_log("startup.py:holdinput", _fw_err)
+    try:
+        # arcs a sketch takes from the part, put right as a file opens (extarcs.py)
+        from . import extarcs
+        extarcs.install()
+    except Exception as _fw_err:
+        _fw_log("startup.py:extarcs", _fw_err)
+    try:
         # model edges keep their weight at 150 % / 200 % screen scaling (edgescale.py)
         from . import edgescale
         edgescale.install()
@@ -740,6 +792,8 @@ def init():
         treefilter.install()
         from . import treerefs               # reference arrows on the SolidWorks-ordered tree (features/88)
         treerefs.install()
+        from . import treecatchup            # a feature made right after a deleted one gets its row, and is drawn
+        treecatchup.install()
         from . import insertpart, bodycheck  # Insert > Part, Bodies to Keep (features/89)
         insertpart.register()
         bodycheck.install()
@@ -750,11 +804,23 @@ def init():
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Stop and Repair not added: %s\n" % error)
     try:
+        # FreeCAD 27.1 stands still for good when an open cut draws its preview inside a rebuild
+        from . import quickrebuild
+        quickrebuild.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: rebuilds with an open feature are not guarded: %s\n" % error)
+    try:
         # "Rebuilding, Please wait ..." in the status bar while the part rebuilds
         from . import rebuildstatus
         rebuildstatus.install()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: rebuild message not added: %s\n" % error)
+    try:
+        # a macro that saves a document over the file of another open one
+        from . import savefirst
+        savefirst.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: watch for two documents of one file not added: %s\n" % error)
     try:
         # SolidWorks' Fillet Type / Chamfer Type rows start new ones from the last values used
         from . import filletchamfer
@@ -821,6 +887,12 @@ def init():
         pmtakeover.install()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Fillet/Chamfer PropertyManagers not added: %s\n" % error)
+    try:
+        # an open feature page takes planes from its own body, also when no body or another one was active
+        from . import activebody
+        activebody.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: active body on feature pages not added: %s\n" % error)
     try:
         # SolidWorks' Linear and Circular Pattern PropertyManagers
         from . import patternpm
@@ -985,12 +1057,6 @@ def init():
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Dome on curved faces not added: %s\n" % error)
     try:
-        # Asymmetric and conic fillets on round edges (conicrev-050; Mod/FreeWorks/ConicFilletRound)
-        from . import conicrev
-        conicrev.install()
-    except Exception as error:
-        App.Console.PrintWarning("FreeCAD: Conic fillets on round edges not added: %s\n" % error)
-    try:
         # Each window's tree keeps its place; one click picks a row in a tiled window (wintreestate-050;
         # Mod/FreeWorks/PerWindowTreeState)
         from . import wintreestate
@@ -1053,6 +1119,12 @@ def init():
         pathlength.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Path Length Dimension not added: %s\n" % error)
+    try:
+        # a large change of a size through an equation or a configuration: no corner or line turned over
+        from .fwsketch import bigstep
+        bigstep.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: check after large size changes not added: %s\n" % error)
     try:
         # SolidWorks' Wrap (emboss, deboss or scribe a sketch onto a cylindrical or flat face)
         from . import wrap
@@ -1143,6 +1215,18 @@ def init():
         hiddenpick.install()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: hidden edge picking not started: %s\n" % error)
+    try:
+        # the progress bar drew the status bar again at every step of every boolean: up to half of a rebuild's time
+        from . import calmbar
+        calmbar.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: progress bar not slowed down: %s\n" % error)
+    try:
+        # a part with hundreds of holes: FreeCAD's usual mesh took 7 of 9 seconds of each rebuild
+        from . import quickpattern
+        quickpattern.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: quicker rebuilds not started: %s\n" % error)
     try:
         # SolidWorks does not rebuild the features under the rollback bar
         from . import rollbackhold

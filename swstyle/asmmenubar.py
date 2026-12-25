@@ -20,6 +20,7 @@ def _fw_log(site, err):
         return
 
 
+from . import viewpixel
 import json
 import os
 
@@ -449,7 +450,8 @@ def _transaction(doc, name, run):
     try:
         result = run()
     except Exception:
-        doc.abortTransaction()
+        from . import asmundo
+        asmundo.abort(doc)
         raise
     doc.commitTransaction()
     return result
@@ -570,7 +572,7 @@ def dependents(comp):
     """The component and, for a subassembly, the components inside it."""
     out = [comp]
     if ac.is_subassembly(comp):
-        for m in ac.sub_components(comp):
+        for m in ac.sub_items(comp):
             out += dependents(m)
     return out
 
@@ -670,78 +672,39 @@ def dissolve(asm, sub):
     source = getattr(sub, "LinkedObject", None)
     source_comps = ac.components(source) if source is not None else []
     fixed = sub in ac.grounded(asm)
-    new = {}
     from . import asmreorg
-    for m in inner:
-        target = m.LinkedObject if m.TypeId in ("App::Link", "Assembly::AssemblyLink") else m
-        config = None
-        if target in source_comps:
-            # the subassembly's copy links its component: the new one links that component's part
-            target, config = asmreorg._part_of(target)
-        plc = ax.gplacement(m)
-        link = ac.insert(asm, target, plc)
-        link.Placement = plc
-        if config:
-            asmreorg._same_configuration(link, config)
-        new[m] = link
-    # the subassembly's own mates (on its source document), owners matched by order
-    by_source = dict(zip(source_comps, inner))
-    sub_mates = ac.mates(source) if source is not None else []
-    _remake = []
-    for j in sub_mates:
-        refs = [getattr(j, p, None) for p in ("Reference1", "Reference2")]
-        if not all(refs):
-            continue
-        owners = [by_source.get(r[0]) for r in refs]
-        if not all(o in new for o in owners):
-            continue
-        _remake.append((j, [(new[owners[i]], refs[i][1][0]) for i in range(2)]))
+    by_source = {its: mine for mine, its in ac.pair(inner, source_comps)}
+    shown = {m: s for s, m in by_source.items()}
+    moved = ac.is_flexible(sub)         # its parts stay where they were moved to in this assembly
+    taken = {}
+    new = {m: asmreorg.put(asm, shown.get(m, m), ax.gplacement(m), m if moved else None, taken) for m in inner}
+    for m, link in new.items():
+        asmreorg.same_look(link, m, shown.get(m))
+    from . import asmremake
+    up = {s: new[m] for s, m in by_source.items()}      # its own mates (on its source document) go by these
+    if fixed:       # first: what is mated to it comes to it, it does not go anywhere
+        for s in ac.grounded(source) if source is not None else ():
+            if s in up and up[s] not in ac.grounded(asm):
+                ac.fix(asm, up[s])
+    lost = asmremake.make(asm, asmremake.of(source, [s.Name for s in up])[0] if source is not None else [],
+                          asmremake.onto(up))
     # top mates that held the subassembly's parts
-    moved = []
-    for j in list(ac.mates(asm)):
-        refs = [getattr(j, p, None) for p in ("Reference1", "Reference2")]
-        if not all(refs) or not any(r[0] is sub or r[0] in new for r in refs):
-            continue
-        mapped = []
-        for r in refs:
-            owner, path = r[0], r[1][0]
-            if owner is sub:
-                first, _dot, rest = path.partition(".")
-                hit = [m for m in inner if m.Name == first]
-                owner, path = (new[hit[0]], rest) if hit else (None, path)
-            elif owner in new:
-                owner = new[owner]
-            mapped.append((owner, path))
-        if all(m[0] is not None for m in mapped):
-            _remake.append((j, mapped))
-        moved.append(j)
-    for j, refs in _remake:
-        kind = ac.mate_type(j)
-        value = ac.distance_value(j) if kind == "Distance" else (
-            getattr(j, "Angle", None) if kind == "Angle" else None)
-        try:
-            ac.add_mate(asm, kind, refs[0], refs[1], value=value, name=j.Label.split(" (")[0],
-                        side=ac.distance_side(j) if kind == "Distance" else None)
-        except Exception as error:
-            App.Console.PrintLog("FreeCAD: dissolve, mate %s: %s\n" % (j.Label, error))
-    for j in moved:
-        doc.removeObject(j.Name)
+    here = asmremake.onto(new)
+
+    def in_its_place(p):
+        if p[0] == sub.Name:
+            return here(p[1].split(".", 1)) if "." in p[1] else None
+        comp = doc.getObject(p[0])
+        return here(p) or ((comp, p[1]) if comp is not None else None)
+    through = [r for part in asmremake.of(asm, [sub.Name] + [m.Name for m in new]) for r in part]
+    lost += asmremake.make(asm, through, in_its_place)
+    asmremake.delete(through)
+    asmremake.tell("Dissolve Subassembly", lost)
     if fixed:
         doc.removeObject(ac.grounded(asm)[sub].Name)
-        source_fixed = set(ac.grounded(source)) if source is not None else set()
-        for s, m in by_source.items():
-            if s in source_fixed and new.get(m) is not None and new[m] not in ac.grounded(asm):
-                ac.fix(asm, new[m])
     from . import asmcomp
     virtual = source if asmcomp.is_virtual_sub(sub) else None
-    kids = [k for k in getattr(sub, "Group", []) or []]
-    doc.removeObject(sub.Name)
-    for k in kids:      # FreeCAD leaves the subassembly component's own copies behind
-        try:
-            if doc.getObject(k.Name) is not None:
-                doc.removeObject(k.Name)
-        except Exception as _fw_err:
-            _fw_log("asmmenubar.py:717", _fw_err)
+    asmreorg.take_away(sub)
     if virtual is not None:
         asmcomp.remove_virtual_source(virtual)      # a virtual subassembly goes with its component
         for link in new.values():       # the names its components held are free again: Pin<1>, not Pin<1>004
@@ -857,7 +820,7 @@ def multibody_part(asm, name=None, linked=False, solids=True, surfaces=True):
         except Exception as _fw_err:
             _fw_log("asmmenubar.py:831", _fw_err)
     try:
-        Gui.SendMsgToActiveView("ViewFit")
+        viewpixel.fit_active()
     except Exception as _fw_err:
         _fw_log("asmmenubar.py:835", _fw_err)
     return doc, made
@@ -1212,7 +1175,7 @@ class VolumeSelect(QtCore.QObject):
             for i in range(8):
                 p = b.getPoint(i)
                 try:
-                    x, y = self.view.getPointOnViewport(p)
+                    x, y = viewpixel.on_screen(self.view, p)
                 except Exception:
                     continue
                 xs.append(x)
@@ -1503,8 +1466,7 @@ def item(name, label):
     if action == "new_assembly":
         return _item(label, True, lambda: _transaction(doc, "New Assembly", lambda: new_assembly(asm)))
     if action == "form_subassembly":
-        from . import asmcomp
-        can = [c for c in picked if not ac.is_subassembly(c)]
+        can = list(picked)
         from . import asmmenu       # asmpkg378: as the right-click row, it asks for the origin first (SW read 1127b)
         return _item(label, bool(can), lambda: asmmenu.form_new_subassembly(can[0], asm, can))
     if action == "volume_select":

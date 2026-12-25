@@ -147,7 +147,7 @@ QListWidget, QListView, QTreeWidget, QTableWidget, QTableView {
                                                dark stripe hid the black text (Draft Analysis Results) */
 }
 QTableWidget QHeaderView, QTableView QHeaderView { background: ${field}; }   /* the strip under the last row (Dark) */
-QListWidget:focus, QListView:focus, QListWidget[swActive="true"] { background: #cce4f7; color: #000000; border: 1px solid #7eb4ea; }
+QListWidget:focus, QListView:focus, QListWidget[swActive="true"], QTableWidget[swActive="true"] { background: #cce4f7; color: #000000; border: 1px solid #7eb4ea; }
 QLabel[swMessage="info"], QFrame[swMessage="info"], QWidget[swMessage="info"] {
     background: #fafd88; color: #000000; border: 1px solid #fafd88; border-radius: 0px; padding: 4px 6px;
 }
@@ -519,6 +519,30 @@ def _forget(wrapper):
         _fw_log("propertymanager.py:424", _fw_err)
 
 
+def _address(widget):
+    """Where the Qt object itself is, or None: the same for a button whose handle was dropped and made again."""
+    try:
+        try:
+            import shiboken6 as shiboken
+        except ImportError:
+            import shiboken2 as shiboken
+        return shiboken.getCppPointer(widget)[0]
+    except Exception as _fw_err:
+        _fw_log("propertymanager.py:address", _fw_err)
+        return None
+
+
+def _live(look, kind=QtWidgets.QWidget):
+    """What look() finds, as a `kind`. A stale wrapper (see _forget) is dropped and looked up again: a widget that
+    comes back as an old layout item has a layout() too, and that call reads the widget's memory as a layout
+    item's and ends FreeCAD (seen about once in 15 runs of a closed-assembly test, when a document closed)."""
+    found = look()
+    if found is not None and not isinstance(found, kind):
+        _forget(found)
+        found = look()
+    return found if isinstance(found, kind) else None
+
+
 # --- FreeCAD 26.3: the task pane is a stack of pages, one per document --------------------------------
 # In 26.3 Gui::TaskView::TaskView is a QStackedWidget (1.1.4: a plain QWidget). Each document has its own
 # page (TaskPanel) with its own OK/Cancel, and the page of the active document is shown. A search of the
@@ -573,7 +597,7 @@ def _scope(widget):
     """The widget to search for the task pane's content: the page on show on 26.3 (switch on), else widget."""
     if widget is not None and _stacked_view(widget) and page_scope_on():
         try:
-            page = widget.currentWidget()
+            page = _live(widget.currentWidget)
         except RuntimeError:
             page = None
         if page is not None:
@@ -590,10 +614,10 @@ def _place_header(view, header):
             # the old insert (view.layout() is the stack's own layout) made the header a page of the stack:
             # take it out again, so FreeCAD's page numbers match its documents again (PC 12-05: Pad page hidden)
             view.removeWidget(header)
-        page = view.currentWidget()
+        page = _live(view.currentWidget)
         if page is None or isinstance(page, Header):
             return True
-        lay = page.layout()
+        lay = _live(page.layout, QtWidgets.QLayout)
         if lay is None:
             return True
         if header.parentWidget() is not page or lay.indexOf(header) < 0:
@@ -822,6 +846,11 @@ class _TabCycle(QtCore.QObject):
 OPEN_FOCUS = "swOpenFocus"
 
 
+def _takes_text(w):
+    """True for a text box of several lines that can be typed in (the Note's Text)."""
+    return isinstance(w, (QtWidgets.QPlainTextEdit, QtWidgets.QTextEdit)) and not w.isReadOnly()
+
+
 def _open_focus(view, control, title):
     """A page that opens puts the keyboard in its first value field with the text selected, so
     a typed number replaces it (SolidWorks: Boss-Extrude D1, Fillet radius, Plane offset), unless
@@ -855,11 +884,12 @@ def _open_focus(view, control, title):
                 return
             focus = QtWidgets.QApplication.focusWidget()
             if focus is not None and view.isAncestorOf(focus) and not _inside_header(focus) \
-                    and not isinstance(focus, QtWidgets.QAbstractScrollArea) and focus.focusPolicy() & QtCore.Qt.TabFocus:
+                    and (_takes_text(focus) or not isinstance(focus, QtWidgets.QAbstractScrollArea)) \
+                    and focus.focusPolicy() & QtCore.Qt.TabFocus:
                 return                      # the page chose its own focus (FreeCAD's Pad: D1)
             fields = []
             for w in _scope(view).findChildren(QtWidgets.QWidget):
-                if not isinstance(w, (QtWidgets.QAbstractSpinBox, QtWidgets.QLineEdit)):
+                if not isinstance(w, (QtWidgets.QAbstractSpinBox, QtWidgets.QLineEdit)) and not _takes_text(w):
                     continue
                 if isinstance(w, QtWidgets.QLineEdit) and isinstance(w.parentWidget(), QtWidgets.QAbstractSpinBox):
                     continue
@@ -875,7 +905,8 @@ def _open_focus(view, control, title):
             fields.sort(key=lambda t: (t[0], t[1]))
             w = fields[0][2]
             w.setFocus(QtCore.Qt.OtherFocusReason)
-            w.selectAll()       # a spin box selects its number and keeps its unit
+            if not _takes_text(w):
+                w.selectAll()   # a spin box selects its number and keeps its unit
         except RuntimeError as _fw_err:
             _fw_log("propertymanager.py:660", _fw_err)
     QtCore.QTimer.singleShot(0, go)
@@ -1261,9 +1292,10 @@ _current_title = None       # (id(view), title) while a sync runs: one title loo
 
 
 def _group_title(group):
+    from .pmlayout import FULL_TITLE
     for label in group.findChildren(QtWidgets.QWidget):
         if label.inherits("QSint::ActionLabel") and callable(getattr(label, "text", None)):
-            return label.text()
+            return label.property(FULL_TITLE) or label.text()       # whole, also when the pane shows it cut short
     return ""
 
 
@@ -1304,6 +1336,17 @@ def _settling(group):
         return False
 
 
+def _free_height(content):
+    """FreeCAD 26.3 leaves a group it has unfolded at least as tall as it was when it was folded. Rows hidden since
+    then left gaps between the others (Instances to Vary, folded with the rows of both directions)."""
+    try:
+        group = content.parentWidget()
+        if group is not None and not content.isHidden() and group.minimumHeight() > 0:
+            group.setMinimumHeight(0)
+    except RuntimeError:
+        pass            # the page closed
+
+
 class _FoldWatch(QtCore.QObject):
     """pkg446: a group's fold is noted the moment its rows show or hide. Noting it only on the page's
     sync lost a fold or unfold the user made just before closing the page (Mirror, one run in three)."""
@@ -1328,6 +1371,8 @@ class _FoldWatch(QtCore.QObject):
                     FOLDS[seen[0]] = open_
                     _FOLD_SEEN[self.group_id] = (seen[0], open_)
                     _save_fold(seen[0], open_)
+                if open_:
+                    QtCore.QTimer.singleShot(0, lambda: _free_height(obj))
         except Exception:
             pass
         return False
@@ -1627,6 +1672,9 @@ def _strips(view, title=None):
             box.style().unpolish(box)
             box.style().polish(box)
             _refit(box)
+    from . import pagepicks
+    # what stands in them, in their colours in the graphics area
+    pagepicks.show([(box, min(i, len(STRIPS) - 1) + 1) for i, box in enumerate(boxes)])
 
 
 def _refit(box):
@@ -1982,6 +2030,8 @@ class Header(QtWidgets.QWidget):
             self.setVisible(False)
             self._fp = None
             self._purged = None
+            from . import pagepicks
+            pagepicks.closed()
             return True
         except Exception as _fw_err:
             _fw_log("propertymanager.py:handing off", _fw_err)
@@ -1996,7 +2046,8 @@ class Header(QtWidgets.QWidget):
         try:
             widgets = _children(self.view)
             control = None
-            parts = [title, pm_comment(), _cpp(_scope(self.view)), len(widgets), icons.generation()]
+            parts = [title, pm_comment(), _cpp(_scope(self.view)), len(widgets), icons.generation(),
+                     self.view.isVisible()]       # a page opened while the pane was hidden has no strips yet
             for w in widgets:
                 if w is self or self.isAncestorOf(w):
                     continue        # the header's own buttons follow in _light
@@ -2025,6 +2076,8 @@ class Header(QtWidgets.QWidget):
     def _light(self):
         """The parts of _sync that follow live state on a page that did not change: OK ready or not, the
         enabled native buttons, Undo/Redo and the preview eye."""
+        from . import pagepicks
+        pagepicks.tick()
         blocked = pmmessage.blocked(self.view)
         try:
             box = self.box
@@ -2038,6 +2091,7 @@ class Header(QtWidgets.QWidget):
                         mine.setEnabled(enabled)
                 except RuntimeError as _fw_err:
                     _fw_log("propertymanager.py:light buttons", _fw_err)
+                    self._fp = None         # its handle is gone, see _use: the next look binds the row again
         except Exception as _fw_err:
             _fw_log("propertymanager.py:light", _fw_err)
         try:
@@ -2113,6 +2167,9 @@ class Header(QtWidgets.QWidget):
                 _strips(view, title)
                 _tight_groups(view)
                 _fold_memory(view, title)
+            else:
+                from . import pagepicks
+                pagepicks.closed()
         def _extrusion_rows(view):
             if control is not None:
                 from . import extrudepm
@@ -2280,19 +2337,47 @@ class Header(QtWidgets.QWidget):
                 # slots run; click() emits pressed first. Also the corner's OK and Enter. (It sat under
                 # Apply / Yes only, so a plain OK never counted and Keep Visible never opened the page again.)
                 native.pressed.connect(self._ok_pressed)
+            seen = []           # "pressed" for each press, "gone" when Qt deletes the button (not when PySide drops its handle)
+            native.pressed.connect(lambda *_, seen=seen: seen.append("pressed"))
+            native.destroyed.connect(lambda *_, seen=seen: seen.append("gone"))
             if role == roles.AcceptRole:
-                mine.clicked.connect(lambda *_, button=native: pmkeys.accept(button))
+                mine.clicked.connect(lambda *_, button=native, at=(_address(native), seen): self._use(button, at, pmkeys.accept))
             elif role in OK_ROLES:
                 # Apply / Yes: as before when the page allows it (FEM's Apply re-meshes); else what is missing
-                mine.clicked.connect(lambda *_, button=native: button.click() if button.isEnabled() else pmkeys.accept(button))
+                mine.clicked.connect(lambda *_, button=native, at=(_address(native), seen): self._use(
+                    button, at, lambda b: pmkeys.press(b) if b.isEnabled() else pmkeys.accept(b)))
             elif role in (roles.RejectRole, roles.NoRole, roles.DestructiveRole):
                 # features-420: a Cancel pressed while the preview rebuilds waits for it (pmkeys.when_idle)
-                mine.clicked.connect(lambda *_, button=native: pmkeys.when_idle(button.click, button))
+                mine.clicked.connect(lambda *_, button=native, at=(_address(native), seen): self._use(
+                    button, at, lambda b: pmkeys.when_idle(lambda: pmkeys.press(b), b)))
             else:
                 mine.clicked.connect(native.click)
             self.row.insertWidget(index, mine)
             index += 1
             self.buttons.append((native, mine))
+
+    def _use(self, native, at, action, again=True):
+        """A click on the check or the cross. PySide can drop its handle on the page's own button while that button is
+        still there: the click then did nothing, and said nothing, until the next full dressing up to FULL_EVERY seconds
+        later. The buttons are looked up again, and the click goes to the same button, to no other.
+        at: (its address, what happened to it, see _rebuild). The handle can also go while the click waits for a rebuild,
+        or while accept() takes a typed value."""
+        if pmkeys.rebuilding() and not pmkeys._PRESSING:
+            pmkeys.when_idle(lambda: self._use(native, at, action), self)
+            return
+        address, seen = at
+        if not pmkeys._alive(native):
+            if "gone" in seen or address is None:
+                return
+            self._fp = None
+            self.sync()
+            native = next((n for n, _ in self.buttons if _address(n) == address), None)
+            if native is None:
+                return
+        before = len(seen)
+        action(native)
+        if again and len(seen) == before and not pmkeys._alive(native):
+            self._use(native, at, action, False)
 
     def release(self):
         self.timer.stop()
@@ -2367,7 +2452,7 @@ def _header(view):
     if _stacked_view(view):
         # 26.3: the header sits in one of the pages (the one that was on show when it was placed)
         for i in range(view.count()):
-            page = view.widget(i)
+            page = _live(lambda i=i: view.widget(i))
             for child in (page.children() if page is not None else ()):
                 if isinstance(child, Header):
                     return child

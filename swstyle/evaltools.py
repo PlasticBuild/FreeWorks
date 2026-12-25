@@ -218,16 +218,22 @@ def release_check(doc):
 def quote_pack(doc, folder):
     import zipfile
     import Mesh
+    from . import exportguard, saveas
+    objs = saveas.whole(doc, "stl")         # the assembly, not also each part kept in the same file
+    if not objs:
+        raise RuntimeError("%s has no body to send." % (doc.Label or doc.Name))
+    exportguard.require(objs)
     os.makedirs(folder, exist_ok=True)
     base = os.path.join(folder, doc.Label or doc.Name)
-    objs = _solids(doc)
-    Part.export(objs, base + ".step")
-    import MeshPart
+    solids = saveas.whole(doc)              # a mesh body goes in the STL only
+    if solids:
+        saveas.write_one(doc, base + ".step")        # Part.export wrote an assembly's STEP with nothing in it
     mesh = Mesh.Mesh()
-    for o in objs:
-        mesh.addMesh(MeshPart.meshFromShape(Shape=o.Shape, LinearDeflection=0.05, AngularDeflection=0.3))
+    for o in saveas._with_faces(objs):
+        mesh.addMesh(saveas._mesh_of(o, 0.05, 17.0, None))
     mesh.write(base + ".stl")
-    doc.saveCopy(base + ".FCStd")
+    with saveas._NoEdit():
+        saveas.save_copy(doc, base + ".FCStd")
     main = _main(doc)
     info = {"part": doc.Label, "volume_mm3": round(main.Shape.Volume, 2) if main else 0,
             "size_mm": [round(x, 2) for x in (main.Shape.BoundBox.XLength, main.Shape.BoundBox.YLength,
@@ -236,7 +242,7 @@ def quote_pack(doc, folder):
         json.dump(info, f, indent=1)
     out = base + "-quote.zip"
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-        for ext in (".step", ".stl", ".FCStd", "-quote.json"):
+        for ext in (".step",) * bool(solids) + (".stl", ".FCStd", "-quote.json"):
             z.write(base + ext, os.path.basename(base + ext))
     return out
 
@@ -411,10 +417,17 @@ if Gui is not None:
 
     def _quote():
         doc = App.ActiveDocument
+        from . import exportguard, saveas
+        if exportguard.blocked("On Demand Manufacturing", saveas.whole(doc)):
+            return
         folder = QtWidgets.QFileDialog.getExistingDirectory(Gui.getMainWindow(), "Save the quote pack to",
                                                             os.path.expanduser("~"))
         if folder:
-            out = quote_pack(doc, folder)
+            try:
+                out = quote_pack(doc, folder)
+            except Exception as error:
+                QtWidgets.QMessageBox.warning(Gui.getMainWindow(), "On Demand Manufacturing", str(error))
+                return
             QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(folder))
             App.Console.PrintMessage("On Demand Manufacturing: %s\n" % out)
 

@@ -35,12 +35,13 @@ import FreeCADGui as Gui
 import Part
 from PySide import QtCore, QtWidgets
 
-from . import naming, paths, smallowance, smbaseflange, smflatten
+from . import naming, paths, smallowance, smbaseflange, smbuild, smflatten
 from . import smlive
 from . import pmboxes
 from .smbaseflange import ALLOWANCES, _active_body, _box, _spin
 from .smedgeflange import _radio, _root, error_label
-from .smsketchedbend import POSITIONS, _line_face, _sheet_under
+from .smsketchedbend import BACK, PLACE, POSITIONS, _line_face, _sheet_under, position_of, put_position
+from .facemerge import tidy
 
 COMMAND = "SWStyle_SMJog"
 TITLE = "Jog"
@@ -158,7 +159,7 @@ def _insert(shape, face_name, line, along, amount):
             if _plane(f) and abs(f.normalAt(0, 0).dot(along) - 1) < 1e-7 and abs((f.CenterOfMass - mid).dot(along)) < 1e-6:
                 fills.append(f.extrude(along * amount))
     moved = [s.translated(along * amount) for s in far]
-    out = near[0].multiFuse(near[1:] + fills + moved).removeSplitter()
+    out = tidy(near[0].multiFuse(near[1:] + fills + moved))
     return out
 
 
@@ -212,7 +213,7 @@ def jog_shape(shape, face_name, line, fixed_point, angle, radius, k, position, r
             return face_name
         for i, f in enumerate(base.Faces, 1):
             if _plane(f) and abs(f.normalAt(0, 0).dot(normal) - 1) < 1e-7 \
-                    and abs(f.CenterOfMass.dot(normal) - height) < 1e-6 and f.isInside(mid, 1e-6, True):
+                    and abs(f.CenterOfMass.dot(normal) - height) < 1e-6 and f.common(line).Length > 1e-6:
                 return "Face%d" % i
         return face_name
 
@@ -318,19 +319,32 @@ class SWJog:
         sketch = obj.BendLine
         if base is None or not subs or sketch is None or not sketch.Shape.Edges:
             raise ValueError("Jog: needs a sketch line on a face of the sheet")
+        _follow(obj)
         line = sketch.Shape.Edges[0]
         offset, reverse = obj.Offset.Value, obj.Reverse
         if getattr(obj, "EndCondition", "Blind") != "Blind":
             offset, reverse = end_offset(obj, base.Shape, subs[0])
         obj.Shape = jog_shape(base.Shape, subs[0], line, obj.FixedPoint, obj.Angle.Value, obj.Radius.Value,
-                              obj.KFactor, obj.Position, reverse, offset, obj.Dimension,
+                              smallowance.fold_k(obj, obj.KFactor, obj.Angle.Value, obj.Radius.Value),
+                              getattr(obj, PLACE, "") if getattr(obj, PLACE, "") in BACK else obj.Position,
+                              reverse, offset, obj.Dimension,
                               obj.FixProjectedLength)
+
+    def onDocumentRestored(self, obj):
+        from . import pointrefs
+        pointrefs.restored(obj, _follow)
 
     def dumps(self):
         return None
 
     def loads(self, state):
         return None
+
+
+def _follow(obj):
+    """The point on the fixed face follows an edit before the jog."""
+    from . import pointrefs
+    pointrefs.follow(obj, obj.baseObject[0], "FixedPoint", "face")
 
 
 class ViewProviderJog:
@@ -494,10 +508,11 @@ class Panel:
         position_box = _box("Jog Position")
         f = position_box.layout()
         self.positions = QtWidgets.QButtonGroup(position_box)
-        current = obj.Position if obj else "middle"
+        current = position_of(obj)
+        self.place = new or bool(getattr(obj, PLACE, ""))
         for i, (text, value) in enumerate(POSITIONS):
             b = _radio("SWSMJogPosition" + text.replace(" ", ""), text)
-            b.setChecked(value == current)
+            b.setChecked(text == current)
             self.positions.addButton(b, i)
             f.addRow(b)
 
@@ -514,12 +529,12 @@ class Panel:
         self.allowance.addItems(ALLOWANCES)
         k = float(obj.KFactor) if obj is not None else self.root_k
         self.custom_k.setChecked(abs(k - self.root_k) > 1e-9)
-        self.kfactor = _spin("SWSMKFactor", k, 0.0, 1.0, suffix="", decimals=4, step=0.05)
+        self.kfactor = _spin("SWSMKFactor", k, 0.0, 1.0, suffix="", step=0.05)
         f.addRow(self.custom_k)
         f.addRow(self.allowance)
         f.addRow("K", self.kfactor)
         self.custom = smallowance.CustomAllowance(self.allowance, self.kfactor, f, obj, self._changed)
-        self.custom_k.setChecked(self.custom_k.isChecked() or self.custom.kind() != "K-Factor")
+        self.custom_k.setChecked(self.custom.was_on(self.custom_k.isChecked()))
 
         selections.setProperty("swstyle_pm_title", TITLE)
         selections.setProperty("swstyle_pm_icon", "SheetMetal_AddFoldWall")
@@ -534,7 +549,7 @@ class Panel:
             w.valueChanged.connect(self._changed)
         for w in (self.reverse, self.default_radius, self.custom_k, self.fix_length):
             w.toggled.connect(self._changed)
-        self.positions.buttonClicked.connect(self._changed)
+        self.positions.buttonClicked.connect(self._position)
         self.dimensions.buttonClicked.connect(self._changed)
         self.end.currentIndexChanged.connect(self._changed)
         self._show()
@@ -586,6 +601,8 @@ class Panel:
         self._changed()
 
     def _picked(self, doc_name, name, sub, at=None):
+        from . import smedgegeom
+        at = smedgegeom.click(doc_name, name, sub, at)
         try:
             Gui.Selection.clearSelection()
         except Exception as _fw_err:
@@ -626,6 +643,10 @@ class Panel:
         self.offset.setVisible(end in ("Blind", "Offset From Surface"))
         smlive.show(self)                  # nothing greyed: using a box turns its option on
 
+    def _position(self, *args):
+        self.place = True
+        self._changed()
+
     def _changed(self, *args):
         if self.busy:
             return
@@ -640,7 +661,7 @@ class Panel:
         obj = self.obj
         if obj is None:
             return
-        obj.Position = POSITIONS[max(0, self.positions.checkedId())][1]
+        put_position(obj, max(0, self.positions.checkedId()), self.place)
         obj.Dimension = DIMENSIONS[max(0, self.dimensions.checkedId())][1]
         obj.Reverse = self.reverse.isChecked()
         obj.Offset = self.offset.value()
@@ -655,8 +676,8 @@ class Panel:
         obj.Angle = self.angle.value()
         obj.Radius = self.radius.value()
         obj.KFactor = smallowance.k_for(self, obj, self.angle.value()) if self.custom_k.isChecked() else self.root_k
-        self.custom.save(obj)
-        obj.Document.recompute()
+        self.custom.save(obj, self.custom_k.isChecked())
+        smbuild.rebuild(self, obj)
         self._report()
         smallowance.report(self)
 
@@ -687,7 +708,8 @@ class Panel:
 
     def accept(self):
         self._changed()
-        if not self._report():
+        fine = self._report()
+        if smallowance.report(self) or not fine:        # an allowance out of range is the reason to show
             return False
         self.obj.Document.commitTransaction()
         self._close()

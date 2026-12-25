@@ -35,7 +35,7 @@ ASK = {}            # tests: "texts": {field: text} answered by the fill-in at o
 # SolidWorks: typing in a title block field that is linked to a custom property changes that property (the
 # drawing's for $PRP, the model's for $PRPSHEET), and the field stays linked, so every sheet and note that shows
 # the property follows. Off: typing over a linked field replaces the link with the typed text.
-FILL_IN_WRITES_PROPERTY = False
+FILL_IN_WRITES_PROPERTY = True
 _LINK = re.compile(r'^\s*\$(PRP|PRPSHEET):"([^"]+)"\s*$')
 _READ_ONLY = ("Label", "CreatedBy", "Company", "Comment", "LastModifiedBy", "CreationDate", "LastModifiedDate",
               "License", "Id", "Material")
@@ -234,7 +234,7 @@ def _refresh_all(docs):
 def write(page, values):
     """The fields take values; a "$PRP..." value links the field to that property (as Title Block Fields).
     FILL_IN_WRITES_PROPERTY: plain text typed in a field linked to a custom property goes to that property."""
-    from . import drawlayout
+    from . import drawlayout, metastep
     texts = dict(getattr(page.Template, "EditableTexts", {}) or {})
     links = drawlayout.field_links(page)
     props = []
@@ -253,7 +253,8 @@ def write(page, values):
     doc = page.Document
     doc.openTransaction("Title Block")
     try:
-        changed = [d for (d, name), t in props if set_property(d, name, t)]
+        with metastep.keeps(doc, {d for (d, _name), _t in props}):
+            changed = [d for (d, name), t in props if set_property(d, name, t)]
         drawlayout.set_field_links(page, links)
         page.Template.EditableTexts = drawlayout.resolve_fields(page, texts)
     finally:

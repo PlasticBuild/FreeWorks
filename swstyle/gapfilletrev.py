@@ -19,6 +19,7 @@ filletkinds.py is not edited: gap_fillet is wrapped at start-up (filletkinds._fa
 import math
 
 import FreeCAD as App
+from .facemerge import tidy
 
 PARAM = "GapFilletRevolved"
 ORIGINAL = {}
@@ -214,7 +215,7 @@ def revolved(base, f1, f2, r):
     if keep is not None:
         out = out.fuse(keep)
     try:
-        clean = out.removeSplitter()
+        clean = tidy(out)
         if clean.isValid():
             out = clean
     except Exception:

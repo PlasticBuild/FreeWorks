@@ -8,7 +8,7 @@ PropertyManagers are drawviews.BreakPanel / CropPanel / BrokenOutPanel and drawp
   Broken-out Section   Depth, Delete broken-out section                                     (SW: Edit Definition / Delete)
   Alternate Position   its configuration and moved components (shown; edited in the model)
 
-OFF by default (ENABLED). drawselect calls view_more() after its own groups when ENABLED. Every control acts live
+drawselect calls view_more() after its own groups while ENABLED is on. Every control acts live
 inside the PM's one undo step (panel.change); none is greyed (a field that does not apply is not shown)."""
 
 
@@ -27,7 +27,7 @@ def _fw_log(site, err):
 
 from PySide import QtWidgets
 
-ENABLED = False                 # off by default (coordinator 12-04 15:22Z)
+ENABLED = True
 
 
 def view_more(panel, v):
@@ -84,7 +84,11 @@ def broken_view(panel, bv):
         panel.break_jagged.setVisible(style == "Jagged Cut")
 
         def go():
-            bv.Gap = panel.break_gap.value() / (DV.view_scale(bv) or 1.0)
+            gap = panel.break_gap.value() / (DV.view_scale(bv) or 1.0)
+            if abs(float(bv.Gap) - gap) > 1e-9:
+                from . import breakkeep
+                with breakkeep.kept(bv):
+                    bv.Gap = gap
             for name, kind, val in (("SWBreakStyle", "App::PropertyString", style),
                                     ("SWBreakJagged", "App::PropertyInteger", panel.break_jagged.value())):
                 if name not in bv.PropertiesList:
@@ -169,42 +173,20 @@ def broken_out(panel, v, bo):
         def go():
             bo.Depth = panel.bo_depth.value()
             bo.recompute()
-            try:
-                before = len(v.getVisibleEdges() or [])
-            except Exception:
-                before = -1
             v.Document.recompute()
             if page is not None:
-                DV.hatch_broken_out_later(page, v, bo, before)
+                DV.hatch_broken_out_drawn(page, v, bo)
         panel.change(go)
     panel.bo_depth.valueChanged.connect(depth)
     delete = QtWidgets.QPushButton("Delete Broken-out Section", box)
     delete.setObjectName("SWViewPMBrokenOutDelete")
 
     def go_delete():
-        panel.change(lambda: delete_broken_out(v, bo))
+        panel.change(lambda: DV.delete_broken_out(v, bo))
         delete.setVisible(False)
         panel.bo_depth.setVisible(False)
     delete.clicked.connect(go_delete)
     lay.addWidget(delete)
-
-
-def delete_broken_out(v, bo):
-    """SOLIDWORKS' Delete on a Broken-out Section: the view shows the whole model again."""
-    from . import drawings as D
-    doc = v.Document
-    for o in [o for o in doc.Objects if getattr(o, "SWBrokenOutHatch", "") == bo.Name]:
-        doc.removeObject(o.Name)
-    src = list(getattr(v, "SWOriginalSource", []) or bo.Base or [])
-    try:
-        from . import drawviews as DV
-        DV._shape_swapped(v)
-    except Exception as _fw_err:
-        _fw_log("drawpmedit.py:shape swapped", _fw_err)
-    v.Source = []
-    D.link_source(v, src)
-    doc.removeObject(bo.Name)
-    doc.recompute()
 
 
 # ----------------------------------------------------------------------------- Alternate Position

@@ -16,11 +16,15 @@ from math import hypot, isclose, isfinite, tau
 import re
 import struct
 
+from .thin_revolve import OWNER as THIN_REVOLVE, read_thin_revolve
+from .thin_wall import OWNERS as THIN_WALLS, read_wall
 from .archive import read_classes, read_scalars
 from .model import NameRecord, error as diagnostic
 from . import sketch_markers
 from .sketch_markers import construction_line_point_records
+from .revolve_sides import RevolveSidesConflict, read_second_angle
 from .stock_axis import StockAxisConflict, has_stock_axis_frame, read_stock_axis
+from .turn_axis import read_turn_axis
 
 __all__ = ["read_operation_properties"]
 
@@ -395,6 +399,33 @@ def _legacy_traversal_tail(payload: bytes, offset: int, end: int) -> bool:
     )
 
 
+def _through_end(payload: bytes, offset: int) -> dict[str, object] | None:
+    """The end of a Through All or Through Next whose traversal words are filled in another way than the two forms above
+    know (gear- caddy.sldprt has ten of them, base plate.sldprt five, AX-122A.SLDPRT Boss-Extrude2). The header has to be
+    complete, and each of the six words 0 or 1."""
+    header = _end_spec_header(payload, offset)
+    if (
+        header is None
+        or payload[offset + 26:offset + 34] != _ZERO4 + b"\x01\x00\x00\x01"
+        or any(payload[offset + 34:offset + 44])
+        or len(payload) < offset + 68
+        or any(word > 1 for word in struct.unpack_from("<6I", payload, offset + 44))
+    ):
+        return None
+    directions, reversed_, second_code = header
+    kind = {
+        (1, 1, 0): "through_all", (1, 0, 1): "through_all_both", (2, 1, 0): "through_next",
+    }.get((_u32(payload, offset + 18), directions, second_code))
+    if kind is None:
+        return None
+    value: dict[str, object] = {"end": kind, "both_directions": directions == 0}
+    if directions:
+        value["reverse"] = reversed_
+    if _u32(payload, offset + 8) == 1:
+        value["flip_side_to_cut"] = True
+    return value
+
+
 def _dimensioned_traversal(payload: bytes, offset: int) -> bool:
     return (
         payload[offset + 26:offset + 30] == _ZERO4
@@ -549,11 +580,13 @@ def _decode_end_spec(
         return None
     directions, reversed_, second_code = header
     first_code = _u32(payload, offset + 18)
-    if first_code not in (0, 1, 2, 3, 4, 5, 6, 9):
+    if first_code not in (0, 1, 2, 3, 4, 5, 6, 7, 9, 11):
         return None
     common: dict[str, object] = {"both_directions": directions == 0}
     if first_code not in (6, 9):
         common["reverse"] = reversed_
+    if _u32(payload, offset + 8) == 1:
+        common["flip_side_to_cut"] = True
 
     if (
         _end_spec_header(payload, offset, 0) is not None
@@ -649,7 +682,20 @@ def _decode_end_spec(
         value["end"] = "through_next"
         return value, None
 
-    if first_code == 4 and directions == 1 and second_code == 0:
+    if (
+        first_code in (5, 7, 11)
+        and directions == 1
+        and second_code == 0
+        and _dimension_child(payload, offset + 26, (0, 0x40, 0x42)) is not None
+    ):
+        # 11 (swEndCondUpToNext) keeps the depth of the blind end it had before: not a length of this end. So does 7
+        # (swEndCondUpToBody, model mania 2006): where the body is the one it is joined to, that is the same end
+        value = dict(common)
+        value["end"] = "offset_from_surface" if first_code == 5 else "through_next"
+        return value, None
+
+    # one direction: the second end's code is what it had before, and is not used
+    if first_code == 4 and directions == 1 and second_code in (0, 1, 2, 3, 4, 5, 6, 7, 9, 11):
         value = dict(common)
         value["end"] = "up_to_surface"
         return value, None
@@ -833,8 +879,8 @@ def _turn_sense(payload: bytes, start: int, end: int) -> tuple[bool | None, int]
     return (sites[0][0] if len(sites) == 1 else None), len(sites)
 
 
-def _owned_revolve_boss(payload, owner, end, scalars, turns):
-    """Resolve the named solid boss header and its one live angular driver."""
+def _owned_revolve_boss(payload, owner, end, scalars, turns, two_sided=False):
+    """Resolve the named solid boss header and its one live angular driver (one per direction)."""
     trailer = _name_trailer(payload, owner)
     if turns != 1 or trailer is None or owner.object_id is None:
         return False
@@ -848,8 +894,9 @@ def _owned_revolve_boss(payload, owner, end, scalars, turns):
     if _u32(payload, parameter - 4) not in (1, 2) or not payload.startswith(_ANGLE_PARAMETER, parameter):
         return False
     drivers = [row for row in scalars if trailer < row.name_offset < end and not row.retired]
-    return (len(drivers) == 1 and drivers[0].name_offset == parameter + len(_ANGLE_PARAMETER)
-            and 0 < drivers[0].value <= tau + 1e-10)
+    drivers.sort(key=lambda row: row.name_offset)
+    return (len(drivers) == (2 if two_sided else 1) and drivers[0].name_offset == parameter + len(_ANGLE_PARAMETER)
+            and all(0 < row.value <= tau + 1e-10 for row in drivers))
 
 
 def _revolution_axis(payload, owner, end, names, classes, sw_version):
@@ -1099,11 +1146,28 @@ def read_operation_properties(
     names_by_offset = {name.offset: name for name in names}
     intervals = _shared_sketch_owners(payload, _owner_intervals(payload, names, scalar_name_offsets))
     result: dict[int, dict[str, object]] = {}
+    drafts = False
 
     for name, owner_end in intervals:
         properties: dict[str, object] = {}
         direct_class = direct_classes.get(name.offset)
         where = f"operation feature {name.offset}"
+
+        if direct_class == "moDraft_c" or drafts and direct_class is None:
+            from .native_draft import DraftConflict, read_draft
+            drafts = True
+            try:
+                properties.update(read_draft(payload, name, owner_end, names, scalars))
+            except DraftConflict as exc:
+                if direct_class is not None:   # only the first draft of a part names its class
+                    errors.append(diagnostic(where, str(exc)))
+
+        if direct_class in THIN_WALLS:
+            properties["thin"] = {"cut": THIN_WALLS[direct_class], **read_wall(payload, name, owner_end, names, scalars)}
+        elif direct_class is None:      # only the first feature of a class carries its name
+            wall = read_wall(payload, name, owner_end, names, scalars)
+            if "points" in wall:
+                properties["thin"] = wall
 
         if direct_class in {"moMirrorSolid_c", "moMirrorPattern_c"}:
             properties["native_type"] = (
@@ -1121,11 +1185,19 @@ def read_operation_properties(
             turn_sites = _turn_axis_sites(payload, name.offset, owner_end)
             turn_count = len(turn_sites)
             reverse = turn_sites[0][0] if turn_count == 1 else None
+            angle2 = None
+            try:
+                angle2 = read_second_angle(payload, name, owner_end, names, classes, scalars, sw_version)
+            except RevolveSidesConflict as exc:
+                properties["revolution_axis_error"] = str(exc)
+                errors.append(diagnostic(where, str(exc)))
+            if angle2 is not None:
+                properties.update(both_directions=True, angle2=angle2[0], turn_points=angle2[1])
             operation = _form_operation(
                 payload, name, direct_class, classes, sw_version
             )
             if (operation is None and direct_class == "moRevolution_c"
-                    and _owned_revolve_boss(payload, name, owner_end, scalars, turn_count)):
+                    and _owned_revolve_boss(payload, name, owner_end, scalars, turn_count, angle2 is not None)):
                 operation = "join"
             if operation is None and direct_class == "moRevCut_c" and turn_count == 1:
                 # A typed subtractive revolve can reuse its predecessor's angle classes.
@@ -1178,6 +1250,14 @@ def read_operation_properties(
                         properties["start_reverse"] = start_reverse
         elif len(start_records) > 1:
             errors.append(diagnostic(where, "multiple compact extrusion-start witnesses"))
+        elif not start_records:
+            # An extrusion that ends at a surface holds its start record in another place. D19 is the dimension of From: Offset
+            # and is there only then (AX 116 A Cut-Extrude4 and 5, AX108B Cut-Extrude10). normalize reads it for extrusions.
+            named = {record.offset for record in names if record.value == "D19"}
+            offsets = [scalar for scalar in scalars
+                       if name.offset < scalar.name_offset < owner_end and scalar.name_offset in named and scalar.value]
+            if len(offsets) == 1:
+                properties["from_offset"] = abs(offsets[0].value) * 1000.0, _start_reverse(payload, offsets[0], owner_end)
 
         decoded = []
         header_candidates = 0
@@ -1185,12 +1265,17 @@ def read_operation_properties(
             if _end_spec_header(payload, offset) is None:
                 continue
             code = _u32(payload, offset + 18)
-            if code not in (0, 1, 2, 3, 4, 5, 6, 9):
+            if code not in (0, 1, 2, 3, 4, 5, 6, 7, 9, 11):
                 continue
             header_candidates += 1
             candidate = _decode_end_spec(payload, offset, owner_end)
             if candidate is not None:
                 decoded.append((offset, candidate))
+
+        if not decoded:
+            ends = [(offset, _through_end(payload, offset)) for offset in range(name.offset, owner_end)
+                    if payload[offset + 26:offset + 34] == _ZERO4 + b"\x01\x00\x00\x01"]
+            decoded = [(offset, (value, None)) for offset, value in ends if value is not None]
 
         if len(decoded) == 1:
             anchor, (end_values, issue) = decoded[0]
@@ -1209,6 +1294,28 @@ def read_operation_properties(
                         where,
                         f"first-direction depth has {depth_count} named scalar witnesses",
                     ))
+            elif end_kind == "offset_from_surface":
+                from .offset_end import read_offset_end
+
+                offset_mm, offset_count = _depth_mm(
+                    payload, names_by_offset, scalars, anchor, owner_end, ("D1", "Depth")
+                )
+                record = read_offset_end(payload, anchor, owner_end)
+                if offset_mm is None:
+                    errors.append(diagnostic(
+                        where, f"offset from surface has {offset_count} named scalar witnesses"
+                    ))
+                elif record is None:
+                    errors.append(diagnostic(where, "offset from surface has no single evaluated end record"))
+                else:
+                    properties["end_offset"] = abs(offset_mm)
+                    properties.update(record)
+            if end_kind in ("up_to_surface", "offset_from_surface"):
+                from .end_face import read_end_face
+
+                end_face = read_end_face(payload, anchor, owner_end)
+                if end_face is not None:
+                    properties["end_face"] = end_face
             if end_values.get("end2") == "blind":
                 depth2, depth2_count = _depth_mm(
                     payload, names_by_offset, scalars, anchor, owner_end, ("D2", "Depth2")
@@ -1232,6 +1339,9 @@ def read_operation_properties(
             errors.append(diagnostic(where, "no compact extrusion end-spec witness"))
 
         if direct_class in _REVOLUTION_CLASSES:
+            line = read_turn_axis(payload, name.offset, owner_end)
+            if line is not None:
+                properties["turn_axis"] = line
             if reverse is not None:
                 properties["reverse"] = reverse
                 axis = _revolution_axis(payload, name, owner_end, names, classes, sw_version)
@@ -1262,6 +1372,14 @@ def read_operation_properties(
                                                        for _,pos in turn_sites):
                     properties["revolution_axis_error"] = issue
                 errors.append(diagnostic(where, issue))
+
+        if direct_class == THIN_REVOLVE and sw_version in (None, 17000):
+            try:
+                properties.update(read_thin_revolve(
+                    payload, name, owner_end, names, classes, scalars, sketch_markers,
+                    _turn_axis_sites(payload, name.offset, owner_end), _name_trailer(payload, name)))
+            except (ValueError, struct.error) as exc:
+                errors.append(diagnostic(where, str(exc)))
 
         if properties:
             result[name.offset] = properties

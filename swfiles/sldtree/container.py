@@ -13,6 +13,7 @@ Two container layouts exist:
 * SolidWorks 2014 and earlier: an OLE2 compound file (see cfb.py).
 """
 
+import re
 import struct
 import zlib
 
@@ -49,27 +50,52 @@ def _inflate_raw(data, expect):
     return out
 
 
+def _small_crc_record(data, size, crc):
+    """A directory entry can resemble a low-CRC stream. Require a complete raw
+    deflate record, exact lengths and the actual checksum before trusting it."""
+    decoder = zlib.decompressobj(-15)
+    body = decoder.decompress(data, size + 1)
+    if (len(body) != size or not decoder.eof or decoder.unused_data
+            or decoder.unconsumed_tail or zlib.crc32(body) != crc):
+        return None
+    return body
+
+
 def read_modern(data):
     """Streams of a SolidWorks 2015+ file as {name: bytes}."""
     rot = data[7] & 7 if len(data) > 8 else 4
     out = {}
+    small = set()
     pos = data.find(SIGNATURE, 0)
     while pos >= 0:
         h = pos - 4
         if h >= 0 and h + 30 <= len(data):
             crc, csize, usize, nlen, xlen = struct.unpack_from("<IIIHH", data, h + 14)
             name_at = h + 30
-            if (crc >= 65536 and csize and nlen and xlen == 0
+            if (csize and nlen and xlen == 0
                     and name_at + nlen + csize <= len(data) and usize < MAX_INFLATED):
                 name = _decode_name(data[name_at:name_at + nlen], rot)
-                if name and name not in out:
+                # A small checksum alone does not distinguish real geometry
+                # from directory entries. Limit the exception to numbered parts.
+                small_partition = (crc < 65536 and usize and name and
+                                   re.fullmatch(r"Contents/Config-[0-9]+-Partition", name))
+                if name and (small_partition or
+                             (crc >= 65536 and (name not in out or name in small))):
                     try:
-                        body = _inflate_raw(data[name_at + nlen:name_at + nlen + csize], usize)
+                        compressed = data[name_at + nlen:name_at + nlen + csize]
+                        if crc < 65536:
+                            body = _small_crc_record(compressed, usize, crc)
+                        else:
+                            body = _inflate_raw(compressed, usize)
                     except (zlib.error, ContainerError):
                         body = None
                     if body is not None:
                         if zlib.crc32(body) & 0xFFFFFFFF != crc:
                             raise ContainerError("CRC mismatch in stream %r" % name)
+                        if name in out:
+                            raise ContainerError("ambiguous stream %r" % name)
+                        if crc < 65536:
+                            small.add(name)
                         out[name] = body
                         pos = data.find(SIGNATURE, name_at + nlen + csize)
                         continue

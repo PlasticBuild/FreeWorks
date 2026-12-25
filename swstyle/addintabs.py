@@ -17,6 +17,7 @@
 
 
 
+from . import viewpixel
 _FW_SEEN = set()
 
 
@@ -1799,7 +1800,8 @@ if Gui is not None:
             import os, time
             doc = _doc()
             out = os.path.join(_report_dir(doc), "image-%s.png" % time.strftime("%H%M%S"))
-            Gui.ActiveDocument.ActiveView.saveImage(out, 1200, 800, "Current")
+            from . import viewpicture
+            viewpicture.save(Gui.ActiveDocument.ActiveView, out, 1200, 800, "Current")
             App.Console.PrintMessage("FreeCAD: report image %s\n" % out)
             try:        # cmsweep-1119: the click says what it did (it was silent)
                 Gui.getMainWindow().statusBar().showMessage("Image saved for the report: %s" % os.path.basename(out), 6000)
@@ -1897,7 +1899,7 @@ if Gui is not None:
                 _warn("Open ECAD File", "The board could not be read: %s" % error)
                 return
             try:
-                Gui.SendMsgToActiveView("ViewFit")
+                viewpixel.fit_active()
             except Exception as _fw_err:
                 _fw_log("addintabs.py:1043", _fw_err)
 
@@ -1907,16 +1909,19 @@ if Gui is not None:
 
         def Activated(self):
             doc = _doc()
-            objs = Gui.Selection.getSelection() or [o for o in doc.RootObjects if hasattr(o, "Shape")]
+            from . import saveas
+            objs = Gui.Selection.getSelection() or saveas.whole(doc)
             if not objs:
                 _warn("Export to ECAD", "Nothing to export.")
+                return
+            from . import exportguard
+            if exportguard.blocked("Export to ECAD", objs):
                 return
             base = os.path.splitext(doc.FileName)[0] if doc.FileName else doc.Label
             path, _f = QtWidgets.QFileDialog.getSaveFileName(Gui.getMainWindow(), "Export to ECAD", base + ".step",
                                                              "STEP (*.step *.stp)")
             if path:
-                import ImportGui
-                ImportGui.export(objs, path)
+                saveas.write_one(doc, path, objs=Gui.Selection.getSelection() or None)
 
     def load_workbench(name):
         """Makes a workbench's commands exist without leaving the active one (a quick switch and back,

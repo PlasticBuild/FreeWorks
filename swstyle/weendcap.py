@@ -31,7 +31,7 @@ import FreeCADGui as Gui
 import Part
 from PySide import QtCore, QtWidgets
 
-from . import naming, wetrim
+from . import naming, weends, weplates, werebuild, wetrim
 from . import pmboxes
 
 COMMAND = "SWStyle_WEEndCap"
@@ -41,7 +41,7 @@ GROUP = "End Cap"
 DIRECTIONS = ("Outward", "Inward", "Internal")
 
 
-class NeedsHollow(RuntimeError):
+class WrongChoice(RuntimeError):
     """Internal picked on a solid member's end: an error on the End Cap itself, not a member rebuild."""
 CORNERS = ("Chamfer", "Fillet")
 HINT = "Select the end faces of structural members."
@@ -70,42 +70,101 @@ def _offset(obj, base):
     return float(obj.OffsetValue)
 
 
-def _shrink(wire, d, normal):
-    """The wire made smaller by d in its plane (sharp corners stay sharp)."""
+def _redrawn(wire, face):
+    """(the wire drawn anew in the XY plane, to a millionth of a mm, the place it is taken from). FreeCAD finds no offset
+    of some ends with arcs, such as those of a tube that was slotted along its length: the arcs meet the lines at an
+    angle of a billionth."""
+    place = App.Placement(face.CenterOfMass, App.Rotation(App.Vector(0, 0, 1), face.normalAt(0, 0)))
+    back, edges = place.inverse(), []
+
+    def at(p):
+        p = back.multVec(p)
+        return App.Vector(round(p.x, 6), round(p.y, 6), 0)
+    for e in wire.OrderedEdges:
+        a, b = e.firstVertex(True).Point, e.lastVertex(True).Point
+        if e.Curve.TypeId == "Part::GeomLine":
+            edges.append(Part.LineSegment(at(a), at(b)).toShape())
+        elif e.Curve.TypeId == "Part::GeomCircle" and not e.isClosed():
+            edges.append(Part.Arc(at(a), at(e.valueAt((e.FirstParameter + e.LastParameter) / 2)), at(b)).toShape())
+        else:
+            raise ValueError("neither lines nor arcs")
+    return Part.Wire(edges), place
+
+
+def _inside(face, d):
+    """face's outline moved in by d. For some circles, such as the end of a pipe that was cut, FreeCAD takes the sign the
+    other way round and gives a larger one."""
+    for way in (-d, d):
+        wire = face.makeOffset2D(way, 2).OuterWire
+        if Part.Face(wire).Area < face.Area:
+            return wire
+    raise ValueError("no smaller outline")
+
+
+def _shrink(wire, d, normal, sure=True):
+    """The wire made smaller by d in its plane (sharp corners stay sharp). sure False: as in older files, where some
+    came out larger (_inside)."""
     if d <= TOL:
         return wire
     face = Part.Face(wire)
     if face.normalAt(0, 0).dot(normal) < 0:
         face.reverse()
-    return face.makeOffset2D(-d, 2).OuterWire
+    for again in (False, True):
+        try:
+            if not again:
+                return _inside(face, d) if sure else face.makeOffset2D(-d, 2).OuterWire
+            flat, place = _redrawn(wire, face)
+            inner = _inside(Part.Face(flat), d) if sure else Part.Face(flat).makeOffset2D(-d, 2).OuterWire
+            inner.transformShape(place.toMatrix(), True)
+            return inner
+        except Exception as _fw_err:
+            _fw_log("weendcap.py:shrink", _fw_err)
+    raise WrongChoice("End Cap: an offset of %.4g mm leaves nothing of this end; use a smaller one." % d)
 
 
 def cap_shape(obj, body, end):
     """One end cap on a member body's end."""
-    face, u = wetrim.end_face(body, end)
+    bent = end >= weends.START
+    face, u = weends.face(body, end) if bent else wetrim.end_face(body, end)
     if face is None:
         raise RuntimeError("End Cap: no planar end face on %s" % body.Label)
-    base = wetrim.base_of(body)
+    base = weends.profile(body) if bent else wetrim.base_of(body)
     n = face.normalAt(0, 0)
     if n.dot(u) < 0:
         n = -n
     off = _offset(obj, base)
     thk = float(obj.Thickness)
+    # into the member along its path, not square to a slanted end: there the plate went into the member's wall
+    now = bool(getattr(obj, "AlongPath", False))
+    along = u * (1.0 / n.dot(u)) if now else n
     if obj.Direction == "Internal":
         inner = [w for w in face.Wires if not w.isSame(face.OuterWire)]
         if not inner:
-            raise NeedsHollow("End Cap: Internal needs a hollow member; this one is solid.")
-        wire = _shrink(max(inner, key=lambda w: Part.Face(w).Area), off, n)
-        start = -n * (float(obj.Inset) + thk)
+            raise WrongChoice("End Cap: Internal needs a hollow member; this one is solid.")
+        wire = _shrink(max(inner, key=lambda w: Part.Face(w).Area), off, n, now)
+        start = -along * (float(obj.Inset) + thk)
+        if bent:                            # as far back along the bend, and square to it there
+            back = weends.back(body, end, float(obj.Inset) + thk)
+            wire = wire.copy()
+            wire.transformShape(back.toMatrix(), True)
+            start, along = App.Vector(), back.Rotation.multVec(along)
     else:
-        wire = _shrink(face.OuterWire, off, n)
-        start = App.Vector() if obj.Direction == "Outward" else -n * thk
+        wire = _shrink(face.OuterWire, off, n, now)
+        start = App.Vector() if obj.Direction == "Outward" else -along * thk
     plate = Part.Face(wire)
     plate.translate(start)
-    solid = plate.extrude(n * thk)
+    sides = along if obj.Direction == "Internal" else n     # inside a tube the plate's sides follow its walls
+    solid = plate.extrude(sides * thk)
+    if not solid.isValid():                 # some leaning plates with round corners: from the other side then
+        far = plate.copy()
+        far.translate(sides * thk)
+        solid = far.extrude(-sides * thk)
+        if not solid.isValid():
+            solid = Part.makeLoft([plate.OuterWire, far.OuterWire], True, True)
+    across = App.Vector(sides).normalize()
     if obj.CornerTreatment and float(obj.CornerSize) > TOL:
         edges = [e for e in solid.Edges if e.Curve.TypeId == "Part::GeomLine"
-                 and abs(abs((e.Vertexes[1].Point - e.Vertexes[0].Point).normalize().dot(n)) - 1) < 1e-7
+                 and abs(abs((e.Vertexes[1].Point - e.Vertexes[0].Point).normalize().dot(across)) - 1) < 1e-7
                  and all(f.Surface.TypeId == "Part::GeomPlane" for f in solid.ancestorsOfType(e, Part.Face))]
         size = float(obj.CornerSize)
         if not edges:
@@ -116,19 +175,30 @@ def cap_shape(obj, body, end):
         for make in ((solid.makeFillet if obj.CornerType == "Fillet" else solid.makeChamfer),):
             try:
                 solid = make(size, edges)
+                if now and not (solid.isValid() and solid.Solids):      # larger than a round corner: no error by itself
+                    raise RuntimeError("broken solid")
             except Exception as _fw_err:
                 _fw_log("weendcap.py:corner", _fw_err)
-                raise RuntimeError("End Cap: the %s of %g does not fit this cap; use a smaller size."
-                                   % (obj.CornerType.lower(), size))
+                raise WrongChoice("End Cap: the %s of %g does not fit this cap; use a smaller size."
+                                  % (obj.CornerType.lower(), size))
     return solid
 
 
 # ---------------------------------------------------------------- the feature
+def _along_path(obj):
+    """From now on obj's caps on slanted ends stand in the member's own line. One saved before keeps its shape until
+    something is changed on its page."""
+    if "AlongPath" not in obj.PropertiesList:
+        obj.addProperty("App::PropertyBool", "AlongPath", GROUP, "Caps on slanted ends stand in the member's line")
+        obj.setEditorMode("AlongPath", 2)
+        obj.AlongPath = True
+
+
 class EndCap:
     def __init__(self, obj):
         add = obj.addProperty
         add("App::PropertyString", "Caps", GROUP, "Member ends (JSON: body, end)")
-        add("App::PropertyLinkList", "Sources", GROUP, "The member shapes the caps sit on")
+        add("App::PropertyLinkListGlobal", "Sources", GROUP, "The member shapes the caps sit on")
         add("App::PropertyString", "Used", GROUP, "The caps Sources are for (JSON)")
         add("App::PropertyString", "Direction", GROUP, "Outward, Inward or Internal")
         add("App::PropertyDistance", "Thickness", GROUP, "Cap thickness")
@@ -153,21 +223,26 @@ class EndCap:
         obj.OffsetValue = 1.0
         obj.CornerType = "Chamfer"
         obj.CornerSize = 1.0
+        _along_path(obj)
         obj.Proxy = self
 
     def execute(self, obj):
-        from . import wemember
+        from . import wemember, wesuppress
+        if wesuppress.without(obj):
+            return
         shapes = []
         for (ref, end), src in zip(_load(obj.Used, []), obj.Sources):
             try:
                 shapes.append(cap_shape(obj, src, end))
-            except NeedsHollow:
-                raise           # the member is fine, the choice is not: say so even mid-rebuild (we100)
+            except WrongChoice:
+                raise           # the member is fine, the choice is not: say so even mid-rebuild (we100),
+                # else OK took a cap without a shape and the error only came at the next rebuild
             except Exception:
                 if wemember.refreshing():
                     return      # the members are being rebuilt (pkg123): build() links the new ones next
                 raise
         obj.Shape = Part.makeCompound(shapes) if shapes else Part.Shape()
+        werebuild.check(obj)
 
     def dumps(self):
         return None
@@ -187,16 +262,22 @@ def build(obj):
             continue
         sources.append(tip)
         used.append([ref, end])
-        if obj.Direction == "Inward":
+        if obj.Direction == "Inward" and end >= weends.START:
+            if weends.stands(tip, end):     # else its merging was turned off or on: the cap says so (weends.face)
+                created.append(weends.shorten(doc, tip, end, obj.Thickness))
+                outputs[ref] = created[-1].Name
+        elif obj.Direction == "Inward":
             tp = wetrim._trim_plane(doc, "endface", Body=tip, Trimmed=tip, End=end)
             tp.Offset = obj.Thickness
             created.append(tp)
-            doc.recompute([tp])
+            werebuild.recompute(doc, [tp])
             trim = wetrim._trim(doc, tip, [(tp, ["Face1"])], "End Trim", "Simple fit")
             created.append(trim)
             outputs[ref] = trim.Name
     obj.Sources = sources
+    before = _load(obj.Used, [])
     obj.Used = json.dumps(used)
+    weplates.renumber(obj, before, used)
     obj.Created = created
     obj.Outputs = json.dumps(outputs)
     if App.GuiUp:
@@ -208,12 +289,21 @@ def build(obj):
     obj.touch()
 
 
+def _failed(obj):
+    """The cap, or the member that an Inward cap makes shorter, when it could not be made."""
+    return next((o for o in [obj] + list(obj.Created) if "Invalid" in o.State), None)
+
+
 class ViewProviderEndCap:
     def __init__(self, vobj):
         vobj.Proxy = self
 
     def attach(self, vobj):
         self.Object = vobj.Object
+
+    def onChanged(self, vobj, prop):
+        if prop == "Visibility":
+            weplates.on_visibility(vobj)
 
     def getIcon(self):
         try:
@@ -247,10 +337,7 @@ class ViewProviderEndCap:
         return True
 
     def onDelete(self, vobj, subelements):
-        obj = vobj.Object
-        doc = obj.Document
-        wetrim.clear(obj)
-        QtCore.QTimer.singleShot(0, lambda: wetrim._refresh_later(doc))
+        wetrim.delete(vobj.Object)
         return True
 
     def dumps(self):
@@ -275,7 +362,6 @@ def end_of(obj, sub):
     ref = wetrim.ref_of(obj)
     if ref is None:
         return None
-    base = wetrim.base_of(obj)
     try:
         face = obj.Shape.getElement(sub)
     except Exception as _fw_err:
@@ -283,7 +369,10 @@ def end_of(obj, sub):
         return None
     if face.ShapeType != "Face" or face.Surface.TypeId != "Part::GeomPlane":
         return None
-    p0, p1 = wetrim.line_of(base)
+    if weends.under(obj) is not None:
+        end = weends.end_of(obj, face)
+        return None if end is None else (ref, end)
+    p0, p1 = wetrim.line_at(obj)
     u = (p1 - p0).normalize()
     if abs(face.normalAt(0, 0).dot(u)) < 0.3:
         return None             # a side face, not an end
@@ -299,7 +388,8 @@ def _box(title):
     return box
 
 
-def _spin(name, value, lo=0.0, hi=10000.0, suffix=" mm", step=1.0, decimals=2):
+def _spin(name, value, lo=0.0, hi=10000.0, suffix=" mm", step=1.0, decimals=10):
+    # the value keeps its own digits (3.175 mm); the page shows the part's decimals (pmlength)
     w = QtWidgets.QDoubleSpinBox()
     w.setObjectName(name)
     w.setRange(lo, hi)
@@ -376,7 +466,7 @@ class Panel:
         self.offset_kind.addButton(self.use_ratio, 0)
         self.offset_kind.addButton(self.use_value, 1)
         (self.use_ratio if obj.UseRatio else self.use_value).setChecked(True)
-        self.ratio = _spin("SWWECapRatio", obj.Ratio, 0.0, 0.99, "", 0.1, 2)
+        self.ratio = _spin("SWWECapRatio", obj.Ratio, 0.0, 0.99, "", 0.1, 4)
         self.ratio.setToolTip("Thickness ratio")
         self.offset = _spin("SWWECapOffset", float(obj.OffsetValue), 0.0)
         self.offset.setToolTip("Offset value")
@@ -424,6 +514,7 @@ class Panel:
             w.toggled.connect(self._changed)
         self.busy = False
         Gui.Selection.clearSelection()
+        faces_only(self)
         Gui.Selection.addObserver(self)
 
     def _show(self):
@@ -431,8 +522,7 @@ class Panel:
         doc = self.obj.Document
         self.faces.clear()
         for k, (ref, end) in enumerate(self.caps, 1):
-            tip = wetrim.current_tip(doc, ref)
-            self.faces.addItem("Face<%d>@%s" % (k, tip.Label if tip is not None else ref))
+            self.faces.addItem("Face<%d>@%s" % (k, wetrim.label_of(doc, ref)))
         internal = DIRECTIONS[max(0, self.directions.checkedId())] == "Internal"
         self.inset.setVisible(internal)
         self.inset_label.setVisible(internal)
@@ -455,6 +545,7 @@ class Panel:
         if self.busy:
             return
         obj = self.obj
+        _along_path(obj)
         obj.Caps = json.dumps(self.caps)
         obj.Direction = DIRECTIONS[max(0, self.directions.checkedId())]
         obj.Thickness = self.thickness.value()
@@ -465,13 +556,16 @@ class Panel:
         obj.CornerTreatment = self.corner_on.isChecked()
         obj.CornerType = CORNERS[max(0, self.corner_types.checkedId())]
         obj.CornerSize = self.corner_size.value()
+        from . import configedits
+        configedits.keep(obj)       # a number set per configuration goes into the one shown, else its old one comes back
         self.error.hide()
         self._show()
         from . import wemember
         try:
             wemember.refresh(obj.Document)
-            if "Invalid" in obj.State:
-                raise RuntimeError(obj.getStatusString())
+            failed = _failed(obj)
+            if failed is not None:
+                raise RuntimeError(failed.getStatusString())
         except Exception as error:
             self.error.setText(str(error))
             self.error.show()
@@ -492,7 +586,7 @@ class Panel:
             except Exception as _fw_err:
                 _fw_log("weendcap.py:454", _fw_err)
             return
-        if sub.startswith("Face"):
+        if sub.startswith(("Face", "Edge")):
             from . import safe_later as _sl; _sl.later(0, lambda: self._picked(doc, name, sub), self, "error")
 
     def _picked(self, doc_name, name, sub):
@@ -517,7 +611,7 @@ class Panel:
         picked = App.getDocument(doc_name).getObject(name)
         if picked is None:
             return
-        found = end_of(picked, sub)
+        found = end_of(picked, sub) if sub.startswith("Face") else _end_at(picked, sub)
         if found is None:
             self.error.setText(HINT)
             self.error.show()
@@ -555,7 +649,7 @@ class Panel:
             self.error.setText(HINT)
             self.error.show()
             return False
-        if "Invalid" in self.obj.State:
+        if _failed(self.obj) is not None:
             return False
         self.obj.Document.commitTransaction()
         self._close()
@@ -621,6 +715,44 @@ class Command:
 def register():
     if COMMAND not in Gui.listCommands():
         Gui.addCommand(COMMAND, Command())
+
+
+def _joined(obj, face):
+    """Another body stands against this end: its rim is a seam there, and a click on it means no cap."""
+    box = face.BoundBox
+    box.enlarge(0.01)
+    for o in obj.Document.Objects:
+        if o is obj or not o.isDerivedFrom("Part::Feature") or not o.ViewObject.Visibility or not o.Shape.Solids:
+            continue
+        if box.intersect(o.Shape.BoundBox) and o.Shape.distToShape(face)[0] < 1e-3:
+            return True
+    return False
+
+
+def _end_at(obj, sub):
+    """The end that an edge belongs to: on a thin tube the wall is so narrow that every click takes its rim."""
+    try:
+        edge = obj.Shape.getElement(sub)
+        for k, face in enumerate(obj.Shape.Faces, 1):
+            if any(e.isSame(edge) for e in face.Edges):
+                found = end_of(obj, "Face%d" % k)
+                if found is not None and not _joined(obj, face):
+                    return found
+    except Exception as _fw_err:
+        _fw_log("weendcap.py:_end_at", _fw_err)
+    return None
+
+
+def faces_only(page, check=None):
+    """Clicks and hover take the face at the pointer, not the edge beside it: the wall of a tube's end is only
+    a few pixels wide, and FreeCAD's pick gives an edge that near the way. While the page is open and check(page)."""
+    from . import facehover
+    from .widgets import alive
+
+    def now(me):
+        forms = me.form if isinstance(me.form, (list, tuple)) else [me.form]
+        return any(alive(f) and _in_tasks(f) for f in forms) and (check is None or check(me))
+    facehover.faces_only(page, now)
 
 
 def _in_tasks(w):

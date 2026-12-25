@@ -31,6 +31,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+from . import viewpixel
 import json
 import math
 import os
@@ -39,7 +40,7 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
-from . import naming, wemember, wetrim
+from . import naming, wemember, werebuild, wetrim
 from . import pmboxes
 
 LABEL = "Corner Management"
@@ -177,7 +178,7 @@ class CornerNodes:
             x, y = info["Position"]
             best, hit = NODE_PICK_PX, None
             for kind, k, p in self.points:
-                sx, sy = self.view.getPointOnViewport(p)
+                sx, sy = viewpixel.on_screen(self.view, p)
                 d = math.hypot(sx - x, sy - y)
                 if d < best:
                     best, hit = d, (kind, k)
@@ -274,7 +275,7 @@ class OrderPicker(QtWidgets.QFrame):
     def place(self, point):
         try:
             view = Gui.ActiveDocument.ActiveView
-            x, y = view.getPointOnViewport(point)
+            x, y = viewpixel.on_screen(view, point)
             gl = view.graphicsView() if hasattr(view, "graphicsView") else None
             w = gl.viewport() if gl is not None else Gui.getMainWindow()
             at = w.mapToGlobal(QtCore.QPoint(int(x) + 16, int(w.height() - y) - 16))
@@ -291,16 +292,18 @@ def _weicon(name):
 
 # ================================================================ corners
 def _members(system):
-    """[(ref, (start, end))] of the system's member bodies, as their paths run."""
+    """[(ref, (start, end))] of the system's member bodies, as their paths run where Corner Management finds them."""
     doc = system.Document
+    manager = next((o for o in wetrim.chain(doc) if type(o.Proxy).__name__ == "CornerManagement" and o.System is system), None)
     out = []
     for sm in system.Primaries:
-        for k, body in enumerate(sm.Bodies):
-            base = wetrim.base_of(body)
-            if base is None:
+        for k in range(0 if getattr(sm, "Suppressed", False) else len(sm.Bodies)):
+            ref = "%s:%d" % (sm.Name, k)
+            body = wetrim.current_tip(doc, ref, manager)
+            if wetrim.base_of(body) is None:
                 continue
             try:
-                out.append(("%s:%d" % (sm.Name, k), wetrim.line_of(base)))
+                out.append((ref, wetrim.line_at(body)))
             except Exception:
                 continue
     return out
@@ -399,7 +402,8 @@ def apply_to_similar(cm, corner):
     n = 0
     for c in similar(system, corner):
         order = [c["members"][k] for k in pos if k < len(c["members"])]
-        data[c["key"]] = {"trim": t["trim"], "order": order, "contact": t["contact"], "gap": t["gap"]}
+        data[c["key"]] = {"trim": t["trim"], "order": order, "contact": t["contact"], "gap": t["gap"],
+                          "exact": t["exact"]}
         n += 1
     if n:
         cm.Treatments = json.dumps(data)
@@ -407,7 +411,8 @@ def apply_to_similar(cm, corner):
 
 
 def treatment(cm, corner):
-    """The corner's treatment {trim, order, contact, gap}: the stored one, else the default for its kind."""
+    """The corner's treatment {trim, order, contact, gap}: the stored one, else the default for its kind.
+    exact False: a corner stored before, which keeps its cuts until it is changed (wetrim.apply)."""
     stored = _load(cm.Treatments, {}).get(corner["key"], {})
     order = [r for r in stored.get("order", []) if r in corner["members"]]
     order += [r for r in corner["members"] if r not in order]
@@ -424,7 +429,7 @@ def treatment(cm, corner):
     point = stored.get("point")
     point = [float(x) for x in point] if isinstance(point, (list, tuple)) and len(point) == 3 else None
     return {"trim": trim, "order": order, "contact": contact, "gap": max(0.0, float(stored.get("gap", 0.0) or 0.0)),
-            "point": point}
+            "point": point, "exact": bool(stored.get("exact", False) or getattr(cm, "Exact", False))}
 
 
 def can_miter(corner, order):
@@ -474,12 +479,14 @@ def apply_automatic(cm):
         if c["kind"] == "Two Member" and t["order"][0] in c["ends"]:
             t["order"] = list(c["members"])          # the through member always stays whole
         data[c["key"]] = t
+    _exact(cm)
     cm.Treatments = json.dumps(data)
     return len(data)
 
 
 def reset_all(cm):
     """Reset All Corners: every stored treatment goes; the defaults again."""
+    _exact(cm)
     cm.Treatments = "{}"
 
 
@@ -490,6 +497,14 @@ def _props(obj):
     if "BasePlane" not in obj.PropertiesList:
         obj.addProperty("App::PropertyString", "BasePlane", GROUP, "The base plane: [object, element] (JSON)")
         obj.setEditorMode("BasePlane", 2)
+
+
+def _exact(obj):
+    """obj's corners are trimmed as now (see treatment); one saved before has no such property."""
+    if "Exact" not in obj.PropertiesList:
+        obj.addProperty("App::PropertyBool", "Exact", GROUP, "Corners are trimmed clear of each other")
+        obj.setEditorMode("Exact", 2)
+        obj.Exact = True
 
 
 def _load(text, default):
@@ -512,6 +527,7 @@ class CornerManagement:
         obj.Treatments = "{}"
         obj.Outputs = "{}"
         _props(obj)
+        _exact(obj)
         obj.Proxy = self
 
     def onDocumentRestored(self, obj):
@@ -564,29 +580,33 @@ def build(cm):
                     for mine, other in ((a, b), (b, a)):
                         wetrim.apply(doc, lambda r, mine=mine: tip(r) if r == mine else before[r], add, created,
                                      "End Trim", [mine], [{"kind": "body", "ref": other}], extend_boundary=False,
-                                     ends={mine: c["ends"][mine]}, gap=gap, contact=contact)
+                                     ends={mine: c["ends"][mine]}, gap=gap, contact=contact, exact=t["exact"])
                 elif trim == "Miter trim":
                     wetrim.apply(doc, tip, add, created, "End Miter", [a], [{"kind": "body", "ref": b}], gap=gap)
                 else:
                     wetrim.apply(doc, tip, add, created, "End Butt1", [a], [{"kind": "body", "ref": b}],
                                  butt_cut="Coped cut" if trim == "Body trim" else "Simple cut", gap=gap,
-                                 contact=contact)
+                                 contact=contact, exact=t["exact"])
             else:
                 first = 1
                 if trim == "Miter trim":    # Complex miter: the first two members mitered, through the point if one is set
                     wetrim.apply(doc, tip, add, created, "End Miter", [order[0]], [{"kind": "body", "ref": order[1]}],
                                  gap=gap, through=App.Vector(*t["point"]) if t["point"] else None)
                     first = 2
+                    if t["exact"]:          # their new shapes: else the others found nothing to be trimmed at
+                        werebuild.recompute(doc)
                 for i, ref in enumerate(order):
                     if i < first or ref not in c["ends"]:
                         continue            # the first member(s) and members passing through are not cut
                     wetrim.apply(doc, tip, add, created, "End Trim", [ref],
                                  [{"kind": "body", "ref": r} for r in order[:i]], extend_boundary=False,
                                  cut="Coped cut" if trim == "Body trim" else "Simple cut",
-                                 ends={ref: c["ends"][ref]}, gap=gap, contact=contact)
+                                 ends={ref: c["ends"][ref]}, gap=gap, contact=contact, exact=t["exact"])
+                    if t["exact"]:
+                        werebuild.recompute(doc)
         except Exception as error:
             App.Console.PrintWarning("Corner Management: %s\n" % error)
-        doc.recompute()
+        werebuild.recompute(doc)
     cm.Created = created
     cm.Outputs = json.dumps(outputs)
     if App.GuiUp:
@@ -669,10 +689,7 @@ class ViewProviderCornerManagement:
         return True
 
     def onDelete(self, vobj, subelements):
-        obj = vobj.Object
-        doc = obj.Document
-        wetrim.clear(obj)
-        QtCore.QTimer.singleShot(0, lambda: wetrim._refresh_later(doc))
+        wetrim.delete(vobj.Object)
         return True
 
     def dumps(self):
@@ -751,6 +768,8 @@ class Panel:
         for kind in KINDS:
             self.tabs.addTab(_swatch(NODE_COLORS[kind]), kind)
         self.tabs.setExpanding(True)
+        self.tabs.setUsesScrollButtons(False)       # all three stay in sight in a narrow page
+        self.tabs.setStyleSheet("QTabBar::tab { padding: 4px 3px; min-width: 0px; }")
         lay.addWidget(self.tabs)
         lay.addWidget(_bold("Corners"))
         self.list = QtWidgets.QListWidget()
@@ -760,7 +779,8 @@ class Panel:
         pmboxes.mark(self.list, True)
         lay.addWidget(self.list)
 
-        lay.addWidget(_bold("Corner Treatment"))
+        self.trim_title = _bold("Corner Treatment")
+        lay.addWidget(self.trim_title)
         row = QtWidgets.QHBoxLayout()
         self.trim_buttons = {}
         for k, trim in enumerate(TRIMS):
@@ -769,7 +789,6 @@ class Panel:
             b.setText(trim.split()[0])
             b.setToolTip(trim)
             b.setCheckable(True)
-            b.setAutoExclusive(True)
             b.clicked.connect(lambda _c=False, trim=trim: self._set_trim(trim))
             self.trim_buttons[trim] = b
             row.addWidget(b)
@@ -783,19 +802,22 @@ class Panel:
         self.full.setChecked(True)
         self.full.setToolTip("Trims the member flush with the other member's face")
         self.full.toggled.connect(self._set_contact)
-        self.contact = QtWidgets.QWidget()        # its own parent: the trim buttons are auto-exclusive too
+        self.contact = QtWidgets.QWidget()        # its own parent: the Automatic and Manual buttons are exclusive too
         cl = QtWidgets.QVBoxLayout(self.contact)
         cl.setContentsMargins(0, 0, 0, 0)
         cl.addWidget(self.first)
         cl.addWidget(self.full)
         lay.addWidget(self.contact)
 
-        lay.addWidget(_bold("Trimming Order"))
+        self.order_box = QtWidgets.QWidget()        # shown and hidden as a whole: its buttons become arrows
+        ol = QtWidgets.QVBoxLayout(self.order_box)
+        ol.setContentsMargins(0, 0, 0, 0)
+        ol.addWidget(_bold("Trimming Order"))
         self.order = QtWidgets.QListWidget()
         self.order.setObjectName("SWCMOrder")
         self.order.setToolTip("Each member is trimmed by the members above it")
         self.order.setMaximumHeight(90)
-        lay.addWidget(self.order)
+        ol.addWidget(self.order)
         row = QtWidgets.QHBoxLayout()
         self.up = QtWidgets.QPushButton("Move Up")
         self.up.setObjectName("SWCMUp")
@@ -805,7 +827,8 @@ class Panel:
         self.down.clicked.connect(lambda: self._move(1))
         row.addWidget(self.up)
         row.addWidget(self.down)
-        lay.addLayout(row)
+        ol.addLayout(row)
+        lay.addWidget(self.order_box)
         self.point_row = QtWidgets.QWidget()
         pl = QtWidgets.QHBoxLayout(self.point_row)
         pl.setContentsMargins(0, 0, 0, 0)
@@ -830,7 +853,7 @@ class Panel:
         self.gap.setObjectName("SWCMWeldGap")
         self.gap.setSuffix(" mm")
         self.gap.setRange(0.0, 1000.0)
-        self.gap.setDecimals(2)
+        self.gap.setDecimals(10)        # the value keeps its own digits (3.175 mm); the page shows the part's decimals (pmlength)
         self.gap.setToolTip("Adds a gap between the members at this corner")
         self.gap.valueChanged.connect(self._set_gap)
         lay.addWidget(self.gap_label)
@@ -886,36 +909,34 @@ class Panel:
         self.busy = True
         c = self.current()
         kind = self.kind()
-        self.trim_buttons["Miter trim"].setVisible(kind in ("Simple", "Complex"))
-        self.trim_buttons["Open corner"].setVisible(kind == "Simple")
-        for b in self.trim_buttons.values():
-            b.setEnabled(c is not None)
         self.order.clear()
         miter_point = False
         if c is not None:
             t = treatment(self.obj, c)
-            self.trim_buttons["Miter trim"].setEnabled(can_miter(c, t["order"]))
             miter_point = kind == "Complex" and t["trim"] == "Miter trim"
             self.point_label.setText("Trim plane point: %s" % ("(%.4g, %.4g, %.4g)" % tuple(t["point"])
                                                                 if t["point"] else "corner"))
-            self.point_clear.setEnabled(bool(t["point"]))
-            self.trim_buttons[t["trim"]].setChecked(True)
+            self.point_clear.setVisible(bool(t["point"]))
+            for trim, b in self.trim_buttons.items():
+                b.setChecked(trim == t["trim"])
             for r in t["order"]:
                 self.order.addItem(self._label(r))
             planar = t["trim"] in ("Planar trim", "Open corner")
-            ordered = t["trim"] != "Miter trim"
+            ordered = t["trim"] != "Miter trim" or kind == "Complex"     # a complex miter: its first two members
             (self.full if t["contact"] == "Full contact" else self.first).setChecked(True)
             self.gap.setValue(t["gap"])
             gapped = t["trim"] != "Body trim"
         else:
             planar = ordered = gapped = False
+        self.trim_title.setVisible(c is not None)
+        for trim, b in self.trim_buttons.items():
+            b.setVisible(c is not None and (trim in ("Planar trim", "Body trim") or trim == "Open corner" and kind == "Simple"
+                                            or trim == "Miter trim" and can_miter(c, treatment(self.obj, c)["order"])))
         self.contact.setVisible(planar)
-        self.order.setEnabled(ordered)
-        self.up.setEnabled(ordered)
-        self.down.setEnabled(ordered)
-        self.gap.setEnabled(gapped)
-        self.gap_label.setEnabled(gapped)
-        self.similar.setEnabled(c is not None)
+        self.order_box.setVisible(ordered)
+        for w in (self.gap_label, self.gap):
+            w.setVisible(gapped)
+        self.similar.setVisible(c is not None and bool(similar(self.obj.System, c)))
         self.point_row.setVisible(miter_point)
         self.busy = False
         self._highlight(c)
@@ -978,7 +999,7 @@ class Panel:
     def _store(self, c, **change):
         data = _load(self.obj.Treatments, {})
         t = treatment(self.obj, c)
-        t.update(change)
+        t.update(change, exact=True)
         data[c["key"]] = t
         self.obj.Treatments = json.dumps(data)
         self._apply()
@@ -1153,6 +1174,6 @@ class Panel:
             App.closeActiveTransaction(True)
         except Exception as _fw_err:
             _fw_log("wecorner.py:1146", _fw_err)
-        wemember.refresh(doc)
+        wemember.after_cancel(doc)
         self._close()
         return True

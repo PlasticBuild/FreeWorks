@@ -118,7 +118,10 @@ INTERNAL = ("ArcPlane",)       # an entity's own equations: never listed, delete
 SPLINE_OWN = ("SplineHandle", "SplineProportional", "SplineOnSurface", "SplineLoose", "SplineStyle",
               "SplineGeneric")   # a spline's own settings: never listed, no equations
 ENTITY_KINDS = ("L", "S", "P", "C", "A", "Q")
-TOL = 1e-7
+CLOSE = 1e-7            # of the sketch's size: as near as a solve has to come (it goes on while it gets nearer)
+TURN_TOL = 1e-7         # an equation between directions holds to this (0.0001 mm at the end of a line of 1 m)
+RANK_TOL = 1e-6         # singular values below it are the numeric derivative's noise (some 1e-8)
+TURNS = ("Parallel", "Perpendicular", "Angle", "PlaneAngle")     # their equations are angles, not lengths
 
 
 # ------------------------------------------------------------------ entities
@@ -523,17 +526,19 @@ class Solver:
         self.refs = refs or {}
 
     def _rows(self, X):
-        out = []
+        out, self._sizes = [], []
         for i, rel in enumerate(self.relations):
-            out.extend(residual(rel, X, self.refs.get(i)))
+            row = residual(rel, X, self.refs.get(i))
+            self._sizes.append(len(row))
+            out.extend(row)
         return np.array(out, dtype=float)
 
     def jacobian(self, X):
-        rows, cols = [], []
-        r0_all = []
+        rows, r0_all, self._sizes = [], [], []
         for i, rel in enumerate(self.relations):
             r0 = np.array(residual(rel, X, self.refs.get(i)), dtype=float)
             r0_all.append(r0)
+            self._sizes.append(len(r0))
             block = np.zeros((len(r0), 3 * self.n))
             for pt in set(rel.points):
                 for c in range(3):
@@ -551,26 +556,58 @@ class Solver:
             return np.zeros((0, 3 * self.n)), np.zeros(0)
         return np.vstack(rows), np.concatenate(r0_all) if r0_all else np.zeros(0)
 
+    def _loose(self):
+        """Which equations are lengths. The others (an angle, two directions along or square to each other) are turns: a
+        turn that is off by little moves the far end of a long line by much, so it is held closer."""
+        out = []
+        for i, rel in enumerate(self.relations):
+            turns = rel.kind in TURNS or rel.kind == "Tangent" and rel.points[1] in rel.points[2:4]
+            out += [not turns] * self._sizes[i]
+        return np.array(out, dtype=bool)
+
     def solve(self, X, iterations=60):
         """(solved X, True when every relation holds)."""
         X = np.array(X, dtype=float)
         if not self.relations:
             return X, True
         scale = max(1.0, float(np.max(np.abs(X))) if X.size else 1.0)
+        best = None
+        r = self._rows(X)
         for _ in range(iterations):
-            J, r = self.jacobian(X)
             err = float(np.max(np.abs(r))) if r.size else 0.0
-            if err < TOL * scale:
-                return X, True
+            if err < CLOSE * scale and (best is None or err > 0.5 * best[0] or err < 1e-12 * scale):
+                break                       # as close as it gets
+            if best is None or err < best[0]:
+                best = (err, X)
+            J, r = self.jacobian(X)
             step, *_ = np.linalg.lstsq(J, -r, rcond=None)
             # damp huge jumps (a relation far from holding): keep the sketch's shape readable
             big = float(np.max(np.abs(step))) if step.size else 0.0
             if big > 10 * scale:
                 step *= 10 * scale / big
             X = X + step
-        J, r = self.jacobian(X)
+            r = self._rows(X)
         err = float(np.max(np.abs(r))) if r.size else 0.0
-        return X, err < 1e-5 * scale
+        if best is not None and best[0] < err and best[0] < CLOSE * scale:
+            X = best[1]
+            r = self._rows(X)
+        if not r.size:
+            return X, True
+        lengths = self._loose()
+        off = np.abs(r)
+        return X, not (off[lengths] >= 1e-5 * scale).any() and not (off[~lengths] >= TURN_TOL).any()
+
+    def _measured(self, X):
+        """The jacobian with each relation's equations brought to one size, so that a direction's (small on a long line)
+        count as much as a length's, and what is left of the numeric derivative's noise counts for nothing."""
+        J, _ = self.jacobian(X)
+        at = 0
+        for n in self._sizes:
+            block = J[at:at + n]
+            big = float(np.max(np.abs(block))) if block.size else 0.0
+            J[at:at + n] = block / big if big > 1e-9 else 0.0
+            at += n
+        return J
 
     def freedom(self, X):
         """(degrees of freedom left, set of points that can no longer move)."""
@@ -578,24 +615,23 @@ class Solver:
         total = 3 * self.n
         if total == 0:
             return 0, set()
-        J, _ = self.jacobian(X)
+        J = self._measured(X)
         if J.shape[0] == 0:
             return total, set()
         _, s, vt = np.linalg.svd(J, full_matrices=True)
-        tol = max(J.shape) * (s[0] if s.size else 0.0) * 1e-9
-        rank = int(np.sum(s > max(tol, 1e-10)))
+        rank = int(np.sum(s > RANK_TOL))
         null = vt[rank:]
         fixed = set()
         for i in range(self.n):
-            if null.shape[0] == 0 or float(np.max(np.abs(null[:, 3 * i:3 * i + 3]))) < 1e-7:
+            if null.shape[0] == 0 or float(np.max(np.abs(null[:, 3 * i:3 * i + 3]))) < 1e-5:
                 fixed.add(i)
         return total - rank, fixed
 
     def rank(self, X):
-        J, _ = self.jacobian(np.array(X, dtype=float))
+        J = self._measured(np.array(X, dtype=float))
         if J.shape[0] == 0:
             return 0
-        return int(np.linalg.matrix_rank(J, tol=1e-9 * max(1.0, float(np.max(np.abs(J))))))
+        return int(np.linalg.matrix_rank(J, tol=RANK_TOL))
 
 
 # ------------------------------------------------------------------ editing helpers
@@ -621,6 +657,53 @@ def relation_adds_freedom_loss(n, relations, new, X, refs=None):
     if s.rank(Y) <= before:
         return "redundant", Y
     return "ok", Y
+
+
+def nearly(n, relations, refs, points):
+    """Every relation holds to 0.00001 of the sketch's size: how close sketches of earlier versions were left."""
+    X = np.array(flat(points), dtype=float)
+    r = Solver(n, relations, refs)._rows(X)
+    return not r.size or float(np.max(np.abs(r))) < 1e-5 * max(1.0, float(np.max(np.abs(X))))
+
+
+def broken(n, relations, refs, points):
+    """The indexes of the relations that do not hold at the points."""
+    X = np.array(flat(points), dtype=float)
+    size = max(1.0, float(np.max(np.abs(X))) if X.size else 1.0)
+    out = set()
+    for i, r in enumerate(relations):
+        row = residual(r, X, refs.get(i))
+        if any(abs(v) > (1e-5 if r.kind in TURNS else 1e-5 * size) for v in row):
+            out.add(i)
+    return out
+
+
+def telling(n, relations, new, X, refs=None):
+    """Those of the new relations (tried in their order) that take some freedom relations leave at X. The others would
+    be one too many: the sketch would be over-defined."""
+    X = np.array(X, dtype=float)
+
+    def rows(rels, r):
+        s = Solver(n, rels, r)
+        return s._measured(X)
+    J = rows(list(relations), refs)
+    held = np.zeros((0, 3 * n))
+    if J.shape[0]:
+        _, sv, vt = np.linalg.svd(J, full_matrices=False)
+        held = vt[sv > RANK_TOL]
+    out = []
+    for r in new:
+        K = rows([r], None)
+        for _ in range(2):                          # twice: the first leaves some rounding
+            K = K - (K @ held.T) @ held
+        if not K.shape[0] or not K.size:
+            continue
+        _, sv, vt = np.linalg.svd(K, full_matrices=False)
+        fresh = vt[sv > 1e-5]
+        if len(fresh):
+            held = np.vstack([held, fresh])
+            out.append(r)
+    return out
 
 
 def compact(points, entities, relations):

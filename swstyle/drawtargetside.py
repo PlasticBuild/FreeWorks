@@ -15,7 +15,7 @@ circular or rectangular area and kept PM settings remembers its view's scale (hi
 tick (drawattach.follow_scale), when that scale changed, the target is drawn again through its own PM settings
 (drawsymleader.draw_to, as a leader-end drag draws it), so its area is the right size again.
 
-Off by default until the PC check passes: Preferences parameter "DatumTargetFarSide" (Mod/FreeWorks/Drawings) =
+On by default. Switch: Preferences parameter "DatumTargetFarSide" (Mod/FreeWorks/Drawings) =
 True (the control is there when the PM opens with it on; the scale follow reads it live). install() (drawannot
 calls it when it loads) wraps DatumTargetPanel's build and place, and drawattach.follow_scale.
 """
@@ -45,7 +45,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -72,7 +72,7 @@ def dashed(svg):
 def _view_of(DA, s, tip):
     from . import drawviews as DV
     page = next((o for o in s.InList if o.TypeId == "TechDraw::DrawPage"), None)
-    return DV.view_at(page, tip) if page is not None else None
+    return DV.any_view_at(page, tip) if page is not None else None
 
 
 def follow_one(DA, s):

@@ -39,7 +39,8 @@ try:
 except Exception:   # pragma: no cover
     Gui = None
 
-from . import asmcore as ac
+from . import asmcore as ac, viewpixel
+from .facemerge import tidy
 
 METHODS = ("Remove details", "Silhouette")
 SILHOUETTES = ("Bounding box", "Cylinder")
@@ -212,7 +213,7 @@ def defeature(asm, comps=None, method="Remove details", remove_internal=True, ho
     for i in sorted(grouped):
         shapes = [sh for _c, sh in grouped[i]]
         try:
-            out = shapes[0].fuse(shapes[1:]).removeSplitter() if len(shapes) > 1 else shapes[0]
+            out = tidy(shapes[0].fuse(shapes[1:])) if len(shapes) > 1 else shapes[0]
             if not out.Solids:
                 raise ValueError("no solid")
         except Exception:
@@ -471,7 +472,7 @@ class DefeaturePanel:
             self._close()
             self.result = defeature(self.asm, comps, **opts)
         try:
-            Gui.SendMsgToActiveView("ViewFit")
+            viewpixel.fit_active()
         except Exception as _fw_err:
             _fw_log("asmdefeature.py:472", _fw_err)
         return True

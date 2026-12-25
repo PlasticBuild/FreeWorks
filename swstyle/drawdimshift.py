@@ -5,7 +5,7 @@ Dimension PM that opens shows that Arc Condition on its Leaders tab.
 
 Before this the condition could only be set afterwards, in the PM's Leaders tab (the pick always gave Center).
 
-Off by default until the PC check passes: Preferences parameter "SmartDimensionShiftArc" (Mod/FreeWorks/Drawings)
+On by default. Switch: Preferences parameter "SmartDimensionShiftArc" (Mod/FreeWorks/Drawings)
 = True.
 
 install() (drawannot calls it when it loads) wraps drawdimtools.SmartDimension.click (to note which circle picks were
@@ -35,7 +35,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 

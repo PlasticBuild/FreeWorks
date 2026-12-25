@@ -46,6 +46,13 @@ def source_element(target, picked):
     window), else None: the same sub-shape, else the one of its kind at the same place and size."""
     if picked is None or picked.isNull() or target is None:
         return None
+    if target.TypeId == "App::Part":        # several bodies: the one the element is on, then its name there
+        for name in target.getSubObjects():
+            inner = target.getSubObject(name, retType=1)
+            found = source_element(inner, picked) if inner is not None else None
+            if found:
+                return name + found
+        return None
     shape = target.Shape
     kind = picked.ShapeType
     items = {"Face": shape.Faces, "Edge": shape.Edges, "Vertex": shape.Vertexes}.get(kind)

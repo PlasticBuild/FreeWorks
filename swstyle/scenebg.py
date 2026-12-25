@@ -65,6 +65,15 @@ DARK_HIGH = (0x45, 0x48, 0x4F)
 OWN_SCENES = (-1, 0)        # the theme's own scene, or 3 Point Faded picked by hand (the same scene)
 
 
+def place_after(root):
+    """The first place in a view's scene behind the background (this patch, a photo or the user's own picture), which
+    paints over all that is drawn before it. For what has to come ahead of the model."""
+    k = 0
+    while k < root.getNumChildren() and root.getChild(k).getName().getString() in (NAME, PHOTO_NAME, "FreeWorksBackgroundImage"):
+        k += 1
+    return k
+
+
 def wanted():
     """The Light or Dark theme with its own scene (AMOLED stays pure black), with the scene's own background."""
     try:

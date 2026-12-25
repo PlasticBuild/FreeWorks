@@ -87,6 +87,8 @@ def layout(tree, doc, body, index):
 def layouts(tree):
     out = []
     for doc, body, index in rollbackbar.body_rows(tree):
+        if hasattr(body, "asm"):
+            continue        # an assembly has no Freeze bar (it could not be dragged, and it would freeze the mates)
         try:
             lay = layout(tree, doc, body, index)
         except Exception:

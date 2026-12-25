@@ -15,6 +15,7 @@ import math
 import FreeCAD
 import Part
 
+from . import threadturns
 from . import xtgeom as G
 
 V = FreeCAD.Vector
@@ -78,6 +79,9 @@ class Builder:
         self._curve = {}
         self._edge_override = {}
         self._cylinder_seams = {}
+        self._move_seams = False
+        self._reach_vertices = False
+        self._ready = {}                  # face index -> shape an earlier attempt already built
         self.appearances = []
         self.last_appearance = None
         self.stats = {"faces": 0, "failed_faces": 0, "approx_faces": 0}
@@ -179,6 +183,8 @@ class Builder:
                 self.log.warn("edge %d has no curve; using a straight line" % edge_idx)
             else:
                 shape = self._make_edge(cnode, p0, p1, ring, on_fin)
+                if self._reach_vertices:
+                    shape = self._to_vertices(shape, p0, p1)
         except Exception as exc:
             if ring or p0 is None:
                 raise
@@ -195,6 +201,25 @@ class Builder:
             pass
         self._edge[edge_idx] = shape
         return shape
+
+    @staticmethod
+    def _to_vertices(shape, p0, p1):
+        """A curve may stop a few um short of its vertex. Where a fillet runs out to a point that leaves several
+        ends beside each other, and sewing drops an edge there; move the end of a fitted curve onto its vertex."""
+        if p0 is None or p1 is None or shape.Curve.__class__.__name__ != "BSplineCurve":
+            return shape
+        ends = [_v(p0), _v(p1)]
+        gap = max((_start_point(shape) - ends[0]).Length, (_start_point(shape.reversed()) - ends[1]).Length)
+        if not 1e-4 < gap < 0.01:
+            return shape
+        turned = shape.Orientation == "Reversed"
+        curve = shape.Curve.copy()
+        if curve.isPeriodic() or (shape.FirstParameter, shape.LastParameter) != (curve.FirstParameter, curve.LastParameter):
+            return shape
+        curve.setPole(1, ends[turned])
+        curve.setPole(curve.NbPoles, ends[not turned])
+        moved = curve.toShape()
+        return moved.reversed() if turned else moved
 
     def _make_edge(self, c, p0, p1, ring, on_fin):
         ty = c.type
@@ -344,6 +369,9 @@ class Builder:
         elif basis.type in (38, 137):
             # Trim the sampled basis by the trimmed curve's end points; the basis sense
             # says which way the trimmed portion runs along it.
+            e = self._iso_edge(c, basis) if not ring and p0 is not None else None
+            if e is not None:
+                return e if (_start_point(e) - _v(p0)).Length < (_start_point(e) - _v(p1)).Length else e.reversed()
             pts, closed = self.sample_curve(basis)
             q0, q1 = tuple(c["point_1"]), tuple(c["point_2"])
             e = self._polyline_edge(pts, closed, basis["sense"], q0, q1, False)
@@ -359,12 +387,44 @@ class Builder:
             e = e.reversed()
         return e
 
+    def _iso_edge(self, c, basis):
+        """The exact edge where the trimmed curve `c` runs along a parameter line of a B-surface, or None. Stored as
+        two points in the surface's parameters, however many turns the surface has (the thread of AX-003)."""
+        surf = self.node(basis["surface"]) if basis.type == 137 else None
+        if surf is None or surf.type != 124:
+            return None
+        nb, _ = G.nurbs_curve(self.t, self.node(basis["b_curve"]))
+        s0, s1 = c["parm_1"], c["parm_2"]
+        uv = [nb.eval(s0 + (s1 - s0) * k / 8.0) for k in range(9)]
+        g = self.surface(surf)[0]
+        for fixed, along, iso in ((0, 1, "uIso"), (1, 0, "vIso")):
+            run = [p[along] for p in uv]
+            if (max(p[fixed] for p in uv) - min(p[fixed] for p in uv) > 1e-12
+                    or sorted(run) not in (run, run[::-1]) or run[0] == run[-1]):
+                continue
+            line = getattr(g, iso)(uv[0][fixed])
+            lo, hi = max(min(run), line.FirstParameter), min(max(run), line.LastParameter)
+            ends = [_v(c["point_1"]), _v(c["point_2"])]
+            if run[0] > run[-1]:
+                ends.reverse()
+            if hi > lo and (line.value(lo) - ends[0]).Length < 1e-4 and (line.value(hi) - ends[1]).Length < 1e-4:
+                return line.toShape(lo, hi)
+        return None
+
     # ------------------------------------------------------------ sampled curves
     def _sample_count(self, c):
         try:
             if c.type == 137:
                 nb, _ = G.nurbs_curve(self.t, self.node(c["b_curve"]))
-                return max(24, (len(nb.distinct) - 1) * 8 + 1)
+                spans = len(nb.distinct) - 1
+                surf = self.node(c["surface"])
+                if surf.type == 124:                        # a straight line there can cross many patches
+                    ends = nb.eval(nb.t0), nb.eval(nb.t1)
+                    ns = G.nurbs_surface(self.t, surf)[0]
+                    for k, knots in enumerate((ns.uknots, ns.vknots)):
+                        lo, hi = sorted(p[k] for p in ends)
+                        spans = max(spans, sum(1 for x in knots if lo < x < hi) + 1)
+                return max(24, spans * 8 + 1)
             if c.type == 134:
                 nb, _ = G.nurbs_curve(self.t, c)
                 return max(24, (len(nb.distinct) - 1) * 8 + 1)
@@ -429,6 +489,11 @@ class Builder:
                 return self._blend_boundary_points(bounds[0], pts, closed)
             except Exception as exc:
                 self.log.info("blend boundary %d: %s" % (c["node_id"], exc))
+        if not any(s is None for s in snodes) and any(self._rolled(s) for s in snodes):
+            try:
+                return self._on_rolled_surface(snodes, pts, closed)
+            except Exception as exc:
+                self.log.info("intersection %d on a blend: %s" % (c["node_id"], exc))
         if any(s is None or s.type in (56, 59, 120) for s in snodes):
             # blend / construction surfaces: just keep the chart on the real one
             real = [s for s in snodes if s is not None and s.type not in (56, 59, 120)]
@@ -441,8 +506,41 @@ class Builder:
                 q = g.value(u, v)
                 out.append((q.x / MM, q.y / MM, q.z / MM))
             return out
-        g1, _ = self.surface(snodes[0])
-        g2, _ = self.surface(snodes[1])
+        touches = [self._touching(self.surface(s)[0]) for s in snodes]
+        found = self._snapped(touches[0], touches[1], pts, closed, per_segment)
+        off = [G.dist(found[min(i * per_segment, len(found) - 1)], p) * MM > 1e-3 for i, p in enumerate(pts)]
+        if any(off) and not closed:
+            return self._past_patches(found, pts, off, touches, per_segment)
+        return found
+
+    @staticmethod
+    def _past_patches(found, pts, off, touches, per_segment):
+        """An intersection whose chart runs on past the end of a surface's stored patch. Parasolid extends the
+        surface there; moved onto the patch, the exact chart points `off` end up elsewhere (MODEL 222: a fillet's
+        spine bent 1.8 mm aside). There the curve goes smoothly through the exact points instead, from the last
+        points that do lie on both patches."""
+        at = [0.0]
+        for a, b in zip(pts, pts[1:]):
+            at.append(at[-1] + G.dist(a, b) * MM)
+        kept, out = [], []
+        for i in range(len(pts)):
+            for k in range(per_segment if i + 1 < len(pts) else 1):
+                here = at[i] + (at[i + 1] - at[i]) * k / float(per_segment) if k else at[i]
+                q = found[i * per_segment + k]
+                if k == 0:
+                    q = pts[i] if off[i] else q
+                elif ((off[i] or off[i + 1])
+                      and any((touch(_v(q))[0] - _v(q)).Length > 1e-4 for touch in touches)):
+                    q = None
+                if q is not None:
+                    kept.append((here, _v(q)))
+                out.append((here, q))
+        curve = Part.BSplineCurve()
+        curve.interpolate(Points=[q for _here, q in kept], Parameters=[here for here, _q in kept])
+        return [q or tuple(x / MM for x in curve.value(here)) for here, q in out]
+
+    def _snapped(self, touch1, touch2, pts, closed, per_segment):
+        """The chart with `per_segment` points a segment, each moved onto both surfaces."""
         n = len(pts)
         segs = n if closed else n - 1
         dense = []
@@ -458,8 +556,76 @@ class Builder:
             i = min(len(dense) - 2, k) if len(dense) > 1 else 0
             j = i + 1 if len(dense) > 1 else 0
             tdir = _d(G.sub(dense[j], dense[i])) if j != i else V(1, 0, 0)
-            out.append(self._snap(g1, g2, _v(p), tdir))
+            out.append(self._snap(touch1, touch2, _v(p), tdir))
         return [(q.x / MM, q.y / MM, q.z / MM) for q in out]
+
+    @staticmethod
+    def _touching(g):
+        """x -> (nearest point, normal there) on a Part surface."""
+        def touch(x):
+            u, v = g.parameter(x)
+            return g.value(u, v), g.normal(u, v)
+        return touch
+
+    def _rolled(self, s):
+        """The rolling-ball blend this surface is, or is an offset of; None for any other surface."""
+        while s is not None and s.type == 60:
+            s = self.node(s["surface"])
+        return s if s is not None and s.type == 56 and (s["range"][0] or s["range"][1]) else None
+
+    def _spine_curve(self, blend):
+        key = ("spine", blend.index)
+        if key not in self._curve:
+            self._curve[key] = self._full_curve(self.node(blend["spine"]))
+        return self._curve[key]
+
+    def _on_rolled_surface(self, snodes, pts, closed):
+        """An intersection curve with a rolling-ball blend, or with an offset of one (the spine of a second
+        fillet that rolls on the first). Every point of such a surface is equally far from the first ball's
+        spine, so that distance is all the curve has to keep; the chart's few exact points give it."""
+        touches = []
+        for s in snodes:
+            blend = self._rolled(s)
+            if blend is None:
+                touches.append(self._touching(self.surface(s)[0]))
+                continue
+            spine = self._spine_curve(blend)
+            reach = [(p - spine.value(spine.parameter(p))).Length for p in map(_v, pts)]
+            if max(reach) - min(reach) > 0.005:
+                raise BuildError("the chart is not at one distance from the spine")
+            radius = sum(reach) / len(reach)
+
+            def touch(x, spine=spine, radius=radius):
+                foot = spine.value(spine.parameter(x))
+                out = x - foot
+                if out.Length < 1e-9:
+                    raise BuildError("on the spine")
+                out.normalize()
+                return foot + out * radius, out
+            touches.append(touch)
+        segments = len(pts) if closed else len(pts) - 1
+        found = self._snapped(touches[0], touches[1], pts, closed, max(8, 24 // segments))
+        for p in map(_v, found):              # two nearly tangent surfaces can send a point far along both
+            if any((touch(p)[0] - p).Length > 1e-3 for touch in touches):
+                raise BuildError("a point did not reach both surfaces")
+        return found
+
+    def _contact(self, support, g, c, radius):
+        """Where a ball of `radius` mm centred at `c` (metres) touches a support surface, in metres. On another
+        blend that is on the line to the nearest point of its spine, however far its patch reaches."""
+        blend = support if support.type == 56 and (support["range"][0] or support["range"][1]) else None
+        if blend is None:
+            return self._foot(g, _v(c))
+        spine = self._spine_curve(blend)
+        centre = _v(c)
+        foot = spine.value(spine.parameter(centre))
+        line = foot - centre
+        if line.Length < 1e-9:
+            return self._foot(g, centre)
+        line.normalize()
+        own = abs(blend["range"][0] or blend["range"][1]) * MM
+        q = min((centre + line * radius, centre - line * radius), key=lambda w: abs((w - foot).Length - own))
+        return (q.x / MM, q.y / MM, q.z / MM)
 
     def _blend_boundary_points(self, bb, chart, closed):
         """Exact boundary of a rolling-ball blend: where the ball touches the
@@ -467,17 +633,17 @@ class Builder:
         blend = self.node(bb["blend"])
         support = self.node(blend["surface"][1 - int(bb["boundary"])])
         r = blend["range"]
-        if support.type == 56 or not (r[0] or r[1]):
+        if not (r[0] or r[1]) or support.type == 56 and self._rolled(support) is None:
             raise BuildError("unsupported support for blend boundary")
-        g, _ = self.surface(support)
+        g = self.surface(support)[0] if support.type != 56 else None
         spine = self.node(blend["spine"])
         if spine.type in (38, 137):
             spts, sclosed = self.sample_curve(spine)
         elif spine.type in (31, 32):
-            spts = [G.curve_eval(self.t, spine, TWO_PI * i / 180.0) for i in range(180)]
+            spts, sclosed = [G.curve_eval(self.t, spine, TWO_PI * i / 180.0) for i in range(180)], True
         else:
             raise BuildError("spine type %s" % spine.name)
-        feet = [self._foot(g, _v(p)) for p in spts]
+        feet = [self._contact(support, g, p, abs(r[0] or r[1]) * MM) for p in spts]
         # keep only the stretch covered by the chart, in chart order
         i0 = min(range(len(feet)), key=lambda i: G.dist(feet[i], chart[0]))
         i1 = min(range(len(feet)), key=lambda i: G.dist(feet[i], chart[-1]))
@@ -498,11 +664,23 @@ class Builder:
         seg = feet[max(0, lo - 1):hi + 2]
         if i0 > i1:
             seg.reverse()
+        if sclosed and len(chart) > 2:
+            # both ways round join the ends; the chart's inner points say which one the edge takes
+            n = len(feet)
+            other = [feet[k % n] for k in range(hi - 1, lo + n + 2)]
+            if i0 <= i1:
+                other.reverse()
+
+            def astray(way):
+                return max(min(G.dist(p, q) for q in way) for p in chart[1:-1])
+            if astray(other) < astray(seg):
+                seg = other
         if len(seg) < 2:
             raise BuildError("boundary too short")
         # the chart ends are exact limits of the curve
-        seg[0], seg[-1] = chart[0], chart[-1]
-        return self._no_fold_back(seg)
+        first, last = chart[0], chart[-1]
+        inner = [q for q in seg[1:-1] if G.dist(q, first) > 2e-6 and G.dist(q, last) > 2e-6]   # 2 um: no room to turn
+        return self._no_fold_back([first] + inner + [last])
 
     @staticmethod
     def _no_fold_back(seg):
@@ -517,15 +695,13 @@ class Builder:
         return seg
 
     @staticmethod
-    def _snap(g1, g2, q, tdir, iters=12):
-        """Newton step onto the intersection of g1 and g2, staying in the plane
+    def _snap(touch1, touch2, q, tdir, iters=12):
+        """Newton step onto the intersection of two surfaces (see _touching), staying in the plane
         through q normal to the curve direction."""
         x = FreeCAD.Vector(q)
         for _ in range(iters):
-            u1, v1 = g1.parameter(x)
-            u2, v2 = g2.parameter(x)
-            p1, p2 = g1.value(u1, v1), g2.value(u2, v2)
-            n1, n2 = g1.normal(u1, v1), g2.normal(u2, v2)
+            p1, n1 = touch1(x)
+            p2, n2 = touch2(x)
             t = n1.cross(n2)
             if t.Length < 1e-9:
                 # tangent surfaces: settle for the midpoint of the two projections
@@ -686,6 +862,9 @@ class Builder:
             return g, False
         if ty == 68:
             prof = self.node(s["profile"])
+            ball = self._spun_sphere(s, prof)
+            if ball is not None:
+                return ball
             curve = self._full_curve(prof)
             g = Part.SurfaceOfRevolution(curve, _v(s["base"]), _d(s["axis"]))
             return g, True
@@ -702,6 +881,26 @@ class Builder:
             g = Part.OffsetSurface(bg, off)
             return g, bflip
         raise BuildError("unsupported surface type %s" % s.name)
+
+    def _spun_sphere(self, s, prof):
+        """(Sphere, flip) for half a circle spun about its own diameter, or None.
+
+        Spinning the whole circle, as _full_curve would, covers the ball twice: every point has two
+        parameters, and a dome between two loops (a cross-recessed screw head) keeps the wrong part."""
+        lo, hi = s["start_param"], s["end_param"]
+        if prof is None or prof.type != 31 or lo is None or hi is None or not 0 < hi - lo < math.pi + 1e-6:
+            return None
+        axis = G.unit(s["axis"])
+        off = G.sub(prof["centre"], s["base"])
+        off = G.sub(off, G.mul(axis, G.dot(off, axis)))
+        if G.norm(off) > 1e-9 or abs(G.dot(prof["normal"], axis)) > 1e-9:
+            return None                   # the centre is off the axis: a torus or a lemon
+        g = Part.Sphere()
+        g.Radius = prof["radius"] * MM
+        g.transform(_placement_matrix(prof["centre"], axis, prof["normal"]))
+        middle = 0.5 * (lo + hi)
+        outward = G.sub(G.curve_eval(self.t, prof, middle), prof["centre"])
+        return g, G.dot(G.surface_normal(self.t, s, middle, 0.0), outward) < 0
 
     def _periodic_surface(self, s, g):
         """Parasolid marks a closed B-surface direction periodic (a loft round a closed profile). Built as a plain
@@ -793,6 +992,8 @@ class Builder:
         else:
             g, flip = self.surface(snode)
             flip = self._orientation_flip(snode, g, flip, face)
+            if self._move_seams and snode.type in (51, 52):
+                g = self._clear_seam(g, face)
         reverse = (face["sense"] == "-") ^ (snode["sense"] == "-") ^ bool(flip)
         wires = []
         loop_edges = []
@@ -821,6 +1022,13 @@ class Builder:
             if w is None or not w.isClosed():
                 w = self._close_wire(edges)
             wires.append(w.reversed() if reverse and not approx else w)
+        hairline = self._hairline_face(loop_edges) if not approx else None
+        if hairline is not None:
+            u, v = (0.5 * sum(hairline.ParameterRange[i:i + 2]) for i in (0, 2))
+            across = g.normal(*g.parameter(hairline.valueAt(u, v))) * (-1 if reverse else 1)
+            if hairline.normalAt(u, v).dot(across) < 0:
+                hairline.reverse()
+            return hairline
         if not wires:
             f = g.toShape()
         else:
@@ -835,8 +1043,17 @@ class Builder:
                     if reverse:
                         cap.reverse()
                     return cap
+            before = self._tolerances(wires)
             f = self._bounded_face(g, wires)
             n_expected = sum(len(x) for x in loop_edges)
+            if snode.type in (51, 52):
+                f = self._seam_at_zero(g, f, wires)
+            if snode.type == 54 and g.__class__.__name__ == "SurfaceOfRevolution":
+                f = self._pointed_face(g, f, wires, before)
+            if snode.type == 50 and not f.isValid():
+                parted = self._parted_loops(g, loop_edges, reverse)
+                if parted is not None and self._face_ok(parted, n_expected) and parted.isValid():
+                    f = parted
             if (not approx and f.Area < 0 and not self._face_ok(f, n_expected)
                     and self._edges_on_face(f, 0.1)):
                 # Boundary runs the wrong way round this surface (seen on
@@ -849,6 +1066,8 @@ class Builder:
                 f_rev = self._bounded_face(g, [w.reversed() for w in wires])
                 if self._face_ok(f_rev, n_expected):
                     f = f_rev
+                    if snode.type == 56:
+                        reverse = not reverse     # a loop runs round its material: it knows the side better
             if not approx and g.__class__.__name__ == "BSplineSurface" and (
                     not self._face_ok(f, n_expected)
                     or self._stray_edges(g, f, [e for le in loop_edges for e in le])):
@@ -861,6 +1080,11 @@ class Builder:
                     if reverse:
                         band.reverse()
                     return band
+            if snode.type == 56 and not approx and not self._fits(f, n_expected):
+                wide = self._widened_face(face, snode, wires, f, n_expected, before)
+                if wide is not None:
+                    g, f, turned = wide
+                    reverse ^= turned
             if not approx and not self._face_ok(f, n_expected):
                 # Cut the surface with the boundary. If that leaves a piece with
                 # extra loops (a wrong chunk of surface: stray sheets on shoe
@@ -891,16 +1115,212 @@ class Builder:
             self.stats["approx_faces"] += 1
         return f
 
+    def _parted_loops(self, g, loop_edges, reverse):
+        """A flat face whose boundary comes back to a corner it has passed, parted there, or None. A hole that
+        touches the outline is one loop in SOLIDWORKS; OpenCASCADE needs two that share the corner (the end
+        caps of the Hiwin HGL25 blocks)."""
+        wires = []
+        try:
+            for edges in loop_edges:
+                run = []
+                for e in Part.Wire(edges).OrderedEdges:     # one wire, so that its edges share their corners
+                    run.append(e)
+                    end = e.lastVertex(True)
+                    for k, first in enumerate(run):
+                        if first.firstVertex(True).isSame(end):
+                            wires.append(Part.Wire(run[k:]))
+                            del run[k:]
+                            break
+                if run:
+                    return None
+            if len(wires) == len(loop_edges):
+                return None
+            return self._bounded_face(g, [w.reversed() for w in wires] if reverse else wires)
+        except Part.OCCError:
+            return None
+
+    def _clear_seam(self, g, face):
+        """This cylinder or cone turned about its axis so that its seam crosses the face's boundary as few times
+        as it can, away from every corner; `g` itself when its seam is as good already. A notch that reaches
+        over the seam otherwise leaves two separate patches, and OpenCASCADE keeps one of them."""
+        runs, corners = [], []
+        for edge_idx in self._face_edge_ids(face):
+            e = self.edge_shape(edge_idx)
+            span = e.LastParameter - e.FirstParameter
+            run = [g.parameter(e.valueAt(e.FirstParameter + span * k / 32.0))[0] for k in range(33)]
+            runs.append(run)
+            corners += [run[0], run[-1]]
+
+        def short(a, b):
+            return (b - a + math.pi) % TWO_PI - math.pi
+
+        def count(seam):
+            crossed = 0
+            for run in runs:
+                for a, b in zip(run, run[1:]):
+                    to_a, to_b = short(seam, a), short(seam, b)
+                    if (to_a < 0) != (to_b < 0) and abs(to_a - to_b) < math.pi:
+                        crossed += 1
+            return crossed, -min((abs(short(seam, c)) for c in corners), default=math.pi)
+
+        now, clear = count(0.0)
+        if not now and -clear > 0.01:
+            return g
+        best = min(count(TWO_PI * (k + 0.5) / 180.0) + (TWO_PI * (k + 0.5) / 180.0,) for k in range(180))
+        if best[0] >= now and -clear > 0.01:
+            return g
+        turned = g.copy()
+        turned.rotate(FreeCAD.Placement(g.Center, FreeCAD.Rotation(g.Axis, math.degrees(best[2])), V(0, 0, 0)))
+        return turned
+
+    def _hairline_face(self, loop_edges):
+        """A face between two edges that share both ends and never part by the sewing tolerance (the 0.001 mm
+        step between two end faces of a catalogue part), as a ruled strip; None for any other face.
+
+        Its sides have no length in the file, so cutting the surface along the two edges leaves a whole ring."""
+        if len(loop_edges) != 1 or len(loop_edges[0]) != 2:
+            return None
+        one, two = loop_edges[0]
+        try:
+            span = one.LastParameter - one.FirstParameter
+            if any(two.distToShape(Part.Vertex(one.valueAt(one.FirstParameter + span * k / 8.0)))[0]
+                   >= self.sew_tol for k in range(9)):
+                return None
+            strip = Part.makeRuledSurface(one, two)
+            face = strip.Faces[0]
+            return face if len(strip.Faces) == 1 and face.isValid() and face.Area > 0 else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _open_in_uv(f):
+        """True when a fillet face's boundary meets in space but not on its surface: the fillet runs out to a
+        point, where its whole width is one spot. The face then counts and draws as almost nothing."""
+        try:
+            if f.Surface.isUPeriodic() or f.Surface.isVPeriodic():
+                return False
+            u0, u1, v0, v1 = f.Surface.bounds()
+            for w in f.Wires:
+                ends = []
+                for e in w.OrderedEdges:
+                    curve, a, b = f.curveOnSurface(e)[:3]
+                    a, b = curve.value(a), curve.value(b)
+                    ends.append((b, a) if e.Orientation == "Reversed" else (a, b))
+                for (_, here), (there, _) in zip(ends, ends[1:] + ends[:1]):
+                    if abs(here.x - there.x) > 0.5 * (u1 - u0) or abs(here.y - there.y) > 0.5 * (v1 - v0):
+                        return True
+            return False
+        except Exception:
+            return False
+
     @staticmethod
     def _bounded_face(g, wires):
         sf = Part.ShapeFix.Face(g, 1e-6)
         # OCC 7.8 can crash in FixPeriodicDegenerated (cone apex), so it is
         # disabled; faces it would have repaired go through _split_face.
         sf.FixPeriodicDegeneratedMode = 0
+        before = {v.hashCode(): (v, v.Tolerance) for w in wires for v in w.Vertexes}
         for w in wires:
             sf.add(w)
         sf.perform()
-        return sf.face()
+        f = sf.face()
+        Builder._corners_back(f, before)
+        return f
+
+    @staticmethod
+    def _corners_back(f, before):
+        """Bounding a face can loosen its corners far more than it has to (MODEL 222: 2.2 mm, where 0.001 mm is enough).
+        Short edges next to such a corner are lost when the faces are sewn. Each corner gets back the tolerance it
+        had, or what this face needs when that is more."""
+        try:
+            loose = {h: t for h, (v, t) in before.items() if v.Tolerance > max(1.5 * t, 2e-4)}
+            if not loose:
+                return
+            need = dict(loose)
+            for w in f.childShapes(False, False):
+                for e in w.childShapes(False, False):
+                    if e.ShapeType != "Edge":
+                        continue
+                    line, a, b = f.curveOnSurface(e)[:3]
+                    curve = None if e.Degenerated else e.Curve
+                    for v in e.childShapes(False, False):
+                        h = v.hashCode()
+                        if h not in need:
+                            continue
+                        t = a if v.Orientation == "Forward" else b
+                        q = line.value(t)
+                        gap = (v.Point - f.Surface.value(q.x, q.y)).Length
+                        if curve is not None:
+                            gap = max(gap, (v.Point - curve.value(t)).Length)
+                        need[h] = max(need[h], 1.05 * gap + 1e-7, e.Tolerance)
+            for h in loose:
+                v = before[h][0]
+                if v.Tolerance > 1.5 * need[h]:
+                    v.fixTolerance(need[h], Part.Vertex)
+        except Exception:
+            pass
+
+    def _seam_at_zero(self, g, f, wires):
+        """A closed cylinder or cone face built again on the surface turned so that the face's own seam lies at
+        angle 0; `f` itself when it is a plain round face (two circles and the seam), has no seam, has it there
+        already or comes out any different.
+
+        OpenCASCADE cuts a face wrong (whole sides lost, invalid pieces) when its seam lies elsewhere and a
+        notch ends at the seam (AX108A, part2, 3d part)."""
+        try:
+            if len(f.Edges) <= 3:
+                return f
+            start = f.ParameterRange[0]
+            if min(start % TWO_PI, -start % TWO_PI) < 1e-6 or not f.isValid() \
+                    or not any(e.isSeam(f) for e in f.Edges):
+                return f
+            turned = g.copy()
+            turned.rotate(FreeCAD.Placement(g.Center, FreeCAD.Rotation(g.Axis, math.degrees(start)), V(0, 0, 0)))
+            again = self._bounded_face(turned, wires)
+            same = (again.isValid() and len(again.Edges) == len(f.Edges)
+                    and abs(again.Area - f.Area) <= 1e-6 * abs(f.Area))
+            return again if same else f
+        except Exception:
+            return f
+
+    def _pointed_face(self, g, f, wires, before):
+        """A face of an apple or lemon torus that ends in a point on the axis, built again on the part of the surface
+        between its two points; `f` itself when it doesn't end there or doesn't come out the same.
+
+        OpenCASCADE only closes a face properly at such a point when the surface ends there too. Otherwise the
+        face's edges miss their own lines (0.13 mm on HANDLE) and every cut through it is faulty."""
+        try:
+            tube, at, axis = g.BasisCurve, g.Location, g.Direction
+            if tube.__class__.__name__ != "Circle" or any(e.Degenerated for e in f.Edges):
+                return f
+            away = tube.Center - at
+            away = away - axis * away.dot(axis)                      # from the axis to the centre of the tube
+            if not 1e-9 < away.Length < tube.Radius:
+                return f
+            half = math.acos(-away.Length / tube.Radius)
+            out = tube.parameter(tube.Center + away.normalize() * tube.Radius)
+            ends = (out - half, out + half)
+            points = [tube.value(t) for t in ends]
+            if not any(v.Point.distanceToPoint(p) < 1e-3 for w in wires for v in w.Vertexes for p in points):
+                return f
+            middle = 0.5 * sum(f.ParameterRange[2:])
+            start = ends[0] if (middle - ends[0]) % TWO_PI < 2 * half else ends[1]
+            stop = ends[1] if start == ends[0] else ends[0] + TWO_PI
+            after = self._tolerances(wires)
+            self._put_back(before)
+            again = self._bounded_face(Part.SurfaceOfRevolution(Part.ArcOfCircle(tube, start, stop), at, axis), wires)
+            if (self._face_ok(again, len(f.Edges)) and again.normalAt(*self._middle(again)).dot(
+                    f.normalAt(*self._middle(f))) > 0 and abs(again.Area - f.Area) <= 0.01 * abs(f.Area)):
+                return again
+            self._put_back(after)
+        except Exception as exc:
+            self.log.info("a pointed torus face stays as it is: %s" % exc)
+        return f
+
+    @staticmethod
+    def _middle(f):
+        u0, u1, v0, v1 = f.ParameterRange
+        return 0.5 * (u0 + u1), 0.5 * (v0 + v1)
 
     @staticmethod
     def _revolution_cap(g, edges, pole):
@@ -1039,6 +1459,47 @@ class Builder:
         except Exception:
             return False
 
+    def _widened_face(self, face, s, wires, f, n_expected, before):
+        """(surface, face, whether its wires were turned) on the widened surface of a rolling-ball fillet
+        (_widened_arcs), when that suits the boundary better than `f`; else None.
+
+        Bounding a face loosens its edges and corners in place, so they get their tolerance `before` that back first.
+        A corner left at 2.2 mm (MODEL 222) swallows the short edges next to it."""
+        after = self._tolerances(wires)
+        sound, slack = self._face_ok(f, n_expected) and not self._open_in_uv(f), self._slack(f)
+        try:
+            g = self._rolling_ball(face, s, widened=True)
+            for turned in (False, True):
+                self._put_back(before)
+                f2 = self._bounded_face(g, [w.reversed() for w in wires] if turned else wires)
+                if (self._face_ok(f2, n_expected) and not self._open_in_uv(f2)
+                        and (not sound or self._slack(f2) < slack)):
+                    return g, f2, turned
+        except Exception as exc:
+            self.log.info("face %d: no wider fillet surface: %s" % (face["node_id"], exc))
+        self._put_back(after)
+        return None
+
+    @staticmethod
+    def _tolerances(wires):
+        """The tolerance of every edge and corner of `wires`, for _put_back."""
+        return [(x, x.Tolerance, kind) for w in wires for xs, kind in ((w.Edges, Part.Edge), (w.Vertexes, Part.Vertex))
+                for x in xs]
+
+    @staticmethod
+    def _put_back(tolerances):
+        for x, tolerance, kind in tolerances:
+            x.fixTolerance(tolerance, kind)
+
+    @staticmethod
+    def _slack(f):
+        """How far, in mm, a face's edges had to be loosened to lie on its surface."""
+        return f.getTolerance(1, Part.Edge)
+
+    def _fits(self, f, n_expected):
+        """A sound fillet face whose edges lie on it."""
+        return self._face_ok(f, n_expected) and not self._open_in_uv(f) and self._slack(f) < 0.005
+
     def _split_face(self, g, snode, loop_edges, reverse):
         """Cut an oversized patch of the surface with the face boundary; keep the
         piece on the material side of the first boundary edge."""
@@ -1157,10 +1618,12 @@ class Builder:
                 return self.exact_curve(spine)
             return self._full_curve(spine)
         key = ("blend", s.index)
+        if not depth:
+            key = ("blend face", s.index)         # only the stretch its own faces use
         if key not in self._surf:
             if depth > 4:
                 raise BuildError("blend chain too deep")
-            self._surf[key] = self._rolling_ball(face, s, depth + 1)
+            self._surf[key] = self._rolling_ball(face, s, depth)
         return self._surf[key]
 
     def approx_surface(self, face, s):
@@ -1182,21 +1645,25 @@ class Builder:
         filled = Part.makeFilledFace(edges)
         return filled.Surface
 
-    def _rolling_ball(self, face, s, depth=0):
+    def _rolling_ball(self, face, s, depth=0, widened=False):
         spine = self.node(s["spine"])
         s1, s2 = self.node(s["surface"][0]), self.node(s["surface"][1])
         r1, r2 = s["range"]
         radius = abs(r1 if r1 else r2)
         if radius <= 0:
             raise BuildError("zero blend radius")
-        g1 = self._support_surface(s1, face)
-        g2 = self._support_surface(s2, face)
+        g1 = self._support_surface(s1, face, depth + 1) if self._rolled(s1) is not s1 else None
+        g2 = self._support_surface(s2, face, depth + 1) if self._rolled(s2) is not s2 else None
         spts, closed = self._spine_points(spine, face)
+        if closed and not depth:
+            spts, closed = self._used_spine(spts, s)
         rows = []
-        for c in spts:
-            cv = _v(c)
-            q1 = self._foot(g1, cv)
-            q2 = self._foot(g2, cv)
+        contacts = [(self._contact(s1, g1, c, radius * MM), self._contact(s2, g2, c, radius * MM)) for c in spts]
+        if widened:
+            if closed:
+                raise BuildError("a closed spine has no end to run past")
+            rows = self._widened_arcs(spts, contacts, radius)
+        for c, (q1, q2) in zip(spts, contacts) if not rows else ():
             d1 = G.unit(G.sub(q1, c))
             d2 = G.unit(G.sub(q2, c))
             ang = math.acos(max(-1.0, min(1.0, G.dot(d1, d2))))
@@ -1224,6 +1691,53 @@ class Builder:
             except Exception:
                 pass
         return bs
+
+    @staticmethod
+    def _widened_arcs(spts, contacts, radius):
+        """The rows of a rolling-ball surface with its arcs drawn 6 degrees past both contacts, for a face that
+        cannot be cut from the surface between them.
+
+        The ball can lose a support before the spine ends: the nearest point of a patch that has run out is not a
+        contact, so the arcs jump and the surface folds beside the face. There the directions of the nearest good
+        spine point are carried along. And where a fillet runs out to a point its last arcs have no width."""
+        n = len(spts)
+        centres = [_v(c) for c in spts]
+        away = [[_v(q) - c for q in pair] for c, pair in zip(centres, contacts)]
+        size = radius * MM
+        good = [i for i in range(n) if all(abs(d.Length - size) < 1e-3 for d in away[i])]
+        if n < 4 or len(good) < 4:
+            raise BuildError("too few contacts")
+        along = []
+        for i in range(n):
+            before, after = centres[i] - centres[max(i - 1, 0)], centres[min(i + 1, n - 1)] - centres[i]
+            a, b = before.Length, after.Length
+            if a < 1e-9 and b < 1e-9:
+                raise BuildError("spine points coincide")
+            t = after * (a / b) + before * (b / a) if a > 1e-9 and b > 1e-9 else before + after
+            along.append(t.normalize())
+
+        def across(d, t):                       # d turned square to the spine
+            return (d - t * d.dot(t)).normalize()
+
+        def angle(i, j):                        # from the first contact to the second, about the spine
+            d1, d2 = (across(d, along[i]) for d in away[j])
+            return d1, math.atan2(d1.cross(d2).dot(along[i]), d1.dot(d2))
+
+        side = 1.0 if sum(angle(i, i)[1] for i in good) > 0 else -1.0
+        arcs = []
+        for i in range(n):
+            d1, turn = angle(i, i if i in good else min(good, key=lambda j: abs(j - i)))
+            arcs.append((d1, turn * side))
+        spare = math.radians(6)
+        rows = []
+        for c, t, (d1, turn) in zip(centres, along, arcs):
+            other = t.cross(d1) * side
+            row = []
+            for j in range(9):
+                a = -spare + (turn + 2 * spare) * j / 8.0
+                row.append(c + (d1 * math.cos(a) + other * math.sin(a)) * size)
+            rows.append(row)
+        return rows
 
     @staticmethod
     def _foot(g, pv):
@@ -1262,6 +1776,47 @@ class Builder:
         pts = [G.curve_eval(self.t, spine, rng[0] + (rng[1] - rng[0]) * i / (n - 1)) for i in range(n)]
         return pts, False
 
+    def _used_spine(self, pts, s):
+        """(points, closed): the stretch of a closed spine that the faces on this blend use, with a little to
+        spare at both ends; all of it when they go right round.
+
+        A fillet along part of an ellipse otherwise gets the whole ring as its surface, and a face that crosses
+        where the ring starts is cut out as everything but itself (a 2025 bracket: 932 mm2 for 72 mm2)."""
+        n = len(pts)
+        hit = [False] * n
+        for face in self.t.of_type(14):
+            if face["surface"] != s.index:
+                continue
+            for edge_idx in self._face_edge_ids(face):
+                e = self.edge_shape(edge_idx)
+                span = e.LastParameter - e.FirstParameter
+                before = None
+                for k in range(33):
+                    q = e.valueAt(e.FirstParameter + span * k / 32.0)
+                    p = (q.x / MM, q.y / MM, q.z / MM)
+                    at = min(range(n), key=lambda i: G.dist(pts[i], p))
+                    hit[at] = True
+                    if before is not None:
+                        step = (at - before + n // 2) % n - n // 2      # the short way round
+                        for i in range(abs(step)):
+                            hit[(before + (i if step > 0 else -i)) % n] = True
+                    before = at
+        if all(hit) or not any(hit):
+            return pts, True
+        best = (0, 0)
+        for i in range(n):
+            if hit[i] and not hit[(i + 1) % n]:
+                k = 1
+                while not hit[(i + k) % n]:
+                    k += 1
+                best = max(best, (k, i))
+        gap, last = best                          # pts[last] is used, and the next used one is gap further on
+        if gap < 4:
+            return pts, True
+        spare = min(3, (gap - 1) // 2)
+        first = last + gap - spare
+        return [pts[i % n] for i in range(first, last + n + spare + 1)], False
+
     @staticmethod
     def _resample(pts, closed, max_pts=60):
         if len(pts) <= max_pts:
@@ -1279,14 +1834,16 @@ class Builder:
             for f in shell_faces:
                 self.stats["faces"] += 1
                 try:
-                    built.append([f, self.face_shape(f)])
+                    built.append([f, self._ready.get(f.index) or self.face_shape(f)])
                 except Exception as exc:
                     self.stats["failed_faces"] += 1
                     self.log.warn("face %s skipped: %s" % (f["node_id"], exc))
         if not built:
             raise BuildError("no faces could be built")
+        first = {f.index: shape for f, shape in built}
         self._propagate_splits(built)
         body_type = body["body_type"] if body is not None else None
+        said = len(self.log.warnings)
         shape, kind = self._assemble([fs for _, fs in built], body_type)
         if (body_type == 1 and kind == "solid" and len(shells) > 1
                 and len(built) == sum(map(len, shells)) and len(shape.Solids) == len(shells)):
@@ -1300,38 +1857,105 @@ class Builder:
             if recovered is not None:
                 shape, self.last_appearance = recovered
                 self.log.info("closed the crossed bores using a source intersection as the cylinder seam")
+                del self.log.warnings[said:]             # "not a closed solid" no longer holds
+                return shape, "solid"
+            recovered = self._retry_clear_seams(body, shells, first)
+            if recovered is not None:
+                shape, self.last_appearance = recovered
+                self.log.info("closed the shell by moving the seams of its cylinders and cones")
+                del self.log.warnings[said:]             # "not a closed solid" no longer holds
+                return shape, "solid"
+            recovered = self._retry_to_vertices(body, shells, first)
+            if recovered is not None:
+                shape, self.last_appearance = recovered
+                self.log.info("closed the shell by running its edges to their vertices")
+                del self.log.warnings[said:]             # "not a closed solid" no longer holds
                 return shape, "solid"
             recovered = self._retry_trimmed_cylinder(body, shells, built, shape)
             if recovered is not None:
                 shape, self.last_appearance = recovered
                 self.log.info("closed the shell by moving a trimmed cylinder's seam")
+                del self.log.warnings[said:]             # "not a closed solid" no longer holds
                 return shape, "solid"
         if kind == "partial" and len(built) == sum(map(len, shells)):
             shape, kind = self._retry_wider_sewing(built, body_type, shape, kind)
+            if kind == "solid":
+                del self.log.warnings[said:]             # "not a closed solid" no longer holds
         self.last_appearance = self.appearance(body, built, shape)
         return shape, kind
 
     def _retry_wider_sewing(self, built, body_type, partial, kind):
         """Every face was built but a few edges stayed open (offset or blend faces whose
         intersection curves were approximated, as in some SOLIDWORKS 2025 parts). Sew again with
-        a wider tolerance; keep the result only when it is one valid closed solid with every face."""
-        saved = self.sew_tol
-        for tolerance in (0.05, 0.1, 0.2):
-            if tolerance <= saved:
-                continue
-            self.sew_tol = tolerance
+        a wider tolerance, the smallest that closes it; keep the result only when it is one valid closed solid
+        with every face. No tolerance closes a body with a broken face (AX-003: 3 s each)."""
+        if not all(fs.isValid() for _, fs in built):
+            return partial, kind
+        for tolerance in (1e-5, 1e-4, 1e-3, 0.01, 0.05):
             try:
-                result, closed = self._assemble([fs for _, fs in built], body_type)
+                result, closed = self._assemble([fs for _, fs in built], body_type, tolerance)
             except Exception as exc:
                 self.log.info("sewing at %g mm failed: %s" % (tolerance, exc))
                 continue
-            finally:
-                self.sew_tol = saved
             if (closed == "solid" and result.Solids and result.isValid()
                     and len(result.Faces) == len(built) and all(so.Volume > 0 for so in result.Solids)):
-                self.log.warn("closed the shell by sewing at %g mm" % tolerance)
+                self.log.info("closed the shell by sewing at %g mm" % tolerance)
                 return result, "solid"
         return partial, kind
+
+    def _retry_clear_seams(self, body, shells, first):
+        """Build the body again with every cylinder's and cone's seam where it crosses that face's boundary
+        least (_clear_seam). Kept only when it gives one valid closed solid with every face.
+        `first` holds the faces as built before; those that stay the same are used again."""
+        if self._move_seams:
+            return None
+        moved = set()
+        for face in shells[0]:
+            snode = self.node(face["surface"])
+            if snode.type in (51, 52):
+                g, _flip = self.surface(snode)
+                if self._clear_seam(g, face) is not g:
+                    moved.add(face.index)
+        if not moved:
+            return None
+        attempt = Builder(self.t, sew_tolerance=self.sew_tol)
+        attempt._move_seams = True
+        attempt._surf, attempt._curve, attempt._edge = self._surf, self._curve, dict(self._edge)
+        attempt._ready = {i: shape for i, shape in first.items() if i not in moved}
+        return self._closed_attempt(attempt, body, shells)
+
+    def _retry_to_vertices(self, body, shells, first):
+        """Build the faces again whose fitted edges stop a few um short of their vertices (_to_vertices)."""
+        if self._reach_vertices or self._move_seams:
+            return None
+        attempt = Builder(self.t, sew_tolerance=self.sew_tol)
+        attempt._reach_vertices = True
+        attempt._surf, attempt._curve = self._surf, self._curve
+        moved = set()
+        for face in shells[0]:
+            for edge_idx in self._face_edge_ids(face):
+                shape = self.edge_shape(edge_idx)
+                p0, p1 = self.edge_ends(self.node(edge_idx))
+                if self._to_vertices(shape, p0, p1) is not shape:
+                    moved.add(face.index)
+                else:
+                    attempt._edge[edge_idx] = shape
+        if not moved:
+            return None
+        attempt._ready = {i: shape for i, shape in first.items() if i not in moved}
+        return self._closed_attempt(attempt, body, shells)
+
+    def _closed_attempt(self, attempt, body, shells):
+        if any(not shape.isValid() for shape in attempt._ready.values()):
+            return None                       # a broken face that stays as it is: no other way closes the body
+        try:
+            result, kind = attempt.build_body(body, shells)
+            if (kind == "solid" and len(result.Solids) == 1 and len(result.Faces) == len(shells[0])
+                    and result.isClosed() and result.isValid() and result.Volume > 0):
+                return result, attempt.last_appearance
+        except Exception as exc:
+            self.log.info("another way to build the body failed: %s" % exc)
+        return None
 
     def _retry_trimmed_cylinder(self, body, shells, built, partial):
         """Try the opposite seam on cylinders where the first seam merged trim wires."""
@@ -1575,9 +2199,8 @@ class Builder:
         return ids
 
     @staticmethod
-    def _order_closed_pieces(eshape, parts):
+    def _order_closed_pieces(eshape, parts, tolerance=1e-4):
         """Orient a closed edge's split pieces by tangent and connected endpoints."""
-        tolerance = 1e-4
         if abs(sum(part.Length for part in parts) - eshape.Length) > tolerance:
             return []
 
@@ -1627,20 +2250,19 @@ class Builder:
             return []
         return ordered
 
-    def _pieces_on(self, fshape, eshape):
-        """Edges of a built face lying on a given XT edge, ordered start -> end."""
+    def _pieces_on(self, fshape, eshape, reach=1e-4):
+        """Edges of a built face lying within `reach` mm of a given XT edge, ordered start -> end."""
         out = []
         start = _start_point(eshape)
         c = eshape.Curve
         box = eshape.BoundBox
-        box.enlarge(1e-3)
+        box.enlarge(max(1e-3, reach))
         for fe in fshape.Edges:
             m = fe.valueAt(0.5 * (fe.FirstParameter + fe.LastParameter))
-            if not box.isInside(m) or eshape.distToShape(Part.Vertex(m))[0] > 1e-4:
+            if not box.isInside(m) or eshape.distToShape(Part.Vertex(m))[0] > reach:
                 continue
-            a, b = fe.valueAt(fe.FirstParameter), fe.valueAt(fe.LastParameter)
-            if (a - b).Length < 1e-9 and fe.Length < 1e-7:
-                continue  # degenerate
+            if fe.Length < min(1e-4, 0.5 * eshape.Length):
+                continue  # degenerate, or a crumb no longer than the reach of the test above
             if fe.isSeam(fshape) if hasattr(fe, "isSeam") else False:
                 continue
             out.append(fe)
@@ -1648,22 +2270,28 @@ class Builder:
             return out
         if eshape.isClosed():
             try:
-                return self._order_closed_pieces(eshape, out)
+                return self._order_closed_pieces(eshape, out, reach)
             except Exception:
                 return []  # Keep the original edge when no complete oriented chain is proven.
         # orient each piece along the XT edge and sort by distance travelled
+        period = c.period() if hasattr(c, "isPeriodic") and c.isPeriodic() else 0.0
+        middle = 0.5 * (eshape.FirstParameter + eshape.LastParameter)
+
+        def along(point):
+            t = c.parameter(point)
+            if period:                    # an arc that runs over the circle's own start
+                t += period * round((middle - t) / period)
+            return -t if eshape.Orientation == "Reversed" else t
+
         ordered = []
         for fe in out:
             a, b = _start_point(fe), _start_point(fe.reversed())
             try:
-                ta, tb = c.parameter(a), c.parameter(b)
-                key_a, key_b = ta, tb
-                forward = (tb > ta) == (eshape.Orientation != "Reversed")
+                key_a, key_b = along(a), along(b)
             except Exception:
                 key_a, key_b = (a - start).Length, (b - start).Length
-                forward = key_b > key_a
-            piece = fe if forward else fe.reversed()
-            ordered.append(((a - start).Length if forward else (b - start).Length, piece))
+            forward = key_b > key_a
+            ordered.append((min(key_a, key_b), fe if forward else fe.reversed()))
         ordered.sort(key=lambda x: x[0])
         return [pc for _, pc in ordered]
 
@@ -1688,7 +2316,8 @@ class Builder:
             eshape = self._edge.get(eid)
             if eshape is None:
                 continue
-            counts = [self._pieces_on(fs, eshape) for _, fs in items]
+            reach = max(1e-4, (self.node(eid).get("tolerance") or 0.0) * MM * 1.5)     # as in edge_shape
+            counts = [self._pieces_on(fs, eshape, reach) for _, fs in items]
             n = [len(x) for x in counts]
             if n[0] == n[1] or min(n) == 0:
                 continue
@@ -1741,13 +2370,45 @@ class Builder:
                 return cut.Solids[0]
         except Part.OCCError:
             pass
+        # OCC's volume of a spline face can be off by more than that check allows. The stored shells
+        # are the boundary already: put them in one solid, the inner ones turned inside out.
+        try:
+            inner = [hole.Shells[0].copy() for hole in holes]
+            for shell in inner:
+                shell.reverse()
+            solid = Part.makeSolid(Part.Compound([outer.Shells[0]] + inner))
+            if (len(solid.Shells) == len(shells) and len(solid.Faces) == len(shape.Faces)
+                    and solid.isValid() and 0 < solid.Volume < outer.Volume):
+                return solid
+        except Part.OCCError:
+            pass
         return shape
 
-    def _assemble(self, faces, body_type):
+    @staticmethod
+    def _least_damaged(solid, shell):
+        """ShapeFix can break a good face (a flat one whose hole touches its edge is no longer drawn).
+        Return the solid of the shell as it was sewn when that has fewer broken faces."""
+        try:
+            plain = Part.Solid(shell)
+            broken = [sum(1 for f in s.Faces if not f.isValid()) for s in (solid, plain)]
+            if plain.isClosed() and len(plain.Faces) == len(solid.Faces) and broken[1] < broken[0]:
+                return plain
+        except Part.OCCError:
+            pass
+        return solid
+
+    def _assemble(self, faces, body_type, gap=None):
+        """The faces joined into a solid. FreeCAD's sewShape() ignores the tolerance it is given and joins only what
+        is within 1e-6 mm; `gap` sews wider, on a copy scaled down so that the gap is 1e-6 (HANDLE: the corners
+        of two faces 8e-6 mm apart left the whole body open)."""
         comp = Part.Compound(faces)
         sewn = comp.copy()
         try:
+            if gap:
+                sewn.scale(1e-6 / gap)
             sewn.sewShape(self.sew_tol)
+            if gap:
+                sewn.scale(gap / 1e-6)
         except Exception as exc:
             self.log.warn("sewing failed: %s" % exc)
         shells = sewn.Shells
@@ -1764,6 +2425,7 @@ class Builder:
         solids = []
         open_shells = []
         for sh in shells:
+            sewn_shell = sh
             try:
                 fix = Part.ShapeFix.Shell(sh)
                 fix.perform()
@@ -1778,6 +2440,8 @@ class Builder:
                 fs = Part.ShapeFix.Solid(so)
                 fs.perform()
                 so = fs.solid()
+                if not so.isValid():
+                    so = self._least_damaged(so, sewn_shell)
                 solids.append(so)
             except Exception as exc:
                 self.log.warn("solid creation failed: %s" % exc)
@@ -1815,6 +2479,9 @@ def build_all(transmit, log=None, sew_tolerance=0.01):
     for body, shells in b.bodies():
         try:
             shape, kind = b.build_body(body, shells)
+            shape, pieces = threadturns.split(shape, b.log) if kind == "solid" else (shape, None)
+            if pieces and b.last_appearance["faces"]:
+                b.last_appearance["faces"] = [c for c, n in zip(b.last_appearance["faces"], pieces) for _ in range(n)]
             out.append((shape, kind, body))
             b.appearances.append(b.last_appearance)
         except Exception as exc:

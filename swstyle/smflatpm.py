@@ -79,8 +79,15 @@ def _flat_refs(value):
     return out
 
 
-def _point_on(src, sub):
-    """(a point inside, normal) of the face src.sub now, or None."""
+def _to_part(fp, src):
+    """The placement that takes src's shape into the part's own coordinates, which the flat is made in: the shape
+    of the body itself, or of another object, has the place it was moved or turned to in it."""
+    from . import smedgegeom
+    return fp.Body.getGlobalPlacement().inverse().multiply(smedgegeom._body_placement(src))
+
+
+def _point_on(fp, src, sub):
+    """(a point inside, normal) of the face src.sub now, in the part's own coordinates, or None."""
     from .smnormalcut import inside_point
     try:
         name = sub.split(".")[-1]
@@ -89,35 +96,47 @@ def _point_on(src, sub):
         face = src.Shape.getElement(name)
         if face.Surface.TypeId != "Part::GeomPlane":
             return None
-        return inside_point(face), face.normalAt(0, 0)
+        at = _to_part(fp, src)
+        return at.multVec(inside_point(face)), at.Rotation.multVec(face.normalAt(0, 0))
     except Exception:
         return None
 
 
-def follow(obj):
-    """FixedPoint / FixedNormal and ExcludePoints from the picked faces as they are now (FixedRef,
-    ExcludeRefs), so the picks stay on their faces when an edit before the flat moves them."""
+def asked(obj):
+    """What the Flat-Pattern asks for, with FixedPoint / FixedNormal and ExcludePoints from the picked faces as they
+    are now (FixedRef, ExcludeRefs), so the picks stay on their faces when an edit before the flat moves them.
+    A copy: exporting a DXF must not change the part."""
+    from types import SimpleNamespace
+    out = SimpleNamespace(**{n: getattr(obj, n) for n in (
+        "FixedPoint", "FixedNormal", "ExcludePoints", "MergeFaces", "SimplifyBends", "CornerTreatment", "ShowSlit")
+        if hasattr(obj, n)})
     if not hasattr(obj, "FixedRef"):
-        return
+        return out
     try:
         ref = obj.FixedRef
         if ref is not None and ref[1]:
-            got = _point_on(ref[0], ref[1][0])
+            got = _point_on(obj, ref[0], ref[1][0])
             if got is not None:
-                p, n = got
-                if (p - obj.FixedPoint).Length > 1e-9 or (n - obj.FixedNormal).Length > 1e-9:
-                    obj.FixedPoint, obj.FixedNormal = p, n
+                out.FixedPoint, out.FixedNormal = got
         refs = _flat_refs(obj.ExcludeRefs)
         pts = list(obj.ExcludePoints)
         if refs and len(refs) == len(pts):
-            new = []
-            for (src, sub), p in zip(refs, pts):
-                got = _point_on(src, sub)
-                new.append(got[0] if got is not None else p)
-            if any((a - b).Length > 1e-9 for a, b in zip(new, pts)):
-                obj.ExcludePoints = new
+            found = [_point_on(obj, src, sub) for src, sub in refs]
+            out.ExcludePoints = [g[0] if g is not None else p for g, p in zip(found, pts)]
     except Exception as _fw_err:
         _fw_log("smflatpm.py:follow", _fw_err)
+    return out
+
+
+def follow(obj):
+    """Write what asked finds into the Flat-Pattern, for its page and its picks."""
+    if not hasattr(obj, "FixedRef"):
+        return
+    now = asked(obj)
+    if (now.FixedPoint - obj.FixedPoint).Length > 1e-9 or (now.FixedNormal - obj.FixedNormal).Length > 1e-9:
+        obj.FixedPoint, obj.FixedNormal = now.FixedPoint, now.FixedNormal
+    if any((a - b).Length > 1e-9 for a, b in zip(now.ExcludePoints, obj.ExcludePoints)):
+        obj.ExcludePoints = now.ExcludePoints
 
 
 def fixed(obj, tip_shape):
@@ -158,7 +177,8 @@ def shape_for(obj, tip, thickness):
 
 
 def _clean(wire, simplify, corners, tol):
-    """The wire with curved non-arc edges straightened and tiny edges dropped; None when nothing changes."""
+    """The wire with the curves that simplify(point on it) picks straightened and tiny edges dropped; None when
+    nothing changes."""
     wire = Part.Wire(Part.__sortEdges__(wire.Edges))
     vs = [v.Point for v in wire.OrderedVertexes]
     edges = wire.OrderedEdges
@@ -169,7 +189,8 @@ def _clean(wire, simplify, corners, tol):
     for i, e in enumerate(edges):
         a, b = vs[i], vs[i + 1]
         kind = e.Curve.TypeId
-        if simplify and kind not in ("Part::GeomLine", "Part::GeomCircle") and (a - b).Length > 1e-7:
+        if simplify and kind not in ("Part::GeomLine", "Part::GeomCircle") and (a - b).Length > 1e-7 \
+                and simplify(e.valueAt((e.FirstParameter + e.LastParameter) / 2.0)):
             out.append(["line", a, b])
             changed = True
         elif kind == "Part::GeomLine":
@@ -177,12 +198,21 @@ def _clean(wire, simplify, corners, tol):
         else:
             out.append(["edge", e])
     if corners and len(out) > 3:
+        # a tear relief is a slit thinner than that: its end and its mouth stay, or the flange behind it is lost
+        slits = []
+        for i, cur in enumerate(out):
+            prev, nxt = out[i - 1], out[(i + 1) % len(out)]
+            if cur[0] == prev[0] == nxt[0] == "line" and (cur[1] - cur[2]).Length < tol + 1e-7:
+                d1, d2 = prev[2] - prev[1], nxt[2] - nxt[1]
+                if d1.Length > tol and d2.Length > tol and d1.normalize().dot(d2.normalize()) < -0.99:
+                    slits += [cur[1], prev[1], nxt[2]]
         # drop a tiny line between two lines: its neighbours meet at its middle
         i = 0
         while i < len(out) and len(out) > 3:
             cur = out[i]
             prev, nxt = out[i - 1], out[(i + 1) % len(out)]
-            if cur[0] == "line" and (cur[1] - cur[2]).Length < tol and prev[0] == "line" and nxt[0] == "line":
+            if cur[0] == "line" and (cur[1] - cur[2]).Length < tol and prev[0] == "line" and nxt[0] == "line" \
+                    and not any((cur[k] - q).Length < 1e-7 for q in slits for k in (1, 2)):
                 m = (cur[1] + cur[2]) * 0.5
                 prev[2], nxt[1] = m, m
                 del out[i]
@@ -222,8 +252,9 @@ def _slits(folds, thickness):
     return cuts
 
 
-def finish(obj, shape, folds, normal, point, thickness):
-    """The flat after Merge faces, Simplify bends, Corner treatment and Show slit."""
+def finish(obj, shape, folds, normal, point, thickness, in_bend):
+    """The flat after Merge faces, Simplify bends, Corner treatment and Show slit. in_bend(point) keeps Simplify bends
+    to the bends: a sheet with a spline or an ellipse in its outline lost that too."""
     if not hasattr(obj, "MergeFaces"):
         return shape
     from .smflatten import _plane_face
@@ -238,7 +269,8 @@ def finish(obj, shape, folds, normal, point, thickness):
         name = _plane_face(shape, normal, point)
         if name:
             f = shape.getElement(name)
-            wires = [_clean(w, obj.SimplifyBends, obj.CornerTreatment, min(0.01, t * 0.005)) for w in f.Wires]
+            wires = [_clean(w, in_bend if obj.SimplifyBends else None, obj.CornerTreatment, min(0.01, t * 0.005))
+                     for w in f.Wires]
             if any(w is not None for w in wires):
                 ws = [n if n is not None else o for n, o in zip(wires, f.Wires)]
                 try:
@@ -393,21 +425,24 @@ class Panel:
         el = obj.Shape.getElement(sub)
         self.error.setText("")
         fp = self.fp
+        from . import smedgegeom
+        to_part = _to_part(fp, obj)
         if self.active is self.grain:
             if not sub.startswith("Edge") or el.Curve.TypeId != "Part::GeomLine":
                 return self._err("The grain direction must be a straight edge.")
-            fp.GrainDirection = el.Vertexes[-1].Point - el.Vertexes[0].Point
+            fp.GrainDirection = to_part.Rotation.multVec(el.Vertexes[-1].Point - el.Vertexes[0].Point)
             self.grain.clear()
             self.grain.addItem("Edge <1>")
             return
         if not sub.startswith("Face"):
             return
         from .smnormalcut import inside_point
-        p = at if at is not None else inside_point(el)
+        p = smedgegeom.click(doc_name, name, sub, at)
+        p = to_part.multVec(p if p is not None else inside_point(el))
         if self.active is self.face:
             if el.Surface.TypeId != "Part::GeomPlane":
                 return self._err("The fixed face must be a flat face.")
-            fp.FixedPoint, fp.FixedNormal = p, el.normalAt(0, 0)
+            fp.FixedPoint, fp.FixedNormal = p, to_part.Rotation.multVec(el.normalAt(0, 0))
             if hasattr(fp, "FixedRef"):
                 fp.FixedRef = (obj, [sub])
             self.face.clear()

@@ -15,6 +15,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+from . import viewpixel
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
@@ -90,7 +91,7 @@ class Tags(QtCore.QObject):
                 continue
             lab = self._label(name, vp)
             try:
-                x, y = view.getPointOnViewport(at)
+                x, y = viewpixel.on_screen(view, at)
                 dpr = vp.devicePixelRatioF()
                 lab.adjustSize()
                 lab.move(int(x / dpr) + 12, int(vp.height() - y / dpr) - lab.height() - 12)

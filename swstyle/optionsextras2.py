@@ -103,12 +103,62 @@ def _pieces(doc, new):
     return out
 
 
+def face_looks(objs):
+    """[(face, its look)] of imported objects, to put the colors back when their faces are sewn: that gives the faces another
+    order. [] when all have one look."""
+    out = []
+    try:
+        for o in objs:
+            looks = list(getattr(o.ViewObject, "ShapeAppearance", None) or ())
+            faces = o.Shape.Faces
+            if looks and faces:
+                out += zip(faces, looks if len(looks) == len(faces) else looks[:1] * len(faces))
+    except Exception as _fw_err:
+        _fw_log("optionsextras2.py:face_looks", _fw_err)
+        return []
+    return out if len({_colors(m) for _f, m in out}) > 1 else []
+
+
+def _colors(look):
+    return tuple(round(c, 4) for c in look.DiffuseColor[:3]) + (round(look.Transparency, 4),)
+
+
+def keep_looks(obj, was):
+    """Gives each face of obj the look that the face at its place had (was, see face_looks)."""
+    if not was or obj.ViewObject is None or not obj.Shape.Faces:
+        return
+    try:
+        import bisect
+        from . import saveas
+        rows = sorted(((f.CenterOfMass, f.Area, k) for k, (f, _m) in enumerate(was)), key=lambda r: r[0].x)
+        places, near = [r[0].x for r in rows], 1e-5 * max(obj.Shape.BoundBox.DiagonalLength, 1.0)
+        boxes, looks = None, []
+        for f in obj.Shape.Faces:
+            at, area = f.CenterOfMass, f.Area
+            first, last = bisect.bisect_left(places, at.x - near), bisect.bisect_right(places, at.x + near)
+            found = [k for p, a, k in rows[first:last]
+                     if (p - at).Length <= near and abs(a - area) <= 1e-4 * max(a, area)]
+            if not found:                   # a piece of a face, or one that was repaired
+                if boxes is None:
+                    boxes = [g.BoundBox for g, _m in was]
+                    for box in boxes:
+                        box.enlarge(0.5 + 0.02 * box.DiagonalLength)
+                found = [saveas._face_under(f, [g for g, _m in was], boxes)]
+            looks.append(was[found[0]][1])
+        now = list(obj.ViewObject.ShapeAppearance)
+        if [_colors(m) for m in looks] != [_colors(m) for m in now]:
+            obj.ViewObject.ShapeAppearance = looks
+    except Exception as _fw_err:
+        _fw_log("optionsextras2.py:keep_looks", _fw_err)
+
+
 def _knit(faces, solid):
     """The faces sewn together; with solid, each closed shell made a solid. None when nothing joined."""
     import Part
     shape = Part.Compound(faces)
     try:
-        shape.sewShape()
+        from . import sewtol
+        shape = sewtol.joined(faces)
     except Exception as _fw_err:
         _fw_log("optionsextras2.py:knit", _fw_err)
         return None
@@ -130,7 +180,11 @@ def _knit(faces, solid):
             except Exception:
                 made = None
         parts.append(made if made is not None else sh)
-    loose = [f for f in shape.Faces if not any(f.isSame(g) for sh in shells for g in sh.Faces)]
+    held = {}
+    for sh in shells:
+        for g in sh.Faces:
+            held.setdefault(g.hashCode(), []).append(g)
+    loose = [f for f in shape.Faces if not any(f.isSame(g) for g in held.get(f.hashCode(), ()))]
     parts += loose
     return parts[0] if len(parts) == 1 else Part.Compound(parts)
 
@@ -200,6 +254,7 @@ def knit_imported(doc, new):
 def check_imported(doc, before):
     """The new objects of an import: knit loose surfaces, repair invalid shapes, offer Import Diagnostics."""
     new = [o for o in doc.Objects if o.Name not in before and hasattr(o, "Shape") and o.TypeId == "Part::Feature"]
+    was, shapes = face_looks(new), {o.Name: o.Shape.hashCode() for o in new}
     try:
         new = knit_imported(doc, new)
     except Exception as error:
@@ -222,6 +277,8 @@ def check_imported(doc, before):
                 App.Console.PrintMessage("Import: %s had errors and was repaired.\n" % obj.Label)
         try:
             from . import importdiag
+            if _unknit() and not obj.Shape.Shells and not obj.Shape.Solids:
+                continue            # faces left apart on purpose: healing would sew them
             if importdiag.problems(obj.Shape):
                 faulty.append(obj)
         except Exception as _fw_err:
@@ -229,6 +286,9 @@ def check_imported(doc, before):
     if faulty and _kept("Import", "Automatically run Import Diagnostics - healing", True):
         # fh236: SolidWorks heals on import when this is on, and asks only about what is still faulty
         faulty = [o for o in faulty if not _auto_heal(o)]
+    for obj in new:
+        if was and shapes.get(obj.Name) != obj.Shape.hashCode():
+            keep_looks(obj, was)
     if faulty:
         log.append(("diagnostics", faulty[0].Label))
         if App.GuiUp and not os.environ.get("FREEWORKS_QUIET"):
@@ -257,8 +317,34 @@ def _name_imported(doc, objs):
             _fw_log("optionsextras2.py:name_imported", _fw_err)
 
 
+def _mesh_solids(shape):
+    """The closed shells of a sewn mesh as solids, a shell inside another as its hollow. None when one is open."""
+    import Part
+    from . import safesolid
+    shells = shape.Shells
+    if not shells or not all(sh.isClosed() for sh in shells) or sum(len(sh.Faces) for sh in shells) != len(shape.Faces):
+        return None
+    solids = [safesolid.solid(sh) for sh in shells]
+    for s in solids:
+        if s.Volume < 0:
+            s.reverse()
+    around, boxes = [], [s.BoundBox for s in solids]        # around, of each: those it lies in
+    for i, s in enumerate(solids):
+        corner = s.Vertexes[0].Point
+        around.append([k for k, other in enumerate(solids) if k != i and boxes[k].isInside(boxes[i])
+                       and other.isInside(corner, 1e-6, False)])
+    out = []
+    for i, s in enumerate(solids):
+        if len(around[i]) % 2:
+            continue            # a hollow: added to its body
+        hollows = [solids[k] for k in range(len(solids)) if len(around[k]) == len(around[i]) + 1 and i in around[k]]
+        out.append(safesolid.solid(Part.Compound(s.Shells + [h.Shells[0].reversed() for h in hollows])) if hollows else s)
+    return (out[0] if len(out) == 1 else Part.Compound(out)) if all(s.isValid() for s in out) else None
+
+
 def mesh_to_body(mesh, solid, tolerance=0.05):
-    """A Part shape from a mesh: one planar face per triangle, sewn; a solid when solid and the faces close."""
+    """A Part shape from a mesh: one planar face per triangle, sewn; a solid when solid and the faces close, one for
+    each closed body in the mesh."""
     import Part
     shape = Part.Shape()
     shape.makeShapeFromMesh(mesh.Topology, tolerance, True)
@@ -268,7 +354,11 @@ def mesh_to_body(mesh, solid, tolerance=0.05):
         _fw_log("optionsextras2.py:sew", _fw_err)
     if solid:
         try:
-            body = Part.Solid(Part.Shell(shape.Faces))
+            from . import safesolid
+            body = _mesh_solids(shape)
+            if body is not None:
+                return body
+            body = safesolid.solid(Part.Shell(shape.Faces))
             if body.isValid() and body.Volume < 0:
                 body.reverse()
             if body.isValid():
@@ -285,10 +375,36 @@ MESH_UNIT_MM = {"Millimeters": 1.0, "Centimeters": 10.0, "Meters": 1000.0, "Inch
 UNITLESS_MESH = (".stl", ".obj", ".off", ".ply")
 
 
-def _scale_mesh_import(doc, before, ext=None):
+def mesh_unit_factor():
+    return MESH_UNIT_MM.get(str(_kept("Import", "Unit (STL, OBJ, OFF, PLY)", "Millimeters")), 1.0)
+
+
+PLY_UNIT = re.compile(rb"^comment[ \t]+units?[ \t]*[:=]?[ \t]*([A-Za-z]+)[ \t]*\r?$", re.I | re.M)
+PLY_UNIT_MM = {"mm": 1.0, "cm": 10.0, "m": 1000.0, "in": 25.4, "ft": 304.8, "microns": 0.001,
+               **{name.lower(): mm for name, mm in MESH_UNIT_MM.items()}}
+
+
+def ply_unit(path):
+    """(name, mm) of the unit a PLY names in its header, as "comment Unit: Inches" that Save As writes; None when it
+    names none."""
+    if os.path.splitext(str(path))[1].lower() != ".ply":
+        return None
+    try:
+        with open(path, "rb") as f:
+            head = f.read(65536).partition(b"end_header")[0]
+    except OSError:
+        return None
+    found = PLY_UNIT.search(head)
+    name = found.group(1).decode("ascii") if found else ""
+    return (name, PLY_UNIT_MM[name.lower()]) if name.lower() in PLY_UNIT_MM else None
+
+
+def _scale_mesh_import(doc, before, ext=None, path=""):
     """imp117: Import > Mesh body options > Unit (SolidWorks'): an STL / OBJ / OFF / PLY carries no unit, so its
-    numbers are read in the unit picked (an STL written in inches comes in at its size, not 25.4 times too small)."""
-    factor = MESH_UNIT_MM.get(str(_kept("Import", "Unit (STL, OBJ, OFF, PLY)", "Millimeters")), 1.0)
+    numbers are read in the unit picked (an STL written in inches comes in at its size, not 25.4 times too small).
+    A PLY that names its unit is read in that one."""
+    named = ply_unit(path)
+    factor = named[1] if named else mesh_unit_factor()
     if factor == 1.0 or (ext is not None and ext not in UNITLESS_MESH):
         return 0
     n = 0
@@ -302,16 +418,18 @@ def _scale_mesh_import(doc, before, ext=None):
             n += 1
         except Exception as _fw_err:
             _fw_log("optionsextras2.py:mesh_unit", _fw_err)
-    if n:
+    if n and named:
+        App.Console.PrintMessage("Import: read in %s, the unit the file names.\n" % named[0])
+    elif n:
         App.Console.PrintMessage("Import: read in %s (Options > Import > Mesh body options > Unit).\n"
                                  % _kept("Import", "Unit (STL, OBJ, OFF, PLY)", "Millimeters"))
     return n
 
 
-def check_mesh_imported(doc, before, ext=None):
+def check_mesh_imported(doc, before, ext=None, path=""):
     """export87: Import > Mesh body options > Import as (SolidWorks): Graphics Body keeps FreeCAD's mesh object;
     Solid Body and Surface Body replace it by a Part body of its triangles (an open mesh gives a surface body)."""
-    _scale_mesh_import(doc, before, ext)
+    _scale_mesh_import(doc, before, ext, path)
     mode = str(_kept("Import", "Import as", "Graphics Body"))
     if mode not in ("Solid Body", "Surface Body"):
         return []
@@ -335,7 +453,7 @@ def check_mesh_imported(doc, before, ext=None):
         body.Label = label
         if colour is not None and body.ViewObject is not None:
             body.ViewObject.ShapeColor = colour
-        kind = "solid" if shape.ShapeType == "Solid" else "surface"
+        kind = "solid" if shape.Solids else "surface"
         log.append(("mesh " + kind, label))
         if mode == "Solid Body" and kind != "solid":
             App.Console.PrintWarning("Import: %s is not closed, so it was made a surface body.\n" % label)
@@ -355,12 +473,19 @@ def _file_name(obj):
     return obj.Label
 
 
+def _unknit():
+    return _kept("Import", "Solid and Surface", "Try forming solid(s)") == "Do not knit"
+
+
 def _auto_heal(obj):
-    """Import Diagnostics' Heal All on an imported body; True when nothing faulty is left."""
+    """Import Diagnostics' Heal All on an imported body; True when nothing faulty is left. The open sides of a surface
+    body are not filled: a tube, a cup or two sheets at an angle came in as a solid with faces the file does not have.
+    Heal All on the Import Diagnostics page still fills them."""
     try:
         from . import importdiag
         before = importdiag.problems(obj.Shape)
-        healed = importdiag.heal_all(obj.Shape)
+        solids = obj.Shape.Solids
+        healed = importdiag.heal_all(obj.Shape, fill=bool(solids) and sum(len(s.Faces) for s in solids) >= len(obj.Shape.Faces))
         left = importdiag.problems(healed)
         if left < before and not healed.isNull():
             obj.Shape = healed
@@ -400,9 +525,17 @@ def _wrap(module, name):
         docname = args[0] if args else kw.get("docname")
         doc = App.getDocument(docname) if docname and docname in App.listDocuments() else None
         before = {o.Name for o in doc.Objects} if doc is not None else set()
-        out = fn(filename, *args, **kw)
+        ext = os.path.splitext(str(filename))[1].lower()
+        out = bodies = None
+        if module.__name__ == "Mesh" and ext in (".3mf", ".amf"):
+            from . import tmfread
+            bodies = tmfread.read(str(filename))
+        if bodies is None:
+            out = fn(filename, *args, **kw)
+        else:                   # with its unit and every copy; as FreeCAD's: open() makes a document, insert() takes one
+            tmfread.insert(App.newDocument() if name == "open" else doc or App.ActiveDocument or App.newDocument(),
+                           str(filename), bodies)
         try:
-            ext = os.path.splitext(str(filename))[1].lower()
             if ext in (".step", ".stp", ".iges", ".igs", ".brep", ".brp"):
                 target = doc or App.ActiveDocument
                 if target is not None:
@@ -410,7 +543,7 @@ def _wrap(module, name):
             elif ext in MESH_EXTS:
                 target = doc or App.ActiveDocument
                 if target is not None:
-                    check_mesh_imported(target, before, ext)
+                    check_mesh_imported(target, before, ext, str(filename))
         except Exception as error:
             App.Console.PrintLog("FreeCAD import check: %s\n" % error)
         return out
@@ -1479,8 +1612,9 @@ def apply_through(doc=None, tick=False):
     else:
         docs = [App.getDocument(n) for n in App.listDocuments()]
     now = []
-    from . import docgen
+    from . import cleanfiles, docgen
     for d in docs:
+        was = cleanfiles._modified(d)
         objects = d.Objects
         if tick:
             # A tick only looks for view-only changes (a body made transparent): after a document change it
@@ -1511,6 +1645,7 @@ def apply_through(doc=None, tick=False):
                 _through.discard(key)
             if key in _through:
                 now.append(obj.Name)
+        cleanfiles._keep_modified(d, was)       # no edit of the file: neither after a Save nor by the Shift key
         if tick:
             _THROUGH_GEN[(d.Name, on)] = docgen.generation()    # after our own Selectable writes
     return now
@@ -1639,7 +1774,11 @@ def _safe_open_edges(doc):
         return              # the document closed before the timer fired
     try:
         if name in App.listDocuments():
+            from . import cleanfiles
+            was = cleanfiles._modified(doc)
             apply_open_edges(doc)
+            cleanfiles._keep_modified(doc, was)     # only a color on the screen: a part with a surface was marked
+                                                    # as changed right after every Save
     except Exception as error:
         App.Console.PrintLog("FreeCAD: open edges: %s\n" % error)
 

@@ -205,6 +205,19 @@ def _lock(d):
     return path
 
 
+def wrong_freecad(root, version):
+    """Why the FreeWorks in folder root can't run on the FreeCAD in use ("" = it can). FreeCAD leaves out an add-on whose
+    package.xml asks for another FreeCAD, without a word to the user, so such an update is not installed."""
+    if App.Metadata(os.path.join(root, "package.xml")).supportsCurrentFreeCAD():
+        return ""
+    have = [int(n) for n in App.Version()[:3]]
+    least = boot._package_field("freecadmin", root)
+    if least and boot.parse_version(least)[0] > tuple(have):
+        return "FreeWorks %s needs FreeCAD %s or newer, and this is FreeCAD %s. Update FreeCAD first." \
+            % (version, least, ".".join(map(str, have)))
+    return "FreeWorks %s is not made for FreeCAD %s. Wait for a newer FreeWorks." % (version, ".".join(map(str, have)))
+
+
 def stage(info, progress=None):
     """Downloads, verifies and stages info for the next start (pending.json is written last, so a partial copy is
     never applied). progress(done, total) may raise Cancelled. Returns the staged version."""
@@ -249,6 +262,9 @@ def stage(info, progress=None):
         if boot.compare_versions(version, info["tag"]) != 0:
             raise extupdate.UpdateError("the download says version %s, the release says %s; not installed"
                                         % (version or "?", info["tag"]))
+        wrong = wrong_freecad(root, version)
+        if wrong:
+            raise extupdate.UpdateError(wrong)
         staged = os.path.join(d, "staged")
         boot._set_aside(staged)
         boot._move(root, staged)        # r5: a rename, not a second copy of the whole add-on

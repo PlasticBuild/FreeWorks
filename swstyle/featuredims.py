@@ -2,10 +2,8 @@
 """SolidWorks' Show Feature Dimensions (Annotations folder, or Document Properties > Detailing >
 Display filter > Feature dimensions): every feature's dimensions shown in the 3D view at once.
 
-Shown here: each sketch dimension of the sketches the part's features are built on (lengths,
-radii, diameters and angles, at the geometry they measure) and the depth of each Pad and Pocket
-(at the middle of the profile, out along the depth), in SolidWorks' dimension blue. They follow
-every rebuild while the setting is on.
+Shown here: the dimensions each feature has when it is selected (featuredimshow), with their lines and
+arrows. They follow every rebuild while the setting is on. A double-click on one opens Modify.
 """
 
 _FW_SEEN = set()
@@ -44,6 +42,8 @@ def _geo_point(sk, geo, pos):
         if pos in (1, 2, 3):
             return sk.getPoint(geo, pos)
         g = sk.Geometry[geo]
+        if g.TypeId == "Part::GeomPoint":
+            return App.Vector(g.X, g.Y, 0)
         if hasattr(g, "StartPoint") and hasattr(g, "EndPoint") and not hasattr(g, "Radius"):
             return (g.StartPoint + g.EndPoint) * 0.5
         if hasattr(g, "Center") and hasattr(g, "Radius"):
@@ -144,8 +144,10 @@ def labels_in_planes(doc):
             continue
         pl = sk.getGlobalPlacement()
         for i, c in enumerate(sk.Constraints):
-            if c.Type not in DATUMS or not getattr(c, "Driving", True) or c.First < 0:
+            if c.Type not in DATUMS or not getattr(c, "Driving", True) or c.InVirtualSpace:
                 continue
+            if c.First < 0 and not (c.Type in ("DistanceX", "DistanceY") and c.Second >= 0):
+                continue                # (from the origin to a point shows too, whichever of them is named first)
             if c.Type in ("Distance", "DistanceX", "DistanceY") and c.Second >= 0 and c.Second != c.First:
                 a, b = _geo_point(sk, c.First, c.FirstPos), _geo_point(sk, c.Second, c.SecondPos)
                 p = (a + b) * 0.5 if a is not None and b is not None else a or b
@@ -178,21 +180,17 @@ def labels_in_planes(doc):
     return out
 
 
-def _model_text_size(doc):
-    """Dimension text in the model: about 1/30 of the part's size, 2 to 12 mm."""
-    diag = 0.0
-    for o in doc.Objects:
-        try:
-            if o.isDerivedFrom("PartDesign::Body") and not o.Shape.isNull():
-                diag = max(diag, o.Shape.BoundBox.DiagonalLength)
-        except Exception as _fw_err:
-            _fw_log("featuredims.py:188", _fw_err)
-    return max(2.0, min(12.0, diag / 30.0 if diag else 3.5))
+def _view(gdoc):
+    """The model's window, also when a drawing sheet of the same file is in front. None: it is closed."""
+    for view in (gdoc.ActiveView, *gdoc.mdiViewsOfType("Gui::View3DInventor")):
+        if hasattr(view, "getSceneGraph"):
+            return view
+    return None
 
 
 def _root(gdoc):
     try:
-        return gdoc.ActiveView.getSceneGraph()
+        return _view(gdoc).getSceneGraph()
     except Exception:
         return None
 
@@ -206,73 +204,125 @@ def _remove(gdoc):
             root.removeChild(i)
 
 
+def _features(doc):
+    """The features that stand in the model now: not suppressed, not rolled back, of a body that is shown."""
+    out = []
+    for body in doc.findObjects("PartDesign::Body"):
+        if body.ViewObject is None or not body.ViewObject.Visibility:
+            continue
+        group = body.Group
+        end = group.index(body.Tip) + 1 if body.Tip in group else len(group)
+        out += [o for o in group[:end] if o.isDerivedFrom("PartDesign::Feature") and not getattr(o, "Suppressed", False)]
+    return out
+
+
+class _All:
+    """The dimensions of all features of a document, each drawn as when that feature alone is selected: with its
+    extension lines and arrows, the text one size on the screen. Drawn again after a turn or a zoom."""
+
+    def __init__(self, doc):
+        self.name = doc.Name
+        self.dims = []
+        self.node = self.view = self.timer = None
+        self.sensors = []
+
+    def draw(self):
+        from pivy import coin
+        from . import featuredimshow
+        self.clear()
+        doc = App.listDocuments().get(self.name)
+        gdoc = Gui.getDocument(self.name) if doc is not None else None
+        root = _root(gdoc)
+        if root is None:
+            return
+        self.view = _view(gdoc)
+        editing = gdoc.getInEdit()
+        if editing is not None and editing.Object.isDerivedFrom("Sketcher::SketchObject"):
+            return                  # an open sketch has its own dimensions, and is worked on alone
+        self.node = coin.SoSeparator()
+        self.node.setName(NODE)
+        seen = set()
+        for feature in _features(doc):
+            one = featuredimshow._Shown()
+            one.among, one.seen, one.window = self.node, seen, self.view
+            try:
+                self.dims += one.show(feature)
+            except Exception as _fw_err:
+                _fw_log("featuredims.py:draw", _fw_err)
+        root.addChild(self.node)
+
+    def follow(self):
+        """Watches the camera."""
+        from pivy import coin
+        from PySide import QtCore
+        from . import safetimer
+        self.timer = QtCore.QTimer()
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(safetimer.calm(self._turned))
+        camera = self.view.getCameraNode()
+        for field in (camera.orientation, camera.height if hasattr(camera, "height") else camera.position):
+            sensor = coin.SoFieldSensor(lambda *_: self.timer.start(140), None)
+            sensor.setPriority(0)
+            sensor.attach(field)
+            self.sensors.append(sensor)
+
+    def _turned(self):
+        if self.node is not None and _ALL.get(self.name) is self:
+            self.draw()
+
+    def clear(self):
+        if self.node is not None:
+            try:
+                root = self.view.getSceneGraph()
+                if root.findChild(self.node) >= 0:
+                    root.removeChild(self.node)
+            except Exception as _fw_err:        # its view is closed
+                _fw_log("featuredims.py:clear", _fw_err)
+        self.node, self.dims = None, []
+
+    def close(self):
+        for sensor in self.sensors:
+            sensor.detach()
+        self.sensors = []
+        if self.timer is not None:
+            self.timer.stop()
+        self.clear()
+
+
+_ALL = {}       # document's name: _All
+
+
+def shown_dims(doc):
+    """What stands in the view of doc, to be clicked."""
+    return list(_ALL[doc.Name].dims) if doc.Name in _ALL else []
+
+
 def refresh(doc=None):
     """Draw (or take away) the feature dimensions of the document as its setting says."""
-    from pivy import coin
     docs = [doc] if doc is not None else list(App.listDocuments().values())
     shown = 0
     for d in docs:
+        if d.Name in _ALL:
+            _ALL.pop(d.Name).close()
         try:
             gdoc = Gui.getDocument(d.Name)
         except Exception:
             continue
         _remove(gdoc)
-        if not on(d):
+        if not on(d) or _root(gdoc) is None:
             continue
-        root = _root(gdoc)
-        if root is None:
-            continue
-        sep = coin.SoAnnotation()             # drawn after the part, over it
-        sep.setName(NODE)
-        pick = coin.SoPickStyle()
-        pick.style = coin.SoPickStyle.UNPICKABLE
-        sep.addChild(pick)
-        try:
-            depth = coin.SoDepthBuffer()      # drawn over the part, as SolidWorks shows dimensions
-            depth.test = False
-            sep.addChild(depth)
-        except Exception as _fw_err:
-            _fw_log("featuredims.py:234", _fw_err)
-        col = coin.SoBaseColor()
-        try:    # the Options colour scheme's Dimensions, Imported (Driving)
-            from .featuredimshow import driving_color
-            col.rgb = driving_color()
-        except Exception:
-            col.rgb = BLUE
-        sep.addChild(col)
-        font = coin.SoFont()
-        font.size = 14
-        sep.addChild(font)
-        flat = flat_to_screen()
-        if not flat:
-            size = _model_text_size(d)
-            font3 = coin.SoFont()
-            font3.size = size
-        for text, p, rot in labels_in_planes(d):
-            s = coin.SoSeparator()
-            t = coin.SoTranslation()
-            t.translation = (p.x, p.y, p.z)
-            s.addChild(t)
-            if flat:
-                txt = coin.SoText2()
-                txt.string.setValues(0, len(text.split("\n")), text.split("\n"))
-                txt.justification = coin.SoText2.CENTER
-            else:
-                r = coin.SoRotation()
-                r.rotation.setValue(*rot.Q)
-                s.addChild(r)
-                s.addChild(font3)
-                txt = coin.SoAsciiText()
-                txt.string.setValues(0, len(text.split("\n")), text.split("\n"))
-                txt.justification = coin.SoAsciiText.CENTER
-            s.addChild(txt)
-            sep.addChild(s)
-            shown += 1
-        root.addChild(sep)
+        every = _ALL[d.Name] = _All(d)
+        every.draw()
+        every.follow()
+        shown += len(every.dims)
     return shown
 
 
 class _Watch:
+    def slotDeletedDocument(self, doc):
+        if doc.Name in _ALL:
+            _ALL.pop(doc.Name).close()
+
     def slotRecomputedDocument(self, doc):
         if on(doc):
             from PySide import QtCore
@@ -281,6 +331,19 @@ class _Watch:
     def slotFinishRestoreDocument(self, doc):
         from PySide import QtCore
         QtCore.QTimer.singleShot(600, lambda name=doc.Name: _later(name))
+
+
+class _Edit:
+    """A sketch is opened or left."""
+
+    def slotInEdit(self, vobj):
+        from PySide import QtCore
+        doc = getattr(getattr(vobj, "Object", None), "Document", None)     # (an assembly's view has no Object)
+        name = getattr(doc, "Name", None)
+        if name in _ALL:
+            QtCore.QTimer.singleShot(0, lambda: _later(name))
+
+    slotResetEdit = slotInEdit
 
 
 def _later(name):
@@ -296,8 +359,9 @@ _watch = []
 
 def install():
     if not _watch:
-        _watch.append(_Watch())
+        _watch.extend((_Watch(), _Edit()))
         App.addDocumentObserver(_watch[0])
+        Gui.addDocumentObserver(_watch[1])
         # FreeCAD 1.1 sends no restore signals to Python: restorehook reports opened files instead
         from . import restorehook
         restorehook.on_restored(_watch[0].slotFinishRestoreDocument)

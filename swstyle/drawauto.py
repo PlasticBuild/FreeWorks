@@ -154,6 +154,8 @@ def _isometric(page, shapes, front):
     d, x = D.ORIENTATIONS["Isometric"]
     try:
         v = D.new_view(page, shapes, D._unit(d), D._unit(x), (w * 0.78, h * 0.66), float(page.Scale))
+        from . import drawpartcfg
+        drawpartcfg.placed(v)
         D._name_orientation(v, "Isometric")
         return v
     except Exception as error:
@@ -163,9 +165,10 @@ def _isometric(page, shapes, front):
 
 def holes(shapes):
     """(centre, axis) of each round hole of shapes: a cylindrical face whose axis lies outside the solid."""
+    from . import drawviews
     out = []
     for o in shapes:
-        sh = getattr(o, "Shape", o)
+        sh = drawviews.placed_shape(o) if hasattr(o, "Shape") else o
         for f in getattr(sh, "Faces", []):
             cyl = f.Surface
             if type(cyl).__name__ != "Cylinder":
@@ -192,7 +195,7 @@ def _sheet_point(view, p):
     from . import drawings as D
     from . import drawviews as DV
     d, x, y = D.view_frame(view)
-    c = DV.model_centre(view)
+    c = DV.placed_centre(view)
     x0, y0 = D.view_position(view)
     k = DV.view_scale(view)
     return x0 + k * (p - c).dot(x), y0 + k * (p - c).dot(y)

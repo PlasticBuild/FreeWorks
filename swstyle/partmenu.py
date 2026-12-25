@@ -38,6 +38,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+from . import viewpixel
 import math
 
 import os
@@ -157,7 +158,7 @@ def _vertex_first(view, where, info):
         radius = float(App.ParamGet("User parameter:BaseApp/Preferences/View").GetFloat("PickRadius", 5.0))
         best = None
         for v in element.Vertexes:
-            x, y = view.getPointOnViewport(v.Point)
+            x, y = viewpixel.on_screen(view, v.Point)
             d = ((x - where[0]) ** 2 + (y - where[1]) ** 2) ** 0.5
             if d <= radius and (best is None or d < best[0]):
                 best = (d, v)
@@ -191,7 +192,7 @@ def owner_feature(doc, name, sub):
             obj = obj.Tip or obj
         try:
             from . import contextbar
-            found = contextbar.owner_feature(obj, sub)
+            found = contextbar.picked_feature(obj, sub)
             if found is not None:
                 return found
         except Exception as _fw_err:
@@ -270,6 +271,11 @@ def export_dxf(item):
         shape = None
     if shape is None or shape.isNull():
         return None
+    body = obj if obj.TypeId == "PartDesign::Body" else next(
+        (b for b in obj.InList if b.TypeId == "PartDesign::Body"), obj)
+    from . import exportguard
+    if exportguard.blocked(T_EXPORT_DXF, [body], rebuild=False):
+        return None
     # rtdxf100: SolidWorks starts the file name from the part's, in the part's folder
     folder = os.path.dirname(d.FileName) if d.FileName else os.path.expanduser("~")
     stem = os.path.splitext(os.path.basename(d.FileName))[0] if d.FileName else d.Label
@@ -286,8 +292,6 @@ def export_dxf(item):
             from . import smdxf
             Gui.Selection.clearSelection()
             Gui.Selection.addSelection(d.Name, obj.Name, item[2])
-            body = obj if obj.TypeId == "PartDesign::Body" else next(
-                (b for b in obj.InList if b.TypeId == "PartDesign::Body"), obj)
             if smdxf.start_part(d, path, [body]) is not None:
                 return path
         except Exception as _fw_err:
@@ -776,8 +780,8 @@ def _adopt_solid(obj, sub):
         base = next((o for o in body.Group if o.TypeId == "PartDesign::FeatureBase"), None)
         if base is None or base.Shape.isNull() or len(base.Shape.Edges) != len(obj.Shape.Edges):
             raise RuntimeError("no base feature")
-        if obj.ViewObject is not None:
-            obj.ViewObject.Visibility = False
+        from . import solidbody
+        solidbody.hand_over(body, obj)
         doc.commitTransaction()
     except Exception as error:
         doc.abortTransaction()
@@ -893,7 +897,7 @@ def bar_entries(shell, obj, sub, given):
                                  lambda o=obj: _edit_python(o), freezebar.can_edit(obj))
         if e is None and key == "Rollback":
             from . import rollbackbar
-            owner = contextbar.owner_feature(obj, sub) if sub else obj
+            owner = contextbar.picked_feature(obj, sub) if sub else obj
             if owner is not None and owner.TypeId == "Sketcher::SketchObject":
                 from . import fmmenu
                 owner = fmmenu.sketch_owner(owner) or owner      # a sketch rolls back to before its feature
@@ -1079,7 +1083,7 @@ class ViewMode(QtCore.QObject):
             dx, dy = p.x() - self.last.x(), p.y() - self.last.y()
             self.last = p
             try:
-                move(self.kind, dx, dy, self.widget.height())
+                move(self.kind, dx, dy, viewpixel.across(self.widget.width(), self.widget.height()))
             except Exception as error:
                 App.Console.PrintWarning("FreeCAD: view mode: %s\n" % error)
             return True
@@ -1093,7 +1097,7 @@ _mode = []
 
 
 def move(kind, dx, dy, height):
-    """One step of a view mode for a drag of (dx, dy) pixels."""
+    """One step of a view mode for a drag of (dx, dy) pixels; height = the pixels the camera's height spans (viewpixel.across)."""
     from pivy import coin
     view = _view()
     cam = view.getCameraNode()

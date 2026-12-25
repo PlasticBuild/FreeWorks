@@ -30,6 +30,8 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import collections
+
 import FreeCAD as App
 
 PROPERTY = "FreeWorksAutoRefs"
@@ -60,24 +62,67 @@ def _ref(geo):
         return ""
 
 
-def _links(sketch):
-    """(object name, element) behind every external geometry, in geo order (-3, -4, ...).
-    One link can give several geometries (an intersection), and they carry its "Box.Face1" ref;
-    stock 1.1.4 leaves the ref of a projected vertex empty, so such a geometry takes the next
-    link in order."""
-    links = _link_list(sketch)
-    out, j = [], -1
-    for geo in sketch.ExternalGeo[2:]:
-        ref = _ref(geo)
-        if "." in ref:
-            name, element = ref.split(".", 1)
-            key = (name, _element(element))
-            hit = next((k for k in range(max(j, 0), len(links)) if links[k] == key), None)
-            j = hit if hit is not None else j + 1
+def _lost(geo):
+    try:
+        import Sketcher
+        return bool(Sketcher.ExternalGeometryFacade(geo).testFlag("Missing"))
+    except Exception:
+        return False
+
+
+Owner = collections.namedtuple("Owner", "obj sub link")
+
+
+def _own_name(shape, name, sub):
+    """The name a sketch keeps the curves of a link under: the object's, and the element's own when it has one."""
+    short = _element(sub)
+    try:
+        own = shape.getElementMappedName(short)
+    except Exception:
+        own = None
+    own = own[0] if isinstance(own, (tuple, list)) else own
+    if own and own != short and not own.startswith(";"):
+        own = ";" + own
+    return "%s.%s" % (name, own or short)
+
+
+def owners(sketch):
+    """What each external geometry (-3, -4, ...) was taken from: (object, element, number of its link), the link None when
+    FreeCAD has lost the element. ExternalGeometry has one link for all the edges of a face and none for a lost edge,
+    whose curve stays where it was: the place in one list says nothing about the other. So they are paired by the name
+    the curves carry; the order only counts for a name that is new since the last rebuild."""
+    links, names, shapes = [], {}, {}
+    for obj, subs in sketch.ExternalGeometry:
+        for sub in (subs if isinstance(subs, (list, tuple)) else (subs,)):
+            try:
+                shape = shapes.get(obj.Name) or shapes.setdefault(obj.Name, obj.Shape)
+                names.setdefault(_own_name(shape, obj.Name, sub), len(links))
+            except Exception as _fw_err:
+                _fw_log("fwsketch/references.py:owners", _fw_err)
+            links.append((obj, sub))
+    groups = []                                 # [ref, how many curves, lost, link]
+    for geo in list(sketch.ExternalGeo)[2:]:
+        ref, lost = _ref(geo), _lost(geo)
+        if groups and ref and groups[-1][0] == ref and groups[-1][2] == lost:
+            groups[-1][1] += 1
         else:
-            j += 1
-        out.append(links[j] if 0 <= j < len(links) else (None, None))
+            groups.append([ref, 1, lost, None if lost else names.get(ref)])
+    left = [k for k in range(len(links)) if k not in {g[3] for g in groups}]
+    out = []
+    for ref, count, lost, k in groups:
+        if k is None and not lost and left:
+            k = left.pop(0)
+        if k is not None:
+            out += [Owner(links[k][0], links[k][1], k)] * count
+        else:
+            name, _dot, element = ref.partition(".")
+            out += [Owner(sketch.Document.getObject(name) if name else None, element, None)] * count
     return out
+
+
+def _links(sketch):
+    """(object name, element) behind every external geometry, in geo order (-3, -4, ...); (None, None) for a lost one."""
+    return [(o.obj.Name, _element(o.sub)) if o.link is not None else (None, None) for o in owners(sketch)]
 
 
 def _record(sketch):
@@ -113,9 +158,9 @@ def _binder_name(sketch, name):
         obj = sketch.Document.getObject(name)
         if body is None or obj is None:
             return None
-        for o in body.Group:
-            if getattr(o, "FWExtRefOf", None) is obj:
-                return o.Name
+        from .. import convertentities
+        known = convertentities.extref_of(body, obj)
+        return known.Name if known is not None else None
     except Exception as _fw_err:
         _fw_log("fwsketch/references.py:119", _fw_err)
     return None
@@ -194,6 +239,10 @@ def add(sketch, obj, element):
     if geo is not None:
         return geo
     try:
+        from .. import convertentities
+        source = sketch.Document.getObject(name)
+        if source is not None and convertentities.reads_off(sketch, source):
+            raise ValueError
         sketch.addExternal(name, _element(element))
     except ValueError:
         # outside the sketch's Body: through its hidden ExtRef binder (same element names)
@@ -227,21 +276,50 @@ def _used(sketch):
     return used
 
 
+def _drop_lost(sketch):
+    """Deletes the curves of lost elements that no relation uses: nothing is left to repair, and the sketch would stay
+    marked as dangling. A converted ellipse or spline (a defining reference) is a line of the sketch and stays."""
+    import Sketcher
+    count = 0
+    while True:
+        curves = [Sketcher.ExternalGeometryFacade(geo) for geo in list(sketch.ExternalGeo)[2:]]
+        refs = {curves[-g - 3].Ref for g in _used(sketch) if 0 <= -g - 3 < len(curves)}
+        k = next((k for k, curve in enumerate(curves) if curve.testFlag("Missing") and curve.Ref not in refs
+                  and not curve.testFlag("Defining")), None)
+        if k is None:
+            break
+        sketch.delExternal(k)               # all curves of a face go with one of them
+        if len(sketch.ExternalGeo) - 2 >= len(curves):
+            break
+        count += 1
+    if count:
+        left = {_key(name, element) for name, element in _link_list(sketch)}
+        lost = {o.obj.Name for o in owners(sketch) if o.link is None and o.obj is not None}
+        _store(sketch, [key for key in _record(sketch) if key in left or key.split(".")[0] in lost])
+    return count
+
+
 def prune(sketch):
     """Deletes the automatic references no relation uses (SolidWorks keeps no copy of the edge);
     returns how many. Run it inside the caller's undo step, after a relation is deleted."""
+    lost = 0
+    try:
+        lost = _drop_lost(sketch)
+    except Exception as _fw_err:
+        _fw_log("fwsketch/references.py:drop_lost", _fw_err)
     used = _used(sketch)
     links = _links(sketch)
     gone = {links[-g - 3] for g in automatic(sketch) if g not in used}
     gone -= {links[-g - 3] for g in used if 0 <= -g - 3 < len(links)}  # a link's other geometry is used
     if not gone:
-        return 0
+        return lost
     keys = _record(sketch)
     order = _link_list(sketch)
     for k in sorted((order.index(link) for link in gone), reverse=True):
         name, element = order[k]
         types = list(sketch.ExternalTypes)
-        sketch.delExternal(k)  # the link's index: the higher ones go first, the rest keep theirs
+        sketch.delExternal(links.index((name, element)))        # by a curve's number; the others of its link go with it
+        links = [link for link in links if link != (name, element)]
         if len(types) > k and list(sketch.ExternalTypes) == types:
             # stock 1.1.4 leaves ExternalTypes unshifted, so an intersection link would pass its
             # type to the next one (which then goes missing)
@@ -249,4 +327,6 @@ def prune(sketch):
         if _key(name, element) in keys:
             keys.remove(_key(name, element))
     _store(sketch, keys)
-    return len(gone)
+    from . import neighbours
+    neighbours.prune(sketch, {name for name, _element in gone})
+    return lost + len(gone)

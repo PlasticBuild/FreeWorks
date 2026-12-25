@@ -24,6 +24,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import hashlib
 import os
 
 import FreeCAD as App
@@ -35,15 +36,51 @@ try:
 except ImportError:
     Gui = None
 
+from . import bodynames
 from . import simplefeature as sf
 from .simplefeature import Field
 
 V = App.Vector
 AXES = ["Z", "X", "Y"]
+_LETTERS = str.maketrans("0123456789", "ghijklmnop")       # FreeCAD counts with digits at the end of a name
 
 
-def _hidden_read(path):
-    """(solids, surfaces, meta) of the part file."""
+def _own_names(obj, shape):
+    """shape, of obj in the part that is read, with names of its own for its faces, edges and corners.
+
+    FreeCAD writes the names of a shape with numbers from its document's table. Brought into another document they are
+    looked up in the table of that one, where the numbers are something else's. So each name becomes a word made from what the
+    element is in its own part (picktrail): the same after every change there, and no other element's. An element that
+    cannot be told from another one gets none."""
+    from . import picktrail
+    trails = picktrail.Trails(obj, shape)
+    names, twice = {}, set()
+    for kind, count in (("Face", len(shape.Faces)), ("Edge", len(shape.Edges)), ("Vertex", len(shape.Vertexes))):
+        for i in range(1, count + 1):
+            trail = trails.of("%s%d" % (kind, i))
+            if trail is None:
+                continue
+            text = "%s %d %s %s" % (obj.Document.Uid, obj.ID, kind, trail[0])
+            word = "Part" + hashlib.sha1(text.encode()).hexdigest()[:16].translate(_LETTERS)
+            if word in names:
+                twice.add(word)
+            names[word] = "%s%d" % (kind, i)
+    out = shape.copy()
+    out.Hasher = None       # the table of the other document
+    out.ElementMap = {word: sub for word, sub in names.items() if word not in twice}
+    return out
+
+
+def _named(obj, shape):
+    try:
+        return _own_names(obj, shape)
+    except Exception as _fw_err:
+        _fw_log("insertpart.py:names", _fw_err)
+        return shape
+
+
+def _hidden_read(path, names=False):
+    """(solids, surfaces, meta) of the part file. names: its elements get names that hold in another document."""
     ext = os.path.splitext(path)[1].lower()
     if ext in (".step", ".stp", ".iges", ".igs", ".brep", ".brp"):
         shape = Part.read(path)
@@ -56,11 +93,11 @@ def _hidden_read(path):
         bodies = [o for o in doc.Objects if o.TypeId == "PartDesign::Body"]
         shapes = []
         if bodies:
-            shapes = [b.Shape for b in bodies if not b.Shape.isNull()]
+            shapes = [_named(b, b.Shape) if names else b.Shape for b in bodies if not b.Shape.isNull()]
         else:
             for o in doc.Objects:
                 if o.isDerivedFrom("Part::Feature") and not o.InList and not o.Shape.isNull():
-                    shapes.append(o.Shape)
+                    shapes.append(_named(o, o.Shape) if names else o.Shape)
         solids, surfaces = [], []
         for s in shapes:
             solids += [x.copy() for x in s.Solids]
@@ -170,6 +207,40 @@ def _placement(obj):
     return App.Placement(V(obj.Position), App.Rotation(axis, float(obj.Angle)))
 
 
+GIVEN = set()       # (document, feature) of parts whose Cached shape is taken as it is, once (derivedrepair)
+
+
+def own(obj):
+    """obj's elements get names of their own from now on."""
+    obj.addProperty("App::PropertyBool", "OwnNames", "Insert Part", "The elements have names of their own")
+    obj.setEditorMode("OwnNames", 2)
+    obj.OwnNames = True
+
+
+def _read_bodies(obj, path, names):
+    """(bodies, meta) that the part file gives with obj's Transfer choices."""
+    solids, surfaces, meta = _hidden_read(path, names)
+    extras = meta.pop(EXTRA, {})
+    bodies = (solids if obj.SolidBodies else []) + (surfaces if obj.SurfaceBodies else [])
+    return bodies + [g.copy() for g in _transfer_extras(obj, extras)], meta
+
+
+def both(obj):
+    """obj's shape as its original gives it now, with FreeCAD's names and with names of its own."""
+    path = obj.File.strip()
+    active = App.ActiveDocument
+    doc = None
+    if not any(os.path.normcase(d.FileName or "") == os.path.normcase(path) for d in App.listDocuments().values()):
+        doc = App.openDocument(path, hidden=True)       # opened once for the two readings
+    try:
+        return [Part.makeCompound([b.copy() for b in _read_bodies(obj, path, names)[0]]) for names in (False, True)]
+    finally:
+        if doc is not None:
+            App.closeDocument(doc.Name)
+        if active is not None and active.Name in App.listDocuments():
+            App.setActiveDocument(active.Name)
+
+
 def _insert(obj, base):
     path = (obj.File or "").strip()
     if not path:
@@ -177,13 +248,20 @@ def _insert(obj, base):
     if "Cached" not in obj.PropertiesList:
         obj.addProperty("Part::PropertyPartShape", "Cached", "Insert Part", "The bodies as last read")
         obj.setEditorMode("Cached", 2)
+        own(obj)        # a part from an earlier version gets them from derivedrepair
     locked = bool(getattr(obj, "FwRefLocked", False))     # asmpkg346: External References' Lock All
     missing = not obj.BreakLink and not locked and not os.path.isfile(path)
-    if (obj.BreakLink or missing or locked) and not obj.Cached.isNull():
+    given = (obj.Document.Name, obj.Name) in GIVEN
+    if (obj.BreakLink or missing or locked or given) and not obj.Cached.isNull():
         # SolidWorks: a broken link keeps the bodies; a parent file not found keeps the last shape ("->?")
-        bodies = list(obj.Cached.Solids) + ([] if not obj.SurfaceBodies else
-                                           [s for s in obj.Cached.Shells if not _in_solid(s, obj.Cached)])
-        bodies += [w for w in obj.Cached.Wires if not any(w.isSame(x) for f in obj.Cached.Faces for x in f.Wires)]
+        cached = obj.Cached
+        bodies = list(cached.Solids) + ([] if not obj.SurfaceBodies else
+                                        [s for s in cached.Shells if not _in_solid(s, cached)])
+        outlines = {}       # by hash: each wire with every face's wires takes minutes with some hundred holes
+        for f in cached.Faces:
+            for x in f.Wires:
+                outlines.setdefault(x.hashCode(), []).append(x)
+        bodies += [w for w in cached.Wires if not any(w.isSame(x) for x in outlines.get(w.hashCode(), ()))]
         if missing:
             App.Console.PrintWarning("FreeCAD: %s: the part file is not there, the last shape is kept: %s\n" % (obj.Label, path))
         _mark_missing(obj, missing)
@@ -192,10 +270,7 @@ def _insert(obj, base):
             raise RuntimeError("The part file is not there: %s" % path)
         _mark_missing(obj, False)
         _stamp(obj, path)
-        solids, surfaces, meta = _hidden_read(path)
-        extras = meta.pop(EXTRA, {})
-        bodies = (solids if obj.SolidBodies else []) + (surfaces if obj.SurfaceBodies else [])
-        bodies += [g.copy() for g in _transfer_extras(obj, extras)]
+        bodies, meta = _read_bodies(obj, path, getattr(obj, "OwnNames", False))
         if not bodies:
             raise RuntimeError("The part has nothing to transfer with these Transfer choices")
         obj.Cached = Part.makeCompound([b.copy() for b in bodies])
@@ -220,7 +295,7 @@ def _insert(obj, base):
         moved = [m for m in moved if m.Solids or m.Shells]
         _later_refs(obj, Part.makeCompound(refs) if refs else None)
     keep = list(base.Solids) if base is not None and not base.isNull() else []
-    return Part.makeCompound(keep + moved), Part.makeCompound(moved)
+    return bodynames.compound(keep + moved), Part.makeCompound(moved)
 
 
 def _file_stamp(path):
@@ -401,11 +476,14 @@ def _opened(doc):
     this one was closed; a part file not found is said (the feature keeps its last shape, "->?")."""
     try:
         name = doc.Name
-        stale, missing = [], []
+        from . import derivedrepair
+        stale, missing, old = [], [], []
         for obj in doc.Objects:
             if not _linked(obj):
                 continue
             path = obj.File.strip()
+            if derivedrepair.old(obj):
+                old.append(obj.Name)
             if not os.path.isfile(path):
                 missing.append(obj.Name)
             elif "SourceStamp" not in obj.PropertiesList or obj.SourceStamp != _file_stamp(path) \
@@ -414,8 +492,8 @@ def _opened(doc):
     except Exception as _fw_err:
         _fw_log("insertpart.py:open", _fw_err)
         return
-    if (stale or missing) and Gui is not None:
-        _after_open(name, lambda: _update_opened(name, stale, missing))
+    if (stale or missing or old) and Gui is not None:
+        _after_open(name, lambda: _update_opened(name, stale, missing, old))
 
 
 def _after_open(name, fn, tries=100):
@@ -430,7 +508,7 @@ def _after_open(name, fn, tries=100):
     QtCore.QTimer.singleShot(0, fn)
 
 
-def _update_opened(name, stale, missing):
+def _update_opened(name, stale, missing, old=()):
     doc = App.listDocuments().get(name)
     if doc is None:                       # a part read for a moment (another part's Insert Part) and closed again
         return
@@ -441,12 +519,24 @@ def _update_opened(name, stale, missing):
         cleanfiles.restore(doc)
     except Exception as _fw_err:
         _fw_log("insertpart.py:classes", _fw_err)
+    if old:
+        try:
+            from . import derivedrepair
+            shown = Gui.getDocument(name)
+            as_saved = not shown.Modified and not stale and not missing
+            stale += [n for n in derivedrepair.repair(doc, [o for o in map(doc.getObject, old) if o is not None])
+                      if n not in stale]
+            if as_saved and not stale:
+                shown.Modified = False      # the same part, only with other names inside
+        except Exception as _fw_err:
+            _fw_log("insertpart.py:repair", _fw_err)
     try:
         for n in stale + missing:
             obj = doc.getObject(n)
             if obj is not None:
                 obj.touch()
-        doc.recompute()
+        if stale or missing:
+            doc.recompute()
     except Exception as _fw_err:
         _fw_log("insertpart.py:update", _fw_err)
     if missing:

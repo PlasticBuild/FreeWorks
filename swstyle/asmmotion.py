@@ -206,7 +206,7 @@ def _sign(values):
 def joint_axis(comp, joint):
     """The axis (global) along or about which joint moves comp."""
     side1 = bool(getattr(joint, "Reference1", None)) and joint.Reference1[0] is comp
-    g = comp.Placement.multiply(joint.Placement1 if side1 else joint.Placement2)
+    g = ac._frame_at(joint, 1 if side1 else 2)
     return g.Rotation.multVec(App.Vector(0, 0, 1))
 
 
@@ -369,7 +369,7 @@ def _stepped(asm, sim, hold, key, n):
         if comp is None or j is None or _motor_at(v, 0.0, duration) is None:
             return n
         side1 = j.Reference1[0] is comp if getattr(j, "Reference1", None) else False
-        g = comp.Placement.multiply(j.Placement1 if side1 else j.Placement2)
+        g = ac._frame_at(j, 1 if side1 else 2)
         drives.append((comp, v, g.Base, g.Rotation.multVec(App.Vector(0, 0, 1)), App.Placement(comp.Placement)))
     if not drives:
         return n

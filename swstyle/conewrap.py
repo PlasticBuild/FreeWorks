@@ -15,12 +15,15 @@ at slant distance rho, turned round the axis by psi / sin(half angle). Emboss an
 side walls square to the cone (between the cone and its offset); Scribe splits the face.
 A sketch plane that is not tangent to the cone is refused with a message.
 
-Off by default: User parameter:BaseApp/Preferences/Mod/FreeWorks/WrapConeAnalytical (bool; read at start-up).
+On unless User parameter:BaseApp/Preferences/Mod/FreeWorks/WrapConeAnalytical is off (bool; read at start-up).
 wrap.py is not edited: its Spec's compute is wrapped at start-up (cylinders, flat faces and Spline Surface as before).
 """
 import math
 
 import FreeCAD as App
+
+from . import bodynames
+from .facemerge import tidy
 
 PARAM = "WrapConeAnalytical"
 ORIGINAL = {}
@@ -29,7 +32,7 @@ V = App.Vector
 
 def enabled():
     try:
-        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(PARAM, False)
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -59,7 +62,7 @@ class ConeUnroll:
     def __init__(self, sketch, surface, face):
         import Part
         self.surface = surface
-        place = sketch.getGlobalPlacement()
+        place = sketch.Placement
         N = place.Rotation.multVec(V(0, 0, 1))
         N.normalize()
         self.apex = V(surface.Apex)
@@ -157,8 +160,10 @@ def _band(wrap, region, unroll, h1, h2):
         for e1, e2 in zip(wrap._on(loop1, s1), wrap._on(loop2, s2)):
             faces.append(Part.makeRuledSurface(e1, e2).Faces[0])
     shell = Part.makeShell(faces)
-    shell.sewShape()
-    solid = Part.Solid(Part.Shell(shell.Faces) if shell.ShapeType != "Shell" else shell)
+    from . import sewtol
+    shell = sewtol.sew(shell)
+    from . import safesolid
+    solid = safesolid.solid(Part.Shell(shell.Faces) if shell.ShapeType != "Shell" else shell)
     fix = Part.ShapeFix.Shape(solid)
     fix.perform()
     solid = fix.shape()
@@ -208,11 +213,11 @@ def compute(obj, base):
         solids = pieces.Solids
         if not solids:
             raise RuntimeError("The scribe lines could not be put on the face")
-        return (solids[0] if len(solids) == 1 else Part.makeCompound(solids)), None
+        return (solids[0] if len(solids) == 1 else bodynames.compound(solids)), None
     tool = tools[0] if len(tools) == 1 else Part.makeCompound(tools)
     result = base.fuse(tools, 1e-6) if obj.WrapType == "Emboss" else base.cut(tools, 1e-6)
     try:
-        result = result.removeSplitter()
+        result = tidy(result)
     except Exception:
         pass
     return result, tool

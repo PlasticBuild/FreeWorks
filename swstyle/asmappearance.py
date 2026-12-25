@@ -390,6 +390,9 @@ _OBS = []
 
 def install():
     _patch()
+    from . import asmcutlook, complook
+    complook.install()      # the shaded sides, and a subassembly's look on its parts
+    asmcutlook.install()    # a part with an assembly hole or cut keeps its colours
     if not _OBS:
         o = _Restore()
         App.addDocumentObserver(o)

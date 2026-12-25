@@ -23,6 +23,8 @@ import re
 
 import FreeCAD as App
 
+from . import holethreads
+
 V = App.Vector
 PARAM = "InterferenceCosmeticThreads"
 FOLDER = "Matching cosmetic threads"
@@ -72,20 +74,30 @@ def _part_threads(part):
     doc = getattr(part, "Document", None)
     if doc is None:
         return out
-    for o in doc.Objects:
-        try:
-            if getattr(o, "SWStyleKind", "") == "CosmeticThread":
-                out.extend(_cosmetic(o))
-            elif o.TypeId == "PartDesign::Hole" and getattr(o, "Threaded", False) and not getattr(o, "ModelThread", False):
-                out.extend(_hole(o))
-        except Exception as _fw_err:
-            _fw_log("interfthreads:read", _fw_err)
+    with holethreads.one_look():
+        for o in doc.Objects:
+            try:
+                if getattr(o, "SWStyleKind", "") == "CosmeticThread":
+                    out.extend(_cosmetic(o))
+                    continue
+                threads = holethreads.of(o)          # an Advanced Hole's taps, the copies of a pattern or mirror
+                for thread in threads:
+                    out.extend(_cosmetic(thread))
+                if threads:
+                    continue
+                if o.TypeId == "PartDesign::Hole" and getattr(o, "Threaded", False) and not getattr(o, "ModelThread", False):
+                    out.extend(_hole(o))
+            except Exception as _fw_err:
+                _fw_log("interfthreads:read", _fw_err)
     return out
 
 
 def _body_placement(o):
+    """Where the body of o stands: a thread's place and the faces of a hole are in the body's coordinates, whatever
+    placement the feature itself has (that of the sketch the part began with)."""
     try:
-        return o.getGlobalPlacement()
+        body = o.getParentGeoFeatureGroup()
+        return body.getGlobalPlacement() if body is not None else App.Placement()
     except Exception:
         return App.Placement()
 
@@ -114,6 +126,19 @@ def _cosmetic(o):
              "internal": internal, "name": o.Label}]
 
 
+def _assembly_threads(comp):
+    """The threads of the holes the assembly itself makes in the component, as _part_threads has those of its part."""
+    try:
+        from . import asmthreads
+        plc = _linked(comp).Placement
+        return [{"centre": plc.multVec(V(*info["centre"])), "direction": plc.Rotation.multVec(V(*info["direction"])),
+                 "length": info["length"], "major": 2.0 * info["other"], "pitch": info["pitch"], "internal": True, "name": name}
+                for name, info in asmthreads.made_in(comp)]
+    except Exception as _fw_err:
+        _fw_log("interfthreads:assembly", _fw_err)
+        return []
+
+
 def _hole(o):
     """A threaded hole that is not modelled: each new round face of the tap drill's radius is a thread."""
     size = str(getattr(o, "ThreadSize", ""))
@@ -121,6 +146,8 @@ def _hole(o):
     if not m:
         return []
     major = float(m.group(1))
+    if o.Diameter.Value > major - 1e-4:
+        return []                   # Remove thread: the hole has the thread's own diameter, there is no thread in it
     pitch = float(m.group(2)) if m.group(2) else float(getattr(o, "ThreadPitch", App.Units.Quantity(0)).Value or 0)
     if not pitch:
         from . import cosmeticthread as ct
@@ -211,7 +238,7 @@ def threads(comp, shape_of=None):
         shape_of = ae._shape
     plc = _to_global(comp, shape_of)
     out = toolbox_threads(comp, shape_of(comp))
-    for t in _part_threads(_linked(comp)):
+    for t in _part_threads(_linked(comp)) + _assembly_threads(comp):
         t = dict(t)
         t["centre"] = plc.multVec(t["centre"])
         t["direction"] = plc.Rotation.multVec(t["direction"])

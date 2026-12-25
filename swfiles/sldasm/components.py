@@ -17,6 +17,7 @@ layouts, where it was checked against files with known grounding.
 """
 
 import os
+import re
 import struct
 import xml.etree.ElementTree as ET
 
@@ -81,6 +82,26 @@ class Occurrence:
         t = self.translation
         return [r[0], r[1], r[2], 0.0, r[3], r[4], r[5], 0.0, r[6], r[7], r[8], 0.0,
                 t[0], t[1], t[2], self.scale]
+
+
+def as_zero(arch):
+    """An assembly without a configuration number 0 keeps the same streams under another number. For reading only, give them
+    their Config-0 names in this copy of the file: the only configuration that has a mate list, else the one the file was
+    saved in (swMostRecentConfiguration). The number, or None when the file has a Config-0 or the choice is not clear."""
+    if CONFIG in arch.streams:
+        return None
+    ids = [m.group(1) for m in (re.match(r"Contents/Config-(-?\d+)-MatesList$", n) for n in arch.streams) if m]
+    if len(ids) > 1:
+        last = re.search(rb'<[^<>]*swConfiguration\b[^<>]*swMostRecentConfiguration="YES"[^<>]*>', arch.get(TREE) or b"")
+        got = last and re.search(rb'swID="(-?\d+)"', last.group(0))
+        ids = [got.group(1).decode()] if got and got.group(1).decode() in ids else []
+    if not ids or "Contents/Config-%s" % ids[0] not in arch.streams:
+        return None
+    old = "Contents/Config-%s" % ids[0]
+    for name in list(arch.streams):
+        if name == old or name.startswith(old + "-"):
+            arch.streams[CONFIG + name[len(old):]] = arch.streams[name]
+    return int(ids[0])
 
 
 def occurrences(c):

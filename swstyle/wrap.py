@@ -31,8 +31,10 @@ import math
 import FreeCAD as App
 import Part
 
+from . import bodynames
 from . import simplefeature as sf
 from .simplefeature import Field
+from .facemerge import tidy
 
 V = App.Vector
 COMMAND = "SWStyle_Wrap"
@@ -104,7 +106,7 @@ class _Unroll:
 
     def __init__(self, sketch, surface):
         self.surface = surface
-        place = sketch.getGlobalPlacement()
+        place = sketch.Placement        # in the body, as its lines and the face are
         normal = place.Rotation.multVec(V(0, 0, 1))
         axis, centre, radius = V(surface.Axis), V(surface.Center), surface.Radius
         offset = (place.Base - centre).dot(normal)
@@ -176,8 +178,10 @@ def _band(region, unroll, r1, r2):
         for e1, e2 in zip(_on(loop, inner), _on(loop, outer)):
             faces.append(Part.makeRuledSurface(e1, e2).Faces[0])
     shell = Part.makeShell(faces)
-    shell.sewShape()
-    solid = Part.Solid(Part.Shell(shell.Faces) if shell.ShapeType != "Shell" else shell)
+    from . import sewtol
+    shell = sewtol.sew(shell)
+    from . import safesolid
+    solid = safesolid.solid(Part.Shell(shell.Faces) if shell.ShapeType != "Shell" else shell)
     fix = Part.ShapeFix.Shape(solid)
     fix.perform()
     solid = fix.shape()
@@ -239,7 +243,7 @@ def _plane_tools(obj, base, face, sketch):
         normal = pull if pull.dot(normal) > 0 else pull * -1      # pulled along the picked direction
     if obj.Reverse:
         normal = -normal
-    place = sketch.getGlobalPlacement()
+    place = sketch.Placement
     sketch_normal = place.Rotation.multVec(V(0, 0, 1))
     face_normal = face.normalAt(*face.Surface.parameter(face.CenterOfMass)[:2])
     if abs(abs(sketch_normal.dot(face_normal)) - 1) > 1e-6 and pull is None:
@@ -309,7 +313,8 @@ def accuracy_tolerance(obj):
 
 def _thick(patch, offset, tol=1e-4):
     """The solid between patch and patch moved by offset along its normal."""
-    solid = patch.makeOffsetShape(offset, tol, False, False, 0, 0, True)
+    from . import offsetjoin
+    solid = offsetjoin.tried(patch, offset, tol, False, False, 0, 0, True)
     if solid.ShapeType != "Solid" and solid.Solids:
         solid = solid.Solids[0]
     if not solid.Solids and solid.Shells:
@@ -320,7 +325,7 @@ def _thick(patch, offset, tol=1e-4):
 def _spline_tools(obj, base, face, sketch):
     """SolidWorks' Spline Surface method on any face (cones, spheres, freeform): each region
     is laid on the face along the sketch's normal, then thickened along the face's own normal."""
-    place = sketch.getGlobalPlacement()
+    place = sketch.Placement
     direction = place.Rotation.multVec(V(0, 0, 1))
     if (face.CenterOfMass - place.Base).dot(direction) < 0:
         direction = -direction
@@ -375,11 +380,11 @@ def _compute(obj, base):
         if not solids:
             raise RuntimeError("The scribe lines could not be put on the face")
         # every body of the part stays (a multibody part lost all but the first body)
-        return (solids[0] if len(solids) == 1 else Part.makeCompound(solids)), None
+        return (solids[0] if len(solids) == 1 else bodynames.compound(solids)), None
     tool = tools[0] if len(tools) == 1 else Part.makeCompound(tools)
     result = base.fuse(tools, 1e-6) if obj.WrapType == "Emboss" else base.cut(tools, 1e-6)
     try:
-        result = result.removeSplitter()
+        result = tidy(result)
     except Exception as _fw_err:
         _fw_log("wrap.py:382", _fw_err)
     return result, tool

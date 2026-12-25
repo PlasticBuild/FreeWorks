@@ -60,7 +60,8 @@ def follow(obj, prop):
         def write():                  # after the page's own set: a cell write rebuilds the part
             try:
                 o = App.getDocument(doc_name).getObject(name)
-                if o is not None and configs._number(getattr(o, prop)) == new:
+                if (o is not None and configs._number(getattr(o, prop)) == new
+                        and configs._number(configs.cell_value(t, alias, t.active())) != new):      # (keep wrote it)
                     # a live change from the page (the value is taken as it is typed): Cancel or Esc
                     # must put the cell back too, as for a field left (PC ce370: Esc kept 170)
                     _remember(t, alias, t.active(), o)
@@ -79,6 +80,24 @@ def follow(obj, prop):
     except Exception as err:
         _log("follow", err)
         return False
+
+
+def keep(obj):
+    """Right after a page set obj's properties: those set per configuration go into the shown configuration's cells, before
+    the rebuild reads the old numbers back. In the page's own step, so Cancel and Undo take them back."""
+    from . import configs, configmanager as cm
+    t = cm.table(obj.Document)
+    typed = [(prop, formula, getattr(obj, prop)) for prop, formula in obj.ExpressionEngine
+             if t is not None and prop in obj.PropertiesList]       # all first: writing one cell reads the others back
+    for prop, formula, value in typed:
+        try:
+            if configs.configured(obj, prop):
+                new, cell = configs._number(value), configs._number(obj.evalExpression(formula))
+                if not (isinstance(new, float) and isinstance(cell, float) and abs(new - cell) < 1e-9):
+                    # (what the cell comes to, not its text: an equation in it stays until another number is typed)
+                    configs.set_cell(t, configs._alias_for(obj, prop), new, [t.active()])
+        except Exception as err:
+            _log("keep", err)
 
 
 class _Watch:
@@ -229,7 +248,8 @@ def _remember(t, alias, name, obj):
         from . import configs
         c = configs.column_of(t, alias)
         row = t.row_of(name)
-        _was[key] = (t, str(t.sheet.getContents("%s%d" % (c, row))).lstrip("'="))
+        text = str(t.sheet.getContents("%s%d" % (c, row)))
+        _was[key] = (t, text[1:] if text.startswith("'") else text)       # an equation keeps its = or it comes back as a text
     except Exception as err:
         _log("remember", err)
 

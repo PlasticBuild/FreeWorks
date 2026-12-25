@@ -28,7 +28,8 @@ import FreeCADGui as Gui
 import Part
 from PySide import QtCore, QtWidgets
 
-from . import naming, smflatten
+from . import naming, smflatten, smlive
+from .facemerge import tidy
 
 COMMAND = "SWStyle_SMBendNotch"
 TITLE = "Bend Notch"
@@ -106,7 +107,7 @@ def apply(notch, shape, fp):
         return shape
     cut = shape.cut(Part.makeCompound(tools))
     try:
-        cut = cut.removeSplitter()
+        cut = tidy(cut)
     except Exception as _fw_err:
         _fw_log("smbendnotch.py:110", _fw_err)
     return cut.Solids[0] if len(cut.Solids) == 1 else cut
@@ -275,7 +276,7 @@ class Panel:
             for k, _p in enumerate(self.points, 1):
                 self.list.addItem("Bend line <%d>" % k)
         circ = self.shapes.checkedId() == 1
-        self.depth.setEnabled(not circ)
+        smlive.row(self.depth, not circ)        # a circular notch has its width only
 
     def _collect(self):
         self.obj.AllBends = True
@@ -287,7 +288,7 @@ class Panel:
         if o is None or not sub.startswith("Edge"):
             return
         try:
-            e = o.Shape.getElement(sub)
+            e = (smflatten.local(fp, o) if o is fp or o is fp.BendLines else o.Shape).getElement(sub)
         except Exception as _fw_err:
             _fw_log("smbendnotch.py:288", _fw_err)
             return
@@ -295,8 +296,15 @@ class Panel:
         lines = bend_lines(fp)
         if not lines or min(l.distToShape(Part.Vertex(p))[0] for l in lines) > 0.5:
             return
+        if self.obj.AllBends:           # a pick after Collect All Bends goes on from all of them
+            self.points = [_mid(l) for l in lines]
         self.obj.AllBends = False
-        self.points.append(p)
+        line = min(lines, key=lambda l: l.distToShape(Part.Vertex(p))[0])
+        same = [q for q in self.points if line.distToShape(Part.Vertex(q))[0] < 0.5]
+        if same:                        # a second click takes it out
+            self.points = [q for q in self.points if q not in same]
+        else:
+            self.points.append(p)
         self._changed()
 
     def addSelection(self, doc, name, sub, point):
@@ -305,6 +313,7 @@ class Panel:
     def _changed(self, *_a):
         if self.busy:
             return
+        from . import smcornertrim
         o = self.obj
         o.BendPoints = _dump(self.points)
         o.NotchShape = SHAPES[max(0, self.shapes.checkedId())]
@@ -316,6 +325,8 @@ class Panel:
         fp.Document.recompute()
         if "Invalid" in o.State or "Invalid" in fp.State:
             self.error.setText(naming.status_text(o if "Invalid" in o.State else fp, "The bend notch"))
+        elif smcornertrim.problem(o):       # the flat pattern goes on without it, so only the page can tell
+            self.error.setText("The bend notch cannot be made: %s" % smcornertrim.problem(o))
         else:
             self.error.setText("" if self.list.count() else "Select bend lines, or click Collect All Bends.")
 
@@ -330,11 +341,14 @@ class Panel:
         Gui.Control.closeDialog()
 
     def accept(self):
+        from . import smcornertrim
         if not self.list.count():
             self.error.setText("Select bend lines, or click Collect All Bends.")
             return False
         if "Invalid" in self.obj.State:
             self.error.setText(naming.status_text(self.obj, "The bend notch"))
+            return False
+        if smcornertrim.problem(self.obj):
             return False
         self.obj.Document.commitTransaction()
         self._close()

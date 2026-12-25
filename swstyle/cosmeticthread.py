@@ -39,12 +39,16 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import contextlib
+import functools
 import json
 import math
+import re
 
 import FreeCAD as App
 import Part
 
+from . import holethreads
 from . import simplefeature as sf
 from .simplefeature import Field
 
@@ -142,16 +146,67 @@ def nearest(standard, diameter, internal):
     return min(rows, key=lambda r: (abs((r[1] - r[2] if internal else r[1]) - diameter), -r[2]))[0]
 
 
-def callout(standard, name, internal, end, depth, diameter, thread_class=""):
+def callout(standard, name, internal, end, depth, diameter, thread_class="", pipe="", length=None):
+    """The thread's callout. pipe: the name of a pipe thread, which the size lists do not have; length(mm) writes a
+    length (millimetres with two decimals when not given)."""
+    length = length or (lambda mm: "%.2f" % mm)
     if standard == "None":
-        text = "⌀%.2f Thread" % diameter
+        text = pipe or "⌀%s Thread" % length(diameter)
     elif standard == "ANSI Inch":
         text = "%s-%s" % (name, (thread_class or ("2B" if internal else "2A")))
     else:
         text = "%s-%s" % (name, "6H" if internal else "6g")
     if end == "Through":
         return text + " THRU"
-    return text + (" x %.2f deep" % depth if end == "Blind" else "")
+    return text + (" x %s deep" % length(depth) if end == "Blind" else "")
+
+
+def written(factor, digits):
+    """length(mm) for callout: a length in a unit of factor millimetres, with digits decimals."""
+    from . import pmlength
+    return lambda mm: pmlength._shown(mm / factor, digits, converted=factor != 1.)
+
+
+def part_units(doc):
+    """(factor, digits) the part shows its lengths in."""
+    from . import pmlength
+    return pmlength.unit(doc)[1], pmlength.length_decimals(doc)
+
+
+def pipe_name(obj):
+    """"1/8-27 NPT" on a Tapered Tap of the Hole Wizard, "" on any other thread. It is asked of the hole, so threads
+    of parts saved before this have it too."""
+    if obj.Standard != "None":
+        return ""
+    try:
+        from . import holespec
+        return holespec.pipe_thread(obj)
+    except Exception as _fw_err:
+        _fw_log("cosmeticthread.py:pipe name", _fw_err)
+        return ""
+
+
+def words(obj, factor=None, digits=None):
+    """The callout of a Cosmetic Thread now, in the part's own unit and decimals or in those given (a drawing's).
+    "" when the thread has none."""
+    if factor is None:
+        factor, digits = part_units(obj.Document)
+    return _callout_of(obj, pipe_name(obj), written(factor, digits))
+
+
+def plain(obj):
+    """The callout in millimetres and without a pipe thread's name: it changes when the thread does, not when a unit
+    does. Drawings made before words() keep it to see whether the thread changed."""
+    return _callout_of(obj, "", None)
+
+
+def _callout_of(obj, pipe, length):
+    text = getattr(obj, "ThreadInfo", "")
+    if not text or not getattr(obj, "WithCallout", True):
+        return ""
+    info = json.loads(text)
+    return callout(obj.Standard, obj.Size, info["internal"], obj.EndCondition, info["length"], 2.0 * info["other"],
+                   getattr(obj, "ThreadClass", ""), pipe, length)
 
 
 # --------------------------------------------------------------------------- the geometry
@@ -175,6 +230,108 @@ def _same_cylinder(face, centre, axis, radius):
     return (off - axis * off.dot(axis)).Length < TOL
 
 
+def on_wall(edge, centre, axis, radius):
+    """An edge that runs round this wall: a hole's mouth on a round or slanted face is no circle. (The wall's own
+    seam, which goes straight in, is a curve too after some cuts.)"""
+    if type(getattr(edge, "Curve", None)).__name__ in ("Line", "Circle", "NoneType"):
+        return False
+    slack = max(1e-3, edge.Tolerance)
+    out = []
+    for p in edge.discretize(9):
+        off = p - centre
+        out.append(off - axis * off.dot(axis))
+        if abs(out[-1].Length - radius) > slack:
+            return False
+    return max((p - out[0]).Length for p in out) > 0.01 * radius + 2 * slack
+
+
+def levels(edge, centre, axis):
+    """How far along the axis an edge begins and ends."""
+    ts = [(p - centre).dot(axis) for p in edge.discretize(33)]
+    return min(ts), max(ts)
+
+
+def _drilled(source):
+    """(Hole, its sketch, the points it is placed at in the body's coordinates) of a thread on a Hole, or on its Hole
+    Options; None for a thread on any other feature."""
+    from . import holespec
+    hole = getattr(source, "Hole", source)
+    if getattr(hole, "TypeId", "") != "PartDesign::Hole":
+        return None
+    body = holespec._body_of(hole)
+    back = body.getGlobalPlacement().inverse() if body is not None else App.Placement()
+    sketch = hole.Profile[0] if isinstance(hole.Profile, tuple) else hole.Profile
+    return hole, sketch, [back.multVec(p) for p in holespec._points(sketch)]
+
+
+def _level(point, centre, axis):
+    """How far along the axis a point stands that is on it, or None."""
+    off = point - centre
+    along = off.dot(axis)
+    return along if (off - axis * along).Length < TOL else None
+
+
+def _drilled_from(obj, centre, axis):
+    """How far along the axis the point stands that the thread's hole was placed at, or None."""
+    try:
+        found = _drilled(obj.Edge[0][0])
+        for point in found[2] if found else ():
+            level = _level(point, centre, axis)
+            if level is not None:
+                return level
+    except Exception as _fw_err:
+        _fw_log("cosmeticthread.py:drilled from", _fw_err)
+    return None
+
+
+def _follow(obj):
+    """The part changed and the thread's edge number went to an edge that has nothing to do with its hole (the end of
+    the shaft): the thread takes the mouth of its own hole again. It keeps its place among the hole's threads."""
+    try:
+        from . import holespec
+        source, names = obj.Edge[0]
+        found = _drilled(source)
+        if found is None:
+            return
+        hole, sketch, points = found
+        name = names[0].split(".")[-1]
+        if not name.startswith("?"):                # FreeCAD marks an edge it lost, and keeps its old number
+            edge = source.Shape.getElement(name)
+            curve = getattr(edge, "Curve", None)
+            rounds = [curve] if type(curve).__name__ == "Circle" else [
+                f.Surface for f in source.Shape.ancestorsOfType(edge, Part.Face) if type(f.Surface).__name__ == "Cylinder"]
+            for each in rounds:
+                centre, axis = V(each.Center), V(each.Axis).normalize()
+                if any(_level(p, centre, axis) is not None for p in points):
+                    return
+        mouths = holespec.entry_edges(source, sketch, hole.Diameter.Value / 2.0)
+        place = holespec.threads_of(hole).index(obj)
+        if len(mouths) == len(points) and place < len(mouths):
+            obj.Edge = [(source, [mouths[place]])]
+    except Exception as _fw_err:
+        _fw_log("cosmeticthread.py:follow", _fw_err)
+
+
+def _mouth(obj, edge, base):
+    """(start centre, axis, wall) of the round wall an edge that is no circle runs round, or None. The thread's
+    depth counts from the point the hole was placed at, as the hole's own depth does."""
+    walls = [f for f in base.Faces if type(f.Surface).__name__ == "Cylinder" and f.distToShape(edge)[0] < TOL
+             and on_wall(edge, V(f.Surface.Center), V(f.Surface.Axis), f.Surface.Radius)]
+    if not walls:
+        return None
+    # a hole in a shaft: the edge is on the shaft's wall too. A mouth opened by itself leaves a thin piece of wall
+    face = min(walls, key=lambda f: (round(f.Surface.Radius, 4), -f.Area))
+    centre, axis = V(face.Surface.Center), V(face.Surface.Axis)
+    axis.normalize()
+    low, high = levels(edge, centre, axis)
+    if (face.CenterOfMass - centre).dot(axis) > 0.5 * (low + high):
+        axis, low, high = -axis, -high, -low                # out of the part
+    start = _drilled_from(obj, centre, axis)
+    if start is None or not low - face.Surface.Radius < start < high + face.Surface.Radius:
+        start = high                                        # placed on a plane away from the part
+    return centre + axis * start, axis, face
+
+
 def _taper(face, centre, direction):
     """How much the radius grows per mm along the thread (0 on a cylinder)."""
     if type(face.Surface).__name__ != "Cone":
@@ -196,6 +353,8 @@ def _span(face, centre, direction):
     for e in face.Edges:
         for p in (e.valueAt(e.FirstParameter), e.valueAt(e.LastParameter)):
             ts.append((p - centre).dot(direction))
+        if not e.Degenerated and type(e.Curve).__name__ not in ("Line", "Circle"):
+            ts.extend(levels(e, centre, direction))         # the way out on a round face goes up and down
     return min(ts), max(ts)
 
 
@@ -206,10 +365,16 @@ def geometry(obj, base):
         return None
     edge = picked[0][1]
     circle = getattr(edge, "Curve", None)
-    if type(circle).__name__ != "Circle":
-        raise RuntimeError("Pick a circular edge of a round shaft or hole")
-    centre, axis, radius = V(circle.Center), V(circle.Axis), circle.Radius
-    axis.normalize()
+    if type(circle).__name__ == "Circle":
+        centre, axis, radius = V(circle.Center), V(circle.Axis), circle.Radius
+        axis.normalize()
+        wall = None
+    else:
+        found = _mouth(obj, edge, base)
+        if found is None:
+            raise RuntimeError("Pick a circular edge of a round shaft or hole")
+        centre, axis, wall = found
+        radius = wall.Surface.Radius
     faces = [f for f in base.Faces if _same_cylinder(f, centre, axis, radius)]
     # A straight bore and its countersink share the same circular edge. The
     # countersink points OUT of the part and its slope is not a thread taper.
@@ -223,7 +388,7 @@ def geometry(obj, base):
         touching = [f for f in faces if type(f.Surface).__name__ == "Cone" and f.distToShape(edge)[0] < TOL]
     if not touching:
         raise RuntimeError("The edge is not the end of a cylindrical face")
-    face = touching[0]
+    face = wall or touching[0]
     direction = axis if (face.CenterOfMass - centre).dot(axis) > 0 else -axis
     if obj.Reverse:
         direction = -direction
@@ -263,8 +428,26 @@ def diameters(obj, internal):
     return (major if internal else major - 1.0825318 * pitch), pitch
 
 
+_waiting = set()
+
+
+@contextlib.contextmanager
+def waiting(threads):
+    """While a hole is rebuilt with other sizes, its threads still name the edges it had: they are given the new ones
+    right after. Without this each change of a tap's size put "Pick a circular edge" in the report view."""
+    names = {(obj.Document.Name, obj.Name) for obj in threads}
+    _waiting.update(names)
+    try:
+        yield
+    finally:
+        _waiting.difference_update(names)
+
+
 def _compute(obj, base):
     _hidden(obj)
+    if (obj.Document.Name, obj.Name) in _waiting:
+        return base, None
+    _follow(obj)
     g = geometry(obj, base)
     if g is None:
         obj.ThreadInfo = ""
@@ -277,10 +460,9 @@ def _compute(obj, base):
     text = json.dumps(info)
     if obj.ThreadInfo != text:
         obj.ThreadInfo = text
-    words = callout(obj.Standard, obj.Size, g["internal"], obj.EndCondition, g["length"], other,
-                    getattr(obj, "ThreadClass", "")) if getattr(obj, "WithCallout", True) else ""
-    if obj.Callout != words:
-        obj.Callout = words
+    now = words(obj)
+    if obj.Callout != now:
+        obj.Callout = now
     _Overlay.poke()
     return base, None
 
@@ -296,6 +478,8 @@ class Panel(sf.Panel):
         super().__init__(obj)
         self._sizes()
         self._show()
+
+    _opened = None              # the diameter of the edge when it was last looked at on this page
 
     def _sizes(self):
         combo = self.widgets["Size"]
@@ -347,6 +531,10 @@ class Panel(sf.Panel):
         obj = self.obj
         if hasattr(self, "_standard") and not self._auto and "SizeFor" in obj.PropertiesList:
             g = self._geometry()
+            wide = 2 * g["radius"] if g is not None else None
+            if wide is not None and obj.SizeFor and self._opened is None:
+                obj.SizeFor = wide          # the hole was changed since: only another edge picked here chooses another size
+            self._opened = wide
             if g is not None and abs(obj.SizeFor - 2 * g["radius"]) > 1e-6:
                 # a new edge: the nearest size, and a depth of one and a half diameters
                 self._auto = True
@@ -370,6 +558,14 @@ class Panel(sf.Panel):
                 finally:
                     self._auto = False
         super()._show()
+        label = self.widgets.get("Callout")
+        if label is not None:
+            label.setText(words(obj))       # in the part's unit of now, whenever the thread was last built
+        from . import threadfit
+        said = threadfit.text(obj)
+        if said and self.error.isHidden():
+            self.error.setText(said)
+            self.error.setVisible(True)
 
 
 SPEC = sf.Spec(
@@ -445,7 +641,8 @@ class _Overlay:
             return
         from PySide import QtCore
         cls.timer = QtCore.QTimer()
-        cls.timer.timeout.connect(cls.tick)
+        from . import safetimer
+        cls.timer.timeout.connect(safetimer.calm(cls.tick))
         cls.timer.start(400)
 
     @classmethod
@@ -454,10 +651,16 @@ class _Overlay:
 
     @staticmethod
     def _shown(obj):
+        obj = holethreads.feature_of(obj)
         body = obj.getParentGeoFeatureGroup()
-        if body is None or not body.Visibility or getattr(obj, "Suppressed", False):
+        return body is not None and body.Visibility and _Overlay.stands(obj, body)
+
+    @staticmethod
+    def stands(obj, body):
+        """Whether the feature obj of the body is built now: not suppressed, not failed, not rolled back."""
+        if getattr(obj, "Suppressed", False):
             return False
-        if "Invalid" in obj.State or not obj.ThreadInfo:
+        if "Invalid" in obj.State or not getattr(obj, "ThreadInfo", True):
             return False
         group = list(body.Group)
         tip = body.Tip
@@ -474,14 +677,20 @@ class _Overlay:
                 return
             params = App.ParamGet(PARAMS)
             show, shaded = params.GetBool("Display", True), params.GetBool("Shaded", False)
-            threads = [o for o in doc.Document.Objects
-                       if getattr(o, "SWStyleKind", "") == "CosmeticThread" and "ThreadInfo" in o.PropertiesList]
-            items = []
-            for o in threads:
-                if show and cls._shown(o):
-                    body = o.getParentGeoFeatureGroup()
-                    items.append((o.Name, o.ThreadInfo, str(body.getGlobalPlacement())))
-            natives = tuple(native_texture(doc.Document.getObject(n)) for n, _t, _p in items) if shaded else ()
+            items, found = [], []
+            with holethreads.one_look():
+                for o in doc.Document.Objects if show else ():
+                    threads = holethreads.of(o)
+                    if threads and not cls._shown(o):
+                        continue
+                    if threads:
+                        place = str(o.getParentGeoFeatureGroup().getGlobalPlacement())
+                        items += [(t.Name, t.ThreadInfo, place) for t in threads]
+                        found += threads
+            if doc.Document.findObjects("Assembly::AssemblyObject"):
+                from . import asmthreads
+                asmthreads.Overlay.tick(view, doc.Document, show, shaded)
+            natives = tuple(native_texture(t) for t in found) if shaded else ()
             signature = (id(view), shaded, tuple(items), natives)
             if signature == cls.signature:
                 return
@@ -506,51 +715,57 @@ class _Overlay:
         colour.rgb = (0.25, 0.25, 0.25)
         cls.root.addChild(style)
         cls.root.addChild(colour)
+        threads = {t.Name: t for t in holethreads.every(doc.Objects)}
         for name, text, _place in items:
-            obj = doc.getObject(name)
+            obj = threads[name]
             info = json.loads(text)
             place = obj.getParentGeoFeatureGroup().getGlobalPlacement()
-            centre, direction = V(*info["centre"]), V(*info["direction"])
-            radius, other, length, pitch = info["radius"], info["other"], info["length"], info["pitch"]
-            taper = info.get("taper", 0.0)        # a tapered pipe thread narrows (or widens) along its length
-            rings = [(0.0, other), (length, max(other + taper * length, 0.01))]
-            band = None
-            if shaded and native_texture(obj):
-                pass            # 26.3: FreeCAD's own thread picture is on this hole already: not drawn twice
-            elif shaded:
-                # SolidWorks' shaded cosmetic thread: the thread's picture on the face, just off it
-                # on the air side, its helix one pitch per turn
-                lift = (radius + 0.5 * taper * length) * (0.996 if info["internal"] else 1.004)
-                try:
-                    band = cls._band(coin, place, centre, direction, lift, length,
-                                     pitch if pitch > 0 else max(0.25, radius / 4.0))
-                except Exception as error:
-                    App.Console.PrintLog("FreeCAD shaded cosmetic thread: %s\n" % error)
-                if band is None and pitch > 0:
-                    count = min(400, int(length / pitch))
-                    rings += [(pitch * (k + 0.5), max(radius + taper * pitch * (k + 0.5), 0.01)) for k in range(count)]
-            points, counts = [], []
-            for t, r in rings:
-                circle = Part.makeCircle(r, centre + direction * t, direction)
-                pts = [place.multVec(p) for p in circle.discretize(Number=65)]
-                points.extend((p.x, p.y, p.z) for p in pts)
-                counts.append(len(pts))
-            sep = coin.SoSeparator()
-            sep.setName(str("SWStyle_CosmeticThread_" + name))
-            coords = coin.SoCoordinate3()
-            coords.point.setValues(0, len(points), points)
-            lines = coin.SoLineSet()
-            lines.numVertices.setValues(0, len(counts), counts)
-            if band is not None:
-                sep.addChild(band)
-            sep.addChild(coords)
-            sep.addChild(lines)
+            # 26.3: FreeCAD's own thread picture can be on this hole already: not drawn twice
+            sep, cls.drawn[name] = cls.node(coin, name, info, place, shaded, shaded and native_texture(obj))
             cls.root.addChild(sep)
-            cls.drawn[name] = {"rings": len(rings), "radii": sorted(set(round(r, 4) for _, r in rings)),
-                               "length": length, "shaded": band is not None}
         view.getSceneGraph().addChild(cls.root)
 
+    @classmethod
+    def node(cls, coin, name, info, place, shaded, native):
+        """(the picture of a thread, what is in it). native: FreeCAD draws the thread's own picture itself."""
+        centre, direction = V(*info["centre"]), V(*info["direction"])
+        radius, other, length, pitch = info["radius"], info["other"], info["length"], info["pitch"]
+        taper = info.get("taper", 0.0)        # a tapered pipe thread narrows (or widens) along its length
+        rings = [(0.0, other), (length, max(other + taper * length, 0.01))]
+        band = None
+        if shaded and not native:
+            # SolidWorks' shaded cosmetic thread: the thread's picture on the face, just off it
+            # on the air side, its helix one pitch per turn
+            lift = (radius + 0.5 * taper * length) * (0.996 if info["internal"] else 1.004)
+            try:
+                band = cls._band(coin, place, centre, direction, lift, length,
+                                 pitch if pitch > 0 else max(0.25, radius / 4.0))
+            except Exception as error:
+                App.Console.PrintLog("FreeCAD shaded cosmetic thread: %s\n" % error)
+            if band is None and pitch > 0:
+                count = min(400, int(length / pitch))
+                rings += [(pitch * (k + 0.5), max(radius + taper * pitch * (k + 0.5), 0.01)) for k in range(count)]
+        points, counts = [], []
+        for t, r in rings:
+            circle = Part.makeCircle(r, centre + direction * t, direction)
+            pts = [place.multVec(p) for p in circle.discretize(Number=65)]
+            points.extend((p.x, p.y, p.z) for p in pts)
+            counts.append(len(pts))
+        sep = coin.SoSeparator()
+        sep.setName(str("SWStyle_CosmeticThread_" + re.sub("[^A-Za-z0-9_]", "_", name)))
+        coords = coin.SoCoordinate3()
+        coords.point.setValues(0, len(points), points)
+        lines = coin.SoLineSet()
+        lines.numVertices.setValues(0, len(counts), counts)
+        if band is not None:
+            sep.addChild(band)
+        sep.addChild(coords)
+        sep.addChild(lines)
+        return sep, {"rings": len(rings), "radii": sorted(set(round(r, 4) for _, r in rings)),
+                     "length": length, "shaded": band is not None}
 
+
+@functools.lru_cache(maxsize=4)
 def thread_image(size=64):
     """The shaded thread's picture: light crests and dark roots, slanted so that wrapped once
     round the cylinder it climbs one pitch (a helix)."""

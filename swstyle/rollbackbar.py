@@ -283,6 +283,7 @@ class Rolls:
             _say(T_FROZEN)
             return False
         doc = body.Document
+        was = set(self.below(body))
         doc.openTransaction(label)
         try:
             body.Tip = tip
@@ -291,6 +292,10 @@ class Rolls:
             if old is not None:
                 old.Visibility = False
             hide_below(body)
+            for obj in was.symmetric_difference(self.below(body)):
+                if getattr(obj, "FwTaken", ()):
+                    from . import surfacefeatures
+                    surfacefeatures.switched(obj)       # a Thicken's surface is a surface body again before it
             doc.recompute()
         except Exception as error:
             doc.abortTransaction()
@@ -759,7 +764,7 @@ def layouts(tree):
         first = tree.model().index(0, 0)
         anchor = tree.visualRect(first).top() if first.isValid() else 0
         # rows a filter hid (setHidden on the items: no model signal) move the bar too
-        key = ("rollback layouts", id(tree), tree.viewport().width(),
+        key = ("rollback layouts", id(tree), _MOVES.get(id(tree), 0), tree.viewport().width(),
                tuple((d.Name, b.Name, getattr(b.Tip, "Name", None), len(b.Group), _hidden_rows(tree, i))
                      for d, b, i in body_rows(tree)))
     except Exception:
@@ -787,10 +792,12 @@ def _hidden_rows(tree, index):
 
 _HELD = {}          # id(tree) -> (key, anchor y, layouts)
 _WATCHED = {}
+_MOVES = {}         # id(tree) -> how often its rows moved: a layout made before that is never taken again
 
 
 def _forget_layouts(tree_id):
     _HELD.pop(tree_id, None)
+    _MOVES[tree_id] = _MOVES.get(tree_id, 0) + 1
 
 
 def _watch_rows(tree):
@@ -808,7 +815,7 @@ def _watch_rows(tree):
         except Exception as _fw_err:
             _fw_log("rollbackbar.py:606", _fw_err)
     try:
-        tree.destroyed.connect(lambda *a, t=tid: (_HELD.pop(t, None), _WATCHED.pop(t, None)))
+        tree.destroyed.connect(lambda *a, t=tid: (_HELD.pop(t, None), _WATCHED.pop(t, None), _MOVES.pop(t, None)))
     except Exception as _fw_err:
         _fw_log("rollbackbar.py:610", _fw_err)
 

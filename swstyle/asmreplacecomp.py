@@ -87,13 +87,15 @@ def _same_way(a, b, axis):
 # replcfg-050: Configuration Match name / Manually select per instance, as SolidWorks does: each replaced component
 # shows the new part's configuration of the same name as the one IT showed (Match name; the new part's active one
 # when it has none), or the one picked (Manually select), on that instance only (asmcfginst), without switching the
-# new part's own active configuration. Off by default: Mod/FreeWorks bool "ReplaceConfigPerInstance".
+# new part's own active configuration. (Mod/FreeWorks bool "ReplaceConfigPerInstance" off: the old way, where the new
+# part's file was switched instead, for all its components, and the one that was replaced showed another configuration
+# than the one picked.)
 CFG_PARAM = "ReplaceConfigPerInstance"
 
 
 def cfg_per_instance():
     try:
-        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(CFG_PARAM, False)
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(CFG_PARAM, True)
     except Exception:
         return False
 
@@ -167,6 +169,7 @@ def _ref_element(comp, role):
 
 def remember(asm, comps):
     """{(mate name, index): (kind, where)} of the mate entities on the components to replace."""
+    from . import asmdatumpick, asmtrail
     out = {}
     roles = materef_on()
     for j in ac.mates(asm):
@@ -177,28 +180,60 @@ def remember(asm, comps):
             sub = ref[1][0] if ref[1] else ""
             s = ac.element(ref[0], sub) if sub else None
             if s is not None:
-                out[(j.Name, i)] = (_kind(s), _where(s), _dir(s), _ref_role(ref[0], sub) if roles else None)
+                out[(j.Name, i)] = (_kind(s), _where(s), _dir(s), _ref_role(ref[0], sub) if roles else None,
+                                    asmtrail.carry(j, prop), asmdatumpick.describe(ref[0], sub))
     return out
 
 
-def _elements(comp, kind):
-    shape = comp.Shape
-    name, items = {"Face": ("Face", shape.Faces), "Edge": ("Edge", shape.Edges),
-                   "Vertex": ("Vertex", shape.Vertexes)}.get(kind[0], (None, []))
-    for n, _ in enumerate(items, 1):
-        sub = "%s%d" % (name, n)
-        s = ac.element(comp, sub)
-        if s is not None and _kind(s) == kind:
-            yield sub, s
+def _several(comp):
+    """The Part container a component shows, when it is one: its elements are named by the body they are on."""
+    target = comp.getLinkedObject(True) if comp.TypeId == "App::Link" else comp
+    return target if target is not None and target.TypeId == "App::Part" else None
 
 
-def match(comp, kind, where, way=None):
+def _elements(comp, kind, path=""):
+    """path: "Kid.", the part in a sub-assembly the mate was on"""
+    from . import asmtrail
+
+    def names(obj, path):
+        if obj is not None and obj.TypeId == "App::Part":
+            for sub in obj.getSubObjects():
+                yield from names(obj.getSubObject(sub, retType=1), path + sub)
+        else:
+            shape = getattr(obj, "Shape", None)
+            items = {"Face": "Faces", "Edge": "Edges", "Vertex": "Vertexes"}.get(kind[0])
+            for n in range(len(getattr(shape, items)) if shape is not None and items else 0):
+                yield "%s%s%d" % (path, kind[0], n + 1)
+    if _several(comp) is not None:
+        path = ""
+    if ac.is_subassembly(comp) and not path:        # it was a part: any part in the sub-assembly can have it
+        paths = list(_parts_in(comp))
+    else:
+        paths = [path]
+    for path in paths:
+        root = asmtrail.leaf(comp, path + "Face1")[0] if path else _several(comp) or comp
+        for sub in names(root, path):
+            s = ac.element(comp, sub)
+            if s is not None and _kind(s) == kind:
+                yield sub, s
+
+
+def _parts_in(comp, path=""):
+    """"Kid." or "Sub.Kid." of every part in a sub-assembly's component."""
+    for kid in ac.sub_components(comp):
+        if ac.is_subassembly(kid):
+            yield from _parts_in(kid, path + kid.Name + ".")
+        else:
+            yield path + kid.Name + "."
+
+
+def match(comp, kind, where, way=None, path=""):
     """The entity of the new part the mate goes back on: the same kind, facing the same way (a
     plane) or parallel (an axis), nearest the old one. None when there is none: the mate is lost
     and Mated Entities asks for it, as SolidWorks does."""
     best = None
     axis = not (kind[0] == "Face" and "Plane" in str(kind[1]))
-    for sub, s in _elements(comp, kind):
+    for sub, s in _elements(comp, kind, path):
         if not _same_way(way, _dir(s), axis):
             continue
         d = (_where(s) - where).Length
@@ -207,11 +242,19 @@ def match(comp, kind, where, way=None):
     return best[1] if best else None
 
 
+guessed = []        # the mates the last Replace put on the nearest entity, not known to be the same one
+
+
 def reattach(asm, before):
     """Each remembered mate entity that is gone or changed kind is put on its match (before the
     mates are recomputed, so none looks for an element that is gone). Returns the mates that could
-    not be put back (they are left suppressed for Mate Entities)."""
+    not be put back (they are left suppressed for Mate Entities).
+    0.5.5: another version of the same part (saved under a new name and changed) tells by its history which entity
+    is the one the mate was on, wherever it is now; the nearest one was often another (a longer plate's end face: a
+    pocket's wall). Where only the nearest can be offered, the mate is listed in guessed, to be checked."""
+    from . import asmdatumpick, asmtrail
     lost = []
+    del guessed[:]
     joints = {j.Name: j for j in ac.mates(asm)}
     for (name, i), (kind, where, *more) in before.items():
         way = more[0] if more else None
@@ -231,9 +274,24 @@ def reattach(asm, before):
             if new != sub:
                 setattr(j, prop, (comp, [new, new]))
             continue
-        if s is not None and _kind(s) == kind and (_where(s) - where).Length < 1e-6:
+        datum = more[3] if len(more) > 3 else None
+        if datum is not None:       # a reference plane, axis or point: the one of that name, never a face that is near
+            told = asmdatumpick.same_in(comp, sub, datum) or "gone"
+            told = [told, told] if told != "gone" else told
+        else:
+            told = asmtrail.on_version(more[2], comp) if len(more) > 2 else None
+        if told not in (None, "gone"):
+            if told != [str(x) for x in ref[1]]:
+                setattr(j, prop, (comp, told))
             continue
-        new = match(comp, kind, where, way)
+        if told is None and s is not None and _kind(s) == kind and (_where(s) - where).Length < 1e-6 \
+                and _same_way(way, _dir(s), kind[0] != "Face" or "Plane" not in str(kind[1])) \
+                and ("." not in sub or _several(comp) or ac.is_subassembly(comp)):
+            continue
+        path = asmtrail.split(sub)[0] if ac.is_subassembly(comp) else ""
+        if path and path.split(".")[0] not in [k.Name for k in ac.sub_components(comp)]:
+            path = ""           # that component went with the old subassembly: any part of the new one can have it
+        new = match(comp, kind, where, way, path) if told is None else None
         if new is None:
             lost.append(j)
             if hasattr(j, "Suppressed"):
@@ -246,6 +304,8 @@ def reattach(asm, before):
             j.FwLostEntity = "%d:%s" % (i, sub)
             setattr(j, prop, (comp, ["", ""]))
             continue
+        if (_where(ac.element(comp, new)) - where).Length > 1e-6:
+            guessed.append(j)
         if new != sub:
             setattr(j, prop, (comp, [new, new]))
     return lost
@@ -294,21 +354,45 @@ def _pattern_instances(asm, seeds):
     mirror copy, a part of its own, is left alone)."""
     out = []
     try:
-        from . import asmcpattern as cp
-        for feat in cp.patterns(asm):
-            for link in cp.instances(feat):
-                seed = getattr(link, cp.SEED_PROP, None)
-                if seed in seeds and link not in seeds and link not in out \
-                        and getattr(link, "LinkedObject", None) is getattr(seed, "LinkedObject", None):
-                    out.append(link)
+        from . import asmcfginst, asmcpattern as cp
+        copies, found = [link for feat in cp.patterns(asm) for link in cp.instances(feat)], True
+        while found:                # and the copies of a pattern that was made on such a copy
+            found = [link for link in copies if link not in seeds and link not in out
+                     and (getattr(link, cp.SEED_PROP, None) in seeds or getattr(link, cp.SEED_PROP, None) in out)
+                     and asmcfginst.source(link) is asmcfginst.source(getattr(link, cp.SEED_PROP))]
+            out += found
     except Exception as _fw_err:
         _fw_log("asmreplacecomp.py:pattern instances", _fw_err)
     return out
 
 
+def _flexible_frame(comp):
+    """Where the file's origin of a flexible subassembly is now: its fixed component tells, or else its first."""
+    source = comp.LinkedObject
+    pairs = ac.pair(ac.sub_components(comp), ac.components(source))
+    fixed = ac.grounded(source)
+    pairs.sort(key=lambda p: p[1] not in fixed)
+    for mine, its in pairs:
+        return comp.Placement.multiply(mine.Placement).multiply(its.Placement.inverse())
+    return App.Placement(comp.Placement)
+
+
+def _other_subassembly(comp, target):
+    """The subassembly comp shows the assembly target. FreeCAD makes this assembly's own components of it at the next
+    rebuild: now, so that a mate on one that is gone is not taken for a good one. A flexible one keeps its place in
+    them, and all of them lay on each other at the origin."""
+    from . import asmreorg
+    frame = _flexible_frame(comp) if ac.is_flexible(comp) else None
+    comp.LinkedObject = target
+    with ac._frames_only():
+        comp.recompute()
+        if frame is not None:
+            asmreorg._place_kids(None, comp, frame, ac.components(target))
+
+
 def replace(asm, comps, target, all_instances=False, reattach_mates=True, configuration=None):
     """Replace these component(s) with this one. Returns (replaced, mates not put back)."""
-    from . import asmcomp
+    from . import asmcomp, asmreplacekind
     todo = []
     for c in comps:
         for x in (asmcomp.instances(asm, c) if all_instances else [c]):
@@ -326,7 +410,7 @@ def replace(asm, comps, target, all_instances=False, reattach_mates=True, config
     todo += _pattern_instances(asm, todo)
     per_instance = cfg_per_instance()
     inst_cfgs = _instance_configs(todo) if per_instance else {}
-    for c in todo:
+    for n, c in enumerate(todo):
         if per_instance:
             try:
                 from . import asmcfginst
@@ -334,7 +418,15 @@ def replace(asm, comps, target, all_instances=False, reattach_mates=True, config
                     asmcfginst._revert(c)       # links the old part itself again before it takes the new one
             except Exception as _fw_err:
                 _fw_log("asmreplacecomp.py:revert", _fw_err)
-        c.LinkedObject = target
+        if asmreplacekind.other_kind(c, target):        # 0.5.5: a sub-assembly by a part, or the other way round
+            config = inst_cfgs.pop(c, None)
+            c = todo[n] = asmreplacekind.instead(asm, c, target)
+            if config:
+                inst_cfgs[c] = config
+        elif ac.is_subassembly(c):
+            _other_subassembly(c, target)
+        else:
+            c.LinkedObject = target
         if per_instance and getattr(c, "LinkCopyOnChangeSource", None) not in (None, target):
             try:
                 c.LinkCopyOnChangeSource = None     # the old part's copy source would come back with a configuration
@@ -353,6 +445,7 @@ def replace(asm, comps, target, all_instances=False, reattach_mates=True, config
     elif want:
         set_configuration(target, want)
     lost = []
+    del guessed[:]
     if reattach_mates:
         lost = reattach(asm, before)
     else:
@@ -360,20 +453,38 @@ def replace(asm, comps, target, all_instances=False, reattach_mates=True, config
             if hasattr(j, "Suppressed"):
                 j.Suppressed = True
     asm.Document.recompute()
-    ac.solve(asm)
+    if not ac.solve(asm):
+        from . import asmrebuild
+        asmrebuild.settle(asm)      # it doesn't fit between the others: its mate shows the error, as after a Rebuild
     asm.Document.recompute()
     return todo, lost
 
 
 # ---------------------------------------------------------------- the PM
+def _whole(doc):
+    """What a file stands for as a component: its assembly (it can hold parts of its own), else its part."""
+    return ac.assembly_of(doc) or ac.part_object(doc)
+
+
 def _part_docs(asm):
+    """The open files that can take a component's place: parts, and assemblies that do not hold this one."""
+    from . import asmhealth
     out = []
     for d in App.listDocuments().values():
-        if d is asm.Document or ac.assembly_of(d) is not None:
-            continue
-        if ac.part_object(d) is not None:
+        target = None if d is asm.Document else _whole(d)
+        if target is not None and not asmhealth.would_circle(asm, target):
             out.append(d)
     return out
+
+
+def circular(asm, target):
+    """True, and said so, for a document that is this assembly or has it inside: it cannot be a component of it."""
+    from . import asmhealth
+    if not asmhealth.would_circle(asm, target):
+        return False
+    asmhealth._message("Replace", "The component cannot be replaced: it would create a circular reference "
+                                  "(an assembly cannot contain itself).")
+    return True
 
 
 class ReplacePanel:
@@ -475,7 +586,7 @@ class ReplacePanel:
         if item is None:
             return
         d = App.getDocument(item.data(Qt.UserRole))
-        self.set_target(ac.part_object(d))
+        self.set_target(_whole(d))
 
     def set_target(self, target):
         self.target = target
@@ -501,12 +612,13 @@ class ReplacePanel:
         except Exception as _fw_err:
             _fw_log("asmreplacecomp.py:373", _fw_err)
         self._fill_docs()
-        self.set_target(ac.part_object(doc))
+        self.set_target(_whole(doc))
         return self.target
 
     def _browse(self):
-        start = os.path.dirname(self.doc.FileName or "")
-        path, _ = QtWidgets.QFileDialog.getOpenFileName(Gui.getMainWindow(), "Open", start, "FreeCAD (*.FCStd)")
+        from . import asmcomp
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(Gui.getMainWindow(), "Open", asmcomp.browse_folder(self.doc),
+                                                        "FreeCAD (*.FCStd)")
         if path:
             self.open_file(path)
 
@@ -516,17 +628,23 @@ class ReplacePanel:
             QtWidgets.QMessageBox.information(Gui.getMainWindow(), "Replace",
                                               "Select the component(s) to replace and the one to replace them with.")
             return False
+        if circular(self.asm, self.target):
+            return False
         config = self.config.currentText() if self.manual.isChecked() else None
         self.doc.openTransaction("Replace Components")
         try:
             self.replaced, self.lost = replace(self.asm, self.comps, self.target, self.all.isChecked(),
                                                self.reattach.isChecked(), config)
-        finally:
-            self.doc.commitTransaction()
+        except Exception:
+            self.doc.abortTransaction()     # nothing half replaced: the old component is back
+            raise
+        self.doc.commitTransaction()
+        check = [j for j in guessed if j not in self.lost] if self.reattach.isChecked() else []
         self._close()
-        if self.lost:       # SolidWorks opens Mated Entities: every mate of the replaced parts, the lost ones marked
+        if self.lost or check:
+            # SolidWorks opens Mated Entities: every mate of the replaced parts, the lost ones marked
             from . import asmreplace
-            QtCore.QTimer.singleShot(0, lambda: asmreplace.mated_entities(self.asm, list(self.replaced), list(self.lost)))
+            QtCore.QTimer.singleShot(0, lambda: asmreplace.mated_entities(self.asm, list(self.replaced), list(self.lost), check))
         return True
 
     def reject(self):

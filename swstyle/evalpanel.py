@@ -28,7 +28,7 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
-from . import evaluate, pmboxes
+from . import calcprogress, evaluate, pmboxes
 
 V = App.Vector
 PREFIX = "SWEval"
@@ -121,6 +121,7 @@ class EvalPanel:
         self.win = win
         win.hide()
         self.picks = {key: [] for key, *_ in self.BOXES}
+        self.paths = {}         # pick -> the same with its whole path (a component's face is turned as the component is)
         self.boxes = {}
         self.active = self.BOXES[0][0] if self.BOXES else None
         self.form = self.build()
@@ -173,6 +174,19 @@ class EvalPanel:
             subs = [s for s in sel.SubElementNames if s] or [""]
             for sub in subs:
                 self.take(sel.Object, sub, refresh=False)
+        self.keep_paths()
+
+    def keep_paths(self):
+        """The whole path of each picked element: the pick itself names the object at its end only."""
+        try:
+            for full in Gui.Selection.getSelectionEx("", 0):
+                for path in full.SubElementNames or [""]:
+                    found = full.Object.getSubObjectList(path) if path else [full.Object]
+                    if found:
+                        end = found[-1]
+                        self.paths[end.Document.Name, end.Name, path.rsplit(".", 1)[-1]] = (full.Object, path)
+        except Exception as _fw_err:
+            _fw_log("evalpanel.py:paths", _fw_err)
 
     def accepts(self, key, obj, sub):
         for k, _l, _t, accepts in self.BOXES:
@@ -222,7 +236,8 @@ class EvalPanel:
             return True
 
     def picked(self):
-        if self.closed or _open[0] is not self or self._gone():
+        # while a calculation shows its progress the selection is the one it was started with, not a pick
+        if calcprogress.running() or self.closed or _open[0] is not self or self._gone():
             return
         try:
             selection = Gui.Selection.getSelectionEx()
@@ -233,6 +248,7 @@ class EvalPanel:
         entry = selection[-1]
         subs = [s for s in entry.SubElementNames if s]
         sub = subs[-1] if subs else ""
+        self.keep_paths()
         if self.take(entry.Object, sub, refresh=False):
             self.refresh()
             QtCore.QTimer.singleShot(0, Gui.Selection.clearSelection)
@@ -258,6 +274,8 @@ class EvalPanel:
         """The box's picks put into the selection for the window's compute (it reads the selection)."""
         Gui.Selection.clearSelection()
         for obj, sub in self.picks.get(key, []):
+            if key in ("pull", "line", "plane"):
+                obj, sub = self.paths.get((obj.Document.Name, obj.Name, sub), (obj, sub))
             try:
                 Gui.Selection.addSelection(obj.Document.Name, obj.Name, sub)
             except Exception as _fw_err:
@@ -265,10 +283,14 @@ class EvalPanel:
 
     # ---------------------------------------------------------------- running
     def refresh(self):
+        if calcprogress.running():
+            return
         self.show_boxes()
         try:
             self.compute()
         except Exception as error:
+            if self._gone():
+                return              # the page was closed under a long calculation: nothing left to write to
             self.win.summary.setText("Could not compute: %s" % error)
 
     def compute(self):
@@ -413,7 +435,7 @@ class DraftPanel(_PullPanel):
             objs = evaluate.visible_bodies()
             if not objs:
                 return
-            box = objs[0].Shape.BoundBox
+            box = evaluate.in_place(objs[0]).Shape.BoundBox
             d = self.win.pull * (-1.0 if self.win.reverse.isChecked() else 1.0)
             start = V(box.Center)
             length = box.DiagonalLength * 0.6 or 10.0
@@ -849,10 +871,13 @@ class InterferencePanel(EvalPanel):
                 win.overlay.add(common)
             doc = a[1].Document.Name
             # in the part's units, as the column header says (SolidWorks)
-            volume = evaluate._f(evaluate.in_doc(common.Volume, 3), 4 if evaluate.doc_unit()[1] > 1 else 2) \
-                if not common.isNull() else "0.00"
+            about = getattr(common, "about", None)      # FreeCAD can't tell where they overlap
+            volume = evaluate._f(evaluate.in_doc(common.Volume if about is None else about, 3),
+                                 4 if evaluate.doc_unit()[1] > 1 else 2) if about or not common.isNull() else "0.00"
+            if about:
+                volume = "about " + volume
             name = "Interference%d: %s, %s" % (k + 1, a[0], b[0])
-            if common.isNull() or common.Volume <= 1e-9:
+            if not about and (common.isNull() or common.Volume <= 1e-9):
                 name += " (coincident)"
             if ignored:
                 name += " (ignored)"
@@ -1038,7 +1063,7 @@ def _forget_stale():
 def open_panel(name):
     """The tool's PropertyManager in the task pane; run again while its analysis is shown, it clears it."""
     cls = PANELS.get(name)
-    if cls is None:
+    if cls is None or calcprogress.running():
         return None
     _forget_stale()
     if _open[0] is not None and _open[0].NAME == name:

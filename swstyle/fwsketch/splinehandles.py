@@ -36,7 +36,7 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
 from .vec import sub, length
-from . import splineedit as E
+from . import overpart, splineedit as E
 from .toolbase import ViewMath
 
 HANDLE_PIXELS = 36.0     # a weight of 1 (100 %) draws this long on each side of the point
@@ -108,7 +108,7 @@ class Handles(QtCore.QObject, ViewMath):
         for n in (c, self.tip_co, self.tip_ms):
             sep.addChild(n)
         self.root.addChild(sep)
-        self.view.getSceneGraph().addChild(self.root)
+        overpart.add(self.view, self.root)
         # on the application, as the sketch tools filter (an application filter sees the view's
         # events before any filter on the view): installed later, ours is asked first
         self._app = QtWidgets.QApplication.instance()

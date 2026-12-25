@@ -4,7 +4,7 @@ text (and the split balloon's Lower text), Quantity, the Leader's arrow and Stra
 balloon as they are set; OK keeps them, Cancel takes them back (one undo step). More Properties... goes on to the
 balloon's Note PM, as in SolidWorks.
 
-Off by default until the PC check passes: Preferences parameter "BalloonPickPM" (Mod/FreeWorks/Drawings) = True.
+On by default. Switch: Preferences parameter "BalloonPickPM" (Mod/FreeWorks/Drawings) = True.
 Balloons made by the Balloon and Auto Balloon commands only (SWAnnotation "Balloon"); a balloon opened from a
 SOLIDWORKS drawing is not one of them (its edits are saved natively, a separate path).
 """
@@ -33,7 +33,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -70,7 +70,8 @@ def rebuild(b, o):
     if view is None or tip is None:
         raise ValueError("the balloon's view or leader end was not found")
     at = (float(b.X), float(b.Y))
-    comp = getattr(b, "SWBalloonComponent", "") or ""
+    from .drawballoonfollow import component_of
+    comp = component_of(b)
     item = A.item_of_component(view, comp) if comp else None
     if not item:
         try:
@@ -215,7 +216,7 @@ def edit_balloon(b, page=None):
     if getattr(pn, "leader_display", None) is not None:
         pn.leader_display.buttonClicked.connect(later)
     pn.say("Change the balloon's settings, then OK.")
-    D._show(pn)
+    D.show_picked(pn, b)
     EDIT[:] = [pn]
     return pn
 
@@ -223,10 +224,9 @@ def edit_balloon(b, page=None):
 def close_edit():
     """A click off the picked balloon (the pick cleared) closes its Balloon PM, keeping the changes (SolidWorks)."""
     from . import drawings as D
-    import FreeCADGui as Gui
     if not EDIT:
         return
     pn = EDIT[0]
     EDIT[:] = []
-    if D.SHOWN and D.SHOWN[0] is pn and Gui.Control.activeDialog():
-        pn.accept()
+    if D.picked_pm() is pn:
+        D.end_picked()

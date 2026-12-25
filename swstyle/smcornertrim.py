@@ -38,6 +38,7 @@ from PySide import QtCore, QtWidgets
 from . import naming, smflatten
 from . import pmboxes
 from .smbaseflange import _box, _spin
+from .facemerge import tidy
 
 COMMAND = "SWStyle_SMCornerTrim"
 TITLE = "Corner Trim"
@@ -61,7 +62,7 @@ def thickness_edges(shape, n=None):
     n = n or flat_normal(shape)[0]
     out = []
     for i, e in enumerate(shape.Edges, 1):
-        if e.Curve.TypeId != "Part::GeomLine":
+        if e.Degenerated or e.Curve.TypeId != "Part::GeomLine":
             continue
         d = e.Vertexes[-1].Point - e.Vertexes[0].Point
         if d.Length > TOL and abs(abs(d.normalize().dot(n)) - 1) < 1e-7:
@@ -103,10 +104,11 @@ def corner_kind(shape, edge, n=None, section=None):
 
 
 def bend_lines(fp):
+    """The straight bend lines, in the part's own coordinates."""
     lines = getattr(fp, "BendLines", None)
     if lines is None or lines.Shape.isNull():
         return []
-    return [e for e in lines.Shape.Edges if e.Curve.TypeId == "Part::GeomLine"]
+    return [e for e in smflatten.local(fp, lines).Edges if e.Curve.TypeId == "Part::GeomLine"]
 
 
 def _line_dist(p, e, n):
@@ -272,7 +274,14 @@ def apply(trim, shape, fp):
         edges = [e for e in edges if e is not None]
         if edges:
             d = float(trim.BreakSize)
-            shape = shape.makeChamfer(d, edges) if trim.BreakType == "Chamfer" else shape.makeFillet(d, edges)
+            whole = shape
+            try:
+                shape = whole.makeChamfer(d, edges) if trim.BreakType == "Chamfer" else whole.makeFillet(d, edges)
+            except Exception as _fw_err:
+                _fw_log("smcornertrim.py:break", _fw_err)
+            # a fillet that does not fit can come back as the shape it was asked for, with no error
+            if len(shape.Faces) <= len(whole.Faces) or not shape.isValid():
+                raise ValueError("%g mm is too large for the corners picked: make the break smaller" % d)
             shape = _clean(shape)
     return shape
 
@@ -285,7 +294,7 @@ def _plane_axes(n):
 
 def _clean(shape):
     try:
-        shape = shape.removeSplitter()
+        shape = tidy(shape)
     except Exception as _fw_err:
         _fw_log("smcornertrim.py:289", _fw_err)
     solids = shape.Solids
@@ -409,9 +418,17 @@ def trims(fp):
             and o.FlatPattern is fp]
 
 
+_PROBLEMS = {}          # (document, feature): why it could not be made the last time
+
+
+def problem(trim):
+    return _PROBLEMS.get((trim.Document.Name, trim.Name), "")
+
+
 def apply_all(fp, shape):
     """The flat pattern shape with its Corner Trims, in tree order."""
     for trim in trims(fp):
+        _PROBLEMS.pop((trim.Document.Name, trim.Name), None)
         try:
             if is_corner_trim(trim):
                 shape = apply(trim, shape, fp)
@@ -419,6 +436,7 @@ def apply_all(fp, shape):
                 from . import smbendnotch
                 shape = smbendnotch.apply(trim, shape, fp)
         except Exception as e:
+            _PROBLEMS[(trim.Document.Name, trim.Name)] = str(e)
             App.Console.PrintWarning("%s: %s\n" % (trim.Label, e))
     return shape
 
@@ -464,7 +482,7 @@ class Panel:
         self.size_label = QtWidgets.QLabel("Radius")
         self.ratio_on = QtWidgets.QCheckBox("Ratio to thickness")
         self.ratio_on.setObjectName("SWSMTrimRatioOn")
-        self.ratio = _spin("SWSMTrimRatio", float(obj.RatioToThickness), 0.01, 100.0, suffix="", decimals=2, step=0.1)
+        self.ratio = _spin("SWSMTrimRatio", float(obj.RatioToThickness), 0.01, 100.0, suffix="", step=0.1)
         self.tangent = QtWidgets.QCheckBox("Tangent to bend")
         self.tangent.setObjectName("SWSMTrimTangent")
         self.fillets = QtWidgets.QCheckBox("Add fillet corners")
@@ -584,7 +602,7 @@ class Panel:
         """The flat pattern without this trim (and the ones after it): what corners are picked on."""
         fp = self.fp
         shape = getattr(fp.Proxy, "untrimmed", None)
-        return shape if shape is not None else fp.Shape
+        return shape if shape is not None else smflatten.local(fp)
 
     def _prop(self, w):
         return "ReliefCorners" if w is self.relief_list else "BreakCorners"
@@ -597,23 +615,20 @@ class Panel:
 
     def _show(self):
         kind = self.relief_type.currentText()
-        circ = kind == "Circular"
         label = {"Circular": "Radius", "Square": "Side length", "Bend Waist": "Width"}[kind]
         self.size_label.setText(label)
         self.size.setToolTip("Relief " + label.lower())
-        self.size.setEnabled(not self.ratio_on.isChecked())
-        self.ratio.setEnabled(self.ratio_on.isChecked())
-        on = self.relief_on.isChecked()
-        for w in (self.relief_list, self.relief_collect, self.relief_type, self.centred, self.size, self.ratio_on,
-                  self.ratio, self.size_label):
+        on, by_ratio = self.relief_on.isChecked(), self.ratio_on.isChecked()
+        for w in (self.relief_list, self.relief_collect, self.relief_type, self.centred, self.ratio_on):
             w.setVisible(on)
+        for w in (self.size, self.size_label):      # the size, or its ratio to the thickness
+            w.setVisible(on and not by_ratio)
+        self.ratio.setVisible(on and by_ratio)
         self.centred.setVisible(on and kind != "Bend Waist")
         self.tangent.setVisible(on and kind != "Bend Waist")
         self.fillets.setVisible(on and kind == "Square")
         for w in (self.fillet_r, self.fillet_label):
             w.setVisible(on and kind == "Square" and self.fillets.isChecked())
-        self.tangent.setEnabled(True)
-        self.fillets.setEnabled(not circ)
         fillet = self.break_buttons[1].isChecked()
         self.break_label.setText("R" if fillet else "D")
         self.break_size.setToolTip("Radius" if fillet else "Distance")
@@ -650,6 +665,8 @@ class Panel:
         text = ""
         if "Invalid" in self.fp.State:
             text = "The corner trim cannot be made: %s" % self.fp.getStatusString()
+        elif problem(self.obj):         # the flat pattern goes on without it, so only the page can tell
+            text = "The corner trim cannot be made: %s" % problem(self.obj)
         self.error.setText(text)
         self.error.setVisible(bool(text))
         return not text
@@ -682,7 +699,7 @@ class Panel:
             _fw_log("smcornertrim.py:671", _fw_err)
         if name != self.fp.Name or not sub:
             return
-        shape = self.fp.Shape
+        shape = smflatten.local(self.fp)
         el = shape.getElement(sub)
         n, _f = flat_normal(shape)
         if sub.startswith("Edge"):

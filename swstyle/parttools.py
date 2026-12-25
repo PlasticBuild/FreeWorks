@@ -16,12 +16,14 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import glob
 import os
 
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
+from . import elementrefs, ownframe
 from .widgets import ui_font
 
 
@@ -73,27 +75,33 @@ class DeleteHole:
     """SolidWorks' Delete Hole: the surface body with the picked holes filled. A picked hole edge fills that
     hole only; a picked face fills all of its holes. The rest of the surface body stays."""
 
+    FRAME_FROM = ("Faces",)
+
     def __init__(self, obj):
         obj.Proxy = self
         obj.addProperty("App::PropertyLinkSubList", "Faces", "Delete Hole", "Hole edges, or faces whose holes are removed")
 
+    def mustExecute(self, obj):
+        return ownframe.left_behind(obj)
+
+    @ownframe.worked
     def execute(self, obj):
         import Part
         out = []
         for link, subs in obj.Faces:
-            shape = link.Shape
+            shape = ownframe.shape(link)
             whole, loops = set(), []
             for sub in subs:
-                name = sub.split(".")[-1].lstrip("?")
+                name, element = sub.split(".")[-1], elementrefs.element(shape, sub, (obj, "Faces", link))
                 if name.startswith("Face"):
                     whole.add(int(name[4:]) - 1)
                 elif name.startswith("Edge"):
-                    loops.append(shape.getElement(name))
+                    loops.append(element)
             out += filled_body(shape, whole, loops)
         if not out:
             obj.Shape = Part.Shape()
             return
-        obj.Shape = out[0] if len(out) == 1 else Part.Compound(out)
+        ownframe.put(obj, out[0] if len(out) == 1 else Part.Compound(out))
 
     def dumps(self):
         return None
@@ -106,7 +114,7 @@ def filled_body(shape, whole=(), edges=()):
     """[the surface body with holes filled]: every inner loop of the faces whole (indexes), and the inner
     loops holding one of edges."""
     import Part
-    faces, changed = [], False
+    faces, fresh = [], []
     for i, face in enumerate(shape.Faces):
         outer = face.OuterWire
         inner = [w for w in face.Wires if not w.isSame(outer)]
@@ -118,10 +126,10 @@ def filled_body(shape, whole=(), edges=()):
             except Exception as _fw_err:
                 _fw_log("parttools.py:118", _fw_err)
             faces.append(new)
-            changed = True
+            fresh.append(new)
         else:
             faces.append(face)
-    if not changed:
+    if not fresh:
         return [shape]
     if len(faces) == 1:
         return faces
@@ -131,7 +139,8 @@ def filled_body(shape, whole=(), edges=()):
             return [shell]
     except Exception as _fw_err:
         _fw_log("parttools.py:132", _fw_err)
-    return [Part.Compound(faces).sewShape() or Part.Compound(faces)]
+    from . import sewtol
+    return [sewtol.joined([f for f in faces if f not in fresh], fresh=fresh)]
 
 
 def fill_holes(face):
@@ -197,19 +206,14 @@ def blend_curve():
     except Exception as _fw_err:
         _fw_log("parttools.py:190", _fw_err)
     Gui.runCommand("Surface_BlendCurve", 0)
-    doc.recompute()
-    for src, _ in picks:
-        # SolidWorks consumes the surface body it edits
-        if not src.Shape.Solids and src.ViewObject is not None:
-            src.ViewObject.Visibility = False
-    doc.commitTransaction()
-    return obj
 
 
 # ------------------------------------------------------------------ Radiate Surface
 class RadiateSurface:
-    """Insert > Surface > Radiate: a surface running out from planar edges, in their plane, for
-    a set distance (the faces between the edges and their 2D offset)."""
+    """Insert > Surface > Radiate: a surface running out from edges for a set distance, parallel to the plane of
+    the direction reference and square to each edge."""
+
+    FRAME_FROM = ("Edges",)
 
     def __init__(self, obj):
         obj.Proxy = self
@@ -219,16 +223,66 @@ class RadiateSurface:
         obj.addProperty("App::PropertyVector", "Normal", "Radiate Surface",
                         "Normal of the plane the surface runs in, for edges that do not set a plane themselves")
         obj.Normal = App.Vector(0, 0, 1)
+        self.setup(obj)
+        obj.AlongReference = True
+        obj.RimsOut = True
 
+    def setup(self, obj):
+        if "Reference" not in obj.PropertiesList:
+            obj.addProperty("App::PropertyLinkSubList", "Reference", "Radiate Surface",
+                            "Radiate direction reference: the plane the surface runs parallel to")
+        if "Propagate" not in obj.PropertiesList:
+            obj.addProperty("App::PropertyBool", "Propagate", "Radiate Surface", "Propagate to tangent faces")
+        if "AlongReference" not in obj.PropertiesList:
+            # off in a file from before: edges in one plane ran out in that plane, whatever the reference said
+            obj.addProperty("App::PropertyBool", "AlongReference", "Radiate Surface",
+                            "Edges in one plane too run out parallel to the direction reference")
+            obj.setEditorMode("AlongReference", 2)
+        if "RimsOut" not in obj.PropertiesList:
+            # off in a file from before: from the rim of some round holes the surface ran inwards
+            obj.addProperty("App::PropertyBool", "RimsOut", "Radiate Surface",
+                            "The surface runs outwards from the rim of every round hole")
+            obj.setEditorMode("RimsOut", 2)
+
+    def onDocumentRestored(self, obj):
+        self.setup(obj)
+        if App.GuiUp and obj.ViewObject is not None and not getattr(obj.ViewObject, "Proxy", None):
+            from . import radiatepm         # made before it had a page: Edit Feature did nothing
+            radiatepm.View(obj.ViewObject)
+
+    def mustExecute(self, obj):
+        return ownframe.left_behind(obj)
+
+    @ownframe.worked
     def execute(self, obj):
-        solids = []
-        for link, _subs in obj.Edges:
+        solids, links = [], []
+        for link, subs in obj.Edges:
+            subs = list(subs)
+            if getattr(obj, "Propagate", False):
+                from . import radiatepm
+                subs = radiatepm.tangent_chain(link, subs)
+            links.append((link, subs))
             try:
-                solids += list(link.Shape.Solids)
+                solids += list(ownframe.shape(link).Solids)
             except Exception as _fw_err:
                 _fw_log("parttools.py:221", _fw_err)
-        obj.Shape = radiate(_linked_edges(obj.Edges), obj.Distance.Value * (-1 if obj.Flip else 1), obj.Normal,
-                            solids=solids)
+        normal, along = None, getattr(obj, "AlongReference", False)
+        if getattr(obj, "Reference", None):
+            from . import radiatepm
+            source, subs = obj.Reference[0]
+            try:
+                normal = radiatepm._normal(source, subs[0] if subs else "", obj)
+            except Exception as _fw_err:
+                if along:
+                    raise
+                _fw_log("parttools.py:reference", _fw_err)      # a file from before keeps the way it has
+            if normal is None and along:
+                raise ValueError("The direction reference must be a plane or a flat face.")
+            if normal is not None and (normal - obj.Normal).Length > 1e-9:
+                obj.Normal = normal         # the reference can have turned since it was picked
+        ownframe.put(obj, radiate(_linked_edges(links, (obj, "Edges")), obj.Distance.Value * (-1 if obj.Flip else 1), obj.Normal,
+                                  solids=solids, strict=normal is not None and along, away=along,
+                                  rims=getattr(obj, "RimsOut", False)))
 
     def dumps(self):
         return None
@@ -237,14 +291,12 @@ class RadiateSurface:
         return None
 
 
-def _linked_edges(links):
+def _linked_edges(links, pick=None):
     edges = []
     for link, subs in links:
+        shape = ownframe.shape(link)
         for sub in subs:
-            try:
-                edges.append(link.Shape.getElement(sub))
-            except Exception:
-                edges.append(link.Shape.getElement(sub.split(".")[-1].lstrip("?")))
+            edges.append(elementrefs.element(shape, sub, pick and pick + (link,)))
     return edges
 
 
@@ -265,39 +317,105 @@ def _away(edge, out, solids):
     return out
 
 
-def radiate(edges, distance, normal=App.Vector(0, 0, 1), solids=None):
+def _run_out(edge, normal, distance, solids, square=True):
+    """The strip from one edge: at every point square to the edge and parallel to the plane of normal. square off (a
+    file from before): the whole edge goes the way its middle does."""
+    import Part
+    middle = edge.tangentAt((edge.FirstParameter + edge.LastParameter) / 2)
+    out = normal.cross(middle)
+    if out.Length < 1e-9:
+        raise ValueError("an edge runs along the plane's normal: pick edges that lie in the "
+                         "direction reference's plane")
+    side = _away(edge, out.normalize(), solids).dot(out) * distance
+    if not square or isinstance(edge.Curve, (Part.Line, Part.LineSegment)):
+        return edge.extrude(out * side).Faces
+    if isinstance(edge.Curve, Part.Circle) and edge.Curve.Axis.cross(normal).Length < 1e-9:
+        from . import offsetjoin
+        circle = edge.Curve
+        reach = (out * side).dot(edge.valueAt((edge.FirstParameter + edge.LastParameter) / 2) - circle.Center) / circle.Radius
+        if circle.Radius + reach < 1e-6:
+            raise ValueError("the distance is more than the edge's radius: pick a smaller distance or the other side")
+        other = circle.copy()
+        other.Radius = circle.Radius + reach
+        return offsetjoin.strip(edge, other.toShape(edge.FirstParameter, edge.LastParameter)).Faces
+    points, count = [], 48
+    for k in range(count + 1):
+        t = edge.FirstParameter + (edge.LastParameter - edge.FirstParameter) * k / count
+        way = normal.cross(edge.tangentAt(t))
+        if way.Length < 1e-6:
+            raise ValueError("an edge turns along the plane's normal: pick edges that do not stand up from the "
+                             "direction reference's plane")
+        points.append(edge.valueAt(t) + way.normalize() * side)
+    curve = Part.BSplineCurve()
+    closed = edge.isClosed() and (points[0] - points[-1]).Length < 1e-6
+    curve.interpolate(points[:-1] if closed else points, PeriodicFlag=closed)
+    return Part.makeRuledSurface(edge, curve.toShape()).Faces
+
+
+def _side(wire, first, normal, solids):
+    """1 or -1: the side an open run of edges is offset to, so that it goes the way its first edge goes alone."""
+    middle = (first.FirstParameter + first.LastParameter) / 2
+    out = _away(first, normal.cross(first.tangentAt(middle)).normalize(), solids)
+    step = max(first.Length * 1e-3, 1e-4)
+    tried = wire.makeOffset2D(step, 2, True, True, False)
+    import Part
+    probe = Part.Vertex(first.valueAt(middle) + out * (step / 2))
+    return 1 if tried.distToShape(probe)[0] < step / 100 else -1
+
+
+def _ring(wire, distance):
+    """The surface from a closed wire out to distance, or in (less than 0). FreeCAD can go the other way from the rim of a
+    round hole."""
+    import Part
+    area = Part.Face(wire).Area
+    for way in (distance, -distance):
+        try:
+            got = wire.makeOffset2D(way, 2, True, False, False)
+        except Exception:           # nothing left inside
+            continue
+        if (max(Part.Face(f.OuterWire).Area for f in got.Faces) > area * (1 + 1e-9)) == (distance > 0):
+            return got
+    raise ValueError("the distance is too large for the inside of the edges: pick a smaller one or the other side")
+
+
+def radiate(edges, distance, normal=App.Vector(0, 0, 1), solids=None, strict=False, away=False, rims=True):
+    """strict: edges in one plane run out in it only when it is parallel to the reference's plane. away: an open run
+    of edges goes away from the part, as one edge does (it went over the part's face). rims False: as builds up to
+    0.6.0 went from round rims."""
     import Part
     if not edges or abs(distance) < 1e-9:
         return Part.Shape()
     faces = []
     for group in Part.sortEdges(edges):
         wire = Part.Wire(group)
-        if wire.findPlane() is not None:
+        plane = wire.findPlane()
+        if plane is not None and not (strict and plane.Axis.cross(normal).Length > 1e-6):
             # sharp corners (join 2), like SolidWorks' radiate faces meeting at the corners
-            res = wire.makeOffset2D(distance, 2, True, not wire.isClosed(), False)
+            way = plane.Axis if plane.Axis.dot(normal) >= 0 else plane.Axis * -1
+            if rims and wire.isClosed():
+                faces += _ring(wire, distance).Faces
+                continue
+            side = _side(wire, group[0], way, solids) if away and not wire.isClosed() else 1
+            res = wire.makeOffset2D(side * distance, 2, True, not wire.isClosed(), False)
             faces += res.Faces
             continue
         # straight edges set no plane: run each one out square to it, in the plane of `normal`
         for e in group:
-            tangent = e.tangentAt((e.FirstParameter + e.LastParameter) / 2)
-            out = normal.cross(tangent)
-            if out.Length < 1e-9:
-                raise ValueError("an edge runs along the plane's normal: pick edges that lie in the "
-                                 "direction reference's plane")
-            faces += e.extrude(_away(e, out.normalize(), solids) * distance).Faces
+            faces += _run_out(e, normal, distance, solids, away)
     return faces[0] if len(faces) == 1 else Part.makeShell(faces) if faces else Part.Shape()
 
 
-def _plane_normal(picks):
-    """Normal of a picked planar face or datum plane; else of a planar face next to the first edge."""
+def _plane_normal(picks, surface):
+    """Normal, in the radiate surface's own coordinates, of a picked planar face or datum plane; else of a
+    planar face next to the first edge."""
     import Part
     for obj, subs in picks:
         if obj.isDerivedFrom("App::Plane") or obj.TypeId == "PartDesign::Plane":
-            return obj.Placement.Rotation.multVec(App.Vector(0, 0, 1))
+            return ownframe.placement(obj, surface).Rotation.multVec(App.Vector(0, 0, 1))
     for obj, subs in picks:
         for sub in subs:
             if sub.startswith("Face"):
-                f = obj.Shape.getElement(sub)
+                f = ownframe.shape(obj, surface).getElement(sub)
                 if isinstance(f.Surface, Part.Plane):
                     return f.normalAt(0, 0)
     # the planar face most of the picked edges border (the top face for a picked top loop)
@@ -306,8 +424,9 @@ def _plane_normal(picks):
         for sub in subs:
             if not sub.startswith("Edge"):
                 continue
-            e = obj.Shape.getElement(sub)
-            for f in obj.Shape.ancestorsOfType(e, Part.Face):
+            shape = ownframe.shape(obj, surface)
+            e = shape.getElement(sub)
+            for f in shape.ancestorsOfType(e, Part.Face):
                 if not isinstance(f.Surface, Part.Plane):
                     continue
                 for entry in count:
@@ -339,10 +458,11 @@ def radiate_surface(distance=10.0):
         obj = doc.addObject("Part::FeaturePython", "RadiateSurface")
         RadiateSurface(obj)
         if App.GuiUp:
-            obj.ViewObject.Proxy = 0
+            from . import radiatepm
+            radiatepm.View(obj.ViewObject)
         obj.Label = "Radiate Surface"
         obj.Edges = picks
-        obj.Normal = _plane_normal(refs)
+        obj.Normal = _plane_normal(refs, obj)
         obj.Distance = distance
         doc.recompute()
     except BaseException:
@@ -478,6 +598,24 @@ def _private_document(tag, units=None):
     return _hidden_owner(doc, name, ""), name
 
 
+def _save_private(doc, path=None):
+    """Saves a document made here (path: under that name). A save from Python leaves the window's Modified mark on,
+    which the checks above then took for an edit: every FreeCAD part from Save Bodies was refused."""
+    if (doc.save() if path is None else doc.saveAs(path)) is False:
+        return False
+    if App.GuiUp:
+        try:
+            Gui.getDocument(doc).Modified = False
+        except KeyError:
+            pass            # hidden document without a GUI counterpart
+    if path is None:        # the second save of a working file leaves FreeCAD's backup of the first beside it
+        stem = os.path.splitext(doc.FileName)[0]
+        if os.path.basename(stem).startswith(".fw-pack-"):
+            for backup in glob.glob(glob.escape(stem) + ".*.FCBak") + glob.glob(glob.escape(stem) + ".FCStd?"):
+                os.remove(backup)
+    return True
+
+
 def _close_private(doc, name, path):
     _hidden_owner(doc, name, path)
     if doc.InList or doc.UndoCount or getattr(doc, "RedoCount", 0) or doc.isTouched():
@@ -497,11 +635,12 @@ def _write_body(b, pending, suffix, consume, label, units):
     if b.Shape.isNull() or not b.Shape.Solids:
         raise ValueError("The selected body no longer contains a solid.")
     if suffix == ".step":
-        return b.Shape.exportStep(pending)
+        from . import stepdomes
+        return stepdomes.write(b.Shape, pending)
     if suffix == ".stl":
         import Mesh
-        import MeshPart
-        mesh = MeshPart.meshFromShape(Shape=b.Shape, LinearDeflection=0.05, AngularDeflection=0.3)
+        from . import meshsafe
+        mesh = meshsafe.mesh(b.Shape, 0.05, 0.3, name=b.Label)
         return Mesh.Mesh(mesh).write(pending)
     source = None if consume else _link_source(b)
     if source is not None:
@@ -511,7 +650,7 @@ def _write_body(b, pending, suffix, consume, label, units):
     first = None
     if source is not None:
         # Give XLink an owner beside its eventual destination before binding the source.
-        if os.path.lexists(pending) or doc.saveAs(pending) is False:
+        if os.path.lexists(pending) or not _save_private(doc, pending):
             raise OSError("Could not initialize the staged part.")
         _hidden_owner(doc, name, pending)
         first = _output_stamp(pending)
@@ -540,10 +679,13 @@ def _write_body(b, pending, suffix, consume, label, units):
     if first is not None:
         createassembly._require_source(source)
         if (obj.BaseFeature.Source is not source[0] or _output_stamp(pending) != first
-                or doc.save() is False):
+                or not _save_private(doc)):
             raise OSError("The linked body could not be saved.")
-    elif os.path.lexists(pending) or doc.saveCopy(pending) is False:
+    elif os.path.lexists(pending):
         raise OSError("The body could not be saved.")
+    else:
+        from . import saveas
+        saveas.save_copy(doc, pending)
     stamp = _output_stamp(pending)
     _hidden_owner(doc, name, bound)
     if (len(doc.Objects) != len(objects) or any(doc.getObject(k) is not o for k, o in objects)
@@ -659,6 +801,8 @@ class SaveBodiesPage:
         from .evaluate import _solids_of
         doc = App.ActiveDocument
         self.doc = doc
+        from . import exportguard
+        exportguard.fresh([o for o in doc.Objects if o.TypeId == "PartDesign::Body"])
         self.bodies = _save_rows(doc, [o for o in doc.Objects if _solids_of(o)
                                        and not any(p.isDerivedFrom("PartDesign::Body") for p in o.InList)])
         self._source = doc.Name, doc.FileName
@@ -979,7 +1123,7 @@ def _assembly_output(plan, parts):
     pending = filecmds._pack_pending(target)
     asm, name = _private_document("SWSaveBodiesAsm")
     if (filecmds._pack_key(pending) == filecmds._pack_key(target)
-            or os.path.lexists(pending) or asm.saveAs(pending) is False):
+            or os.path.lexists(pending) or not _save_private(asm, pending)):
         raise OSError("Could not create the private assembly.")
     first = _output_stamp(pending)
     opened, links = [], []
@@ -1016,7 +1160,7 @@ def _assembly_output(plan, parts):
     if (len(asm.Objects) != len(parts) or any("Invalid" in o.State for o in asm.Objects)
             or any(asm.getObject(link.Name) is not link or link.LinkedObject is not obj
                    for link, obj in links)
-            or _output_stamp(pending) != first or asm.save() is False):
+            or _output_stamp(pending) != first or not _save_private(asm)):
         raise OSError("Review the incomplete assembly at %s" % pending)
     stamp = _output_stamp(pending)
     if (len(asm.Objects) != len(links) or any(asm.getObject(link.Name) is not link
@@ -1053,6 +1197,8 @@ def _save_set(picked, assembly=None, consume=False, default=".FCStd", review=lam
         raise ValueError("Choose editable FreeCAD parts or clear Consume cut bodies.")
     if App.getActiveTransaction() is not None:
         raise RuntimeError("Finish the current edit before saving bodies.")
+    from . import exportguard
+    exportguard.require([(_link_source(b) or (b,))[0] for b, _ in jobs], rebuild=False)
     active = App.ActiveDocument
     staged, published = [], []
     try:

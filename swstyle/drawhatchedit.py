@@ -4,7 +4,7 @@ None, Color, Pattern, Pattern scale, Pattern angle and Layer change it as they a
 them back (one undo step), a click off it closes the PM keeping them. None takes the hatch off at OK, as in
 SolidWorks.
 
-Off by default until the PC check passes: Preferences parameter "HatchPickPM" (Mod/FreeWorks/Drawings) = True.
+On by default. Switch: Preferences parameter "HatchPickPM" (Mod/FreeWorks/Drawings) = True.
 
 The hatched area is kept on the hatch when it is made (SWHatchFace, the face in view geometry, and SWHatchSettings),
 so the PM draws exactly that area again: install() wraps AreaHatchPanel.hatch(). A hatch made before that has no
@@ -37,7 +37,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -68,6 +68,8 @@ def keep(panel, s, face):
     if SETTINGS not in s.PropertiesList:
         s.addProperty("App::PropertyString", SETTINGS, "FreeCAD", "Area Hatch/Fill settings it was made with")
     setattr(s, SETTINGS, json.dumps(settings_of(panel)))
+    from . import drawhatchfollow
+    drawhatchfollow.later(s.Document.getObject(s.SWHatchView))
 
 
 def install(cls):
@@ -98,19 +100,18 @@ def _settings(obj):
 
 def redraw(pn, obj):
     """The hatch drawn again on its kept area with the panel's settings. None hides it (taken off at OK)."""
-    from . import drawannot as A, drawannotedit as AE
+    from . import drawedgedangle as ED, drawhatchfollow
     k = pn.fill_kind()
     if k == "None":
         obj.Visibility = False
         return
     view = obj.Document.getObject(obj.SWHatchView)
-    face = getattr(obj, FACE)
-    if k == "Solid":
-        body, R, at = A.hatch_svg(face, view, pattern="Solid", color=pn.color.name())
-    else:
-        body, R, at = A.hatch_svg(face, view, 2.5 * pn.scale.value(), 45.0 + pn.angle.value(),
-                                  pn.pattern.currentText())
-    AE._redraw(obj, lambda: A.svg_symbol(pn.page, "AreaHatch", body, R, at, obj.Label, "AreaHatch"))
+    face, centre = getattr(obj, FACE).copy(), getattr(obj, "SWHatchCentre", None)
+    if centre is not None:                      # (the part got longer: the same area, elsewhere from the middle of the view)
+        face.translate(centre - face.BoundBox.Center)
+    if ED.is_dangling(obj):
+        ED.set_dangling(obj, False)             # (its own picture; the next look says whether its area is there)
+    drawhatchfollow.draw(obj, view, face, settings_of(pn), pn.page)
     obj.Visibility = True
     obj.SWHatchPattern = "Solid" if k == "Solid" else pn.pattern.currentText()
     setattr(obj, SETTINGS, json.dumps(settings_of(pn)))
@@ -189,7 +190,7 @@ def edit_hatch(obj, page=None):
         return accept0()
     pn.accept = accept
     pn.say(message)
-    D._show(pn)
+    D.show_picked(pn, obj)
     EDIT[:] = [pn]
     return pn
 
@@ -197,10 +198,9 @@ def edit_hatch(obj, page=None):
 def close_edit():
     """A click off the picked hatch (the pick cleared) closes its PM, keeping the changes (SolidWorks)."""
     from . import drawings as D
-    import FreeCADGui as Gui
     if not EDIT:
         return
     pn = EDIT[0]
     EDIT[:] = []
-    if D.SHOWN and D.SHOWN[0] is pn and Gui.Control.activeDialog():
-        pn.accept()
+    if D.picked_pm() is pn:
+        D.end_picked()

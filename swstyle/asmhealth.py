@@ -89,6 +89,31 @@ def would_circle(asm, target):
     return asm.Document.Name in documents_in(target)
 
 
+def contains(target, asm):
+    """The assembly target is asm, or has it somewhere in it."""
+    from . import asmrebuild
+    return target is asm or any(a is asm for a in asmrebuild.nested(target))
+
+
+def _leads_back(target, asm, seen):
+    """target, an assembly, contains asm itself, or is in another file and uses something in asm's. A subassembly kept
+    in asm's own file (a virtual one) is only that."""
+    if target is asm:
+        return True
+    if (target.Document.Name, target.Name) in seen:
+        return False
+    seen.add((target.Document.Name, target.Name))
+    for comp in ac.components(target):
+        linked = getattr(comp, "LinkedObject", None)
+        if linked is None:
+            continue
+        if linked.Document is asm.Document and target.Document is not asm.Document:
+            return True
+        if linked.TypeId == "Assembly::AssemblyObject" and _leads_back(linked, asm, seen):
+            return True
+    return False
+
+
 def circular(asm):
     """The components of asm whose files lead back to asm's own document."""
     out = []
@@ -97,8 +122,7 @@ def circular(asm):
             linked = comp.LinkedObject
         except Exception:
             linked = None
-        if linked is not None and linked.TypeId == "Assembly::AssemblyObject" and \
-                (linked.Document is asm.Document or asm.Document.Name in documents_in(linked)):
+        if linked is not None and linked.TypeId == "Assembly::AssemblyObject" and _leads_back(linked, asm, set()):
             out.append(comp)
     return out
 
@@ -160,13 +184,24 @@ def _target_in(d, objname):
     return None
 
 
+def load(path):
+    """A component's file, loaded with no window of its own: the assembly stays in front."""
+    active = App.ActiveDocument
+    doc = App.openDocument(path, hidden=True)
+    if active is not None and active.Name in App.listDocuments():
+        App.setActiveDocument(active.Name)
+        if App.GuiUp:
+            Gui.ActiveDocument = Gui.getDocument(active.Name)
+    return doc
+
+
 def relink(link, path, objname=None):
     """The component points at the file at path (opened if needed). True when it did."""
     try:
         d = next((x for x in App.listDocuments().values()
                   if x.FileName and os.path.exists(x.FileName) and os.path.samefile(x.FileName, path)), None)
         if d is None:
-            d = App.openDocument(path)
+            d = load(path)
         obj = _target_in(d, objname)
         if obj is None:
             return False
@@ -253,7 +288,8 @@ class MissingFileDialog(QtWidgets.QDialog):
         if cur is None or doc is None:
             return False
         if path is None:
-            path, _f = QtWidgets.QFileDialog.getOpenFileName(self, "Open", os.path.dirname(doc.FileName or ""),
+            from . import asmcomp
+            path, _f = QtWidgets.QFileDialog.getOpenFileName(self, "Open", asmcomp.browse_folder(doc),
                                                              "FreeCAD files (*.FCStd)")
         if not path:
             return False
@@ -278,16 +314,23 @@ class MissingFileDialog(QtWidgets.QDialog):
     def suppress(self):
         from . import asmcomp
         doc = self.doc()
-        while self.current() is not None and doc is not None:
-            comp = doc.getObject(self.current()[0])
-            try:
-                if comp is not None:
-                    asmcomp.suppress(comp, True)
-            except Exception as error:
-                App.Console.PrintWarning("FreeCAD: suppress %s: %s\n" % (self.current()[0], error))
-            self._next("suppressed")
-            if not self.all_box.isChecked():
-                break
+        if doc is None:
+            return
+        # an undo step: without one Ctrl+Z took back the step before and seemed to do nothing
+        doc.openTransaction("Suppress")
+        try:
+            while self.current() is not None:
+                comp = doc.getObject(self.current()[0])
+                try:
+                    if comp is not None:
+                        asmcomp.suppress(comp, True)
+                except Exception as error:
+                    App.Console.PrintWarning("FreeCAD: suppress %s: %s\n" % (self.current()[0], error))
+                self._next("suppressed")
+                if not self.all_box.isChecked():
+                    break
+        finally:
+            doc.commitTransaction()
 
     def skip(self):
         while self.current() is not None:
@@ -313,7 +356,7 @@ def _after_missing(name):
         asmui.refresh()
     except Exception as _fw_err:
         _fw_log("asmhealth.py:305", _fw_err)
-    if missing(doc):
+    if len(missing(doc)) > len(_resting(doc)):
         try:
             from . import whatswrong
             whatswrong.show(doc)
@@ -327,17 +370,29 @@ _dialog = []
 def open_missing(doc):
     """File Not Found for every missing component of doc; None when nothing is missing."""
     from . import asmrefopts
-    todo = [(link.Name, fname, objname) for link, fname, objname in asmrefopts.missing_links(doc)]
-    if not todo:
-        MISSING.pop(doc.Name, None)
-        return None
+    # a suppressed component is not loaded: its file is not asked for
+    todo = [(link.Name, fname, objname) for link, fname, objname in asmrefopts.missing_links(doc) if not _suppressed(link)]
     find_missing(doc)
-    if not App.GuiUp:
+    if not todo or not App.GuiUp:
         return None
     dlg = MissingFileDialog(doc, todo)
     _dialog[:] = [dlg]
     dlg.show()
     return dlg
+
+
+def ask_again(comp):
+    """comp is in use again (Set to Resolved, another configuration) and its file was not found: it was not asked for when
+    the assembly was opened, so it is now."""
+    doc = comp.Document
+    if not App.GuiUp or comp.Name not in missing(doc):
+        return
+
+    def ask(name=doc.Name):
+        now = App.listDocuments().get(name)
+        if now is not None and not (_dialog and _dialog[0].isVisible()):
+            open_missing(now)
+    QtCore.QTimer.singleShot(0, ask)
 
 
 def dialog():
@@ -346,6 +401,15 @@ def dialog():
 
 # ----------------------------------------------------------------------------- the state, cached
 _state = {}
+_later = set()          # names of the documents whose marks come after the rebuild that is running
+
+
+def _look_later(name):
+    """The rebuild is over: the tree asks for the marks again."""
+    _later.discard(name)
+    if name in App.listDocuments():
+        from . import asmui
+        asmui.refresh()
 
 
 def state(doc):
@@ -353,11 +417,17 @@ def state(doc):
     "circular": [...]} for an assembly document; read at most every 0.4 s."""
     if doc is None:
         return None
-    from . import asmgen
+    from . import asmgen, safetimer
     now = (asmgen.gen(doc), id(doc))
     got = _state.get(doc.Name)
     if got is not None and (got[0] == now or asmgen.recomputing(doc)) and now[0] >= 0:
         return got[1]       # nothing changed (or a rebuild is running): the last answer
+    if safetimer.rebuilding():
+        # Another document rebuilds, or this one is looked at for the first time (a tree row is painted). The holes
+        # are not measured now: FreeCAD 27.1 stands still for good when a cut or a common starts inside a rebuild.
+        if doc.Name not in _later and safetimer.after_rebuild(lambda name=doc.Name: _look_later(name)):
+            _later.add(doc.Name)
+        return got[1] if got is not None and got[0][1] == id(doc) else None
     asm = ac.assembly_of(doc)
     if asm is None:
         _state[doc.Name] = (now, None)
@@ -379,9 +449,38 @@ def state(doc):
     except Exception as _fw_err:
         _fw_log("asmhealth.py:370", _fw_err)
     value = {"errors": errors, "warnings": warnings, "error_mates": error_mates,
-             "missing": dict(missing(doc)), "circular": [c.Name for c in circular(asm)]}
+             "missing": dict(missing(doc)), "circular": [c.Name for c in circular(asm)], "holes": _moved_holes(asm),
+             "edges": _lost_edges(asm)}
     _state[doc.Name] = (now, value)
     return value
+
+
+def _moved_holes(asm):
+    """{assembly hole that no longer starts on a face or cuts nothing, or a fillet, chamfer or weld some edges of which
+    are gone: text}"""
+    try:
+        from . import asmfeature, asmholestart, asmitemface, asmreach
+        out = {**asmholestart.warnings(asm), **asmitemface.told(asm, False)}
+        for name, text in asmreach.warnings(asm).items():
+            out[name] = text if text == asmreach.NONE or name not in out else out[name] + " " + text
+        for f in asmfeature.features(asm):      # (made again after a move: the feature itself was not recomputed)
+            why = asmfeature._NOTHING.get((f.Document.Name, f.Name))
+            if why and "Invalid" not in f.State and not asmfeature.is_suppressed(f):
+                out[f.Name] = why
+        return out
+    except Exception as _fw_err:
+        _fw_log("asmhealth.py:holes", _fw_err)
+        return {}
+
+
+def _lost_edges(asm):
+    """{assembly fillet, chamfer or weld whose edges are all gone: text}"""
+    try:
+        from . import asmitemface
+        return asmitemface.told(asm, True)
+    except Exception as _fw_err:
+        _fw_log("asmhealth.py:edges", _fw_err)
+        return {}
 
 
 def forget(doc=None):
@@ -412,6 +511,21 @@ def assembly_errors(doc):
             out.append((j, OVER_TEXT))
         elif as_error and asmrefopts.missing_reference(j):
             out.append((j, MISSING_REF_TEXT))
+    return out + [(doc.getObject(name), text) for name, text in _lost_edges(asm).items()] + _inner_errors(asm)
+
+
+def _inner_errors(asm):
+    """The mates that do not hold in the subassemblies: a row on the component, as SOLIDWORKS lists them here too."""
+    from . import asmrebuild
+    out = []
+    for comp in ac.components(asm):
+        sub = getattr(comp, "LinkedObject", None) if ac.is_subassembly(comp) and not _suppressed(comp) else None
+        if getattr(sub, "TypeId", "") != "Assembly::AssemblyObject":
+            continue
+        bad = [j.Label for a in asmrebuild.nested(sub) + [sub] for j in ac.mates(a) if ac.mate_error(j) and not _mate_off(j)]
+        if bad:
+            out.append((comp, "%s in this subassembly: %s" % ("Mate" if len(bad) == 1 else "Mates", ", ".join(bad)) +
+                        ". " + OVER_TEXT))
     return out
 
 
@@ -420,10 +534,11 @@ def assembly_warnings(doc):
     if asm is None:
         return []
     from . import asmrefopts
+    holes = [(doc.getObject(name), text) for name, text in _moved_holes(asm).items()]
     if asmrefopts.missing_colour() == asmrefopts.MISSING_ERROR:
-        return []
+        return holes
     return [(j, MISSING_REF_TEXT) for j in ac.mates(asm)
-            if not _mate_off(j) and not ac.mate_error(j) and asmrefopts.missing_reference(j)]
+            if not _mate_off(j) and not ac.mate_error(j) and asmrefopts.missing_reference(j)] + holes
 
 
 def _mate_off(joint):
@@ -444,6 +559,12 @@ def _suppressed(comp):
         return False
 
 
+def _resting(doc):
+    """The suppressed components whose file was not found: nothing is wrong with them until they are used again."""
+    comps = [doc.getObject(name) for name in missing(doc)] if doc is not None else []
+    return [c for c in comps if c is not None and _suppressed(c)]
+
+
 def _patch_whatswrong():
     from . import whatswrong
     if getattr(whatswrong, "_fw_asm", False):
@@ -454,7 +575,7 @@ def _patch_whatswrong():
         out = errors0(doc)
         try:
             mine = assembly_errors(doc)
-            missing_objs = [o for o, t in mine if t.startswith('The file "')]
+            missing_objs = [o for o, t in mine if t.startswith('The file "')] + _resting(doc)
             # SolidWorks' words for a missing file, not FreeCAD's "Link not restored. Linked object: ..."
             out = [r for r in out if r[0] not in missing_objs]
             out = out + [r for r in mine if r[0] not in [o for o, _t in out]]
@@ -659,9 +780,9 @@ def _patch_icons():
             mark = None
             tip = None
             if node is self.part:
-                if st["errors"] or st["missing"] or st["circular"]:
+                if st["errors"] or st["missing"] or st["circular"] or st["edges"]:
                     mark = "error"
-                elif st["warnings"]:
+                elif st["warnings"] or st["holes"]:
                     mark = "warning"
             elif obj is not None and getattr(obj, "TypeId", "") == "Assembly::JointGroup":
                 mark = "error" if st["errors"] else "warning" if st["warnings"] else None
@@ -669,6 +790,10 @@ def _patch_icons():
                 mark, tip = "error", OVER_TEXT if ac.mate_error(obj) else MISSING_REF_TEXT
             elif obj is not None and obj.Name in st["warnings"]:
                 mark, tip = "warning", MISSING_REF_TEXT
+            elif obj is not None and obj.Name in st["holes"]:
+                mark, tip = "warning", st["holes"][obj.Name]
+            elif obj is not None and obj.Name in st["edges"]:
+                mark, tip = "error", st["edges"][obj.Name]
             elif obj is not None and (obj.Name in st["missing"] or obj.Name in st["circular"]):
                 if obj.Name in st["missing"] and _suppressed(obj):
                     return value
@@ -807,8 +932,11 @@ def _patch_open():
     def after_restore(doc):
         out = after0(doc)
         try:
-            if ac.assembly_of(doc) is not None:
+            asm = ac.assembly_of(doc)
+            if asm is not None:
                 open_missing(doc)
+                from . import asmfeature
+                asmfeature.adopt(asm)
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: missing files: %s\n" % error)
         return out
@@ -832,6 +960,11 @@ class _FeatureWatch:
         except Exception:
             return
         QtCore.QTimer.singleShot(0, lambda: _clear(name))
+
+    def slotDeletedDocument(self, doc):
+        from . import asmfeature as af, asmholestart
+        af.forget(doc)
+        asmholestart.forget(doc)
 
 
 def _clear(name):

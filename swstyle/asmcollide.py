@@ -42,6 +42,7 @@ def _shape(comp):
 
 def overlap(a, b, gap=0.0):
     """The common volume of two components (0 when apart); gap > 0 counts near misses too."""
+    from . import commonvolume
     sa, sb = _shape(a), _shape(b)
     if sa is None or sb is None or sa.isNull() or sb.isNull():
         return 0.0
@@ -54,11 +55,11 @@ def overlap(a, b, gap=0.0):
     if gap > 0:
         try:
             if sa.distToShape(sb)[0] <= gap:
-                return max(TOUCH * 2, sa.common(sb).Volume)
+                return max(TOUCH * 2, commonvolume.volume(sa, sb))
         except Exception as _fw_err:
             _fw_log("asmcollide.py:57", _fw_err)
     try:
-        return sa.common(sb).Volume
+        return commonvolume.volume(sa, sb)
     except Exception:
         return 0.0
 
@@ -201,6 +202,9 @@ class Watch(QtCore.QObject):
         return changed
 
     def tick(self):
+        from . import safetimer
+        if safetimer.rebuilding():
+            return []       # it solves the mates, which rebuilds: at the next tick
         p = self.panel
         mode = p.option()
         moved = self.moved()

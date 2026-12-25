@@ -10,9 +10,9 @@ round that touches both and replaces what lies between, as SolidWorks makes it.
 
 Full Round Fillet: Side Face Set 1, Center Face Set and Side Face Set 2. The
 center face is replaced by a half round that touches all three faces, its
-radius half the distance between the side faces, as SolidWorks makes it. Here
-the side faces must be flat and parallel and the center face flat across them
-(a tab, a rib, a wall top), which is how it is used in the recordings.
+radius half the distance between the side faces, as SolidWorks makes it. One
+flat face in each set may lean (a drafted rib); several faces in a set (a
+shell's rim, a bent wall, a curved top) are done by fullroundrun.
 """
 
 _FW_SEEN = set()
@@ -36,8 +36,9 @@ try:
 except ImportError:
     Gui = None
 
-from . import simplefeature as sf
+from . import keepover, simplefeature as sf
 from .simplefeature import Field
+from .facemerge import tidy
 
 V = App.Vector
 
@@ -59,13 +60,31 @@ def _own_faces(base, picked):
     return out
 
 
+def _by_help_point(obj, edges):
+    """The faces meet in more than one place: the run of joined edges nearest the help point (all without one)."""
+    if not edges:
+        return edges
+    from . import setbackfillet
+    for source, subs in getattr(obj, "HelpPoint", None) or []:
+        near = setbackfillet._reference_shape(obj, (source, subs))
+        if near is None:
+            raise RuntimeError("The help point is gone. Pick it again.")
+        runs = []
+        for e in edges:
+            joined = [r for r in runs if any(v.isSame(w) for v in e.Vertexes for x in r for w in x.Vertexes)]
+            runs = [r for r in runs if not any(r is j for j in joined)] + [sum(joined, [e])]
+        return min(runs, key=lambda run: min(e.distToShape(near)[0] for e in run))
+    return edges
+
+
+@keepover.on
 def _face_fillet(obj, base):
     set1 = _own_faces(base, sf.elements(obj, "FaceSet1"))
     set2 = _own_faces(base, sf.elements(obj, "FaceSet2"))
     if not set1 or not set2:
         return None, None
     r = float(obj.Radius)
-    if r <= 0:
+    if r <= 0 and getattr(obj, "Method", "Symmetric") == "Symmetric":
         raise RuntimeError("The radius must be more than 0")
     edges = []
     for a in set1:
@@ -73,24 +92,54 @@ def _face_fillet(obj, base):
             for e in a.Edges:
                 if any(e.isSame(x) for x in b.Edges) and not any(e.isSame(x) for x in edges):
                     edges.append(e)
-    if not edges:
-        return gap_fillet(base, set1, set2, r), None
-    own = [x for x in base.Edges if any(x.isSame(e) for e in edges)]
+    edges = _by_help_point(obj, edges)
+    keep = bool(getattr(obj, "KeepFeatures", True))
     method = str(getattr(obj, "Method", "Symmetric"))
+    if not edges:
+        # No shared edge. This builder rolls a *circular* section between two planes.
+        if method not in ("Symmetric", "Chord Width") or getattr(obj, "Profile", "Circular") != "Circular":
+            raise RuntimeError("For separate faces use a circular Symmetric or Chord Width fillet, "
+                               "or select faces that share an edge.")
+        width = float(obj.ChordWidth) if method == "Chord Width" else None
+        return gap_fillet(base, set1, set2, r, width, keep), None
+    own = [x for x in base.Edges if any(x.isSame(e) for e in edges)]
     holds = [shape for _src, shape in sf.elements(obj, "HoldLine") if shape is not None] \
         if "HoldLine" in obj.PropertiesList and method == "Hold Line" else []
+    if method == "Hold Line" and not holds:
+        return None, None          # waits for the hold line
+    from . import setbackfillet
+
+    def ends(size, make):
+        """make(edges), on the shared edges only where Tangent propagation is off."""
+        named = {base.findSubShape(e)[1]: size for e in own}
+        return setbackfillet.with_partial(obj, base, base, [], named, lambda _some: make(own),
+                                          stop=not getattr(obj, "TangentPropagation", True))
     if method == "Hold Line":
-        if not holds:
-            return None, None          # waits for the hold line
-        return hold_line_fillet(base, own, holds), None
+        line = Part.makeCompound(holds)
+        reach = max(line.distToShape(Part.Vertex(v.Point))[0] for e in own for v in e.Vertexes)
+        return ends(reach, lambda along: keepover.over_edges(
+            base, along, reach, lambda part, on: hold_line_fillet(part, on, holds), keep, holds)), None
     profile = str(getattr(obj, "Profile", "Circular"))
     if method == "Chord Width":
-        return chord_fillet(base, own, float(obj.ChordWidth), profile, obj), None
+        width = float(obj.ChordWidth)
+        return ends(max(width, r), lambda along: keepover.over_edges(
+            base, along, _wide(base, own, max(chord_radius(base, e, width) for e in own) if width > 0 else 0.0),
+            lambda part, on: chord_fillet(part, on, width, profile, obj), keep)), None
     if method == "Asymmetric" or profile != "Circular":
         d1, d2 = (float(obj.Distance1), float(obj.Distance2)) if method == "Asymmetric" else (r, r)
-        return _conic_on_sets(base, own, set1, d1, d2, profile, obj, r if method == "Symmetric" else None), None
+        return keepover.over_edges(
+            base, own, _wide(base, own, r) if method == "Symmetric" else max(d1, d2),
+            lambda part, on: _conic_on_sets(part, on, set1 if part is base else keepover.same_faces(base, own, set1, part, on),
+                                            d1, d2, profile, obj, r if method == "Symmetric" else None), keep), None
     from . import filletrescue      # where OpenCascade refuses: Keep features, overflow, corners, passes
-    return filletrescue.constant(base, own, r, bool(getattr(obj, "KeepFeatures", True))), None
+    return ends(r, lambda along: keepover.over_edges(
+        base, along, _wide(base, own, r), lambda part, on: filletrescue.constant(part, on, r, keep), keep)), None
+
+
+def _wide(base, edges, r):
+    """How far from the edges a round of radius r reaches along their faces: r at a square corner, more at a sharp one."""
+    import math
+    return max([r] + [r * math.tan(min(_opening(base, e) or 0.0, 3.0) / 2.0) for e in edges])
 
 
 def _conic_on_sets(base, edges, set1, d1, d2, profile, obj, symmetric):
@@ -166,7 +215,7 @@ def chord_fillet(base, edges, width, profile="Circular", obj=None):
     return multiradius.per_edge(base, "Fillet", rows)
 
 
-def gap_fillet(base, set1, set2, r):
+def gap_fillet(base, set1, set2, r, width=None, keep_features=True):
     """SolidWorks' face fillet between faces that do not meet (a chamfer or a small face between
     them, or a groove): the round touches the two faces and takes the place of whatever lies between
     them, adding or taking material as SolidWorks does. Flat faces only."""
@@ -178,6 +227,11 @@ def gap_fillet(base, set1, set2, r):
     (p1, n1), (p2, n2) = a, b
     if abs(abs(n1.dot(n2)) - 1.0) < 1e-6:
         raise RuntimeError("The two faces are parallel: use Full Round Fillet")
+    if width is not None:
+        if width <= 0:
+            raise RuntimeError("The chord width must be more than 0")
+        # The tangent points are r times the difference of the unit normals apart.
+        r = width / (n1 - n2).Length
     # convex corner (the faces turn away from each other): face 2 lies behind face 1's plane
     convex = (set2[0].CenterOfMass - p1).dot(n1) < 0
     s = -1.0 if convex else 1.0
@@ -205,19 +259,22 @@ def gap_fillet(base, set1, set2, r):
     region = quad.extrude(axis * (hi - lo))
     rod = Part.makeCylinder(r, hi - lo, c + shift, axis)
     for pt, face in ((t1, set1[0]), (t2, set2[0])):
-        if face.distToShape(Part.Vertex(pt + axis * (0.5 * (lo + hi) - pt.dot(axis))))[0] > 1e-6:
+        if keepover.outline(face).distToShape(Part.Vertex(pt + axis * (0.5 * (lo + hi) - pt.dot(axis))))[0] > 1e-6:
             raise RuntimeError("The radius is too large: the round would touch a face beyond the ones picked")
     keep = region.common(rod) if convex else region.cut(rod)
-    out = base.cut(region).fuse(keep)
-    try:
-        clean = out.removeSplitter()
-        if clean.isValid():
-            out = clean
-    except Exception as _fw_err:
-        _fw_log("filletkinds.py:216", _fw_err)
-    if not out.isValid() or not out.Solids:
-        raise RuntimeError("The faces could not be rounded across the gap")
-    return out
+
+    def make(part):
+        out = part.cut(region).fuse(keep)
+        try:
+            clean = tidy(out)
+            if clean.isValid():
+                out = clean
+        except Exception as _fw_err:
+            _fw_log("filletkinds.py:216", _fw_err)
+        if not out.isValid() or not out.Solids:
+            raise RuntimeError("The faces could not be rounded across the gap")
+        return out
+    return keepover.over(base, keepover.across(base, set1[0], set2[0]), region, make, keep_features)
 
 
 def hold_line_fillet(base, edges, holds):
@@ -313,12 +370,17 @@ def full_round(base, side1, center, side2):
         x, y = numpy.linalg.solve(mm, kk)
         return u * x + w * y + d * tmin
     k1, k2 = corner(n1, p1), corner(n2, p2)
+    from . import fullroundrun
+    for side, touch, k in ((side1, t1, k1), (side2, t2, k2)):
+        if not all(fullroundrun.high_enough(e, [side], lambda _p: touch - k, 1.0)
+                   for e in fullroundrun.shared([center], [side])):
+            raise RuntimeError(fullroundrun.TOO_LOW)
     block = Part.Face(Part.makePolygon([t1, k1, k2, t2, t1])).extrude(d * (tmax - tmin))
     rod = Part.makeCylinder(r, tmax - tmin, c0, d)
     removed = block.cut(rod)
     result = base.cut(removed) if s > 0 else base.fuse(removed)
     try:
-        result = result.removeSplitter()
+        result = tidy(result)
     except Exception as _fw_err:
         _fw_log("filletkinds.py:307", _fw_err)
     if len(result.Solids) == 1:
@@ -351,10 +413,25 @@ def _full_round(obj, base):
     sets = [_own_faces(base, sf.elements(obj, name)) for name in ("SideFace1", "CenterFace", "SideFace2")]
     if not all(sets):
         return None, None
+    if getattr(obj, "TangentPropagation", False):
+        for faces in sets:
+            for face in list(faces):
+                faces += [f for f in tangent_faces(base, face) if not any(f.isSame(x) for x in faces)]
+    rim = [e for f in sets[1] for e in f.Edges]
+    for k in (0, 2):        # only the side faces along the center faces shape the round
+        sets[k] = [f for f in sets[k] if any(e.isSame(x) for e in f.Edges for x in rim)] or sets[k][:1]
+    from . import fullroundcyl, fullroundrun
     if any(len(s) != 1 for s in sets):
-        raise RuntimeError("Full round fillet here takes one face in each set")
-    result, removed = full_round(base, sets[0][0], sets[1][0], sets[2][0])
-    return result, None
+        return fullroundrun.full_round(base, *sets), None
+    try:
+        return full_round(base, sets[0][0], sets[1][0], sets[2][0])[0], None
+    except RuntimeError as first:
+        for run in (fullroundrun.full_round, fullroundcyl.full_round):
+            try:
+                return run(base, *sets), None
+            except Exception:
+                continue
+        raise first
 
 
 # SolidWorks 2026 (Triple Clamp video 11:42, pixels read off the 1080p frame): Side Face Set 1 BLUE, Center
@@ -366,22 +443,80 @@ SET_COLOURS = {"SideFace1": ("#53a9ff", (0.325, 0.663, 1.0)),
                "SideFace2": ("#ff80c0", (1.0, 0.502, 0.753))}
 
 if Gui is not None:
+    class FacePanel(sf.Panel):
+        """SolidWorks' Face Fillet page: Full, Partial and No preview under the two face sets."""
+
+        def __init__(self, obj):
+            super().__init__(obj)
+            from . import filletpm
+            if self.active == "HelpPoint":      # it takes clicks only when it is clicked itself
+                self._activate("FaceSet1")
+            self.overlay = filletpm.Overlay(obj)
+            self._base_shown = False
+            box = self.widgets["FaceSet2"].parentWidget()
+            self.previews = QtWidgets.QButtonGroup(box)
+            chosen = filletpm.params().GetString("FilletPreview", filletpm.PREVIEWS[0])
+            for text in filletpm.PREVIEWS:
+                r = QtWidgets.QRadioButton(text, box)
+                r.setObjectName("SWFaceFillet" + text.replace(" ", ""))
+                r.setChecked(text == chosen)
+                self.previews.addButton(r)
+                box.layout().addRow(r)
+                r.toggled.connect(lambda on, t=text: on and self._mode(t))
+            self._preview()
+
+        def _changed(self, *args):
+            keepover.touched(self)
+            super()._changed(*args)
+
+        def _mode(self, text):
+            from . import filletpm
+            filletpm.params().SetString("FilletPreview", text)
+            self._preview()
+
+        def _preview(self, on=None):
+            """Partial preview: the part as it was, with the new faces over it."""
+            super()._preview(on)
+            if not hasattr(self, "previews"):
+                return
+            from . import filletpm
+            try:
+                obj, base = self.obj, self.obj.BaseFeature
+                if base is None:
+                    return
+                if on is not None:              # the page closes: the result shows as usual
+                    if self._base_shown:
+                        base.ViewObject.Visibility = False
+                        obj.ViewObject.Visibility = bool(on)
+                    self.overlay.show_preview([])
+                    return
+                mode = self.previews.checkedButton().text()
+                made = "Invalid" not in obj.State and not obj.Shape.isNull()
+                full = mode == filletpm.PREVIEWS[0] or not made
+                obj.ViewObject.Visibility = full
+                base.ViewObject.Visibility = not full
+                self._base_shown = not full
+                partial = mode == filletpm.PREVIEWS[1] and made
+                self.overlay.show_preview(filletpm.new_faces(base.Shape, obj.Shape) if partial else [])
+            except Exception as _fw_err:
+                _fw_log("filletkinds.py:face preview", _fw_err)
+
+        def _close(self):
+            super()._close()
+            self.overlay.remove()
+
     class FullRoundPanel(sf.Panel):
         """SolidWorks' Full Round Fillet page: Items To Fillet with the three colour-coded face sets, Tangent propagation and Full / Partial / No
         preview. The faces of each set are tinted in its colour in the view."""
 
         def __init__(self, obj):
+            self._base_shown = False
             super().__init__(obj)
             from . import filletpm
-            self.overlay = filletpm.Overlay()
+            self.overlay = filletpm.Overlay(obj)
             pages = self.form if isinstance(self.form, list) else [self.form]
             items = pages[1] if getattr(self, "head", None) is not None and len(pages) > 1 else pages[0]
             items.setWindowTitle("Items To Fillet")
-            self.tangent = QtWidgets.QCheckBox("Tangent propagation", items)
-            self.tangent.setObjectName("SWFullRoundTangent")
-            self.tangent.setChecked(filletpm.params().GetBool("FullRoundTangent", True))
-            self.tangent.toggled.connect(self._tangent_toggled)
-            items.layout().addRow(self.tangent)
             self.previews = []
             group = QtWidgets.QButtonGroup(items)
             chosen = filletpm.params().GetString("FilletPreview", filletpm.PREVIEWS[0])
@@ -401,27 +536,33 @@ if Gui is not None:
         def preview_mode(self):
             return next((r.text() for r in getattr(self, "previews", []) if r.isChecked()), "Full preview")
 
-        def _tangent_toggled(self, on):
-            from . import filletpm
-            filletpm.params().SetBool("FullRoundTangent", on)
-            self._paint()
-
         def _preview(self, text=None):
             # PATCH-MERGE (PM thread 11-12): sf.Panel._changed calls _preview() with no mode, which
             # raised on every field change, Delete and Clear Selections; run the page preview first
             if not isinstance(text, str):
                 super()._preview(text)
-                if text is not None:
-                    return          # the page closing: the result shows again (sf.Panel._close)
+                if text is not None:            # the page closes: the result shows as usual (sf.Panel._close)
+                    try:
+                        if self._base_shown and self.obj.BaseFeature is not None:
+                            self.obj.BaseFeature.ViewObject.Visibility = False
+                            self.obj.ViewObject.Visibility = bool(text)
+                    except ReferenceError:      # Cancel took the new feature out: nothing of it is left to show
+                        pass
+                    return
                 text = self.preview_mode()
             from . import filletpm
             filletpm.params().SetString("FilletPreview", text)
-            show = text != "No preview"
             base = self.obj.BaseFeature
             try:
-                self.obj.ViewObject.Visibility = show
+                made = "Invalid" not in self.obj.State and all(getattr(self.obj, n) for n in SET_COLOURS)
+                full = text == "Full preview"
+                self.obj.ViewObject.Visibility = full
+                self._base_shown = not full
                 if base is not None:
-                    base.ViewObject.Visibility = not show
+                    base.ViewObject.Visibility = not full
+                    self.overlay.show_preview(filletpm.new_faces(base.Shape, self.obj.Shape)
+                                              if text == "Partial preview" and made else [])
+                self._paint()
             except Exception as _fw_err:
                 _fw_log("filletkinds.py:406", _fw_err)
 
@@ -445,7 +586,7 @@ if Gui is not None:
             painted = []
             for name, (_, rgb) in SET_COLOURS.items():
                 for face in _own_faces(base.Shape, sf.elements(self.obj, name)):
-                    faces = tangent_faces(base.Shape, face) if self.tangent.isChecked() else [face]
+                    faces = tangent_faces(base.Shape, face) if self.obj.TangentPropagation else [face]
                     painted += [(f, rgb) for f in faces]
             # over the round only while there is no result yet: then the picks show on the part
             if "Invalid" in self.obj.State or not all(getattr(self.obj, n) for n in SET_COLOURS):
@@ -471,7 +612,7 @@ if Gui is not None:
                     _fw_log("filletkinds.py:450", _fw_err)
             return ok
 else:
-    FullRoundPanel = None
+    FacePanel = FullRoundPanel = None
 
 
 FACE_FILLET = sf.Spec(
@@ -480,6 +621,8 @@ FACE_FILLET = sf.Spec(
     "FEATURES_FILLET", "PartDesign_Fillet",
     [Field("FaceSet1", "pick", "Face Set 1", what=("Face",), many=True, box="Items To Fillet"),
      Field("FaceSet2", "pick", "Face Set 2", what=("Face",), many=True, box="Items To Fillet"),
+     Field("TangentPropagation", "bool", "Tangent propagation", True, legacy=True, box="Items To Fillet",
+           tip="The fillet runs on along the edges that are tangent to the ones between the two sets"),
      Field("Method", "enum", "Fillet Method", "Symmetric", values=list(FACE_METHODS), box="Fillet Parameters",
            legacy=lambda o: "Hold Line" if getattr(o, "HoldLine", None) else "Symmetric",
            tip="Symmetric: one radius; Asymmetric: a distance on each face set; Chord Width: the width "
@@ -504,8 +647,11 @@ FACE_FILLET = sf.Spec(
      Field("ConicRadius", "length", "Conic radius", 2.0, box="Fillet Parameters",
            shown=lambda o: str(getattr(o, "Profile", "")) == "Conic Radius" and str(getattr(o, "Method", "")) != "Hold Line"),
      Field("KeepFeatures", "bool", "Keep features", True, box="Fillet Options",
-           tip="A boss or cut inside the fillet stays (off: the fillet rolls over it and it goes)")],
-    _face_fillet)
+           tip="A boss or cut inside the fillet stays (off: the fillet rolls over it and it goes)"),
+     keepover.field(Field, "Fillet Options"),
+     Field("HelpPoint", "pick", "Help point", what=("Edge", "Vertex"), optional=True, box="Fillet Options",
+           tip="Where the faces meet in more than one place: the fillet goes where they meet nearest this edge or point")],
+    _face_fillet, panel=FacePanel)
 FACE_FILLET.fields[0].split_to = "FaceSet2"   # two faces picked first: one per set, as SolidWorks takes them
 
 FULL_ROUND_FILLET = sf.Spec(
@@ -513,10 +659,13 @@ FULL_ROUND_FILLET = sf.Spec(
     "SWStyle_FullRoundFillet", "Full Round Fillet", "Fillet",
     "Replaces a face with a half round touching it and the two faces beside it.",
     "FEATURES_FILLET", "PartDesign_Fillet",
-    [Field("SideFace1", "pick", "Side Face Set 1", what=("Face",)),
-     Field("CenterFace", "pick", "Center Face Set", what=("Face",)),
-     Field("SideFace2", "pick", "Side Face Set 2", what=("Face",))],
+    [Field("SideFace1", "pick", "Side Face Set 1", what=("Face",), many=True),
+     Field("CenterFace", "pick", "Center Face Set", what=("Face",), many=True),
+     Field("SideFace2", "pick", "Side Face Set 2", what=("Face",), many=True),
+     Field("TangentPropagation", "bool", "Tangent propagation", True, legacy=False,
+           tip="Each set takes the faces that run on smoothly from the picked ones")],
     _full_round, panel=None)
+FULL_ROUND_FILLET.fields[0].split_to = ("CenterFace", "SideFace2")     # three faces picked first: one for each set
 
 FULL_ROUND_FILLET.panel = FullRoundPanel
 

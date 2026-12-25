@@ -86,6 +86,9 @@ class _List(QtWidgets.QListWidget):
         self.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
         self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
         self.itemClicked.connect(lambda item: field.pick(item.text()))
+        # the list is a window of its own: it goes with its field, or it stayed up over the tree
+        # after the page closed
+        field.spin.destroyed.connect(self.deleteLater)
 
 
 class Field(QtCore.QObject):
@@ -115,8 +118,17 @@ class Field(QtCore.QObject):
     def items(self):
         return [self.popup.item(i).text() for i in range(self.popup.count())] if self.popup is not None else []
 
+    def _newer_list(self):
+        """True when pmvalues gives this field its own list (recent values, Units, Functions): both
+        came up, one over the other."""
+        try:
+            from . import pmvalues
+            return bool(self.spin.property(pmvalues.DONE)) and pmvalues.recent_values_on()
+        except Exception:
+            return False
+
     def show_list(self, prefix=""):
-        if not enabled():
+        if not enabled() or self._newer_list():
             return
         found = [v for v in values(self.key) if v.lower().startswith(_compact(prefix).lower())]
         if not found:
@@ -182,7 +194,9 @@ class Field(QtCore.QObject):
                 and event.modifiers() & QtCore.Qt.AltModifier:
             self.show_list("")
             return True
-        elif kind in (QtCore.QEvent.FocusOut, QtCore.QEvent.Hide):
+        elif kind == QtCore.QEvent.Hide:
+            self.hide_list()
+        elif kind == QtCore.QEvent.FocusOut:
             QtCore.QTimer.singleShot(150, self.hide_list)
         return False
 

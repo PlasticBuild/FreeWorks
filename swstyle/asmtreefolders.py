@@ -55,7 +55,7 @@ def doc_rows(model, doc, plain):
     doc_index = next((i for i in tops if plain(i.data(0)) == doc.Label), None)
     if doc_index is None:
         return []
-    return [(i, fmtree._object(doc, plain(i.data(0)))) for i in model._children(doc_index)]
+    return [(i, fmtree.row_object(i, doc)) for i in model._children(doc_index)]
 
 
 def fill(model, doc, plain):

@@ -317,6 +317,8 @@ def _wait(proc, label, timeout, quiet=False):
     if App.GuiUp:
         from PySide import QtCore, QtGui
         import FreeCADGui as Gui
+        from .import_wait import aside
+        aside()
         dialog = QtGui.QProgressDialog(label, "Cancel", 0, 0, Gui.getMainWindow())
         dialog.setWindowTitle("SolidWorks")
         dialog.setWindowModality(QtCore.Qt.WindowModal)

@@ -18,7 +18,7 @@ On:
   promoted subassembly's own subassemblies following their own choice.
 A BOM with no Hide / Promote subassembly is made exactly as before.
 
-Off by default until the PC check passes: Preferences parameter "BomChildDisplay" (Mod/FreeWorks/Drawings) = True,
+On by default. Switch: Preferences parameter "BomChildDisplay" (Mod/FreeWorks/Drawings) = True,
 read live (off: no controls, BOMs as before; choices already made are kept, not used). install() (drawannot calls
 it when it loads) wraps drawtables.bom_items and configmanager.AddPanel's __init__ and accept.
 """
@@ -44,7 +44,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -152,7 +152,7 @@ def bom_items(DT, view, bom_type="Top-level only", grouping=None, filters=None):
             if c.TypeId in ("Assembly::JointGroup", "Assembly::ViewGroup") or not hasattr(c, "Shape"):
                 continue
             if _is_sub(c):
-                if DT._suppressed(c):
+                if DT._left_out(o, c):
                     continue
                 inner = getattr(c, "LinkedObject", None) or c
                 mode = mode_of(DT, c)
@@ -173,7 +173,7 @@ def bom_items(DT, view, bom_type="Top-level only", grouping=None, filters=None):
                     continue
                 walk(inner, depth + 1)
                 continue
-            if DT._suppressed(c):
+            if DT._left_out(o, c):
                 continue
             if DT._not_component(c):
                 continue
@@ -184,7 +184,7 @@ def bom_items(DT, view, bom_type="Top-level only", grouping=None, filters=None):
                 _fw_log("drawbomchild shape", error)
                 continue
             add(c, depth, o)
-    srcs = list(DT.DV.source_shapes(view))
+    srcs = DT.models_of(view)
     view_doc[0] = srcs[0] if srcs else None
     view_doc[1] = len(srcs) > 1 or any(o.TypeId == "Assembly::AssemblyObject" for o in srcs)
     for o in srcs:
@@ -230,7 +230,7 @@ def install(DA):
         def wrapped(view, bom_type="Top-level only", grouping=DT.CONFIG_GROUPING[0], filters=None, _items0=items0):
             if enabled():
                 try:
-                    if any_special(DT, list(DT.DV.source_shapes(view))):
+                    if any_special(DT, DT.models_of(view)):
                         return bom_items(DT, view, bom_type, grouping, filters)
                 except Exception as error:
                     _fw_log("drawbomchild items", error)

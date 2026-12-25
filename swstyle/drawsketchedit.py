@@ -22,6 +22,7 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
+from . import cosmeticsafe
 from . import drawings as D
 from . import drawviews as DV
 from . import drawsketch as SK
@@ -196,12 +197,12 @@ def draw(view, kind, pts):
     if ch is not None:
         return [SK.line(view, ch[i], ch[i + 1]) for i in range(len(ch) - 1)]
     if kind == "Circle":
-        return [view.makeCosmeticCircle(V(pts[0][0], pts[0][1], 0), _d(pts[0], pts[1]))]
+        return [cosmeticsafe.circle(view, V(pts[0][0], pts[0][1], 0), _d(pts[0], pts[1]))]
     if kind == "Arc":
         c, r, a0, a1 = _arc_of(pts)
-        return [view.makeCosmeticCircleArc(V(c[0], c[1], 0), r, a0, a1)]
+        return [cosmeticsafe.arc(view, V(c[0], c[1], 0), r, a0, a1)]
     if kind == "Point":
-        return [view.makeCosmeticVertex(V(pts[0][0], pts[0][1], 0))]
+        return [cosmeticsafe.point(view, V(pts[0][0], pts[0][1], 0))]
     return []
 
 
@@ -837,7 +838,7 @@ def _sheet_snap_points(page):
 # Quick Snaps onto the drawing views' own (model) edges, as SOLIDWORKS's sketch tools in a drawing snap to view
 # edges: their end points, midpoints, centres and quadrants, and Nearest / Perpendicular / Tangent onto them.
 # Off: only the drawing sketch's own entities are snapped to.
-VIEW_EDGE_SNAPS = False
+VIEW_EDGE_SNAPS = True
 
 
 def edge_snaps(desc):
@@ -863,14 +864,14 @@ def edge_snaps(desc):
     return pts, prs
 
 
-def _view_edges(page):
-    """(snap points, prims) of every model view's visible edges, in sheet mm."""
+def _view_edges(page, only=None):
+    """(snap points, prims) of every model view's visible edges, or of the view only, in sheet mm."""
     pts, prs = [], []
     try:
         from . import drawannot as DA
     except Exception:
         return pts, prs
-    for v in D.views_of(page):
+    for v in D.views_of(page) if only is None else [only]:
         if not v.isDerivedFrom("TechDraw::DrawViewPart") or not getattr(v, "Visibility", True):
             continue
         k = DV.view_scale(v)
@@ -1910,10 +1911,11 @@ def picked_model_edges():
 
 def convert(view, indices):
     """Convert Entities: the picked model edges become drawing sketch entities on top of them."""
+    from . import drawannot as DA
     made = 0
     for n in indices:
         try:
-            e = view.getEdgeByIndex(n)
+            e = DA.edge(view, n)
         except Exception:
             continue
         cname = type(e.Curve).__name__

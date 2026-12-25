@@ -68,21 +68,37 @@ def _fade(comp, level=FADE):
     material = App.Material()
     material.DiffuseColor = tuple((getattr(source, "ShapeColor", None) or (0.8, 0.8, 0.8))[:3])
     material.Transparency = level
-    linkmat.put(vobj, material)
-    vobj.OverrideMaterial = True
+    from . import cleanopen
+    with cleanopen.unchanged(comp.Document):        # a look for a while is no edit of the file
+        linkmat.put(vobj, material)
+        vobj.OverrideMaterial = True
     return old
 
 
 def _restore(comp, old):
+    from . import cleanopen
     try:
-        linkmat.put(comp.ViewObject, old[1])
-        comp.ViewObject.OverrideMaterial = old[0]
+        with cleanopen.unchanged(comp.Document):
+            linkmat.put(comp.ViewObject, old[1])
+            comp.ViewObject.OverrideMaterial = old[0]
     except Exception as _fw_err:
         _fw_log("asmtools.py:79", _fw_err)
 
 
 # ============================================================================= Edit Component
+def there(obj):
+    """False: obj, or its document, is gone."""
+    try:
+        return obj.Document is not None
+    except ReferenceError:
+        return False
+
+
 def editing():
+    global _editing
+    if _editing is not None and not there(_editing[0]):     # its assembly was closed: Edit Part went with it
+        _editing = None
+        _PICKS.remove()
     return _editing
 
 
@@ -124,9 +140,14 @@ def edit_component(asm, comp):
             _recut(asm)
             _tell("Edit Component", str(error))
             return False
+    from swfiles import asmpicture
+    if asmpicture.is_picture(body):
+        _tell("Edit Component", asmpicture.NO_EDIT % comp.Label)
+        _recut(asm)
+        return False
     if body is None or body.TypeId != "PartDesign::Body":
-        _tell("Edit Component", "Edit Component works on a part made of a body. %s is not one."
-              % comp.Label)
+        _tell("Edit Component", "Edit Component works on a part made of one body. Open Part shows %s in its own "
+              "window, where it can be changed." % comp.Label)
         _recut(asm)
         return False
     view = Gui.ActiveDocument.ActiveView
@@ -138,6 +159,8 @@ def edit_component(asm, comp):
     except Exception as error:
         App.Console.PrintLog("FreeCAD: edit colours: %s\n" % error)
     _editing = (asm, comp, faded)
+    from . import asmsteps
+    asmsteps.begin(asm, body)       # Undo here takes back what is done to the part
     _PICKS.install()
     try:
         Gui.getMainWindow().statusBar().showMessage("Editing %s" % comp.Label, 4000)
@@ -328,27 +351,35 @@ _PICKS = _ModelPicks()
 _UNCUT = []         # components an assembly cut went through, shown as their part while edited
 
 
+def uncut():
+    """_UNCUT without the components of an assembly that was closed while its part was edited."""
+    _UNCUT[:] = [comp for comp in _UNCUT if there(comp)]
+    return _UNCUT
+
+
 def _uncut(comp):
     """An assembly cut through the component links a cut copy of its part: the component links its
     own part while it is edited (SolidWorks edits the part, the assembly's cut comes back after)."""
     try:
-        from . import asmfeature
-        if asmfeature.is_body(getattr(comp, "LinkedObject", None)):
-            asmfeature._release(comp)
+        from . import asmfeature, asmsubcut
+        if asmfeature.cut_body(comp) is not None:
+            comp = asmsubcut.part(comp)
             _UNCUT.append(comp)
+            asmfeature._release(comp)
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Edit Component: %s\n" % error)
 
 
 def _recut(asm):
-    if not _UNCUT:
+    if not uncut():
         return
+    lifted = list(_UNCUT)
     del _UNCUT[:]
     try:
         from . import asmfeature
         feats = asmfeature.features(asm)
         if feats:
-            asmfeature.update(feats[0], True)       # the cut bodies made again on the edited part
+            asmfeature.recut(feats[0], lifted)      # the cut bodies made again on the edited part
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: assembly features after Edit Component: %s\n" % error)
 
@@ -360,6 +391,8 @@ def end_edit():
         return
     asm, comp, faded = _editing
     _editing = None
+    from . import asmsteps
+    asmsteps.end()
     _PICKS.remove()
     try:
         from . import asmextref
@@ -407,6 +440,12 @@ class EditComponentCommand:
             return
         asm = _assembly()
         comps = _picked_components(asm) if asm is not None else []
+        from . import asmviewmenu
+        inside = asmviewmenu._picked_inside() if comps else None
+        if inside is not None:
+            _tell("Edit Component", "%s is inside a subassembly. Open Part shows it in its own window, where it can be "
+                  "changed." % ac.source_label(inside))
+            return
         if not comps:
             from . import asmshowhidden         # tool first: the next component picked is edited
             asmshowhidden.edit_pick(asm)
@@ -596,10 +635,14 @@ COMMANDS = (("SWStyle_EditComponent", EditComponentCommand),
 def _global_shape(unit):
     """unit's shape where the assembly shows it (a part inside a subassembly too)."""
     from . import asmexplode as ax
-    if ac.is_flexible(unit):
-        import Part
-        return Part.Compound([_global_shape(m) for m in ac.sub_components(unit) if not m.Shape.isNull()])
-    shape = unit.Shape
+    import Part
+    if ac.is_flexible(unit):        # its parts one by one, as a rigid one's Shape has them: without suppressed and hidden ones
+        inner = [_global_shape(m) for m in ac.sub_components(unit) if _shown(m) and not _suppressed(m)]
+        inner = [s for s in inner if not s.isNull()]
+        return Part.Compound(inner) if inner else Part.Shape()
+    shape = getattr(unit, "Shape", None)        # (a subassembly has none when all its parts are suppressed)
+    if shape is None or not shape.isNull() and not shape.BoundBox.isValid():
+        return Part.Shape()
     frame = ax._frame(unit)
     if shape.isNull() or frame.isIdentity():
         return shape
@@ -616,12 +659,10 @@ def _shown(obj):
 
 
 def _suppressed(obj):
-    """Suppressed: the component, or the subassembly's own component that this assembly's copy
-    links (suppressed inside the subassembly)."""
-    if getattr(obj, "FwComponentSuppressed", False):
-        return True
-    src = getattr(obj, "LinkedObject", None)
-    return src is not None and src is not obj and bool(getattr(src, "FwComponentSuppressed", False))
+    """Suppressed: the component, or the subassembly's own component that this assembly's copy links (suppressed inside
+    the subassembly, or in the configuration this instance of it shows)."""
+    from . import asmevaluate
+    return asmevaluate._suppressed(obj)
 
 
 def units(asm, comps=None, subassemblies=True, hidden=False):
@@ -633,18 +674,41 @@ def units(asm, comps=None, subassemblies=True, hidden=False):
         envelope = asminsert.is_envelope
     except Exception:
         envelope = lambda c: False
+    from swfiles import asmpicture
     for c in list(comps or ac.components(asm)):
-        if _suppressed(c):
-            continue        # never checked, hidden ones included or not (SolidWorks)
+        if _suppressed(c) or asmpicture.is_picture(c):
+            continue        # never checked, hidden ones included or not (SolidWorks); a missing part's picture has no shape
         if not hidden and not _shown(c):
             continue
         if comps is None and envelope(c):
             continue        # SolidWorks leaves envelopes out of Interference Detection
         if ac.is_subassembly(c) and not subassemblies:
-            out += [m for m in ac.sub_components(c) if not _suppressed(m) and (hidden or _shown(m))]
+            inner = ac.sub_components(c)        # (none: [] would mean the whole assembly)
+            out += units(asm, inner, False, hidden) if inner else []        # a subassembly in it: its parts too
         else:
             out.append(c)
     return out
+
+
+def _with_hidden(unit, shape):
+    """shape, unit's as shown, with the bodies the user hid in its part, or in the parts of a subassembly."""
+    import Part
+    from . import asmevaluate
+    if ac.is_subassembly(unit):
+        mine = ac.sub_components(unit)
+        inner = units(None, mine, False, True) if mine else []
+        inner = [s for s in (_with_hidden(m, _global_shape(m)) for m in inner) if not s.isNull()]
+        return Part.Compound(inner) if inner else Part.Shape()
+    part = unit.getLinkedObject(True)
+    if part is None or part.TypeId != "App::Part":
+        return shape
+    late = []
+    for body, inside, shown in asmevaluate._bodies_in(part):
+        if not shown:
+            own = body.Shape.copy()
+            own.Placement = asmevaluate._place(unit).multiply(inside).multiply(own.Placement)
+            late.append(own)
+    return Part.Compound(([] if shape.isNull() else [shape]) + late) if late else shape
 
 
 def unit_label(unit):
@@ -668,20 +732,34 @@ def is_fastener(unit):
     return any(re.search(r"(^|[^a-z])%s" % re.escape(w), text) for w in FASTENER_WORDS)
 
 
+def _near(a, b, coincidence):
+    """Do the boxes of two shapes meet? Faces that touch can be a rounding error apart."""
+    if coincidence:
+        a = App.BoundBox(a)
+        a.enlarge(1e-6)
+    return a.intersect(b)
+
+
 def _common(a, b, coincidence, tol):
-    if a.isNull() or b.isNull() or not a.BoundBox.intersect(b.BoundBox):
+    from . import commonvolume, exactmass
+    if a.isNull() or b.isNull() or not _near(a.BoundBox, b.BoundBox, coincidence):
         return None
     try:
-        common = a.common(b)
-    except Exception:
+        common = commonvolume.common(a, b)
+    except commonvolume.NotFound as about:
+        import Part
+        return Part.Shape(), about.volume
+    except Exception as _fw_err:
+        App.Console.PrintWarning("FreeCAD: Interference Detection could not compare two components: %s\n" % _fw_err)
         return None
-    volume = common.Volume if not common.isNull() else 0.0
+    volume = exactmass.volume(common) if common is not None else 0.0
     if volume > tol:
         return common, volume
     if coincidence:
         try:
-            if a.distToShape(b)[0] < 1e-7:
-                return common, 0.0
+            if a.distToShape(b)[0] < 1e-6:
+                import Part
+                return common or Part.Shape(), 0.0
         except Exception as _fw_err:
             _fw_log("asmtools.py:446", _fw_err)
     return None
@@ -739,7 +817,7 @@ def interferences(asm, comps=None, coincidence=False, subassemblies=True, multib
     surfaces: Include surface bodies (SolidWorks 2025). cancel: called between pairs; True stops
     the run (SolidWorks 2026's cancelable Interference Detection) with what was found so far."""
     us = units(asm, comps, subassemblies, hidden)
-    shapes = [_global_shape(u) for u in us]
+    shapes = [_with_hidden(u, _global_shape(u)) if hidden else _global_shape(u) for u in us]
     boxes = [None if s.isNull() else s.BoundBox for s in shapes]     # once each (300 parts: 45,000 pairs)
     loose = [loose_faces(s) if surfaces and s is not None and not s.isNull() else [] for s in shapes]
     out = []
@@ -751,7 +829,7 @@ def interferences(asm, comps=None, coincidence=False, subassemblies=True, multib
             CANCELLED[0] = True
             return out
         for j in range(i + 1, len(us)):
-            if boxes[j] is None or not boxes[i].intersect(boxes[j]):
+            if boxes[j] is None or not _near(boxes[i], boxes[j], coincidence):
                 continue
             hit = _common(shapes[i], shapes[j], coincidence, tol)
             surface = False
@@ -959,13 +1037,13 @@ class InterferencePanel:
         asmevalpm.selection_box_menu(self.excluded_list, lambda: self.excluded,
                                      lambda: (self._items(), self._save_excluded()), "FW_InterferenceExcludedMenu")
         asmevalpm.results_menu(self, self.results, "FW_InterferenceResultsMenu", self._zoom_shapes)
-        Gui.Selection.addObserver(self)
+        Gui.Selection.addObserver(self, 0)      # 0: the pick as the assembly sees it, not as the part's own file does
 
     def _zoom_shapes(self, k):
         if k is None:
             return []
         f = self.found[k]
-        if f.get("common") is not None and (f["volume"] > 0 or f.get("surface")):
+        if f.get("common") is not None and not f["common"].isNull() and (f["volume"] > 0 or f.get("surface")):
             return [f["common"]]
         from . import asmevalpm
         return asmevalpm.comp_shapes([f["a"], f["b"]])
@@ -1068,6 +1146,7 @@ class InterferencePanel:
 
         filt = _EscFilter(self)
         QtWidgets.QApplication.instance().installEventFilter(filt)
+        gone = False
         try:
             self.found = interferences(self.asm, comps=self.checked_components(), coincidence=self.coincidence.isChecked(),
                                        subassemblies=self.subassemblies.isChecked(),
@@ -1080,7 +1159,9 @@ class InterferencePanel:
                 self.calculate.setText("Calculate")
                 bar.clearMessage()
             except RuntimeError:
-                return
+                gone = True         # the page was closed meanwhile
+        if gone:
+            return
         self.cancelled = CANCELLED[0]
         if self.cancelled:
             bar.showMessage("Interference Detection canceled: %d interference(s) found before it stopped" % len(self.found), 6000)
@@ -1093,7 +1174,8 @@ class InterferencePanel:
 
     def _text(self, k):
         f = self.found[k]
-        text = "Interference%d - %.2fmm^3" % (k + 1, f["volume"]) if f["volume"] > 0 else \
+        text = "Interference%d - %s%.2fmm^3" % (k + 1, "about " if f["common"].isNull() else "", f["volume"]) \
+            if f["volume"] > 0 else \
             "Interference%d - Surface" % (k + 1) if f.get("surface") else \
             "Interference%d - Coincident" % (k + 1)
         return text + (" (Ignored)" if f["key"] in ignored(self.asm) else "")
@@ -1261,6 +1343,8 @@ class InterferencePanel:
 
     def _red(self, shape):
         from pivy import coin
+        if shape.isNull():
+            return              # they only touch, or FreeCAD can't tell where they overlap
         view = Gui.ActiveDocument.ActiveView
         sep = coin.SoSeparator()
         mat = coin.SoMaterial()

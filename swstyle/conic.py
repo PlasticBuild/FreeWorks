@@ -25,6 +25,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+from . import viewpixel
 import math
 
 import FreeCAD as App
@@ -291,7 +292,7 @@ class ConicTool(QtCore.QObject):
     def screen(self, local):
         view = Gui.ActiveDocument.ActiveView
         dpr = self.widget.devicePixelRatioF()
-        x, y = view.getPointOnViewport(self._placement().multVec(local))
+        x, y = viewpixel.on_screen(view, self._placement().multVec(local))
         return QtCore.QPointF(x / dpr, (view.getSize()[1] - y) / dpr)
 
     def snap(self, pos):

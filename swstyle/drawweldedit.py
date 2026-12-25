@@ -5,14 +5,14 @@ openings, Field/Site, All around, Stagger, Symmetric, the identification line, t
 flag). OK draws the same symbol again in place: it keeps its name, position, leader tip and layer, so the weld
 table and anything else that names it still find it. Cancel leaves it as it was. One undo step.
 
-WELD_EDIT off (as shipped): no menu entry, and Edit Feature on a weld symbol does what it did before.
+WELD_EDIT off: no menu entry, and Edit Feature on a weld symbol does what it did before.
 """
 
 import re
 
 import FreeCAD as App
 
-WELD_EDIT = False
+WELD_EDIT = True
 
 EDITING = []        # the open edit PM (one at a time)
 
@@ -93,11 +93,43 @@ def load(panel, o):
         finally:
             if quiet:
                 w.blockSignals(False)
+    look = list(getattr(o, "SWWeldLook", []) or [])
+    if len(look) == 6:
+        use, line, thick, custom = panel.leader_look
+        for w, v in zip((use, line, thick, custom, panel.doc_font, panel.font_family), look):
+            w.blockSignals(True)
+            if w is custom:
+                w.setValue(float(v))
+            elif hasattr(w, "setChecked"):
+                w.setChecked(v == "True")
+            else:
+                (w.setCurrentText if hasattr(w, "setCurrentText") else w.setText)(v)
+            w.blockSignals(False)
+        custom.setVisible(thick.currentText() == "Custom Size")
+    from . import drawpmparts as PP
+    PP.fill_layers(panel.layer, o.Document, getattr(o, "SWLayer", "") or PP.NONE_LAYER)
     if "symmetric" in f and getattr(panel, "symmetric", None) is not None:
         panel.symmetric.blockSignals(True)
         panel.symmetric.setChecked(bool(f["symmetric"]))
         panel.symmetric.blockSignals(False)
     return f
+
+
+def look_of(panel):
+    """The PM's leader style and text font, as SWWeldLook keeps them."""
+    use, line, thick, custom = panel.leader_look
+    return [str(use.isChecked()), line.currentText(), thick.currentText(), "%g" % custom.value(),
+            str(panel.doc_font.isChecked()), panel.font_family.text()]
+
+
+def typed(panel, o):
+    """What the PM's fields for the symbol o hold."""
+    out = {"look": look_of(panel), "layer": panel.layer.currentText()}
+    for k in fields(o):
+        w = getattr(panel, k, None)
+        if w is not None:
+            out[k] = w.isChecked() if hasattr(w, "isChecked") else w.currentText() if hasattr(w, "currentText") else w.text()
+    return out
 
 
 class _Same:
@@ -159,9 +191,10 @@ def _panel_class():
 
         def finish(self):
             o = getattr(self, "editing", None)
-            if o is not None:
+            if o is not None and typed(self, o) != self.opened:
                 try:
                     redraw(self, o)
+                    self.made = [o]             # its font and layer are put on it as on a new one
                 except Exception as err:
                     App.Console.PrintWarning("FreeCAD: Weld Symbol: %s\n" % err)
             EDITING[:] = []
@@ -186,7 +219,10 @@ def edit_weld(o, page=None):
     pn = _panel_class()(page)
     pn.editing = o
     load(pn, o)
+    pn.opened = typed(pn, o)
     pn.say("Edit the weld symbol, then OK.")
-    D._show(pn)
+    D.show_picked(pn, o)
     EDITING[:] = [pn]
+    from . import drawannotedit
+    drawannotedit.EDIT[:] = [pn]                # a click beside the symbol closes it, as the other symbols' pages
     return pn

@@ -78,6 +78,11 @@ def created(obj):
 def changed(obj, prop):
     if prop in _QUIET or not _feature(obj):
         return
+    from . import cleanfiles
+    if App.isRestoring() or cleanfiles.classes_back():      # the file is being opened: nobody edits it
+        return
+    if cleanfiles.swapping(obj, prop):      # taken out of the file and put back at every save: no edit, and the new
+        return                              # date made Save say that the model had changed
     doc = obj.Document
     if getattr(doc, "Restoring", False) or getattr(doc, "Recomputing", False):
         return

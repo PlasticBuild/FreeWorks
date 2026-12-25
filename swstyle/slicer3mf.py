@@ -17,7 +17,7 @@ from pathlib import Path
 
 import FreeCAD as App
 
-from . import slicer as backend
+from . import exportguard, slicer as backend
 
 
 # ---------------------------------------------------------------------- colours
@@ -145,6 +145,14 @@ def write(key, path, objects=None, env=None):
     data = gather(key, objects)
     if not data["items"]:
         return False, "Nothing to send: pick a body or solid, or put parts on the 3D Slicer plate.", []
+    if exportguard.fresh(data["sources"]):
+        if data["panel"]:
+            from . import slicerui
+            slicerui.SlicerPanel.current._refresh_part()
+        data = gather(key, objects)
+    why = exportguard.reason(data["sources"], rebuild=False)
+    if why:
+        return False, why, []
     choice = data["choice"]
     if not choice.get("printer"):
         cur = s.current_presets() if hasattr(s, "current_presets") else {}

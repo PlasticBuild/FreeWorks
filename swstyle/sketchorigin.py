@@ -23,6 +23,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+from . import viewpixel
 import FreeCADGui as Gui
 from PySide import QtCore
 
@@ -108,7 +109,7 @@ class SketchOrigin(QtCore.QObject):
     def _pixel(self, view, sketch):
         """Sketch units per screen pixel at the origin."""
         origin = sketch.getGlobalPlacement().Base
-        x, y = view.getPointOnScreen(origin)
+        x, y = viewpixel.on_screen(view, origin)
         a = view.getPoint(int(x), int(y))
         b = view.getPoint(int(x) + 10, int(y))
         return max((b - a).Length / 10.0, 1e-9)

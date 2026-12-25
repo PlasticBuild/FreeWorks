@@ -198,6 +198,7 @@ class FitSplinePage(sketchtoolpm.ToolPage):
     TITLE = "Fit Spline"
     ICON = "SKETCH_FIT_SPLINE"
     PIXMAP = "Sketcher_BSpline"
+    LOOK_PICKED = True
 
     def build(self):
         p = _params()

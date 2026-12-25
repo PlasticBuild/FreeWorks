@@ -85,6 +85,8 @@ Dimensions you add to a sketch show in SOLIDWORKS as D1 and D2, and they reopen 
 | Edits to sub-assemblies, written next to the saved top assembly (parts you didn't change are copied unchanged) | FreeCAD only |
 
 ### What is refused, and why
+- Changing a part of the assembly, also one inside a subassembly, or adding a plane, axis, sketch or solid to the assembly
+  itself. The message names it. Save as a FreeCAD file to keep it.
 - Suppressing a mate, changing a mate's type, motion limits, offsets or second distance, Lock rotation on a
   concentric mate, or scaling a part or making it into an array.
 - Saving an assembly with mates FreeCAD can only approximate (for example Path mates), even if unchanged. Save it as
@@ -112,70 +114,41 @@ Dimensions you add to a sketch show in SOLIDWORKS as D1 and D2, and they reopen 
 - Bill of materials and revision tables.
 
 ### What saves back as a SOLIDWORKS file
-"Matches SOLIDWORKS's own saves" means the bytes FreeCAD writes were compared with files SOLIDWORKS saved for the
-same change.
+FreeCAD writes only those changes that SOLIDWORKS has been seen to open. With any other change Save As writes nothing and
+names the change. An unchanged drawing is saved as an exact copy of the original.
 
-| Change made in FreeCAD | Status |
+| Change made in FreeCAD | Saved when |
 |---|---|
-| Nothing changed: the original file is written back unchanged (except a drawing with a broken-out view, which is refused) | Checked (byte-identical copy) |
-| Moving a view, changing a view's scale, including views of assembly drawings (center marks and notes inside the view move and scale with it; views projected from it do not follow, so move them by the same amount); rescaling a view that has symbols or balloons is not saved yet | Matches SOLIDWORKS's own saves; checked in SOLIDWORKS |
-| Moving a view with its surface finish symbols, datum tags, geometric tolerance frames and balloons | Checked in SOLIDWORKS |
-| Changing a note's color on its own, or deleting a note's leader | Checked in SOLIDWORKS |
-| Moving a sheet note, or a dimension's text | Matches SOLIDWORKS's own saves |
-| Changing a one-line note's text | Matches SOLIDWORKS's own saves |
-| Moving, editing or deleting a note inside a view | Checked in SOLIDWORKS |
-| Adding a sheet note, one line or several | Matches SOLIDWORKS's own saves |
-| Deleting a sheet note | FreeCAD only (SOLIDWORKS check pending) |
-| Changing a dimension's text: prefix, suffix, or the whole text | Checked in SOLIDWORKS |
-| Adding a view: a projected Top, Bottom, Left or Right view, or a Right or Isometric model view | FreeCAD only (SOLIDWORKS check pending) |
-| Adding a detail view (not on a drawing that has a broken-out view) | Checked in SOLIDWORKS |
-| Deleting a dimension, hiding a dimension, or showing a hidden one again | FreeCAD only (SOLIDWORKS check pending) |
-| Adding a reference dimension on exactly the edges that another reference dimension of the same type in that view already measures | Checked in SOLIDWORKS |
-| Hiding a view, or turning a view (its notes, leaders and dimensions turn with it) | FreeCAD only (SOLIDWORKS check pending) |
-| Deleting a view (delete its projected views first) | Matches SOLIDWORKS's own saves |
-| Adding one straight section view (a horizontal or vertical cut through the middle of the front view, label A) to a simple drawing close to the template | Checked in SOLIDWORKS |
-| Renaming a view, changing a detail or section label letter | Matches SOLIDWORKS's own saves |
-| Deleting a whole center mark | Matches SOLIDWORKS's own saves |
-| Deleting a center line | FreeCAD only (SOLIDWORKS check pending) |
-| Moving or deleting a surface finish symbol, datum tag, geometric tolerance frame or balloon | Matches SOLIDWORKS's own saves |
-| Changing a one-character balloon to another single digit (for example 1 to 7) | Checked in SOLIDWORKS |
-| Editing a surface finish symbol, datum tag (one or two capital letters) or geometric tolerance frame text, including the secondary datum letter | Checked in SOLIDWORKS |
-| Changing a revision table or bill of materials cell's text | Checked in SOLIDWORKS |
-| Adding or deleting a revision table row, deleting a revision table, editing bill of materials headers | FreeCAD only (SOLIDWORKS check pending) |
-| Editing the part a drawing shows: the part is saved beside the drawing | FreeCAD only (SOLIDWORKS check pending) |
+| Moving a view, with its notes, symbols and balloons | it is a model or projected view without dimensions |
+| Changing a view's scale | nothing is made from the view and nothing is attached to it |
+| Turning a view | it is an isometric model view |
+| Hiding or showing a view | it is a model view close to the ones checked |
+| Deleting a view | it is a model view with nothing attached to it |
+| Adding a view | Right or Isometric model view; on third angle sheets also below or right of the front view; a detail view; one straight section through the middle of the front view on simple drawings |
+| Adding, moving, editing or deleting a note | |
+| Changing a note's color on its own, or deleting a note's leader | |
+| Deleting, hiding or showing a dimension, or changing its text | |
+| Deleting a whole center mark, a center line or a revision table | |
+| Deleting a balloon, or changing it to another single digit | |
+| Moving a surface finish symbol | |
+| Editing the text of a surface finish symbol, a datum tag (one or two capital letters) or a geometric tolerance frame (the tolerance and the second datum) | |
+| Changing text in a revision table under its headings, adding a revision row, changing a heading of the bill of materials | not the REV. letter of an existing row |
 
-### What is refused, and why
-- Editing a table title that is shown (for example a BOM title). Other table cells still save.
-- Moving a view on a drawing with balloons or symbols, when other annotations of that view would have to move with it.
-- Emptying the last revision row's REV. text, or filling an empty REV. text (including adding a revision row with an
-  empty REV.).
-- Saving a drawing that contains a broken-out view, even with no edits (this includes note, view, detail and section
-  edits on it). SOLIDWORKS doesn't open our saves of these drawings, so save as a FreeCAD file instead.
-Save As .SLDDRW stops with a message that names each change it can't store yet. Saving as a FreeCAD file keeps your
-FreeCAD edits.
-- Adding any other dimension.
-- Adding a section view to most drawings. It saves only on simple drawings that are close to the template, as a
-  straight cut through the middle of the front view, and never on a drawing that has a broken-out view. On other
-  drawings FreeCAD refuses with a message, so save as a
-  FreeCAD file instead (the general fix is planned for 0.5.1). Offset, aligned and half sections are not saved.
-- Adding a detail view to a drawing that has a broken-out view. FreeCAD refuses with a message, so save as a FreeCAD
-  file instead.
-- Adding an auxiliary, crop, break or broken-out view, or any view that isn't a plain view of a part the drawing
-  already uses.
-- Changing a view's display style, hidden or tangent lines, or caption.
-- About 70 other view, note, dimension, balloon, symbol, table, leader and sheet property edits, for example dimension tolerances, a
-  dimension's number of decimal places, note wrap width and title block texts.
-- Changing the sheet scale, or adding, removing, renaming or reordering sheets.
-- Moving or resizing a detail circle, or moving a section line.
-- Changing a note's font, size, bold or italic (or its color together with one of those).
-- Any other balloon text change (letters, two or more characters, empty balloons), or dragging a balloon's arrow off its point (moving the balloon itself is saved).
-- Moving a datum tag that sits on a slanted edge, or deleting a symbol's leader on its own.
-- Changing a datum label to anything but one or two capital letters, or a symbol text to more than one line.
-- Moving a center mark, deleting one arm of it, or adding center marks, center lines or cosmetic lines.
-- Two revision tables on one sheet, adding more than one revision row at once, or editing the bill of materials
-  quantity (QTY.) header.
-- Adding or changing a section's hatch.
+Many of these are saved only on drawings that hold nothing else than what was checked. On other drawings Save As says so.
+
+### What is stopped
+- Any change to a drawing with a broken-out view, or with objects FreeCAD can show but not write. Most real drawings hold
+  such objects. Unchanged, they are saved as an exact copy.
+- Changing a part the drawing shows. Undo the change, or save the drawing as a FreeCAD file.
+- Moving a view that has dimensions, or a dimension's text.
+- Renaming a view, or changing the letter of a section or detail.
+- Moving, turning, hiding or deleting detail and section views, and deleting projected views.
+- Deleting surface finish symbols, datum tags and tolerance frames, and moving datum tags, tolerance frames and balloons.
+- Adding first angle projected views, auxiliary, crop, break or broken-out views, dimensions, center marks or lines.
+- Changing the sheet, a view's display style or caption, a dimension's tolerance or decimals, a note's font or size.
 - Two notes with the same text: give them different text before moving, editing or deleting one.
+
+Saving as a FreeCAD file keeps all of these.
 
 ## Before you rely on it
 - Keep your original SOLIDWORKS file until you have opened the saved one in SOLIDWORKS once.

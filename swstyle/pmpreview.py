@@ -723,6 +723,9 @@ class Preview(QtCore.QObject):
         if not _alive(self.view) or not self.view.isVisible():
             self.clear()
             return
+        from . import calmrecompute
+        if calmrecompute.rebuilding():
+            return          # the removed material is a shape operation: at the next poll
         feature = _edited()
         kind = kind_of(feature)
         if kind is None or _eye_on(self.view):

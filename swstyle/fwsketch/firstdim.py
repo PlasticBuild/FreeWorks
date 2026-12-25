@@ -2,10 +2,12 @@
 (Tools > Options > Sketch, on by default) and FreeCAD's AutoScaleMode (EditDatumDialog::
 performAutoScale, 1.1: Always by default): when the value typed for the first length-defining
 dimension of a sketch differs from the measured one, the whole sketch is scaled about the origin
-so that nothing is deformed, then the dimension is set. Nothing is scaled when the sketch already
-has another length dimension, references the model (its scale is given) or has a Block relation.
-Unlike FreeCAD the view is not zoomed (SolidWorks leaves it), and the scaling is part of the
-dimension's own undo step."""
+so that nothing is deformed, then the dimension is set. SolidWorks does this "to any sketch before
+the first feature" (Sketch Auto-Scale, What's New in SolidWorks 2014): once the part has a body, its
+size is given and only the dimension changes. Nothing is scaled either when the sketch already has
+another length dimension, references the model or has a Block relation. The view follows the scale,
+so the sketch looks the same on screen (modifybox._frame_scaled_sketch), and the scaling is part of
+the dimension's own undo step."""
 
 _FW_SEEN = set()
 
@@ -28,8 +30,20 @@ EPS = 1e-9
 LENGTH_TYPES = ("Distance", "DistanceX", "DistanceY", "Radius", "Diameter", "Weight")
 
 
+AUTO_SCALE_GROUP = "User parameter:BaseApp/Preferences/Mod/Sketcher/dimensioning"
+AUTO_SCALE_NEVER = 1        # FreeCAD's AutoScaleMode; the Options row "Scale sketch on first dimension creation"
+
+
 def enabled():
+    if App.ParamGet(AUTO_SCALE_GROUP).GetInt("AutoScaleMode", 2) == AUTO_SCALE_NEVER:
+        return False
     return param_bool(GENERAL_GROUP, "ScaleOnFirstDimension", True)
+
+
+def part_has_body(sketch):
+    """True once the part has a solid or surface body: its size is given, so a sketch keeps its own."""
+    from .. import solidfirstlive
+    return solidfirstlive.has_solid(sketch.Document)
 
 
 def scale_defining(sketch):
@@ -61,7 +75,7 @@ def references_model(sketch):
 def applies(sketch, index):
     if not enabled() or has_block(sketch) or references_model(sketch):
         return False
-    return scale_defining(sketch) == index
+    return scale_defining(sketch) == index and not part_has_body(sketch)
 
 
 def scaled(geo, f):

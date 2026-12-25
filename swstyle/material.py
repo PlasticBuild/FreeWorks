@@ -101,7 +101,7 @@ def current(doc):
     obj = row(doc)
     if obj is not None and obj.MaterialName:
         return float(obj.Density), obj.MaterialName
-    for body in (doc.Objects if doc is not None else []):
+    for body in (doc.Objects if doc is not None and not _holds_parts(doc) else []):
         if body.TypeId != "PartDesign::Body":
             continue
         mat = getattr(body, "ShapeMaterial", None)
@@ -112,6 +112,113 @@ def current(doc):
         if value:
             return value, name
     return None, None
+
+
+def _holds_parts(doc):
+    """An assembly's file: the bodies in it are virtual parts, and the copies that stand for a part in another
+    configuration. The file has no material that is theirs."""
+    from . import asmcore
+    return asmcore.assembly_of(doc) is not None
+
+
+def _copy_of(part):
+    """(the part itself, the configuration) that part, in an assembly's file, is a copy of; else (None, "")."""
+    from . import asmcfginst
+    for link in part.Document.findObjects("App::Link"):
+        if link.LinkedObject is part and getattr(link, "LinkCopyOnChangeSource", None) not in (None, part):
+            return link.LinkCopyOnChangeSource, asmcfginst.configuration(link)
+    return None, ""
+
+
+def _in_configuration(doc, name):
+    """(density, material) that the part of doc has in its configuration name (Configure Material), else the part's."""
+    from . import configmanager as cm, configs, configtable as ct
+    t = cm.table(doc) if name else None
+    if t is None or configs.column_of(t, ct.MATERIAL) is None or name not in t.names():
+        return current(doc)
+    want = (configs.cell_value(t, ct.MATERIAL, name) or "").strip()
+    return (ct.material_density(want), want) if want else (None, None)
+
+
+def of(part):
+    """(density in kg/m^3, material name) of a part or body: its own material, else its file's; (None, None) for none. A
+    virtual part has no file of its own: only what its body carries counts."""
+    from . import massprops
+    name, value = massprops.body_material(part)
+    if value:
+        return value, name
+    if not _holds_parts(part.Document):
+        return current(part.Document)
+    source, config = _copy_of(part)
+    if source is not None:
+        return of(source) if _holds_parts(source.Document) else _in_configuration(source.Document, config)
+    if part.TypeId == "App::Part":              # its bodies carry it
+        found = {of(body) for body in _solids(part)}
+        return found.pop() if len(found) == 1 else (None, None)
+    mat = getattr(part, "ShapeMaterial", None)
+    name = getattr(mat, "Name", "") or ""
+    value = (library_density(mat) or known_density(name.replace("-Generic", ""))) if name and name.lower() != "default" else None
+    return (value, name) if value else (None, None)
+
+
+def density_of(part):
+    """kg/m^3 of that material, else the density typed for the part (Document Properties), or None."""
+    value = of(part)[0]
+    if not value:
+        doc = part.Document
+        if _holds_parts(doc):
+            source = _copy_of(part)[0]
+            doc = source.Document if source is not None else None
+        value = part_density(doc) if doc is not None and not _holds_parts(doc) else None
+    return value
+
+
+def weighs(part):
+    """kg/m^3 of a part or body as Mass Properties weighs it, also of a virtual part and of the copy of a part in another
+    configuration, which stand in the assembly's file."""
+    return float(density_of(part) or (DEFAULT_DENSITY if _holds_parts(part.Document) else density(part.Document)))
+
+
+def shown_name(name):
+    """The material's name for a list or a file: a density typed for the part is no material, nor is "(part material)" of a
+    subassembly or "(override)"."""
+    return "" if not name or name == TYPED or name.startswith("(") else name
+
+
+TYPED = "Density of the part"       # the name for a density typed in Document Properties, with no material
+
+
+def _solids(part):
+    from . import asmevaluate
+    return [b for b, _place, _shown in asmevaluate._bodies_in(part)] if part.TypeId == "App::Part" else [part]
+
+
+def carry(part, copy):
+    """copy, made of part in an assembly's file (Make Virtual), keeps the part's material: that is written in the part's
+    file and not in its body, and the copy weighed 1000 kg/m^3 whatever the part was made of. No Undo step of its own."""
+    from . import massprops
+    value, name = current(part.Document) if not _holds_parts(part.Document) else (None, None)
+    if not value:
+        value, name = part_density(part.Document), TYPED
+    for body in _solids(copy) if value else ():
+        if not massprops.body_material(body)[1]:        # (one with a material of its own has brought it along)
+            massprops.put_body_material(body, name, value)
+
+
+def bring_back(body):
+    """The other way (Save Part in External File): the material of the only body is the material of its new file."""
+    from . import massprops
+    if body.TypeId == "App::Part":
+        return
+    name, value = massprops.body_material(body)
+    if not value:
+        return
+    if name == TYPED:
+        (row(body.Document) or make(body.Document)).Density = value
+    else:
+        mat = getattr(body, "ShapeMaterial", None)
+        assign(body.Document, name, value, mat.UUID if getattr(mat, "Name", "") == name else "")
+    massprops.put_body_material(body, "", 0.0)
 
 
 def part_density(doc):
@@ -228,7 +335,7 @@ def _into_configuration(doc, name):
 DEFAULT_UUID = "7f9fd73b-50c9-41d8-b7b2-575a030c1eeb"     # FreeCAD's own "Default" material (a new body's)
 
 
-def _to_bodies(doc, obj):
+def _to_bodies(doc, obj, bodies=None):
     mat = None
     # no material (<not specified>): the bodies go back to FreeCAD's Default material, so nothing reads the old one
     uuid = obj.MaterialUUID or ("" if obj.MaterialName else DEFAULT_UUID)
@@ -238,7 +345,7 @@ def _to_bodies(doc, obj):
             mat = Materials.MaterialManager().getMaterial(uuid)
         except Exception:
             mat = None
-    for body in doc.Objects:
+    for body in doc.Objects if bodies is None else bodies:
         if body.TypeId != "PartDesign::Body" or "ShapeMaterial" not in body.PropertiesList:
             continue
         try:
@@ -492,6 +599,8 @@ def edit(doc=None):
 
 class _Observer:
     def slotCreatedDocument(self, doc):
+        if doc.Temporary:
+            return              # FreeWorks' hidden helpers (a draft or fillet is tried there): no part of the user's
         name = doc.Name  # the document may be closed before the timer fires
         QtCore.QTimer.singleShot(0, lambda: _new_document(name))
 
@@ -499,13 +608,15 @@ class _Observer:
         if obj.TypeId != "PartDesign::Body":
             return
         doc = obj.Document
+        if doc.Temporary:
+            return
         try:
-            if doc.Restoring or doc.Importing:
-                return
+            if doc.Restoring or doc.Importing or doc.Transacting:
+                return              # (Undo, Redo or Cancel: the body comes back with the material it had)
         except AttributeError as _fw_err:
             _fw_log("material.py:437", _fw_err)
-        name = doc.Name
-        QtCore.QTimer.singleShot(0, lambda: _first_body(name))
+        name, body = doc.Name, obj.Name
+        QtCore.QTimer.singleShot(0, lambda: _first_body(name, body))
 
 
 def _busy(doc, again):
@@ -559,18 +670,22 @@ def _quiet_make(doc):
     return obj
 
 
-def _first_body(doc_name):
+def _first_body(doc_name, body):
+    """The new body gets the part's material. The others keep theirs: in an assembly's file each virtual part has its
+    own, and New Part set them all to Default."""
     try:
         doc = App.getDocument(doc_name)
     except Exception:
         return
-    if _busy(doc, lambda: _first_body(doc_name)):
+    if _busy(doc, lambda: _first_body(doc_name, body)):
         return
     obj = row(doc)
     if obj is None:
         _quiet_make(doc)
     else:
-        _to_bodies(doc, obj)
+        new = doc.getObject(body)
+        if new is not None:
+            _to_bodies(doc, obj, [new])
 
 
 _observer = None

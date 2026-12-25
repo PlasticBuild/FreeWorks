@@ -69,6 +69,7 @@ def _open_into(filename, doc, configuration=None):
     if not filename:
         raise ValueError("no file given")
     ext = os.path.splitext(filename)[1].lower()
+    fresh = doc is None
     if ext == ".slddrw":
         if doc is not None:
             raise ValueError("Open the drawing as a separate document")
@@ -104,8 +105,11 @@ def _open_into(filename, doc, configuration=None):
     else:
         raise ValueError("FreeCAD cannot open %s files" % ext)
     if App.GuiUp:
-        import FreeCADGui as Gui
-        Gui.SendMsgToActiveView("ViewFit")
+        from swstyle import viewpixel
+        if fresh and ext in (".sldprt", ".sldasm"):
+            from swfiles import savedview
+            savedview.turn(doc, filename)
+        viewpixel.fit_active()
     return doc
 
 

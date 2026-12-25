@@ -21,6 +21,7 @@ a drag puts the old value back.
 
 install(view) is idempotent; propertymanager runs it on every refresh of the panel.
 """
+from . import viewpixel
 from . import editobj
 
 _FW_SEEN = set()
@@ -36,6 +37,7 @@ def _fw_log(site, err):
         return
 
 import math
+import sys
 
 import FreeCAD as App
 import FreeCADGui as Gui
@@ -67,6 +69,9 @@ def _edited():
         if edit is not None:
             return editobj.of(edit)
         if gdoc is not None and Gui.Control.activeDialog():
+            page = _surface_page()
+            if page is not None and page.Document is gdoc.Document:
+                return page
             body = gdoc.ActiveView.getActiveObject("pdbody")
             tip = getattr(body, "Tip", None) if body is not None else None
             if tip is not None and tip.TypeId in ("PartDesign::Thickness", "PartDesign::Draft", "PartDesign::Revolution",
@@ -75,6 +80,12 @@ def _edited():
         return None
     except Exception:
         return None
+
+
+def _surface_page():
+    """The feature of the surface page that is open. The page of a new surface opens without FreeCAD's edit mode."""
+    panel = getattr(sys.modules.get(__package__ + ".surfacepms"), "_LAST", None)
+    return panel.obj if panel is not None and panel.showing and _alive(panel.pages[0]) else None
 
 
 def _dialog():
@@ -107,10 +118,18 @@ def _centre(shape):
         return V(shape.BoundBox.Center)
 
 
+def frame(obj):
+    """The placement of what holds obj: its body, and the parts that body is in. A feature's shape, a sketch's shape and
+    a feature's axis are in that frame, the arrows are drawn in the model's: without it every arrow stood where the part
+    would be if its body had never been moved or turned."""
+    from . import asmincontext
+    return asmincontext.placed(obj).multiply(obj.Placement.inverse())
+
+
 def _profile(feature):
     sketch = feature.Profile[0] if isinstance(feature.Profile, (list, tuple)) else feature.Profile
     if sketch is None:
-        return None, None, None
+        return None, None
     import Part
     shape = sketch.Shape
     try:
@@ -118,8 +137,7 @@ def _profile(feature):
     except Exception:
         face = None
     centre = face.CenterOfMass if face is not None else shape.BoundBox.Center
-    normal = sketch.getGlobalPlacement().Rotation.multVec(V(0, 0, 1))
-    return sketch, V(centre), normal
+    return sketch, V(centre)
 
 
 def _face(obj, sub):
@@ -153,7 +171,7 @@ def revolve(view, feature, side):
     spin = _spin(view, "revolveAngle" if side == 1 else "revolveAngle2")
     if spin is None:
         return None
-    sketch, centre, normal = _profile(feature)
+    sketch, centre = _profile(feature)
     if sketch is None:
         return None
     base, axis = V(feature.Base), V(feature.Axis)
@@ -170,7 +188,9 @@ def revolve(view, feature, side):
         way = way * -1
     if side == 2:
         way = way * -1
-    return spin, centre, way, 180.0 / (math.pi * r.Length), _spin_value(spin), App.Units.Angle
+    place = frame(feature)
+    return (spin, place.multVec(centre), place.Rotation.multVec(way), 180.0 / (math.pi * r.Length), _spin_value(spin),
+            App.Units.Angle)
 
 
 # lookgap-1217: Mod/FreeWorks ShellHandleNeedsPreview (default True): the Shell thickness arrow only while Show preview
@@ -230,7 +250,8 @@ def shell(view, feature):
         centre, normal = got
     outward = getattr(panel, "outward", None)
     direction = normal if (outward is not None and outward.isChecked()) else normal * -1
-    return spin, centre, direction, 1.0, _spin_value(spin), App.Units.Length
+    place = frame(panel.base)
+    return spin, place.multVec(centre), place.Rotation.multVec(direction), 1.0, _spin_value(spin), App.Units.Length
 
 
 def draft(view, feature):
@@ -248,7 +269,8 @@ def draft(view, feature):
     if got is None:
         return None
     centre, normal = got
-    return spin, centre, normal, 1.0, _spin_value(spin), App.Units.Angle
+    place = frame(panel.base)
+    return spin, place.multVec(centre), place.Rotation.multVec(normal), 1.0, _spin_value(spin), App.Units.Angle
 
 
 def rib(view, feature):
@@ -268,8 +290,11 @@ def rib(view, feature):
         return None
     edge = sketch.Shape.Edges[0]
     mid = edge.valueAt(edge.FirstParameter + (edge.LastParameter - edge.FirstParameter) / 2.0)
-    normal = sketch.getGlobalPlacement().Rotation.multVec(V(0, 0, 1))
-    return spin, V(mid), normal, 1.0, _spin_value(spin), App.Units.Length
+    from . import asmincontext
+    place = asmincontext.placed(sketch)       # the line is in the body's frame, the arrow is drawn in the model's
+    mid = place.multVec(sketch.Placement.inverse().multVec(V(mid)))
+    normal = place.Rotation.multVec(V(0, 0, 1))
+    return spin, mid, normal, 1.0, _spin_value(spin), App.Units.Length
 
 
 def _pattern_panel():
@@ -289,9 +314,9 @@ def pattern(view, key):
     if d is None or d.get("ref") is None or (key == "dir2" and not d.get("use")):
         return None
     try:
-        from . import patterns
+        from . import asmincontext, patterns
         seed = panel.seed_centre()
-        frame = panel.body.getGlobalPlacement()
+        frame = asmincontext.body_frame(panel.body)
         count = max(int(d["count"]), 1)
         value = float(d["value"])
         if getattr(panel, "CIRCULAR", False):
@@ -338,7 +363,9 @@ def hole(view, feature):
     sketch = hole_.Profile[0] if isinstance(hole_.Profile, (list, tuple)) else hole_.Profile
     if sketch is None:
         return None
-    normal = sketch.getGlobalPlacement().Rotation.multVec(V(0, 0, 1))
+    from . import asmincontext
+    place = frame(hole_)
+    normal = place.inverse().multiply(asmincontext.placed(sketch)).Rotation.multVec(V(0, 0, 1))
     pt = None
     try:
         shape = hole_.AddSubShape
@@ -347,16 +374,16 @@ def hole(view, feature):
             shape.Placement = hole_.Placement.multiply(shape.Placement)
             c = V(shape.BoundBox.Center)
             top = max(v.Point.dot(normal) for v in shape.Vertexes)
-            pt = c + normal * (top - c.dot(normal))
+            pt = place.multVec(c + normal * (top - c.dot(normal)))
     except Exception:
         pt = None
     if pt is None:
         try:
             g = sketch.Geometry[0]
-            pt = sketch.getGlobalPlacement().multVec(V(g.X, g.Y, 0))
+            pt = asmincontext.placed(sketch).multVec(V(g.X, g.Y, 0))
         except Exception:
             return None
-    return depth, pt, normal * -1, 1.0, float(depth.value()), App.Units.Length
+    return depth, pt, place.Rotation.multVec(normal * -1), 1.0, float(depth.value()), App.Units.Length
 
 
 # ------------------------------------------------------------------------------ the handle
@@ -653,7 +680,8 @@ def rotate_wire_start(sketch, point):
             sketch.setDriving(k, False)
         for k in virtual:
             sketch.setVirtualSpace(k, True)
-        doc.recompute()
+        from . import sweeploftpm
+        sweeploftpm.rebuild_after(sketch)
     except Exception as error:
         if own:
             doc.abortTransaction()
@@ -789,7 +817,7 @@ class Connectors:
 
     def _screen(self, p):
         try:
-            s = self.view.getPointOnScreen(p)
+            s = viewpixel.on_screen(self.view, p)
             return float(s[0]), float(s[1])
         except Exception:
             return None
@@ -951,6 +979,11 @@ class HandleSet(QtCore.QObject):
             self.handles += lofthandles.handles(view)
         except Exception as _fw_err:
             _fw_log("pmhandles.py:lofthandles", _fw_err)
+        try:
+            from . import joinhandles
+            self.handles += joinhandles.handles(view)
+        except Exception as _fw_err:
+            _fw_log("pmhandles.py:joinhandles", _fw_err)
         self.connectors = Connectors()
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self.poll)
@@ -958,6 +991,9 @@ class HandleSet(QtCore.QObject):
         view.destroyed.connect(self.stop)
 
     def poll(self):
+        from . import safetimer
+        if safetimer.rebuilding():
+            return              # a handle can need a shape operation, and one inside another stands FreeCAD still for good
         if not _alive(self.view) or not self.view.isVisible():
             for h in self.handles:
                 h.clear()
@@ -993,6 +1029,11 @@ def install(view):
     if id(view) in _sets and _alive(_sets[id(view)].view):
         return
     _sets[id(view)] = HandleSet(view)
+
+
+def add(view, handle):
+    """One more handle for this task view, made while its page is open."""
+    _sets[id(view)].handles.append(handle)
 
 
 def dragging():

@@ -1414,6 +1414,26 @@ def _device_pos(view_widget, global_pos):
     return QtCore.QPoint(int(local.x() * ratio), int((view_widget.height() - local.y()) * ratio))
 
 
+def set_visible(obj, on):
+    """Shows or hides obj as one Undo step, or as part of the step that is open: with a PropertyManager open a step of
+    its own ended the page's step, and the page's Cancel no longer took the feature away (tabcancel r1)."""
+    doc = obj.Document
+    own = not getattr(doc, "HasPendingTransaction", False)
+    if own:
+        doc.openTransaction("Show" if on else "Hide")
+    try:
+        obj.ViewObject.Visibility = on
+    except BaseException:
+        if own:
+            try:
+                doc.abortTransaction()
+            except Exception:
+                pass
+        raise
+    if own:
+        doc.commitTransaction()
+
+
 class HoverKeys(QtCore.QObject):
     """Tab, Shift+Tab and Ctrl+Shift+Tab over the 3D view."""
 
@@ -1516,16 +1536,7 @@ class HoverKeys(QtCore.QObject):
             self.log.append(("hide", None))
             return None
         doc = body.Document
-        doc.openTransaction("Hide")
-        try:
-            body.ViewObject.Visibility = False
-        except BaseException:
-            try:
-                doc.abortTransaction()
-            except Exception:
-                pass
-            raise
-        doc.commitTransaction()
+        set_visible(body, False)
         self.hidden.append((doc.Name, body.Name))
         Gui.Selection.removeSelection(body)
         self.log.append(("hide", body.Name))
@@ -1557,16 +1568,7 @@ class HoverKeys(QtCore.QObject):
             self.log.append(("show", None))
             return None
         doc = body.Document
-        doc.openTransaction("Show")
-        try:
-            body.ViewObject.Visibility = True
-        except BaseException:
-            try:
-                doc.abortTransaction()
-            except Exception:
-                pass
-            raise
-        doc.commitTransaction()
+        set_visible(body, True)
         self.hidden = [h for h in self.hidden if h != (doc.Name, body.Name)]
         self.log.append(("show", body.Name))
         return body

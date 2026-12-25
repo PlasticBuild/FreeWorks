@@ -10,10 +10,13 @@ On, on the sheet tick (drawattach.follow_scale) each revision table's rows get, 
 revision symbols of that revision (SWRevision) on the table's sheet, in order, one each ("B3, C5"); with a See Sheet 1
 or Linked table, a symbol on another sheet adds its zone with its sheet number ("2/B3"); an Independent table
 takes its own sheet's symbols only. A ZONE typed in by hand (one
-that is not what was last filled in) is kept as typed; emptying the cell lets it follow again. A revision with no
-symbol keeps its ZONE as it is.
+that is not what was last filled in) is kept as typed; emptying the cell lets it follow again. A filled in ZONE goes
+when its last symbol is deleted. A symbol moved, deleted or renamed by the user is followed in the same Undo step
+(drawtables._ZoneObserver); the tick is for the rest.
 
-Off by default until the PC check passes: Preferences parameter "RevisionTableZones" (Mod/FreeWorks/Drawings) =
+The Revision Table PM's "Auto-update zone cells" turns it off for one table (set_following).
+
+On by default. Switch: Preferences parameter "RevisionTableZones" (Mod/FreeWorks/Drawings) =
 True, read live (off: nothing is filled or changed). install() (drawannot calls it when it loads) wraps
 drawattach.follow_scale.
 """
@@ -42,7 +45,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -86,6 +89,22 @@ def zones_of(rev, page, syms, sheet_no, zone_at, others=True):
     return ", ".join(out)
 
 
+def following(t):
+    """Whether table t's ZONE cells are filled in (the PM's Auto-update zone cells)."""
+    return getattr(t, AUTO, "") != "null"
+
+
+def set_following(t, on):
+    if following(t) == on and AUTO in t.PropertiesList:
+        return
+    filled = None
+    if on:                          # what a revision with symbols shows now is not the user's own text any more
+        from . import drawtables as DT
+        have = {r for r, _p, _x, _y in symbols(t.Document)}
+        filled = {r[REV_COL].strip(): r[ZONE_COL].strip() for r in DT.rows_of(t)[1:] if r[REV_COL].strip() in have}
+    _set_auto(t, filled)
+
+
 def _auto(t):
     try:
         return json.loads(getattr(t, AUTO, "") or "{}") if AUTO in t.PropertiesList else {}
@@ -121,23 +140,23 @@ def fill(t, page, syms, sheet_no, zone_at, rows):
             continue                              # typed in by hand: kept
         z = zones_of(rev, page, syms, sheet_no, zone_at,
                      getattr(t, "SWRevMultiSheet", "See Sheet 1") in ("See Sheet 1", "Linked"))
-        if not z:
+        if not z and rev not in auto:
             continue
         if z != now:
             r[ZONE_COL] = z
             changed = True
         auto[rev] = z
+        if not z:
+            del auto[rev]
     _set_auto(t, auto)
     return out if changed else None
 
 
 def follow(doc):
     """Every revision table's ZONE brought up to date. Returns the tables changed."""
-    syms = symbols(doc)
-    if not syms:
-        return []
     from . import drawtables as DT, drawsheet as DS
-    tables = DT.revision_tables(doc)
+    syms = symbols(doc)
+    tables = [t for t in DT.revision_tables(doc) if following(t) and (syms or _auto(t))]
     if not tables:
         return []
     sig = (tuple((r, p.Name, round(x, 6), round(y, 6)) for r, p, x, y in syms),

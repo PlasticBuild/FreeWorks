@@ -884,7 +884,10 @@ class TreeBuilder:
         if f.get("midplane") or f.get("side") == "Symmetric":
             t1 = 6 if t1 == 0 else 9
         elif end == "TwoLengths" or f.get("side") == "Two sides":
-            single, t2, d2 = False, 0, f["length2"] * M
+            end2 = f.get("end2", "Length") if end != "TwoLengths" else "Length"
+            if end2 not in self.END:
+                raise TreeUnsupported("extrude end condition %s" % end2)
+            single, t2, d2 = False, self.END[end2], f["length2"] * M
         d1 = f["length"] * M
 
 

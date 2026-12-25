@@ -93,8 +93,8 @@ def angle_extras(n1, n2, u):
 def member_extras(shape, u):
     """{AngleDirection, AngleRotation} of a member body (wecutlist.member_data's end faces), else {}."""
     try:
-        ends = [f for f in shape.Faces if f.Surface.TypeId == "Part::GeomPlane"
-                and abs(f.normalAt(0, 0).dot(u)) > 0.3]
+        from .wecutlist import end_faces
+        ends = end_faces(shape, u)
         if len(ends) < 2:
             return {"AngleDirection": "", "AngleRotation": 0.0}
         lo = min(ends, key=lambda f: f.CenterOfMass.dot(u))

@@ -17,7 +17,7 @@ from . import inference as I
 from . import relations as R
 from . import geom
 from . import snap as S
-from .toolbase import SketchTool, fmt_length, fmt_angle, edited_sketch, toward
+from .toolbase import SketchTool, fmt_length, fmt_angle, edited_sketch, toward, automatic_relations
 from .line import LineTool, ARC, TANGENT
 
 CENTER, THREE_POINT = "center", "three_point"
@@ -49,8 +49,10 @@ class ArcTool(SketchTool):
         self.sug = [[], [], []]
         self.tangent_end = None    # (end index, geo) when the 3 point arc snapped tangent to that curve
         self.preview_glyphs = []
+        self.settled = None
 
     def on_move(self, p, px):
+        self.settled = None
         if self.state == self.FIRST:
             self.snapper.set_reference(None)
             d = self.snap(p, px)
@@ -113,8 +115,52 @@ class ArcTool(SketchTool):
         end = (self.center[0] + math.cos(cursor_angle) * self.radius, self.center[1] + math.sin(cursor_angle) * self.radius)
         near = max(2.0 * self.snapper.pixel_size, 1e-6 * max(1.0, self.radius))
         found = self.seek(pos, (0.0, 0.0)) if length(sub(end, pos)) <= near else []
-        self.sug[2] = _rim_relations(found, self.center, pos, self.radius)
+        self.sug[2] = self._settle_end(_rim_relations(found, self.center, pos, self.radius), end, pos, near)
         return self.sug[2]
+
+    def _settle_end(self, found, end, pos, near):
+        """The arc's end where what the pointer is on meets the arc: the click places it there, so that the solver
+        has nothing to pull. On a curve it is the crossing with the arc's circle; on a point the arc gets the
+        radius of that point, or a centre as far from it as from the start, whichever is free. Nothing is left
+        of found when the end cannot be there without moving what is already drawn."""
+        self.settled = None         # (centre, radius, angle of the end)
+        holds = [s for s in found if s.type in R.HOLDS]
+        if not holds:
+            return found
+        c, r = self.center, self.radius
+        tiny = 1e-7 * (1.0 + r)
+        if abs(length(sub(pos, c)) - r) <= tiny:
+            at = pos
+        elif len(found) == 1 and holds[0].type == "PointOnObject" and holds[0].pos == I.NONE \
+                and not getattr(holds[0], "middle", False):
+            g = self.snapper.geometry(holds[0].geo)
+            around = Part.Circle(App.Vector(c[0], c[1], 0), App.Vector(0, 0, 1), r)
+            at = None
+            for x in I.intersections((I.GEO_UNDEF, around), (holds[0].geo, g)):
+                if length(sub(x, end)) <= 2.0 * near and (at is None or length(sub(x, end)) < length(sub(at, end))):
+                    at = x
+            if at is None:
+                return []
+        else:
+            at = pos
+            if not any(s.type in R.HOLDS for s in self.sug[1]):
+                r = length(sub(pos, c))
+            elif not any(s.type in R.HOLDS for s in self.sug[0]):
+                # the centre goes to the nearest place as far from the end as from the start
+                a = self.first
+                chord = sub(pos, a)
+                n = length(chord)
+                if n < 1e-7:
+                    return []
+                t = (chord[0] / n, chord[1] / n)
+                mid = ((a[0] + pos[0]) / 2.0, (a[1] + pos[1]) / 2.0)
+                off = (c[0] - mid[0]) * t[0] + (c[1] - mid[1]) * t[1]
+                c = (c[0] - off * t[0], c[1] - off * t[1])
+                r = length(sub(pos, c))
+            else:
+                return []
+        self.settled = (c, r, math.atan2(at[1] - c[1], at[0] - c[0]))
+        return found
 
     def _move_three_point(self, p, px):
         self.snapper.set_reference(self.first)
@@ -250,6 +296,7 @@ class ArcTool(SketchTool):
         t = getattr(self, "_typed_sweep", None)
         self._typed_sweep = None
         if t is not None and self.method == CENTER and self.state == self.THIRD:
+            self.settled = None
             self.arc_angle = t        # an angle typed past 180 degrees: the point alone cannot say
             self.arc = geom.center_arc_range(self.start_angle, t)
 
@@ -291,6 +338,12 @@ class ArcTool(SketchTool):
             k, tgeo = self.tangent_end
             sugs[k].append(R.Suggestion("Tangent", tgeo))     # with the end's Coincident: one Tangent there
         center, radius, (a0, a1) = self.center, self.radius, self.arc
+        if self.method == CENTER and self.settled is not None and self.sug[2] and automatic_relations():
+            (center, radius, angle), start = self.settled, math.atan2(self.first[1] - self.settled[0][1],
+                                                                      self.first[0] - self.settled[0][0])
+            sweep = (angle - start) % math.tau if self.arc_angle > 0 else -((start - angle) % math.tau)
+            if abs(sweep) > 1e-9:
+                a0, a1 = geom.center_arc_range(start, sweep)
         if self.method == CENTER:
             positions = [I.MID, I.START if self.arc_angle > 0 else I.END, I.END if self.arc_angle > 0 else I.START]
         else:
@@ -326,7 +379,7 @@ class TangentArcTool(LineTool):
             if self.snapper.ctrl_vertex(d):
                 self.sug1 = [R.Suggestion("Coincident", d.geo, d.pos)]
             self._first_click(d)
-            if self.previous_curve == -1 and curve_ends_on():
+            if curve_ends_on() and (self.previous_curve == -1 or self._is_axis(self.previous_curve)):
                 self._curve_first_click()
             if self.previous_curve == -1:
                 self.reset()  # not an end point: nothing to leave from
@@ -349,6 +402,11 @@ class TangentArcTool(LineTool):
         super().on_click(d)
         if self.state == self.SECOND and self.previous_curve != -1 and self.sketch.GeometryCount - 1 >= self.first_curve:
             self._end_chain()
+
+    def _is_axis(self, geo):
+        """The entity is the axis or focus line of an ellipse or another conic: a partial ellipse that ends on
+        its axis is what the click means there, not the axis (the arc left the axis at 90 degrees)."""
+        return any(c.Type == "InternalAlignment" and c.First == geo for c in self.sketch.Constraints)
 
     def _curve_first_click(self):
         """FwTangentArcCurveEnds: the click took the end of a spline or of an elliptical, parabolic or
@@ -482,7 +540,7 @@ _CURVES = (Part.BSplineCurve, Part.ArcOfEllipse, Part.ArcOfParabola, Part.ArcOfH
 
 
 def curve_ends_on():
-    """Sketcher/General FwTangentArcCurveEnds (default off): Tangent Arc also starts from the end of a
+    """Sketcher/General FwTangentArcCurveEnds (default on): Tangent Arc also starts from the end of a
     spline or an elliptical, parabolic or hyperbolic arc, tangent to it (SolidWorks)."""
     from .toolbase import param_bool, GENERAL_GROUP
     return param_bool(GENERAL_GROUP, "FwTangentArcCurveEnds", False)

@@ -32,6 +32,7 @@ import json
 import FreeCAD as App
 
 from . import asmcore as ac
+from . import asmfeature
 from . import linkmat     # FreeCAD 26.3: a link's ShapeMaterial is ShapeAppearance
 
 PARAM = "User parameter:BaseApp/Preferences/Mod/SWStyle/Defeature"
@@ -108,7 +109,7 @@ def custom_property(comp, name):
     """A component's custom property (its part's, in the configuration it uses), as text."""
     try:
         from . import fileprops, asmcfginst
-        target = comp.getLinkedObject(True)
+        target = asmfeature.linked(comp)
         config = None
         try:
             config = asmcfginst.configuration(comp)

@@ -109,7 +109,8 @@ def stamp(holder, key):
         values[key] = str(_next(holder.Document))
         if HISTORY not in holder.PropertiesList:
             holder.addProperty("App::PropertyMap", HISTORY, "FreeCAD", "When each appearance was added")
-            holder.setEditorMode(HISTORY, 2)
+        from .appearance import look_only
+        look_only(holder, HISTORY)
         setattr(holder, HISTORY, values)
     except Exception as _fw_err:
         _fw_log("dmsort.py:stamp", _fw_err)

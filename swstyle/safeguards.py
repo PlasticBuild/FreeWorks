@@ -224,7 +224,8 @@ def _single_shot(*args, **kwargs):
     if not valid(owner) or QtCore.QCoreApplication.closingDown():
         return None
     try:
-        return _orig_single(args[0], owner, fn)
+        from . import safetimer
+        return _orig_single(args[0], owner, safetimer.held(fn, args[0]))    # not in a rebuild
     except TypeError:
         # Older bindings lack the context overload. Never retry a bare method.
         def guarded_call():
@@ -308,6 +309,17 @@ def newer_than(filter_obj):
         if f is filter_obj:
             return live[i + 1:]
     return None
+
+
+def is_newest(filter_obj):
+    """True when filter_obj is the Python application filter that was put on last. FreeCAD's own are not known here."""
+    return HOLD is None and _orig_install is not None and not QUIT[0] and bool(APP_ORDER) \
+        and _live(APP_ORDER[-1][0]) is filter_obj
+
+
+def to_front(app, filter_obj):
+    """Puts the filter that is_newest() again, in front of FreeCAD's own ones."""
+    _orig_install(app, filter_obj)
 
 
 def _install_event_filter(self, filter_obj, *args):

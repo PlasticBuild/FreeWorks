@@ -32,6 +32,7 @@ from PySide import QtCore, QtGui, QtWidgets
 
 import Part
 
+from . import dragsteps
 from . import geom
 from . import inference as I
 from . import invalid
@@ -217,6 +218,7 @@ class DragSession(ViewMath):
         self.setup_view(gdoc, sketch)
         self.geo, self.pos = geo, pos
         self.start = start               # global QPoint of the press
+        self.here = None                 # global QPoint of the last move
         self.dragged = False
         self.target = None               # the snap Decision the point will be dropped on
         self.snapper = S.Snapper(sketch, grid_size=self._grid_size, view_box=self._view_box)
@@ -227,6 +229,8 @@ class DragSession(ViewMath):
         self.log = []                    # (winner, position) per move, for tests
         self.result = None               # what finish() did, for tests
         self.names_before = list(sketch.Document.UndoNames)
+        self.clash_before = invalid.clash(sketch)
+        self.relations_before = sketch.ConstraintCount
         # a whole curve being dragged (pos None): watch its start, or its centre for a circle
         # (getPoint(geo, None) raised TypeError, tester SK9-02/05/15)
         self.watch_pos = pos
@@ -235,13 +239,30 @@ class DragSession(ViewMath):
             self.watch_pos = I.MID if isinstance(g, (Part.Circle, Part.Ellipse)) else I.START
         self.point_before = sketch.getPoint(geo, self.watch_pos)
         self.tries = 0
+        self.steps = None
+        try:
+            self.steps = dragsteps.Steps(self)
+        except Exception as _fw_err:
+            _fw_log("fwsketch/dragwatch.py:no steps", _fw_err)
         self.alt = False                 # Alt held during the drag (FwDragAltNoRelations)
 
     # --- while the button is down ------------------------------------------------------------
+    def pixel(self):
+        """The place of the move that is worked on, in the view's pixels. Not the mouse's place now: in a big sketch the mouse
+        can be further on already, and the drop took its snap and its relation from there."""
+        return self.event_pixel(self.here) if self.here is not None else self.view.getCursorPos()
+
+    def pointer(self):
+        x, y = self.pixel()
+        return self.plane_point(x, y), self.pixel_size(x, y)
+
     def moved_to(self, global_point):
+        self.here = global_point
         if not self.dragged and (global_point - self.start).manhattanLength() >= QtWidgets.QApplication.startDragDistance():
             self.dragged = True
             self.show_ghost()
+            if self.pos is None:
+                invalid.note_before(self)
         if self.dragged:
             self.update()
             invalid.drag_moved(self, global_point)
@@ -268,7 +289,8 @@ class DragSession(ViewMath):
         if p is None:
             return
         self.raw = (p[0], p[1])          # the pointer itself, for an Alt drop
-        d = self.snapper.snap(p, px, allow_point=True, allow_edge=True, allow_angle=False, allow_grid=False)
+        seen = self.gauge(*self.pixel())
+        d = self.snapper.snap(p, px, allow_point=True, allow_edge=True, allow_angle=False, allow_grid=False, gauge=seen)
         self.target = d if d.winner in TARGET_WINNERS else None
         if self.alt and alt_drop_on():
             # Alt: the point goes where the pointer is (not the snapped place), nothing lights up
@@ -279,7 +301,7 @@ class DragSession(ViewMath):
         if self.target is None and self.snapper.p.grid:
             # Snap to grid on: a dragged point with nothing under it lands on the grid, as one
             # being sketched does (fix66)
-            g = self.snapper.snap(p, px, allow_point=False, allow_edge=False, allow_angle=False, allow_grid=True)
+            g = self.snapper.snap(p, px, allow_point=False, allow_edge=False, allow_angle=False, allow_grid=True, gauge=seen)
             self.snapper.last = d       # the markers stay those of the curves passed over
             if g.winner in GRID_WINNERS:
                 self.target = d = g
@@ -330,6 +352,7 @@ class DragSession(ViewMath):
         return glyph
 
     def close(self):
+        dragsteps.over()
         tail = getattr(self, "tail", None)
         if tail is not None:
             tail.close()
@@ -373,15 +396,16 @@ class DragSession(ViewMath):
             and names[0] in (DRAG_STEP, QtCore.QCoreApplication.translate("Command", DRAG_STEP))
         if not redo:
             return False
+        shape = sk.Geometry
         doc.undo()
         doc.openTransaction(names[0])
         try:
-            sk.moveGeometries([(self.geo, self.pos)], App.Vector(x, y, 0))
+            put_at(sk, shape, self.geo, self.pos, App.Vector(x, y, 0))
             doc.commitTransaction()
         except Exception:
             doc.abortTransaction()
             raise
-        doc.recompute()
+        settle(self.sketch)
         self.result = ([], True)
         return True
 
@@ -395,8 +419,10 @@ class DragSession(ViewMath):
         names = list(doc.UndoNames)
         redo = bool(names) and names != self.names_before \
             and names[0] in (DRAG_STEP, QtCore.QCoreApplication.translate("Command", DRAG_STEP))
-        dropped_there = False
+        dropped_there, shape = False, None
         if redo:
+            shape = sk.Geometry
+            flat = invalid.flat(self)
             try:
                 # fix260: FreeCAD's own drop already brought the point onto the target: it can move
                 dropped_there = (sk.getPoint(self.geo, self.pos) - App.Vector(d.position[0], d.position[1], 0)).Length < 1e-4
@@ -416,7 +442,7 @@ class DragSession(ViewMath):
                 start = sk.getPoint(self.geo, self.pos)
             except Exception:
                 start = None
-            sk.moveGeometries([(self.geo, self.pos)], target)
+            reached = put_at(sk, shape, self.geo, self.pos, target)
             try:
                 now = sk.getPoint(self.geo, self.pos)
                 held = start is not None and (now - start).Length < 1e-6 and (target - start).Length > 1e-4
@@ -427,12 +453,12 @@ class DragSession(ViewMath):
                 # that FreeCAD itself had just moved (a free line's end dropped on a fully defined
                 # rectangle's corner): not held; the relation brings it over, as SolidWorks' Merge does
                 held = False
-            if held:
+            if held or not reached:
                 # the point is held where it is (fully defined): the move stays as FreeCAD's own drop
                 # (nothing moved), with no relation, so nothing else is pulled over to it
                 # (auto relations review 11-19)
                 doc.commitTransaction()
-                doc.recompute()
+                settle(sk)
                 self.result = (0, redo)
                 return self.result
             pending = []
@@ -441,15 +467,55 @@ class DragSession(ViewMath):
             if automatic_relations():
                 R.generate(pending, R.resolve_model(self.snapper, drop_suggestions(self.snapper, d)),
                            self.geo, self.pos, self.snapper.geometry)
+            R.still_solved(sk)            # forget an older note
             kept = R.add_without_redundancy(sk, pending, avoid_redundant=True)
             prune_unused_references(sk, e0)
+            if shape is not None and (invalid.flat(self) - flat or (invalid.clash(sk) and not self.clash_before)):
+                # On the target a side of the shape has no length left (a rounded corner's center dropped on the shape's other
+                # side): the solver then calls every relation redundant. The point stays where FreeCAD dropped it.
+                doc.abortTransaction()
+                sk.solve()
+                doc.openTransaction(names[0])
+                sk.Geometry = shape
+                kept = 0
             doc.commitTransaction()
         except Exception:
             doc.abortTransaction()
             raise
-        doc.recompute()
+        settle(sk)
         self.result = (kept, redo)
         return self.result
+
+
+def put_at(sketch, shape, geo, pos, target):
+    """After FreeCAD's drop was taken back: the shape as it was dropped, then its point the last bit onto target. (The whole
+    way at once from where the drag began gave another shape than the one seen while dragging: a slot grew to many times
+    its length, or FreeCAD refused the move and the drag was lost.) False when the point does not go there: the shape
+    then stays as it was dropped."""
+    if shape is not None and len(shape) == sketch.GeometryCount:
+        sketch.Geometry = shape
+        if (sketch.getPoint(geo, pos) - target).Length < 1e-7:
+            return True
+        sketch.solve()
+    try:
+        sketch.moveGeometries([(geo, pos)], target)
+    except ValueError as error:
+        if shape is None:
+            raise
+        _fw_log("fwsketch/dragwatch.py:put_at", error)
+        return False
+    finally:
+        dragsteps.forget(sketch)
+    return True
+
+
+def settle(sketch):
+    """After a drag was made again, as after a sketch tool (toolbase.transaction): the sketch is solved, once, and the part
+    waits for Rebuild or the sketch's exit. A rebuild took 0.7 s in a sketch with 475 relations."""
+    if App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher").GetBool("AutoRecompute", False):
+        sketch.Document.recompute()
+    elif not R.still_solved(sketch):
+        sketch.solve()
 
 
 class DragWatcher(QtCore.QObject):
@@ -461,6 +527,7 @@ class DragWatcher(QtCore.QObject):
         self.frozen = None               # a press on a fully defined entity: its drag moves are kept from FreeCAD
         self.last = None                 # the last finished session, for tests
         self._app = QtWidgets.QApplication.instance()
+        dragsteps.start()
         from . import appevents
         appevents.listen(self, (QtCore.QEvent.KeyPress, QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonRelease, QtCore.QEvent.MouseMove))   # one application filter (fix65)
 
@@ -523,6 +590,15 @@ class DragWatcher(QtCore.QObject):
             if obj is s.viewport and not other_buttons(event):
                 s.alt = bool(event.modifiers() & QtCore.Qt.AltModifier)
                 s.moved_to(self._global(event))
+                try:
+                    if s.steps is not None and s.steps.before(event):
+                        if s.steps.held() is not None and s.steps.rest is None and s.pos is not None:
+                            s.target = None         # the point does not get to the pointer: nothing to drop it on
+                            s.show()
+                        return True
+                except Exception as _fw_err:
+                    s.steps = None
+                    _fw_log("fwsketch/dragwatch.py:steps", _fw_err)
             return False
         if t == QtCore.QEvent.MouseButtonRelease and event.button() == QtCore.Qt.LeftButton:
             self.session = None
@@ -534,18 +610,30 @@ class DragWatcher(QtCore.QObject):
                 # SolidWorks leaves nothing picked after a drag (a just-drawn rectangle stays picked
                 # until then; left picked, the next Smart Dimension would take it): after FreeCAD's drop
                 QtCore.QTimer.singleShot(60, lambda: _unpick(s.sketch))
-            if s.dragged and s.pos is not None:
+            try:
+                if s.steps is not None:
+                    s.steps.arrive()
+            except Exception as _fw_err:
+                _fw_log("fwsketch/dragwatch.py:arrive", _fw_err)
+            held = s.steps is not None and s.steps.held() is not None
+            if held:
+                s.target = None
+                s.log.clear()           # (nor does it go to the pointer with Ctrl or Alt)
+            if s.dragged:
                 # package 37: an invalid result is taken back; else the drop target as before
                 QtCore.QTimer.singleShot(0, lambda: self._after_drop(s))
-            elif s.dragged and s.target is not None and not _quiet(s):
-                # after FreeCAD has handled this release and committed its own step
-                QtCore.QTimer.singleShot(0, lambda: self._finish(s))
             else:
                 s.close()
                 self.last = s
+            if held:
+                s.steps.release(event)
+                return True
             return False
         if t == QtCore.QEvent.KeyPress and isinstance(event, QtGui.QKeyEvent) and event.key() == QtCore.Qt.Key_Escape:
-            self._drop_session()  # FreeCAD puts the point back
+            self._drop_session()
+            if s.dragged:
+                # FreeCAD ends the drag here with the point on the origin, as a step of its own
+                QtCore.QTimer.singleShot(0, lambda: self._take_back(s))
             return False
         if t == QtCore.QEvent.MouseButtonPress and event.button() != QtCore.Qt.LeftButton:
             self._drop_session()
@@ -594,6 +682,11 @@ class DragWatcher(QtCore.QObject):
             s.tries += 1
             QtCore.QTimer.singleShot(25, lambda: self._after_drop(s))
             return
+        if s.pos is None and s.steps is not None and not s.dropped():
+            try:
+                s.steps.redrop()
+            except Exception as _fw_err:
+                _fw_log("fwsketch/dragwatch.py:redrop", _fw_err)
         if invalid.drop_invalid(s):
             try:
                 invalid.restore(s)
@@ -602,7 +695,7 @@ class DragWatcher(QtCore.QObject):
                 self.last = s
         elif s.target is not None and not _quiet(s):
             self._finish(s)
-        elif _quiet(s) and s.log:
+        elif s.pos is not None and _quiet(s) and s.log:
             try:
                 s.drop_free()
             except Exception:
@@ -614,6 +707,15 @@ class DragWatcher(QtCore.QObject):
         else:
             s.close()
             self.last = s
+
+    def _take_back(self, s):
+        """Esc in the middle of a drag: the sketch as it was before the drag."""
+        if not s.dropped() and s.tries < 20:
+            s.tries += 1
+            QtCore.QTimer.singleShot(25, lambda: self._take_back(s))
+            return
+        invalid.restore(s)
+        self.last = s
 
     def _finish(self, s):
         if not s.dropped() and s.tries < 20:

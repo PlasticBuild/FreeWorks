@@ -32,9 +32,19 @@ import math
 import FreeCAD as App
 import Part
 
+from . import bodynames
+from . import guidegrid
+from . import guideloft
+from . import loftends
+from . import loftjoin
+from . import offsetjoin
+from . import ownframe
 from . import simplefeature as sf
+from . import skinnames
 from . import surfacepms as sp
+from . import sweepwall
 from .simplefeature import Field
+from .facemerge import tidy
 
 try:
     import FreeCADGui as Gui
@@ -44,9 +54,11 @@ except ImportError:
 
 V = App.Vector
 CONSTRAINTS = ("None", "Direction Vector", "Normal To Profile", "Tangency To Face", "Curvature To Face")
+LOFT_ENDS = ("Default",) + CONSTRAINTS       # Default: three or more profiles
 THIN_TYPES = ("One-Direction", "Mid-Plane", "Two-Direction")
 SCOPES = ("All bodies", "Selected bodies")
-SWEEP_TWISTS = sp.SWEEP_TWISTS        # with Follow Path and 1st Guide Curve / Follow 1st and 2nd Guide Curves
+# with Follow Path and 1st Guide Curve / Follow 1st and 2nd Guide Curves; Minimum Twist: a 3D path's None
+SWEEP_TWISTS = sp.SWEEP_TWISTS[:1] + ("Minimum Twist",) + sp.SWEEP_TWISTS[1:]
 SWEEP_DIRECTIONS = ("Direction 1", "Bidirectional", "Direction 2")
 TANGENCY = ("None", "Path Tangent")
 SECTION_COUNT = 21          # Show sections: sections evenly along the path, 1 at its start
@@ -185,9 +197,10 @@ def _skin_ends(skin, ends):
         if not isinstance(w, Part.Vertex) and w.isClosed():
             size = max(w.BoundBox.DiagonalLength, 1e-6)
             for lp in loops:
-                if (lp.isClosed() and abs(lp.Length - w.Length) < 1e-3 * size
-                        and lp.CenterOfMass.distanceToPoint(w.CenterOfMass) < 1e-3 * size):
-                    far = max(e.distToShape(w)[0] for e in lp.Edges)
+                # the length and the centre of a spline are rough, so they only sort out what is clearly another loop
+                if (lp.isClosed() and abs(lp.Length - w.Length) < 1e-2 * size
+                        and lp.CenterOfMass.distanceToPoint(w.CenterOfMass) < 1e-2 * size):
+                    far = max(Part.Vertex(q).distToShape(w)[0] for e in lp.Edges for q in e.discretize(5))
                     if far < 1e-3 * size:
                         pick = lp
                         break
@@ -211,7 +224,8 @@ def _solid(skin, ends):
             solid.fix(1e-6, 1e-6, 1e-6)
         return solid
     try:
-        shell.sewShape()
+        from . import sewtol
+        shell = sewtol.sew(shell)
     except Exception as _fw_err:
         _fw_log("loftsweep.py:170", _fw_err)
     shell = shell.Shells[0] if shell.Shells else shell
@@ -222,7 +236,8 @@ def _solid(skin, ends):
             shell = shell.Shells[0] if shell.Shells else shell
         except Exception as _fw_err:
             _fw_log("loftsweep.py:178", _fw_err)
-    solid = Part.Solid(shell)
+    from . import safesolid
+    solid = safesolid.solid(shell)
     if solid.Volume < 0:
         solid.reverse()
     if not solid.isValid():
@@ -245,41 +260,140 @@ def _sides(obj):
     return out, back
 
 
+def _normals(links):
+    """The normal of the sketch for each picked profile, None for one that is no sketch."""
+    out = []
+    for source, _sub in sp.items(links):
+        sketch = source.isDerivedFrom("Sketcher::SketchObject")
+        out.append(ownframe.placement(source).Rotation.multVec(V(0, 0, 1)) if sketch else None)
+    return out
+
+
 def _offset(wire, d):
-    """A profile grown (d > 0) or shrunk in its own plane, corners kept sharp."""
+    """A profile grown (d > 0) or shrunk in its own plane, corners kept sharp. d can be the Wall of an open one."""
     if abs(d) < 1e-12 or isinstance(wire, Part.Vertex):
         return wire
+    if isinstance(d, sweepwall.Wall):
+        return d.around(wire)
+    if not _OLD_WALLS and wire.isClosed():
+        return sweepwall.grown(wire, d)
     grown = wire.makeOffset2D(d, 2, False, False, False)
     return grown.Wires[0] if grown.Wires else grown
 
 
-def _thin(obj, build, skin):
+def _thin(obj, build, skin, ends):
     """Thin Feature: a wall of the set thickness, its ends left open. Closed profiles: the loft or
     sweep of the profiles grown, less the one of the profiles shrunk; open ones: the skin thickened."""
     out, back = _sides(obj)
+    places = [] if _OLD_WALLS else sweepwall.planes(build)
+    if places:
+        wall = sweepwall.Wall(out, back, skin, places)
+        made = build(wall)
+        return skinnames.put_wall(obj, _solid(*made), _sources, made[1], wall.rows, ends)
     try:
-        outer = _solid(*build(out))
-        inner = _solid(*build(-back))
+        outer, inner = (skinnames.put(obj, _solid(*made), _sources, made[1], d, mark)
+                        for mark, d, made in (("o", out, build(out)), ("i", -back, build(-back))))
         wall = outer.cut(inner)
         if wall.Solids and wall.isValid():
             return wall
+    except sweepwall.WallError:
+        raise
     except Exception as error:
         App.Console.PrintLog("FreeCAD: thin from offset profiles: %s\n" % error)
     skin = Part.makeShell(skin.Faces) if not isinstance(skin, Part.Shell) else skin
-    start = skin.makeOffsetShape(-back, 1e-6, fill=False) if back > 0 else skin
+    start = offsetjoin.tried(skin, -back, 1e-6, False, False, 0, 0, False) if back > 0 else skin
     start = start.Shells[0] if start.Shells else start
-    return start.makeOffsetShape(out + back, 1e-6, fill=True)
+    return offsetjoin.tried(start, out + back, 1e-6, False, False, 0, 0, True)
 
 
-def _finish(obj, base, build):
-    """Close or thicken the skin and add it to, or cut it from, the part. build(d) gives the skin
-    and its end profiles for the profiles grown by d."""
-    skin, ends = build(0.0)
+def _tool(obj, build):
+    """The skin closed or thickened, and its end profiles."""
+    # an open profile swept both ways gives no solid of its own: its wall is made from the skin of one way
+    skin, ends = getattr(build, "one_way", build)(0.0)
     if skin is None or skin.isNull() or not skin.Faces:
         raise RuntimeError("The profiles give no shape")
-    tool = _thin(obj, build, skin) if getattr(obj, "Thin", False) else _solid(skin, ends)
+    tool = _thin(obj, build, skin, ends) if getattr(obj, "Thin", False) else _solid(skin, ends)
     if not tool.Solids:
         raise RuntimeError("The profiles do not close into a solid: use Thin Feature or closed profiles")
+    return tool, ends
+
+
+def _tool_of_loops(obj, builds, loops):
+    """_tool for a profile of several loops, builds[i] for loops[i]. A loop inside another is a hole in it, and one
+    inside that hole is a boss again; with Thin Feature each loop has a wall of its own. Extrude does the same."""
+    made = [_tool(obj, build) for build in builds]
+    if getattr(obj, "Thin", False):
+        return made[0][0].fuse([tool for tool, _ends in made[1:]]), []
+    pieces, ends = [], []
+    for i, holes in _nested(loops):
+        piece = made[i][0]
+        if holes:
+            piece = piece.cut([made[k][0] for k in holes])
+            if not piece.Solids or not piece.isValid():
+                raise RuntimeError("The loops of the profile run into each other along the path")
+        pieces.append(piece)
+        ends += [Part.makeFace(list(wires), "Part::FaceMakerBullseye") for wires in zip(*(made[k][1] for k in [i] + holes))]
+    return (pieces[0].fuse(pieces[1:]) if len(pieces) > 1 else pieces[0]), ends
+
+
+def _nested(loops):
+    """[(i, [the loops that are holes in loop i])] of closed loops in one plane, for the ones that hold material."""
+    faces = [Part.Face(w) for w in loops]
+    around = [{k for k, face in enumerate(faces) if k != i and face.isInside(w.Vertexes[0].Point, 1e-7, True)}
+              for i, w in enumerate(loops)]
+    return [(i, [k for k, more in enumerate(around) if i in more and len(more) == len(around[i]) + 1])
+            for i in range(len(loops)) if len(around[i]) % 2 == 0]
+
+
+def _sources(obj):
+    """[(name, shape)] of what the feature is made from, for the names of its faces and edges."""
+    return [(source.Name, ownframe.shape(source)) for source in dict.fromkeys(
+        source for field in ("Profiles", "Profile", "Path", "Guides", "Centerline") for source, _subs in _links(obj, field))]
+
+
+# not empty: the walls of Thin Features are made as the builds up to 0.6.0 made them
+_OLD_WALLS = []
+_WALL_READ = {}         # (document, feature) -> its wall's settings in the file it was read from
+
+
+def _wall_settings(obj):
+    return float(obj.Thickness), float(getattr(obj, "Thickness2", 0.0)), str(obj.ThinType), bool(obj.ThinReverse)
+
+
+def _wall_read(obj):
+    """The file is open. A wall as older builds made it stays only as long as its settings do: such a one could be the same for
+    every thickness, and then its shape doesn't tell that the thickness was changed, by an equation or in a configuration."""
+    key = obj.Document.Name, obj.Name
+    if getattr(obj, "Thin", False):
+        _WALL_READ[key] = _wall_settings(obj)
+    else:
+        _WALL_READ.pop(key, None)
+
+
+def _keeps_old_walls(finish):
+    """finish(), and for a Thin Feature that was saved with a wall as older builds made it, that one."""
+    def finished(obj, *args, **more):
+        if _OLD_WALLS or not getattr(obj, "Thin", False) or \
+                _WALL_READ.get((obj.Document.Name, obj.Name)) != _wall_settings(obj):
+            return finish(obj, *args, **more)
+
+        def older():
+            _OLD_WALLS.append(True)
+            try:
+                return finish(obj, *args, **more)
+            finally:
+                _OLD_WALLS.pop()
+        return _unless_saved(obj, lambda: finish(obj, *args, **more), older)
+    return finished
+
+
+@_keeps_old_walls
+def _finish(obj, base, build, loops=None):
+    """Close or thicken the skin and add it to, or cut it from, the part. build(d) gives the skin
+    and its end profiles for the profiles grown by d. loops: a sweep's profile has these; build is a list then."""
+    tool, ends = _tool(obj, build) if loops is None else _tool_of_loops(obj, build, loops)
+    tool = skinnames.put(obj, tool, _sources, ends)
+    sp.check_corners(obj, tool)
     if base is None or base.isNull():
         return tool, tool
     if getattr(obj, "AlignEndFaces", False) and not getattr(obj, "Thin", False):
@@ -287,8 +401,8 @@ def _finish(obj, base, build):
     if obj.SWStyleKind.startswith("Cut"):
         return _scoped_cut(obj, base, tool), tool
     if not getattr(obj, "Merge", True):
-        return Part.makeCompound(list(base.Solids) + list(tool.Solids)), tool
-    return base.fuse(tool), tool
+        return bodynames.compound(list(base.Solids) + list(tool.Solids)), tool
+    return _scoped_boss(obj, base, tool), tool
 
 
 def _align_ends(tool, ends, base, cut):
@@ -299,7 +413,7 @@ def _align_ends(tool, ends, base, cut):
     extra = []
     for w in ends:
         try:
-            face = Part.Face(w)
+            face = w if isinstance(w, Part.Face) else Part.Face(w)
             c = face.CenterOfMass
             n = face.normalAt(0, 0)
             step = max(1e-3, w.BoundBox.DiagonalLength * 1e-3)
@@ -318,10 +432,28 @@ def _align_ends(tool, ends, base, cut):
     if not extra:
         return tool
     try:
-        joined = tool.fuse(extra).removeSplitter()
+        joined = tidy(tool.fuse(extra))
         return joined if joined.Solids else tool
     except Exception:
         return tool
+
+
+def _picked_only(obj, solids):
+    """Feature Scope takes some of the part's bodies: the ones picked, Auto-select off."""
+    return len(solids) > 1 and getattr(obj, "Scope", "All bodies") == "Selected bodies" and not getattr(obj, "AutoSelect", False)
+
+
+def _scoped_boss(obj, base, tool):
+    """Feature Scope of a boss: it joins the bodies it touches, or only the ones picked; the others stay bodies
+    of their own."""
+    solids = list(base.Solids)
+    if not _picked_only(obj, solids):
+        return base.fuse(tool)
+    picked = [s for _o, s in sf.elements(obj, "Bodies")]
+    joined = [s for s in solids if any(body_holds(s, p) for p in picked)]
+    apart = [s for s in solids if not any(s.isSame(j) for j in joined)]
+    boss = joined[0].fuse(joined[1:] + list(tool.Solids)) if joined else tool
+    return bodynames.compound(apart + list(boss.Solids))
 
 
 def _scoped_cut(obj, base, tool):
@@ -334,7 +466,7 @@ def _scoped_cut(obj, base, tool):
     for s in solids:
         hit = any(body_holds(s, p) for p in picked)
         keep.extend(s.cut(tool).Solids if hit else [s])
-    return Part.makeCompound(keep)
+    return bodynames.compound(keep)
 
 
 def body_holds(solid, picked):
@@ -354,46 +486,116 @@ def body_holds(solid, picked):
 
 
 # --------------------------------------------------------------------------- Loft
+def _show_loft(panel):
+    _show_width(panel)
+    from . import joinhandles
+    joinhandles.shown(panel)
+
+
+def _close_loft(panel):
+    sp.watch_width(panel.obj)       # after Cancel it may not be so wide
+    from . import joinhandles
+    joinhandles.closed(panel)
+
+
+def _pick_removed(obj, name, row):
+    if name == "Connectors":
+        loftjoin.removed(obj, row)
+
+
+def _show_width(panel):
+    """The Loft page tells, at its top, when the loft came out much wider than its profiles and guides."""
+    warning = sp.width_warning(panel.obj) if not panel.error.text() else ""
+    label = getattr(panel, "_fw_width", None)
+    if label is None:
+        if not warning:
+            return
+        label = panel._fw_width = sf.QtWidgets.QLabel("")
+        label.setObjectName("SWStyle_WidthWarning")
+        label.setWordWrap(True)
+        label.setStyleSheet(sf._error_css())
+        panel._fw_groups["Profiles"][0].layout().insertRow(0, label)
+    label.setText(warning)
+    label.setVisible(bool(warning))
+
+
 def _loft(obj, base):
+    build, ps0 = loft_builder(obj)
+    if build is None:
+        return None, None
+    olders = []
+    if _links(obj, "Guides") and any(getattr(obj, "Guide%dTangency" % k, "None") != "None" for k in range(1, GUIDE_SLOTS + 1)):
+        olders.append(lambda: sp._chosen_by_chance(lambda: _finish(obj, base, build)))
+    if getattr(obj, "Thin", False) and _links(obj, "Guides") and not all(isinstance(p, Part.Vertex) or p.isClosed() for p in ps0):
+        # open profiles held to guides: builds up to 0.5.4 bent them another way
+        olders.append(lambda: sp._chosen_by_chance(lambda: _finish(obj, base, lambda d: build(d, True))))
+    return _unless_saved(obj, lambda: _finish(obj, base, build), *olders) if olders else _finish(obj, base, build)
+
+
+def loft_builder(obj):
+    """(build, the profiles): build(d) gives the loft's skin and its end profiles, for the profiles grown by d. (None, None)
+    without two profiles."""
+    sp.watch_width(obj)
     links = _links(obj, "Profiles")
     if len(links) < 2:
         return None, None
-    ps0 = sp.connect(sp.profiles(links), getattr(obj, "Connectors", None))
+    if obj.Close and _links(obj, "Centerline") and not getattr(obj, "FwGuideRule", False):
+        # in older versions the loft along the centerline was open: a solid of it without its ends crashed FreeCAD
+        raise RuntimeError("Close loft does not go with a centerline. Turn off Close loft, or take the centerline out")
+    ps0, joined = sp.profiles(links), []
+    if getattr(obj, "FwGuideRule", False) and getattr(obj, "Connectors", None) and (
+            _links(obj, "Centerline") or not _links(obj, "Guides")):
+        joined = loftjoin.chains(obj, ps0)
+    else:
+        ps0 = sp.connect(ps0, getattr(obj, "Connectors", None))
 
-    def build(d):
+    def build(d, old=False):
         ps = [_offset(p, d) for p in ps0]
         held = [(_Held(p), [""]) for p in ps]
-        names = dict(Profiles=held, Guides=lambda o: _links(o, "Guides"), Centerline=lambda o: _links(o, "Centerline"),
+        names = dict(Profiles=held, ProfileNames=[source.Label for source, _subs in links], Guides=lambda o: _links(o, "Guides"), Centerline=lambda o: _links(o, "Centerline"),
                      StartVector=lambda o: _links(o, "StartVector"), EndVector=lambda o: _links(o, "EndVector"),
-                     MergeTangent=lambda o: bool(o.MergeTangent), Close=lambda o: bool(o.Close))
+                     MergeTangent=lambda o: bool(o.MergeTangent), Close=lambda o: bool(o.Close),
+                     Joined=loftjoin.moved(joined, ps0, ps), Grown=d)
         names.update(loft_lengths(obj))
+        if getattr(d, "split", False):
+            names["MergeTangent"] = lambda o: False
         if any(getattr(obj, e + "Constraint") in ("Tangency To Face", "Curvature To Face") for e in ("Start", "End")):
             names["Profiles"] = links if abs(d) < 1e-12 else held     # the face beside the picked edge
         s = _Settings(obj, **names)
         guides = sp.wires(_links(obj, "Guides"))
+        maker = object.__new__(sp.SurfaceLoft)
         if guides and not _links(obj, "Centerline"):
-            skin = sp.guided_loft(ps, guides, bool(obj.Close), per=max(2, int(obj.Sections)),
-                                  influence=getattr(obj, "GuideInfluence", None) or "Global",
-                                  tangency=guide_rules(obj, guides))
+            rules = guide_rules(obj, guides)
+            skin = guideloft.skin(obj, ps, guides, rules, lambda steady: sp.guided_loft(
+                ps, guides, bool(obj.Close), per=max(2, int(obj.Sections)), influence=getattr(obj, "GuideInfluence", None) or "Global",
+                tangency=rules, hold=loftends.hold(maker, s, ps), old=old, steady=steady),
+                held=None if abs(d) < 1e-12 else ps0, smooth=lambda: guidegrid.skin(
+                    maker, s, ps, guides, getattr(obj, "GuideInfluence", None), rules, bool(obj.MergeTangent),
+                    None if abs(d) < 1e-12 else ps0, capped=not getattr(obj, "Thin", False)))
+            if abs(d) < 1e-12:
+                sp.watch_width(obj, ps, guides, skin, bool(obj.Close))
             if obj.MergeTangent:
                 try:
                     skin = skin.removeSplitter()
                 except Exception as _fw_err:
                     _fw_log("loftsweep.py:333", _fw_err)
         else:
-            sp.SurfaceLoft.execute(object.__new__(sp.SurfaceLoft), s)
+            sp.SurfaceLoft.execute(maker, s)
             skin = s.Shape
         return skin, ([] if obj.Close else [ps[0], ps[-1]])
-
-    return _finish(obj, base, build)
+    if not _links(obj, "Guides") and not joined:
+        build.profiles, build.normals = ps0, _normals(links)
+    return build, ps0
 
 
 def param_on(name):
-    """Mod/FreeWorks switches for the PM rows added in pmgaps050 (all off by default)."""
+    """Mod/FreeWorks switches for the PM rows added in pmgaps050 (the sweep's own section rows are off: the
+    pages have showsections' rows)."""
+    default = name != "PMSweepSections"
     try:
-        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(name, False)
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(name, default)
     except Exception:
-        return False
+        return default
 
 
 def typed_lengths(obj, end):
@@ -423,12 +625,32 @@ def loft_lengths(obj):
     return names
 
 
+def _segment_count(obj, end):
+    """How many segments the first or last profile has."""
+    try:
+        links = _links(obj, "Profiles")
+        wire = sp.profiles(links[:1] if end == "Start" else links[-1:])[0]
+        return 0 if isinstance(wire, Part.Vertex) else len(wire.Edges)
+    except Exception:
+        return 0
+
+
+def _old_ends(obj):
+    """A loft from before Default ends: its None was the plain loft through the profiles, now called Default
+    (three or more profiles); None leaves the end profile with no curvature, as SolidWorks'."""
+    if len(_links(obj, "Profiles")) > 2:
+        for end in ("Start", "End"):
+            if getattr(obj, end + "Constraint", "") == "None":
+                setattr(obj, end + "Constraint", "Default")
+    return True
+
+
 def _end_fields(end):
     on = lambda kinds: (lambda o: getattr(o, end + "Constraint", "None") in kinds)
-    per_segment = lambda o: (param_on("PMLoftApplyAll") and on(CONSTRAINTS[1:])(o)
-                             and not getattr(o, end + "ApplyAll", True))
+    segments = lambda o: param_on("PMLoftApplyAll") and on(CONSTRAINTS[1:])(o) and _segment_count(o, end) > 1
+    per_segment = lambda o: not getattr(o, end + "ApplyAll", True) and segments(o)
     return [
-        Field(end + "Constraint", "enum", "%s constraint" % end, "None", values=list(CONSTRAINTS), box="Start/End Constraints"),
+        Field(end + "Constraint", "enum", "%s constraint" % end, "None", values=list(LOFT_ENDS), box="Start/End Constraints"),
         Field(end + "Vector", "pick", "%s direction vector" % end, what=("Edge", "Face"), optional=True,
               shown=on(("Direction Vector",)), box="Start/End Constraints"),
         Field(end + "Reverse", "bool", "Reverse direction (%s)" % end.lower(), False,
@@ -440,7 +662,7 @@ def _end_fields(end):
         Field(end + "Length", "float", "%s tangent length" % end, 1.0, low=0.0, high=10.0,
               shown=on(CONSTRAINTS[1:]), box="Start/End Constraints"),
         Field(end + "ApplyAll", "bool", "Apply to all (%s)" % end.lower(), True,
-              shown=lambda o: param_on("PMLoftApplyAll") and on(CONSTRAINTS[1:])(o), box="Start/End Constraints",
+              shown=segments, box="Start/End Constraints",
               tip="One tangent length for the whole profile; off: a tangent length for each segment"),
         Field(end + "Lengths", "text", "%s tangent length per segment" % end, "", shown=per_segment,
               box="Start/End Constraints",
@@ -462,14 +684,24 @@ def _thin_fields():
     ]
 
 
-def _scope_fields():
-    return [Field("Scope", "radio", "Feature Scope", "All bodies", values=list(SCOPES), box="Feature Scope"),
-            Field("AutoSelect", "bool", "Auto-select", False,
-                  shown=lambda o: getattr(o, "Scope", "") == "Selected bodies", box="Feature Scope",
-                  tip="Cut every body the feature reaches; off: pick the bodies"),
+def _bodies_before(obj):
+    """How many bodies the part has before this feature."""
+    try:
+        return len(obj.BaseFeature.Shape.Solids)
+    except Exception:
+        return 0
+
+
+def _scope_fields(cut):
+    """Feature Scope: a part with one body has none (SolidWorks), nor has a boss that keeps to itself."""
+    on = lambda o: _bodies_before(o) > 1 and (cut or getattr(o, "Merge", True))
+    picked = lambda o: on(o) and getattr(o, "Scope", "") == "Selected bodies"
+    return [Field("Scope", "radio", "Feature Scope", "All bodies", values=list(SCOPES), shown=on, box="Feature Scope"),
+            Field("AutoSelect", "bool", "Auto-select", False, shown=picked, box="Feature Scope",
+                  tip="%s every body the feature reaches; off: pick the bodies" % ("Cut" if cut else "Join")),
             Field("Bodies", "pick", "Solid bodies to affect", what=("Face", "Edge", "Vertex"), many=True, optional=True,
-                  shown=lambda o: getattr(o, "Scope", "") == "Selected bodies" and not getattr(o, "AutoSelect", False),
-                  box="Feature Scope", tip="Click a face of each body to cut")]
+                  shown=lambda o: picked(o) and not getattr(o, "AutoSelect", False), box="Feature Scope",
+                  tip="Click a face of each body to %s" % ("cut" if cut else "join"))]
 
 
 GUIDE_SLOTS = 4      # Guide 1..4 tangency type (SolidWorks sets it per guide curve)
@@ -482,13 +714,22 @@ def _guide_count(obj):
         return 0
 
 
+def _can_close(obj):
+    """Close loft: from three profiles on, or two that stand on a closed centerline; an open one has no way back."""
+    try:
+        centre = sp.wires(_links(obj, "Centerline"))
+        return len(_links(obj, "Profiles")) > (1 if centre else 2) and (not centre or centre[0].isClosed())
+    except Exception:
+        return False
+
+
 def _guide_tangency_shown(k):
-    return lambda o: sp.guide_tangency_on() and _guide_count(o) >= k
+    return lambda o: sp.guide_tangency_on() and _guide_count(o) >= k and not _links(o, "Centerline")
 
 
 def _guide_vector_shown(o):
-    return sp.guide_tangency_on() and any(getattr(o, "Guide%dTangency" % k, "None") == "Direction Vector"
-                                          for k in range(1, GUIDE_SLOTS + 1))
+    return any(getattr(o, "Guide%dTangency" % k, "None") == "Direction Vector" and _guide_tangency_shown(k)(o)
+               for k in range(1, GUIDE_SLOTS + 1))
 
 
 def guide_rules(obj, guides):
@@ -530,12 +771,14 @@ def guide_rules(obj, guides):
 def _loft_fields(cut):
     fields = [Field("Profiles", "pick", "Profiles", what=("Edge", "Face", "Vertex"), many=True, box="Profiles"),
               Field("Connectors", "pick", "Connectors", what=("Vertex",), many=True, optional=True, box="Profiles",
-                    tip="A corner on each profile: the loft joins them with one edge")]
+                    tip="A corner on each profile: the loft joins them with one edge. The green dots in the view can be dragged too")]
     fields += _end_fields("Start") + _end_fields("End")
-    fields += [Field("Guides", "pick", "Guide curves", what=("Edge",), many=True, optional=True, box="Guide Curves",
+    fields += [Field("NaturalEnds", "bool", "None: no curvature at the end profiles", True, shown=lambda o: False,
+                     legacy=_old_ends, box="Start/End Constraints"),
+               Field("Guides", "pick", "Guide curves", what=("Edge",), many=True, optional=True, box="Guide Curves",
                      group=True),
                Field("GuideInfluence", "enum", "Guide curves influence", "To Next Guide", values=list(sp.GUIDE_INFLUENCE),
-                     box="Guide Curves", tip="How far along the profile each guide curve pulls it"),
+                     shown=lambda o: _guide_count(o) > 0, box="Guide Curves", tip="How far along the profile each guide curve pulls it"),
                *[Field("Guide%dTangency" % k, "enum", "Guide %d tangency type" % k, "None",
                        values=list(sp.GUIDE_TANGENCY), shown=_guide_tangency_shown(k), box="Guide Curves",
                        tip="How the loft leaves guide curve %d: square to the guide's plane, along a direction "
@@ -544,17 +787,18 @@ def _loft_fields(cut):
                Field("GuideVector", "pick", "Guide direction vector", what=("Edge", "Face"), optional=True,
                      shown=_guide_vector_shown, box="Guide Curves"),
                Field("Centerline", "pick", "Centerline", what=("Edge", ""), optional=True, box="Centerline Parameters"),  # a sketch from the tree too (SW)
-               Field("Sections", "int", "Number of sections", 12, low=2, high=100, box="Centerline Parameters"),
+               Field("Sections", "int", "Number of sections", 12, low=2, high=100, box="Centerline Parameters",
+                     shown=lambda o: bool(_links(o, "Centerline")) or _guide_count(o) > 0),
                Field("MergeTangent", "bool", "Merge tangent faces", True, box="Options"),
-               Field("Close", "bool", "Close loft", False, box="Options"),
+               Field("Close", "bool", "Close loft", False, box="Options",
+                     shown=lambda o: getattr(o, "Close", False) or _can_close(o)),
                Field("MicroTolerance", "bool", "Micro tolerance", False, box="Options",
                      tip="A finer tolerance for lofts of very small geometry")]
     if not cut:
         fields.append(Field("Merge", "bool", "Merge result", True, box="Options"))
     fields.append(Field("ShowPreview", "bool", "Show preview", True, box="Options"))
     fields += _thin_fields()
-    if cut:
-        fields += _scope_fields()
+    fields += _scope_fields(cut)
     return fields
 
 
@@ -567,8 +811,30 @@ CUT_LOFT = sf.Spec("SWStyle_SolidCutLoft", "Cut-Loft", "Cut-Loft",
 
 
 # --------------------------------------------------------------------------- Sweep
-def _turned_square(profile, path):
-    """Start tangency Path Tangent: the profile turned about its centre to stand square to the path."""
+def _loops(obj, links=None):
+    """The loops of a sweep's profile, the first one first: all closed ones, or with Thin Feature also the open ones. A
+    face gives its holes too. The builds up to 0.5.4 took the first loop only."""
+    links = _links(obj, "Profile") if links is None else links
+    if _AS_OLDER and _AS_OLDER[-1][0]:
+        return sp.wires(links)[:1]
+    faces = [sp._shape(source, sub) for source, sub in sp.items(links) if sp._kind(sub) == "Face"]
+    wires = sp.wires(links) + [w for face in faces for w in face.Wires if not w.isSame(face.OuterWire)]
+    if len(wires) < 2:
+        return wires
+    if not getattr(obj, "Thin", False):
+        wires = [w for w in wires if w.isClosed()] or wires[:1]
+    if len(wires) > 1:
+        if not sp.in_one_plane(wires):
+            raise RuntimeError("The loops of the profile must lie in one plane")
+        if any(a.BoundBox.intersect(b.BoundBox) and a.distToShape(b)[0] < 1e-7
+               for i, a in enumerate(wires) for b in wires[:i]):
+            raise RuntimeError("The loops of the profile must not touch or cross each other")
+    return wires
+
+
+def _turned_square(profile, path, about=None):
+    """Start tangency Path Tangent: the profile turned about its centre (about: the centre of this, of which the
+    profile is one loop) to stand square to the path."""
     if isinstance(profile, Part.Vertex):
         return profile
     plane = profile.findPlane()
@@ -580,8 +846,9 @@ def _turned_square(profile, path):
     n = V(plane.Axis)
     if n.dot(t) < 0:
         n = -n
-    rot = App.Rotation(n, t)
-    c = sp._centre(profile)
+    from . import leastturn
+    rot = leastturn.onto(n, t)
+    c = sp._centre(profile if about is None else about)
     turned = profile.copy()
     turned.rotate(c, rot.Axis, math.degrees(rot.Angle))
     return turned
@@ -601,13 +868,18 @@ def _split_path(path, point):
     best = min(range(len(edges)), key=lambda k: edges[k].distToShape(Part.Vertex(point))[0])
     e = edges[best]
     hit = e.distToShape(Part.Vertex(point))[1][0][0]
-    u = e.Curve.parameter(hit)
     a, b = e.FirstParameter, e.LastParameter
-    start, end = path.OrderedVertexes[0].Point, path.OrderedVertexes[-1].Point
+    u = e.Curve.parameter(hit)
+    if e.Curve.isPeriodic():            # an arc that runs through its circle's start counts on past the full turn
+        turn = e.Curve.LastParameter - e.Curve.FirstParameter
+        while u < a - 1e-9:
+            u += turn
+    start = path.OrderedVertexes[0].Point
+    end = start if path.isClosed() else path.OrderedVertexes[-1].Point      # of a closed path it is the last corner
     if (hit - start).Length < 1e-6 or (hit - end).Length < 1e-6:
         return None
-    first_part = Part.Edge(e.Curve, a, u) if u - a > 1e-9 else None
-    second_part = Part.Edge(e.Curve, u, b) if b - u > 1e-9 else None
+    first_part, second_part = (Part.Edge(e.Curve, p, q) if q - p > 1e-9 and e.Curve.length(p, q) > 1e-6 else None
+                               for p, q in ((a, u), (u, b)))
     # the ordered path may run through this edge backwards
     if (e.valueAt(a) - path.OrderedVertexes[best].Point).Length > 1e-6:
         first_part, second_part = second_part, first_part
@@ -620,6 +892,57 @@ def _split_path(path, point):
     if behind is not None and (behind.OrderedVertexes[0].Point - hit).Length > 1e-6:
         behind = Part.Wire([x.reversed() for x in reversed(behind.OrderedEdges)])
     return ahead, behind
+
+
+def _from_there(path, point, normal):
+    """A closed path that starts and ends where the profile sits (at point), taken the same way round; at a corner, the
+    way that leaves the profile's plane (normal)."""
+    edges = path.OrderedEdges
+    if len(edges) == 1 and isinstance(edges[0].Curve, Part.Circle):         # it stays one edge, and its sweep one face
+        circle = edges[0].Curve
+        turn = circle.parameter(edges[0].distToShape(Part.Vertex(point))[1][0][0])
+        edge = edges[0].copy()
+        edge.rotate(circle.Center, circle.Axis, math.degrees(turn - edges[0].FirstParameter))
+        return Part.Wire(edge)
+    ahead, behind = _split_path(path, point)
+    whole = Part.Wire((ahead.OrderedEdges if ahead is not None else [])
+                      + ([e.reversed() for e in reversed(behind.OrderedEdges)] if behind is not None else []))
+    other = Part.Wire([e.reversed() for e in reversed(whole.OrderedEdges)])
+    square = [abs(_start_tangent(w)[1].dot(normal)) for w in (whole, other)]
+    return other if square[1] > square[0] + 1e-3 else whole
+
+
+def _off_the_corner(path, loops):
+    """(path, loops) moved on to the middle of the path's first side, for a closed path that starts at a corner: the
+    sweep is the same, and FreeCAD does not mix up the two sides that meet there. None where it does not start so."""
+    edges = path.OrderedEdges
+    if len(edges) < 2:
+        return None
+    start = path.OrderedVertexes[0].Point
+    if loops:
+        profile = loops[0] if len(loops) == 1 else Part.Compound(loops)
+        plane, centre = profile.findPlane(), sp._centre(profile)
+        if plane is None or abs((start - centre).dot(V(plane.Axis))) > 1e-6 \
+                or (start - centre).Length > profile.BoundBox.DiagonalLength:
+            return None                 # the profile sits somewhere else
+    first, last = edges[0], edges[-1]
+    forward = (first.valueAt(first.FirstParameter) - start).Length < 1e-6
+    back = last.tangentAt(last.FirstParameter if (last.valueAt(last.FirstParameter) - start).Length < 1e-6 else last.LastParameter)
+    if _start_tangent(path)[1].cross(V(back).normalize()).Length < 1e-6:
+        return None
+    half = (first.LastParameter - first.FirstParameter) / 2
+    middle = first.valueAt(first.FirstParameter + half)
+    moved = [w.copy() for w in loops]
+    if isinstance(first.Curve, Part.Circle):
+        for w in moved:
+            w.rotate(first.Curve.Center, first.Curve.Axis, math.degrees(half if forward else -half))
+    elif not isinstance(first.Curve, (Part.Line, Part.LineSegment)):
+        return None
+    else:
+        for w in moved:
+            w.translate(middle - start)
+    ahead, behind = _split_path(path, middle)
+    return Part.Wire(ahead.OrderedEdges + [e.reversed() for e in reversed(behind.OrderedEdges)]), moved
 
 
 # --------------------------------------------------------------------------- Swept Cut, Solid Profile
@@ -636,7 +959,7 @@ def _tool_solid(obj, base):
             return s
     own = shape.Solids[0] if shape.Solids else None
     if own is None:
-        whole = Part.getShape(source)
+        whole = ownframe.shape(source, obj)
         own = whole.Solids[0] if whole.Solids else None
     try:
         here = obj.getParentGeoFeatureGroup()
@@ -758,32 +1081,37 @@ def _solid_sweep(obj, base):
     tool = _tool_solid(obj, base)
     if not paths or tool is None:
         return None, None
-    path = sp.wires(paths)[0]
+    path = sp.path_wires(paths)[0]
     env = _solid_envelope(tool, path)
     if base is None or base.isNull():
         raise RuntimeError("A Solid Profile sweep cuts the part: there is nothing to cut")
     keep = [s for s in base.Solids if not s.isSame(tool) and not (abs(s.Volume - tool.Volume) < 1e-6 and s.distToShape(tool)[0] < 1e-9 and s.isInside(tool.CenterOfMass, 1e-6, True))]
-    others = Part.makeCompound(keep) if len(keep) != 1 else keep[0]
+    others = bodynames.compound(keep) if len(keep) != 1 else keep[0]
     cut = _scoped_cut(obj, others, env) if keep else Part.Shape()
     solids = list(cut.Solids) if not cut.isNull() else []
     if len(keep) < len(base.Solids):
         solids.append(tool)            # the tool body stays in the part (Solid Bodies)
-    return Part.makeCompound(solids) if len(solids) != 1 else solids[0], env
+    return bodynames.compound(solids) if len(solids) != 1 else solids[0], env
 
 
-def _profile_halves(obj, path=None, profile_links=None):
-    """(ahead, behind): the path split at a sketch profile it runs through part way along, or None."""
+def _profile_halves(obj, path=None, profile_links=None, older=False):
+    """(ahead, behind): the path split at a sketch profile it runs through part way along, or None. A closed path has
+    no end to stop at: SolidWorks sweeps all the way round, (the path from the profile round to it, None)."""
     try:
         if path is None:
-            path = sp.wires(_links(obj, "Path"))[0]
-        prof = sp.wires(profile_links if profile_links is not None else _links(obj, "Profile"))[0]
+            path = sp.path_wires(_links(obj, "Path"))[0]
+        loops = _loops(obj, profile_links)
+        prof = loops[0] if len(loops) == 1 else Part.Compound(loops)
         plane = prof.findPlane()
         centre = sp._centre(prof)
         gap, pairs, _i = path.distToShape(Part.Vertex(centre))
         on_plane = plane is not None and abs((pairs[0][0] - centre).dot(V(plane.Axis))) < 1e-6
         # only a profile the path runs through, part way along it
         if on_plane and gap < prof.BoundBox.DiagonalLength:
-            return _split_path(path, centre)
+            halves = _split_path(path, centre)
+            if halves is None or older or not path.isClosed():
+                return halves
+            return _from_there(path, centre, V(plane.Axis)), None
     except Exception as error:
         App.Console.PrintLog("FreeCAD: sweep direction: %s\n" % error)
     return None
@@ -818,51 +1146,220 @@ def _native_both_ways(native):
         return False
 
 
+BACK_MESSAGE = ("With Keep Normal Constant the path must not turn back: the sweep would run through itself. "
+                "Pick Follow Path, or change the path.")
+
+
+def _goes_back(obj, path):
+    """A closed profile that keeps its direction is taken along path to one side of its own plane, and then back to
+    the other. A path that only runs along that plane for a while is all right."""
+    if getattr(obj, "Orientation", "") != "Keep Normal Constant":
+        return False
+    first, normal = _start_tangent(path)
+    if obj.ProfileType != "Circular Profile":
+        links = _links(obj, "Profile")
+        profiles = sp.wires(links)
+        if not profiles or not profiles[0].isClosed():
+            return False
+        if "Path Tangent" not in (obj.StartTangency, obj.EndTangency):      # else it is turned square to the path
+            normal = sp.normal_of(links, profiles) or normal
+    at, there, back = first, 0.0, 0.0
+    for edge in path.OrderedEdges:
+        forward = ((edge.valueAt(edge.FirstParameter) - at).Length <= (edge.valueAt(edge.LastParameter) - at).Length)
+        for u in sp._turn_places(edge, forward):
+            point = edge.valueAt(u)
+            step = (point - at).dot(normal)
+            there, back, at = there + max(step, 0.0), back + max(-step, 0.0), point
+    return min(there, back) > max(1e-5, 1e-4 * max(there, back))
+
+
+def _one_way(obj, paths, make):
+    """make(), refused when a path goes back (_goes_back): FreeCAD's solid is valid then, and holds only the difference
+    of the way there and the way back. A sweep saved like that by an older build keeps its shape until it changes."""
+    if not any(_goes_back(obj, path) for path in paths):
+        return make()
+    try:
+        shape, tool = make()
+        if _as_saved(obj, tool):
+            return shape, tool
+    except Exception as _fw_err:
+        _fw_log("loftsweep.py:one_way", _fw_err)
+    raise RuntimeError(BACK_MESSAGE)
+
+
+def _as_saved(obj, tool, near=1e-7):
+    """Whether tool is what the feature added or cut before this rebuild."""
+    before = getattr(obj, "AddSubShape", None)
+    if before is None or not before.Solids or not hasattr(tool, "Volume"):
+        return False
+    # the way there and the way back can be the same: a volume of 0, so it is measured against the skin's size
+    return abs(tool.Area - before.Area) <= near * before.Area and \
+        abs(tool.Volume - before.Volume) <= near * before.Area * before.BoundBox.DiagonalLength
+
+
+# not empty: the sweep is made as an older build made it: (only the first loop of the profile; twisted and guided sweeps,
+# and corners beside an arc, as the builds up to 0.5.4 made them)
+_AS_OLDER = []
+
+
+def _unless_saved(obj, make, *olders):
+    """make(). olders: what older builds made of the same settings, one function each: a feature that was saved like that
+    keeps its shape until it is edited."""
+    from . import pickwait
+    before = getattr(obj, "AddSubShape", None)
+    if before is None or before.isNull() or not before.Solids:
+        return make()
+    failed = result = None
+    try:
+        result = make()
+        if _as_saved(obj, result[1]):
+            return result
+    except Exception as error:
+        failed = error
+    if not (pickwait._in_pm(obj) and obj.Document.HasPendingTransaction):
+        for older in olders:
+            try:
+                kept = older()
+                # a wrong wall of a Thin Feature does not come out alike to the last digit each time
+                if _as_saved(obj, kept[1], 1e-5 if getattr(obj, "Thin", False) else 1e-7):
+                    return kept
+            except Exception as _fw_err:
+                _fw_log("loftsweep.py:unless_saved", _fw_err)
+    if failed is not None:
+        raise failed
+    return result
+
+
+def _all_round(obj, base, path, whole):
+    """A closed path swept from the profile all the way round to it. Older builds swept it as FreeCAD does, or stopped
+    where the path itself begins."""
+    def stopped():
+        halves = _profile_halves(obj, path, older=True) if obj.ProfileType == "Sketch Profile" else None
+        return _part_ways(obj, base, halves) if halves is not None else (None, None)
+    return _unless_saved(obj, lambda: _sweep_round(obj, base, whole), lambda: _sweep_along(obj, base, path), stopped)
+
+
 def _sweep(obj, base):
     if getattr(obj, "ProfileType", "") == "Solid Profile":
         return _solid_sweep(obj, base)
     if not _links(obj, "Path") or (obj.ProfileType == "Sketch Profile" and not _links(obj, "Profile")):
         return None, None
-    path = sp.wires(_links(obj, "Path"))[0]
-    way = getattr(obj, "SweepDirection", "Direction 1")
-    halves = _profile_halves(obj, path) if obj.ProfileType == "Sketch Profile" else None
-    if halves is not None:
-        # the profile sits part way along the path (SolidWorks' Direction 1 / Bidirectional /
-        # Direction 2): sweep from it each way asked for
-        ahead, behind = halves
-        chosen = {"Direction 1": [ahead], "Direction 2": [behind], "Bidirectional": [ahead, behind]}[way]
-        chosen = [w for w in chosen if w is not None]
-        if not chosen:
-            return None, None
-        if len(chosen) == 1:
-            return _sweep_along(obj, base, chosen[0], held_path=True)
+    path = sp.path_wires(_links(obj, "Path"))[0]
+    sketch = obj.ProfileType == "Sketch Profile"
 
+    def make():
+        halves = _profile_halves(obj, path) if sketch else None
+        if path.isClosed():
+            return _all_round(obj, base, path, halves[0] if halves is not None else path)
+        return _sweep_along(obj, base, path) if halves is None else _part_ways(obj, base, halves)
+
+    def older(*how):
+        def way():
+            _AS_OLDER.append(how)
+            try:
+                return make()
+            finally:
+                _AS_OLDER.pop()
+        return way
+    changed = _links(obj, "Guides") or obj.Twist == "Specify Twist Value" or sp.bent_corner(path)
+    ways = [older(False, True)] if changed else []
+    if sketch and _more_loops(obj):
+        ways = [older(True, False)] + [older(True, True) for _way in ways]
+    return _unless_saved(obj, make, *ways) if ways else make()
+
+
+def _more_loops(obj):
+    """Whether the profile has more than the first loop, which is all that the builds up to 0.5.4 swept."""
+    try:
+        return len(_loops(obj)) > 1
+    except RuntimeError:            # loops that cannot be swept together
+        return True
+
+
+def _part_ways(obj, base, halves):
+    """The profile sits part way along the path (SolidWorks' Direction 1 / Bidirectional / Direction 2): swept from it
+    each way asked for."""
+    ahead, behind = halves
+    chosen = {"Direction 1": [ahead], "Direction 2": [behind], "Bidirectional": [ahead, behind]}[
+        getattr(obj, "SweepDirection", "Direction 1")]
+    chosen = [w for w in chosen if w is not None]
+    if not chosen:
+        return None, None
+    if len(chosen) == 1:
+        return _sweep_along(obj, base, chosen[0], held_path=True)
+    second = dict(TwistValue=getattr(obj, "TwistValue2", obj.TwistValue),
+                  TwistReverse=getattr(obj, "TwistReverse2", obj.TwistReverse))
+
+    def builder(loop=None, whole=None):
         def both(d):
-            solids = [_solid(*_sweep_builder(obj, w, True)(d)) for w in chosen]
+            made = [_sweep_builder(obj, w, True, twist, loop, whole)(d) for w, twist in zip(chosen, (None, second))]
+            solids = [skinnames.put(obj, _solid(*half), _sources, half[1], d, mark)
+                      for mark, half in zip("ab", made)]
             return solids[0].fuse(solids[1:]).removeSplitter(), []
-        return _finish(obj, base, both)
-    return _sweep_along(obj, base, path)
+        one = _sweep_builder(obj, chosen[0], True, None, loop, whole)
+        both.profiles = one.profiles
+        if sweepwall.planes(one):
+            both.one_way = one
+        return both
+    return _one_way(obj, chosen, lambda: _finish_loops(obj, base, builder))
 
 
-def _sweep_along(obj, base, path, held_path=False):
-    return _finish(obj, base, _sweep_builder(obj, path, held_path))
+def _sweep_along(obj, base, path, held_path=False, loops=None):
+    return _one_way(obj, [path], lambda: _finish_loops(
+        obj, base, lambda loop=None, whole=None: _sweep_builder(obj, path, held_path, None, loop, whole), loops))
 
 
-def _sweep_builder(obj, path, held_path=False):
+def _finish_loops(obj, base, builder, moved=None):
+    """_finish for each loop of the profile. builder(loop, whole) gives its build(d); without them it takes the picked
+    profile. moved: the loops in place of the picked ones."""
+    loops = moved or ([] if obj.ProfileType == "Circular Profile" else _loops(obj))
+    if len(loops) < 2:
+        # as picked, or the one closed loop after an open one
+        other = moved or (loops if loops and loops[0].isClosed() != sp.wires(_links(obj, "Profile"))[0].isClosed() else [])
+        return _finish(obj, base, builder(*other))
+    whole = Part.Compound(loops)
+    return _finish(obj, base, [builder(w, whole) for w in loops], loops)
+
+
+def _sweep_round(obj, base, whole):
+    """A closed path swept from where it starts. At a corner FreeCAD can mix up the two sides that meet there: it fails,
+    or leaves out most of the ring without an error. The same ring from the middle of a side shows it, and is taken."""
+    direct = failed = None
+    try:
+        direct = _sweep_along(obj, base, whole, held_path=True)
+    except Exception as error:
+        failed = error
+    if not _links(obj, "Guides") and obj.Twist != "Specify Twist Value":        # those two begin where the path does
+        try:
+            other = _off_the_corner(whole, [] if obj.ProfileType == "Circular Profile" else _loops(obj))
+            if other is not None:
+                other = _sweep_along(obj, base, other[0], held_path=True, loops=other[1])
+                if direct is None or abs(direct[1].Volume - other[1].Volume) > 1e-6 * other[1].Volume:
+                    return other
+        except Exception as _fw_err:
+            _fw_log("loftsweep.py:sweep_round", _fw_err)
+    if direct is None:
+        raise failed
+    return direct
+
+
+def _sweep_builder(obj, path, held_path=False, twist=None, profile=None, whole=None):
+    """build(d) of a sweep along path; twist: settings of its own (Bidirectional's Direction 2); profile: in place of
+    the picked one; whole: all loops, where profile is one of several."""
     first, tangent = _start_tangent(path)
     circular = obj.ProfileType == "Circular Profile"
     square = "Path Tangent" in (obj.StartTangency, obj.EndTangency)
-    sketch = None if circular else sp.wires(_links(obj, "Profile"))[0]
+    sketch = None if circular else profile or sp.wires(_links(obj, "Profile"))[0]
     if sketch is not None and square:
         # Path Tangent: the profile stands square to the path, so the sweep leaves the start and
         # meets the end along the path's own direction
-        sketch = _turned_square(sketch, path)
+        sketch, whole = _turned_square(sketch, path, whole), None if whole is None else _turned_square(whole, path)
 
     def build(d):
         names = dict(Path=(lambda o: [(_Held(path), [""])]) if held_path else (lambda o: _links(o, "Path")),
                      Guides=lambda o: _links(o, "Guides"),
                      DirectionVector=lambda o: _links(o, "DirectionVector"), Twist=obj.Twist,
-                     TwistUnit=obj.TwistUnit, MergeTangent=lambda o: bool(o.MergeTangent))
+                     TwistUnit=obj.TwistUnit, MergeTangent=lambda o: bool(o.MergeTangent), **(twist or {}))
         if circular:
             dia = float(obj.Diameter) + 2 * d
             if dia <= 0:
@@ -871,8 +1368,8 @@ def _sweep_builder(obj, path, held_path=False):
             start = Part.Wire(Part.makeCircle(dia / 2, first, tangent))
         else:
             start = _offset(sketch, d)
-            names["Profile"] = [(_Held(start), [""])] if (square or abs(d) > 1e-12) else (lambda o: _links(o, "Profile"))
-        s = _Settings(obj, **names)
+            names["Profile"] = [(_Held(start), [""])] if (square or profile or abs(d) > 1e-12) else (lambda o: _links(o, "Profile"))
+        s = _Settings(obj, AsOlder=bool(_AS_OLDER and _AS_OLDER[-1][1]), WholeProfile=whole, **names)
         sp.SurfaceSweep.execute(object.__new__(sp.SurfaceSweep), s)
         skin = s.Shape
         ends = [start]
@@ -883,9 +1380,13 @@ def _sweep_builder(obj, path, held_path=False):
                 # the far end: the free closed loop that is not the start profile
                 c = sp._centre(start)
                 loops = [Part.Wire(es) for es in Part.sortEdges(_open_edges(skin))]
-                ends += [w for w in loops if w.isClosed() and (sp._centre(w) - c).Length > 1e-4][:1]
+                others = [w for w in loops if w.isClosed() and (sp._centre(w) - c).Length > 1e-4]
+                if len(others) > 1:     # the faces do not join at a corner: no two of these loops close the sweep
+                    raise RuntimeError("A side of the path is too short for a profile of this size.")
+                ends += others
         return skin, ends
 
+    build.profiles = [] if circular or _links(obj, "Guides") else [sketch]
     return build
 
 
@@ -895,6 +1396,7 @@ def _sweep_fields(cut):
     sketch = lambda o: not circ(o) and not solid(o)
     other = lambda o: not solid(o)
     twist = lambda o: getattr(o, "Twist", "") == "Specify Twist Value"
+    both = lambda o: sketch(o) and getattr(o, "SweepDirection", "") == "Bidirectional" and _both_ways(o)
     fields = [
         Field("ProfileType", "radio", "Profile and Path", "Sketch Profile",
               values=list(CUT_PROFILES if cut else sp.SWEEP_PROFILES), box="Profile and Path"),
@@ -912,6 +1414,11 @@ def _sweep_fields(cut):
         Field("TwistUnit", "enum", "Twist control", "Degrees", values=list(sp.TWIST_UNITS), shown=twist, box="Options"),
         Field("TwistValue", "float", "Twist value", 0.0, low=-36000.0, high=36000.0, shown=twist, box="Options"),
         Field("TwistReverse", "bool", "Reverse twist", False, shown=twist, box="Options"),
+        # Bidirectional: each direction has its own twist (one from before that: the same both ways)
+        Field("TwistValue2", "float", "Direction 2 twist value", 0.0, low=-36000.0, high=36000.0,
+              shown=lambda o: twist(o) and both(o), legacy=lambda o: float(getattr(o, "TwistValue", 0.0)), box="Options"),
+        Field("TwistReverse2", "bool", "Reverse twist (direction 2)", False, shown=lambda o: twist(o) and both(o),
+              legacy=lambda o: bool(getattr(o, "TwistReverse", False)), box="Options"),
         Field("DirectionVector", "pick", "Direction vector", what=("Edge", "Face"), optional=True,
               shown=lambda o: getattr(o, "Twist", "") == "Specify Direction Vector", box="Options"),
         Field("MergeTangent", "bool", "Merge tangent faces", True, box="Options"),
@@ -921,9 +1428,11 @@ def _sweep_fields(cut):
     fields += [Field("ShowPreview", "bool", "Show preview", True, box="Options"),
                Field("AlignEndFaces", "bool", "Align with end faces", False, box="Options",
                      tip="Carries the sweep on to the faces the path ends on, so its ends meet them"),
+               # Bidirectional goes without guide curves and end tangency
                Field("Guides", "pick", "Guide curves", what=("Edge",), many=True, optional=True, box="Guide Curves",
-                     group=True),
+                     group=True, shown=lambda o: not both(o) or bool(_links(o, "Guides"))),
                Field("MergeSmooth", "bool", "Merge smooth faces", True, box="Guide Curves",
+                     shown=lambda o: bool(_links(o, "Guides")),
                      tip="Off: the sweep is split into faces where the path or a guide curve has a corner or joint"),
                Field("ShowSections", "bool", "Show sections", False, box="Guide Curves",
                      shown=lambda o: param_on("PMSweepSections"),
@@ -931,13 +1440,12 @@ def _sweep_fields(cut):
                Field("Section", "int", "Section", 1, low=1, high=SECTION_COUNT, box="Guide Curves",
                      shown=lambda o: param_on("PMSweepSections") and getattr(o, "ShowSections", False),
                      tip="Section number along the path (1: the start, %d: the end)" % SECTION_COUNT),
-               Field("StartTangency", "enum", "Start tangency type", "None", values=list(TANGENCY),
-                     box="Start/End Tangency"),
-               Field("EndTangency", "enum", "End tangency type", "None", values=list(TANGENCY),
-                     box="Start/End Tangency")]
+               *[Field(end + "Tangency", "enum", "%s tangency type" % end, "None", values=list(TANGENCY),
+                       shown=lambda o, end=end: not both(o) or getattr(o, end + "Tangency", "None") != "None",
+                       box="Start/End Tangency") for end in ("Start", "End")]]
     fields += _thin_fields()
+    fields += _scope_fields(cut)
     if cut:
-        fields += _scope_fields()
         # Solid Profile: a tool body moved along the path; the profile's own options do not apply
         at = next(i for i, f in enumerate(fields) if f.name == "Path")
         fields.insert(at, Field("ToolBody", "pick", "Tool body", what=("Face", "Edge", "Vertex"), optional=True,
@@ -958,7 +1466,7 @@ SECTION_MARKER = "SWStyle_SweepSections"
 
 def sweep_sections(obj, n=None):
     """The sweep's section at the Section number: its wires cut square to the path there
-    (global coordinates), [] when there is none. Sections are evenly along the path, 1 at its start."""
+    (the sweep's own coordinates), [] when there is none. Sections are evenly along the path, 1 at its start."""
     n = int(getattr(obj, "Section", 1) if n is None else n)
     n = min(max(n, 1), SECTION_COUNT)
     tool = getattr(obj, "AddSubShape", None)
@@ -969,7 +1477,8 @@ def sweep_sections(obj, n=None):
         tool.transformShape(obj.Placement.toMatrix())
     except Exception as _fw_err:
         _fw_log("loftsweep.py:sections place", _fw_err)
-    paths = sp.wires(_links(obj, "Path")) if _links(obj, "Path") else []
+    with ownframe.reading(obj):
+        paths = sp.path_wires(_links(obj, "Path")) if _links(obj, "Path") else []
     if not paths:
         return []
     point, tangent = sp._path_samples(paths[0], SECTION_COUNT - 1)[n - 1]
@@ -1032,8 +1541,9 @@ def show_sections(panel):
     light.model = coin.SoLightModel.BASE_COLOR
     for n in (pick, style, colour, light):
         node.addChild(n)
+    where = ownframe.own(obj)        # the sections are in the sweep's own coordinates, the view shows the document's
     for w in wires:
-        for e in w.Edges:
+        for e in ownframe.moved(w, where).Edges:
             pts = e.discretize(Deflection=max(e.Length * 1e-3, 1e-4)) if e.Length > 0 else []
             if len(pts) < 2:
                 continue
@@ -1052,13 +1562,126 @@ CUT_SWEEP = sf.Spec("SWStyle_SolidCutSweep", "Cut-Sweep", "Cut-Sweep",
                     "FEATURES_SWEPT_CUT", "PartDesign_SubtractivePipe", _sweep_fields(True), _sweep, subtractive=True)
 
 ALL = [LOFT, CUT_LOFT, SWEEP, CUT_SWEEP]
+for _spec in ALL:
+    _spec.restored = _wall_read
+LOFT.renew = CUT_LOFT.renew = guideloft.renew
+LOFT.absorbs = CUT_LOFT.absorbs = ("Profiles", "Guides", "Centerline")      # under the feature in the tree
+SWEEP.absorbs = CUT_SWEEP.absorbs = ("Profile", "Path", "Guides")
+LOFT.no_datums = CUT_LOFT.no_datums = LOFT.absorbs          # a click on a plane or an axis does nothing there
+SWEEP.no_datums = CUT_SWEEP.no_datums = SWEEP.absorbs
+
+
+def _take_curve(names):
+    """Spec.take of the profile, path and guide boxes: a click on one turn of a helix takes the whole helix, as a
+    click on any edge of a projected or composite curve takes the curve (SolidWorks). A click on a line of a sketch of
+    one outline takes the sketch, and says so in the box: it always was the whole sketch that was swept or lofted
+    (_links). In a sketch of several (two guide curves, an outline with a hole) each click keeps its own row: a click
+    on the second would take the first one out otherwise."""
+    def take(obj, name, holder, element):
+        from . import refgeom2
+        if name not in names or not element.startswith("Edge"):
+            return element, False
+        if holder.isDerivedFrom("Part::Part2DObject") and len(Part.sortEdges(holder.Shape.Edges)) == 1:
+            there = [sub for source, sub in sp.items(getattr(obj, name, None)) if source is holder] if obj is not None else []
+            # in the box already: the click takes it out again; a chosen group of its lines gives way as before
+            return (there[0] if len(there) == 1 else element if there else ""), False
+        return ("" if refgeom2.one_curve(holder) else element), False
+    return take
+
+
+for _spec in ALL:
+    _spec.take = _take_curve(_spec.absorbs)
+for _spec in (LOFT, CUT_LOFT):
+    _spec.after_show, _spec.after_close, _spec.removed = _show_loft, _close_loft, _pick_removed
 for _spec in (SWEEP, CUT_SWEEP):
     _spec.after_show, _spec.after_close = show_sections, _drop_sections
+
+
+_ends_given = [False]        # the loft being made comes with its end constraints chosen (convert)
+
+
+def _path_kind(obj):
+    """(a 3D path, made of edges of a body's faces) for the sweep's path; None without one."""
+    try:
+        links = _links(obj, "Path")
+        path = sp.wires(links)[0]
+        flat = path.findPlane() is not None or all(isinstance(e.Curve, (Part.Line, Part.LineSegment)) for e in path.Edges) \
+            and len(set(tuple(round(abs(x), 6) for x in e.tangentAt(e.FirstParameter)) for e in path.Edges)) == 1
+        return not flat, object.__new__(sp.SurfaceSweep)._path_faces(_Settings(obj, Path=links)) is not None
+    except Exception:
+        return None
+
+
+def twists(obj):
+    """The profile twists that do something with this sweep's path, guide curves and orientation."""
+    kind, guides = _path_kind(obj), len(sp.wires(_links(obj, "Guides"))) if _links(obj, "Guides") else 0
+    if kind is None:
+        return list(SWEEP_TWISTS)
+    spatial, on_faces = kind
+    out = ["Minimum Twist" if spatial else "None", "Specify Twist Value"]
+    if obj.Orientation == "Keep Normal Constant":
+        return ["None", "Specify Twist Value"]
+    if guides:
+        return out + ["Follow Path and 1st Guide Curve"] + (["Follow 1st and 2nd Guide Curves"] if guides > 1 else [])
+    out.append("Specify Direction Vector")
+    if on_faces:
+        out.append("Tangent to Adjacent Faces")
+    return out + (["Natural"] if spatial else [])
+
+
+def _sweep_offered(panel, offer):
+    """The twist list offers what applies; a new sweep's None is called Minimum Twist along a 3D path."""
+    obj, combo = panel.obj, panel.widgets["Twist"]
+    values = twists(obj)
+    if obj.Twist in ("None", "Minimum Twist") and obj.Twist not in values and (obj.Document.Name, obj.Name) in sf._made:
+        obj.Twist = values[0]
+    if combo.currentText() != obj.Twist:
+        was = combo.blockSignals(True)
+        if combo.findText(obj.Twist) < 0:
+            combo.addItem(obj.Twist)
+        combo.setCurrentText(obj.Twist)
+        combo.blockSignals(was)
+    offer(combo, values)
+
+
+def offered(panel, offer):
+    """The page's lists offer what goes with its picks: Default ends with three profiles or more (SolidWorks'
+    own choice there), None before that. offer(list, values) sets a list."""
+    obj = panel.obj
+    if obj.SWStyleKind in ("Sweep", "Cut-Sweep"):
+        return _sweep_offered(panel, offer)
+    if obj.SWStyleKind not in ("Loft", "Cut-Loft"):
+        return
+    seen, count = panel._profiles_seen, len(_links(obj, "Profiles"))
+    panel._profiles_seen = count
+    if seen is None:
+        fresh = (obj.Document.Name, obj.Name) in sf._made and not _ends_given[0]
+        _ends_given[0] = False
+        seen = 0 if fresh else count
+    before, now = ("None", "Default") if count > 2 else ("Default", "None")
+    if (seen > 2) != (count > 2) and any(getattr(obj, end + "Constraint") == before for end in ("Start", "End")):
+        for end in ("Start", "End"):
+            if getattr(obj, end + "Constraint") == before:
+                setattr(obj, end + "Constraint", now)
+        obj.Document.recompute()
+    for end in ("Start", "End"):
+        combo = panel.widgets[end + "Constraint"]
+        kind = getattr(obj, end + "Constraint")
+        if combo.currentText() != kind:
+            was = combo.blockSignals(True)
+            if combo.findText(kind) < 0:        # the list was for two profiles
+                combo.addItem(kind)
+            combo.setCurrentText(kind)
+            combo.blockSignals(was)
+        offer(combo, LOFT_ENDS if count > 2 else CONSTRAINTS)
 
 
 def register():
     for spec in ALL:
         sf.register(spec)
+    if App.GuiUp:
+        from . import loftsweeppage
+        loftsweeppage.install(ALL)
 
 
 # --------------------------------------------------------------------------- from FreeCAD's pages
@@ -1086,6 +1709,8 @@ def picks_of(native):
         profiles = _pairs(native.Profile) + _pairs(native.Sections)
         picks["Profiles"] = [(o, s) for o, subs in profiles for s in subs]
         values["Close"] = bool(native.Closed)
+        if len(profiles) > 2:           # FreeCAD's loft is SolidWorks' Default ends
+            values["StartConstraint"] = values["EndConstraint"] = "Default"
     else:
         picks["Profile"] = [(o, s) for o, subs in _pairs(native.Profile) for s in subs]
         picks["Path"] = [(o, s) for o, subs in _pairs(native.Spine) for s in subs]
@@ -1097,12 +1722,23 @@ def picks_of(native):
 
 def convert(native, **values):
     """Moves the FreeCAD Loft or Pipe open in its page over to this feature, with the setting chosen
-    (values), and opens this feature's page."""
+    (values), and opens this feature's page. What's Wrong waits meanwhile: between the two pages it opened with an
+    error of the feature that is on its way out."""
+    from . import whatswrong
+    whatswrong.CHANGING[0] += 1
+    try:
+        return _convert(native, **values)
+    finally:
+        whatswrong.CHANGING[0] -= 1
+
+
+def _convert(native, **values):
     doc = native.Document
     spec = {"PartDesign::AdditiveLoft": LOFT, "PartDesign::SubtractiveLoft": CUT_LOFT,
             "PartDesign::AdditivePipe": SWEEP, "PartDesign::SubtractivePipe": CUT_SWEEP}[native.TypeId]
     picks, carried = picks_of(native)
     carried.update(values)
+    _ends_given[0] = "StartConstraint" in carried
     # FreeCAD's path may be some of a sketch's edges: the new feature keeps those edges, not the sketch
     groups = {}
     for field in ("Path", "Guides"):
@@ -1155,6 +1791,7 @@ def convert(native, **values):
     if old is not None and body is not None:
         # an existing feature: the new one takes its place in the tree
         doc.openTransaction(spec.title)
+        tip = body.Tip
         body.Tip = old
         obj = body.newObject(spec.type, spec.internal)
         sf.Feature(obj, spec)
@@ -1164,10 +1801,14 @@ def convert(native, **values):
             setattr(obj, field, [(o, [e]) for o, e in value])
         for field, value in carried.items():
             setattr(obj, field, value)
+        from . import swaplinks
+        built = swaplinks.built_on(old)
         after = [o for o in old.InList if getattr(o, "BaseFeature", None) == old and o != obj]
         for o in after:
             o.BaseFeature = obj
         body.removeObject(old)
+        swaplinks.hand_over(old, obj, built, changed=True)      # later sketches, fillets ... stay on its faces
+        body.Tip = obj if tip in (old, None) else tip           # they stay in the part too
         doc.removeObject(old.Name)
         obj.Label = label           # after the old one is gone, or FreeCAD numbers it (Loft002)
         _keep_groups(obj, groups)
@@ -1286,6 +1927,30 @@ def _option_checks(panel, native, prefix, items):
         lay.addWidget(cb)
 
 
+def _default_ends(box, native):
+    """FreeCAD's loft through three or more profiles is SolidWorks' Default at both ends: the lists say so
+    (and offer None) once the third profile is picked."""
+    from .loftsweeppage import offer
+
+    def look():
+        try:
+            many = len(_pairs(native.Profile)) + len(_pairs(native.Sections)) > 2
+            for combo in box._fw_ends:
+                if (combo.findText("Default") >= 0) == many:
+                    continue
+                was = combo.blockSignals(True)
+                combo.clear()
+                combo.blockSignals(was)
+                offer(combo, LOFT_ENDS if many else CONSTRAINTS)
+        except Exception as _fw_err:         # the feature or the page is gone
+            _fw_log("loftsweep.py:default_ends", _fw_err)
+            timer.stop()
+    timer = QtCore.QTimer(box)
+    timer.timeout.connect(look)
+    timer.start(400)
+    look()
+
+
 def add_loft_boxes(panel, native):
     """Start/End Constraints, Guide Curves, Centerline Parameters and Thin Feature on FreeCAD's Loft page."""
     if panel.findChild(QtWidgets.QGroupBox, "SWStyle_StartEndConstraints") is not None:
@@ -1299,6 +1964,8 @@ def add_loft_boxes(panel, native):
         combo.setToolTip("%s constraint: how the loft leaves the %s profile" % (end, "first" if end == "Start" else "last"))
         _row(ends, "%s constraint:" % end, combo)
         combo.activated.connect(lambda i, e=end, c=combo: i and _later(native, **{e + "Constraint": c.itemText(i)}))
+        ends.__dict__.setdefault("_fw_ends", []).append(combo)
+    _default_ends(ends, native)
     guides = _group(panel, "Guide Curves")
     g = QtWidgets.QPushButton("Guide curves...", guides)
     g.setObjectName("SWStyle_LoftGuides")
@@ -1345,7 +2012,7 @@ def _curvature_box(panel, native):
 
     def shape():
         obj = App.getDocument(name[0]).getObject(name[1])
-        return obj.Shape if obj is not None else None
+        return curvdisplay.shown(obj) if obj is not None else None
     curv = curvdisplay.CurvatureDisplay(shape, box)
     curv.setTitle("")
     curv.setFlat(True)
@@ -1362,7 +2029,7 @@ class _DragSketch(QtCore.QObject):
     def __init__(self, box, native):
         super().__init__(box)
         self.doc, self.name = native.Document.Name, native.Name
-        self.undo_stack = []      # (sketch name, AttachmentOffset before)
+        self.undo_stack = []      # (sketch name, where it was: see _place)
         self.sketch = None
         lay = box.layout()
         row = QtWidgets.QHBoxLayout()
@@ -1477,8 +2144,8 @@ class _DragSketch(QtCore.QObject):
         if sk is None:
             return False
         self.sketch = name
-        self.base = App.Placement(sk.AttachmentOffset)
-        self.undo_stack.append((name, App.Placement(sk.AttachmentOffset)))
+        self.base = App.Placement(getattr(sk, self._place(sk)))
+        self.undo_stack.append((name, App.Placement(self.base)))
         self.undo.setEnabled(True)
         self.which.setText("Dragging %s" % sk.Label)
         self.move.blockSignals(True)
@@ -1487,6 +2154,11 @@ class _DragSketch(QtCore.QObject):
         self.move.setVisible(True)
         return True
 
+    @staticmethod
+    def _place(sk):
+        """The property that says where a sketch is: its offset from what it is attached to, or its own place."""
+        return "Placement" if getattr(sk, "MapMode", "Deactivated") == "Deactivated" else "AttachmentOffset"
+
     def _moved(self, value):
         doc = App.getDocument(self.doc)
         sk = doc.getObject(self.sketch) if self.sketch else None
@@ -1494,7 +2166,7 @@ class _DragSketch(QtCore.QObject):
             return
         offset = App.Placement(self.base)
         offset.Base = offset.Base + offset.Rotation.multVec(App.Vector(0, 0, 1)) * float(value)
-        sk.AttachmentOffset = offset
+        setattr(sk, self._place(sk), offset)
         doc.recompute()
 
     def undo_drag(self):
@@ -1504,7 +2176,7 @@ class _DragSketch(QtCore.QObject):
         doc = App.getDocument(self.doc)
         sk = doc.getObject(name)
         if sk is not None:
-            sk.AttachmentOffset = before
+            setattr(sk, self._place(sk), before)
             doc.recompute()
         if name == self.sketch:
             self.base = App.Placement(before)

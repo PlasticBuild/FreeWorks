@@ -660,6 +660,11 @@ def _post_routine():
     except Exception as err:
         n_qt = -1
         _log("orphans", err)
+    try:
+        from . import widgets
+        _trace("post routine: %d destroyed listeners taken off" % widgets.let_go_listeners())   # quitlisten r1
+    except Exception as err:
+        _log("listeners", err)
     _log("done", "%d observers dropped, %d Python-owned Qt objects deleted" % (n_obs, n_qt))
     try:
         import sys

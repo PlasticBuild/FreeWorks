@@ -319,16 +319,27 @@ def _sha(path):
 
 def handles(path, root=None):
     """Whether this reader should open path (not one of the measured layouts that have their own reader)."""
-    if os.path.basename(path).lower() in PROFILE_SKIP:
+    if os.path.basename(path).lower() in PROFILE_SKIP and not _parts_missing(path):
         return False
     if root is not None and any(str(c.name).startswith("FreeWorks-") for c, _m in root.walk()):
         return False
     try:
         from . import components, container
         arch = container.read(path)
+        components.as_zero(arch)
         return arch.get(components.TREE) is not None and arch.get(components.CONFIG) is not None
     except Exception:
         return False
+
+
+def _parts_missing(path):
+    """A component's file is not there: only this reader can show such a component."""
+    from . import components, container
+    try:
+        comps = components.tree(container.read(path).get(components.TREE), os.path.basename(path))[2]
+    except Exception:
+        return False
+    return any(components.resolve_file(c.file, path) is None for c in comps if not c.suppressed)
 
 
 def _links(asm):
@@ -502,6 +513,31 @@ def _link_more(link):
     return more
 
 
+def _linked(link, target):
+    """What a component shows: "document#object", without the document for one beside it (a FreeCAD file saved under
+    another name opens as another document)."""
+    return "%s#%s" % ("" if target.Document is link.Document else target.Document.Name, target.Name)
+
+
+def _same_linked(b, n):
+    """b as stored at open, by an earlier version with the document's name then."""
+    return b == n or (n.startswith("#") and b.split("#")[-1] == n[1:])
+
+
+def _patterns(asm):
+    """{name: what it makes} of the component patterns and mirrors, for telling at Save As that one was changed."""
+    from swstyle import asmcpattern
+    out = {}
+    for f in asmcpattern.patterns(asm):
+        v = asmcpattern.data(f)
+        out[f.Label] = {"kind": getattr(f, asmcpattern.KIND_PROP, ""), "seeds": sorted(_name(s) for s in asmcpattern.seeds(f)),
+                        "copies": sorted(_name(i) for i in asmcpattern.instances(f)),
+                        "values": [v.get("count"), round(float(v.get("angle") or 0.0), 6), v.get("equal"), sorted(v.get("skip") or ()),
+                                   v.get("mirror_type"), sorted((v.get("flips") or {}).values()),
+                                   v.get("n1"), v.get("s1"), v.get("n2"), v.get("s2")]}
+    return out
+
+
 def snapshot(asm):
     comps = {}
     for link in _links(asm):
@@ -509,7 +545,7 @@ def snapshot(asm):
         target = getattr(link, "LinkedObject", None)
         comps[_name(link)] = {"obj": link.Name, "t": [m.A14, m.A24, m.A34],
                               "r": [m.A11, m.A12, m.A13, m.A21, m.A22, m.A23, m.A31, m.A32, m.A33],
-                              "linked": "%s#%s" % (target.Document.Name, target.Name) if target is not None else None,
+                              "linked": _linked(link, target) if target is not None else None,
                               "suppressed": bool(getattr(link, "FwComponentSuppressed", False) or
                                                  getattr(link, "Suppressed", False)),
                               "hidden": not bool(getattr(link, "Visibility", True)),
@@ -525,7 +561,7 @@ def snapshot(asm):
                               "end": str(getattr(f, "EndCondition", ""))}
     except Exception as exc:          # recorded, never taken as "no features": the save refuses on it
         feats, feats_error = None, "%s: %s" % (type(exc).__name__, exc)
-    out = {"components": comps, "mates": mates, "features": feats}
+    out = {"components": comps, "mates": mates, "features": feats, "patterns": _patterns(asm)}
     if feats_error:
         out["features_error"] = feats_error
     return out
@@ -911,6 +947,15 @@ def _assembly_plane(asm, role):
     return None if feat is None else (asm, "%s.%s." % (origin.Name, feat.Name))
 
 
+def _along_plane(asm, e):
+    """The mate-frame offset that puts the origin plane of e on the plane it stands for (plane_offset, mm along +X,
+    +Y or +Z); FreeCAD's own XZ plane faces -Y."""
+    import FreeCAD as App
+    feat = next(f for f in asm.Origin.OriginFeatures if getattr(f, "Role", "") == e["assembly_plane"])
+    z = feat.Placement.Rotation.multVec(App.Vector(0, 0, 1))
+    return App.Vector(0, 0, e["plane_offset"] * (1.0 if z.x + z.y + z.z > 0 else -1.0))
+
+
 def _opener(res, read_tree_api):
     from .. import asmrt, mates as matesmod
 
@@ -935,11 +980,15 @@ def _opener(res, read_tree_api):
                     if e.get("stand_in"):
                         self.notes.append("%s: its other side is the assembly's %s; its %s (facing the same way) "
                                           "stands in for it" % (row["name"], e["datum"], e["stand_in"]))
+                    if e.get("plane_offset"):       # a plane the user made in the assembly, by its place
+                        self._ref_offsets[len(out) + 1] = _along_plane(self._asm, e)
                     out.append(got)
                     continue
                 named = _DATUM_ROLES.get(e.get("datum") or "")       # a part's own Front Plane or Origin needs no cache
                 if e.get("ref") is None and named is None:
                     return None, "%s has no stored geometry for one side" % (e.get("component") or "the assembly")
+                if str(e.get("component") or "").split("/")[0] in self._pictures(self._asm):
+                    return None, WAITS
                 got = self.resolve(links, e["component"]) if e.get("component") else None
                 if got is None:
                     return None, "component %s is not in the assembly" % e.get("component")
@@ -952,7 +1001,8 @@ def _opener(res, read_tree_api):
                     return None, "its %s on %s was not found" % (e.get("datum"), e["component"])
                 if sub is None and kind != "Lock":
                     sub = matesmod.find(shape, e)
-                if sub is None and e["ref"] == "Plane" and (e.get("datum") or _plane_confirmed(row, e)):
+                if sub is None and e["ref"] == "Plane" and (e.get("datum") or e.get("solved") or
+                                                                 _plane_confirmed(row, e)):
                     got = _offset_plane(shape, e)
                     if got is not None:
                         sub, self._ref_offsets[len(out) + 1] = got
@@ -1000,19 +1050,91 @@ def _opener(res, read_tree_api):
                 e["dir"] = list(move.Rotation.multVec(App.Vector(*e["dir"])))
             return e
 
-        def component(self, asm, c):
-            if not review053.on("assemblies"):
-                return self._load_component(asm, c)
+        def _pictures(self, asm):
+            """{component: why} of the components of this assembly that are shown from its stored picture."""
+            if not hasattr(self, "pictured"):
+                self.pictured = {}
+            return self.pictured.setdefault(self._asm_key(asm), {})
+
+        def _picture(self, asm, c, why):
+            """The component as the assembly last drew it, or None when it stores nothing for it."""
+            from .. import asmpicture
+            tree = next((t for t in self.trees.values() if any(x is c for x in t.get("components") or [])), None)
+            if tree is None or c.get("suppressed") or not asmpicture.on():
+                return None
+            import FreeCAD as App
+            from . import components, container, storedmesh
             try:
-                if c.get("_load_issue"):
+                if not hasattr(self, "_stored"):
+                    self._stored = {}
+                key = asmrt._key(tree["file"])
+                if key not in self._stored:
+                    arch = container.read(tree["file"])
+                    comps = components.tree(arch.get(components.TREE), os.path.basename(tree["file"]))[2]
+                    self._stored[key] = storedmesh.read(arch), {x.name: x for x in comps}, {}
+                pictures, comps, made = self._stored[key]
+                pieces = []
+
+                def add(comp, name, place):
+                    if comp.suppressed or (comp.hidden and len(name) > 1):
+                        return
+                    if comp.doc_type == "ASSEMBLY":
+                        for kid in comp.children:
+                            add(kid, name + (kid.name,), place.multiply(asmrt._placement(
+                                components.to_matrix_mm(kid.transform)).toMatrix()))
+                        return
+                    faces = pictures[name].faces() if name in pictures else None
+                    if faces is None:
+                        raise ValueError("no picture of %s" % "/".join(name))
+                    pieces.append((faces, pictures[name].colour, place))
+
+                add(comps[c["name"]], (c["name"],), App.Matrix())
+                if not pieces:
+                    return None
+                doc = asm.Document
+                parts, _bodies = self.parts_of[doc.Name]
+                # a subassembly used twice can stand open in two ways, or with other parts hidden: each gets its own picture
+                file = (asmrt._key(c.get("stored_file") or c["name"]), c.get("config"),
+                        tuple(round(v, 4) for _faces, _colour, place in pieces for v in place.A))
+                holder = made.get(file)
+                if holder is None:
+                    label = str(c.get("stored_file") or c["name"]).replace("/", "\\").rpartition("\\")[2]
+                    holder = asmpicture.make(doc, os.path.splitext(label)[0], pieces)
+                    parts.addObject(holder)
+                    holder.Visibility = False
+                    made[file] = holder
+            except Exception as exc:
+                App.Console.PrintLog("FreeCAD files: %s: its stored picture was not used (%s)\n" % (c.get("name"), exc))
+                return None
+            link = asm.newObject("App::Link", "Component")
+            link.LinkedObject = holder
+            link.Label = asmrt._label(c["name"])
+            link.Placement = asmrt._placement(c["matrix"])
+            if c.get("hidden"):
+                link.Visibility = False
+            self._pictures(asm)[c["name"]] = why
+            self.counts["components"] += 1
+            return link
+
+        def component(self, asm, c):
+            guard = review053.on("assemblies")
+            try:
+                if guard and c.get("_load_issue"):
                     raise ValueError(c["_load_issue"])
-                if c.get("reference_conflict"):
+                if guard and c.get("reference_conflict"):
                     raise ValueError("subassembly file ID differs from the stored reference; component omitted")
+                if not os.path.isfile(c.get("file") or ""):
+                    raise ValueError(NO_FILE)
                 return self._load_component(asm, c)
             except Exception as exc:
-                note_dropped(self.top_doc, "%s: left out (%s)" % (c.get("name") or "component", exc))
-                mark_incomplete(self.top_doc)
-                mark_incomplete(asm.Document)
+                link = self._picture(asm, c, str(exc))
+                if guard or link is not None:
+                    mark_incomplete(self.top_doc)
+                    mark_incomplete(asm.Document)
+                if link is not None:
+                    return link
+                if guard:
+                    note_dropped(self.top_doc, "%s: left out (%s)" % (c.get("name") or "component", exc))
                 raise
 
         def _load_component(self, asm, c):
@@ -1036,10 +1158,12 @@ def _opener(res, read_tree_api):
                 return None
             import FreeCAD as App
             import Part
-            from . import container, mateslist
+            from . import components, container, mateslist
             from ..sw2fc import xt, xtgeom
             try:
-                ml = container.read(tree["file"]).get("Contents/Config-0-MatesList")
+                arch = container.read(tree["file"])
+                components.as_zero(arch)
+                ml = arch.get("Contents/Config-0-MatesList")
                 t = xt.parse(mateslist.path_transmit(ml, rows[0]["path_blob"]))
                 edges = []
                 for node in t.of_type(134):
@@ -1163,6 +1287,9 @@ def _opener(res, read_tree_api):
             self.counts["components"] += 1
             return link
 
+        def _standard_once(self, ac, asm, links, row):
+            return super()._standard_once(ac, asm, links, dict(row, type="CONCENTRIC") if _rim_on_round(row) else row)
+
         def advanced(self, ac, asm, links, row):
             if row["type"] != "HINGE":
                 return super().advanced(ac, asm, links, row)
@@ -1191,6 +1318,8 @@ def _opener(res, read_tree_api):
         def mates(self, asm, tree, links):
             self._asm = asm
             import FreeCAD as App
+            from . import matesides
+            tree = matesides.used(tree)     # where the last solve left each side, not where it was picked
             self._file_pose = {l.Name: App.Placement(l.Placement) for l in links.values()}
             for row in tree.get("mates", []):
                 got = _assembly_side(row)
@@ -1221,8 +1350,7 @@ def _opener(res, read_tree_api):
 
 
 NOTICE_LINES = 25
-
-
+NOTICE_NAMES = 8
 INFO_NOTE = "found from where the part sits)"
 
 
@@ -1239,14 +1367,57 @@ def quiet_notes(notes):
     return bool(notes) and all(str(n).endswith(INFO_NOTE) for n in notes)
 
 
-def open_notice(path, counts, notes):
+WAITS = "one of its parts is missing"
+NO_FILE = "component file was not resolved"
+
+
+def picture_notes(op):
+    """What the notice says about the components shown from their stored picture. Takes the notes out that only repeat it."""
+    rows = [(name, why) for group in getattr(op, "pictured", {}).values() for name, why in group.items()]
+    waiting = sum(1 for n in op.notes if n.endswith(WAITS))
+    names = {name for name, _why in rows}
+    op.notes = ["%s: %s" % row for row in rows if row[1] != NO_FILE] + [
+        n for n in op.notes if not n.endswith((WAITS, NO_FILE))
+        and not (n.endswith("was not found next to the assembly") and any(": %s: its file " % name in ": " + n for name in names))]
+    if not rows:
+        return ""
+    files = sorted(names)
+    one = len(rows) == 1
+    text = "%s shown as the assembly last saved %s, because the part %s missing or can't be read: %s%s.\n" % (
+        "1 component is" if one else "%d components are" % len(rows), "it" if one else "them", "file is" if one else "files are",
+        ", ".join(files[:NOTICE_NAMES]), " and %d more" % (len(files) - NOTICE_NAMES) if len(files) > NOTICE_NAMES else "")
+    text += ("You can view, move and hide %s, but not edit or mate %s, and the assembly can't be saved as a SOLIDWORKS assembly. "
+             "Put the part %s beside the assembly and open it again to get everything." % (
+                 ("it", "it", "file") if one else ("them", "them", "files")))
+    if waiting:
+        text += "\n%s left out because of %s." % ("1 mate was" if waiting == 1 else "%d mates were" % waiting, "it" if one else "them")
+    return text
+
+
+def _rim_on_round(row, tol=1e-3):
+    """True for a Coincident of a circular edge and the round face of the same size it lies on: it holds the two axes on each
+    other and lets the edge slide along the face, which is a Concentric (caster, bushing in its hole)."""
+    sides = row.get("entities") or ()
+    if row.get("type") != "COINCIDENT" or sorted(str(e.get("ref")) for e in sides) != ["Circle", "Cylinder"] \
+            or any(not e.get("point") or not e.get("dir") for e in sides):
+        return False
+    a, b = sides
+    gap = [q - p for p, q in zip(a["point"], b["point"])]
+    along = sum(g * d for g, d in zip(gap, b["dir"]))
+    return (abs(abs(sum(p * q for p, q in zip(a["dir"], b["dir"]))) - 1) < 1e-6 and abs(a["radius"] - b["radius"]) < tol
+            and sum((g - along * d) ** 2 for g, d in zip(gap, b["dir"])) < tol * tol)
+
+
+def open_notice(path, counts, notes, pictures=""):
     """One notice when the assembly did not come across whole: the mates not made and every note, so it never
     opens looking complete. A dialog in the GUI (as the drawing open and the assembly save do), warnings otherwise."""
     from .. import tell, warn
     head = []
     made, total = counts.get("mates_made", 0), counts.get("mates", 0)
+    if pictures:
+        head.append(pictures)
     if made < total:
-        head.append("%d of %d mates were made; the others are listed below." % (made, total))
+        head.append("%d of %d mates were made%s." % (made, total, "; the others are listed below" if notes or not pictures else ""))
     for key, what in (("patterns", "patterns"), ("folders", "folders"), ("features", "assembly features")):
         if "%s_made" % key in counts and counts["%s_made" % key] < counts.get(key, 0):
             head.append("%d of %d %s were made." % (counts["%s_made" % key], counts[key], what))
@@ -1325,9 +1496,10 @@ def open_native(path, doc=None, read_tree_api=None):
     except Exception as exc:
         App.Console.PrintLog("FreeCAD files: component labels left as made (%s)\n" % exc)
     c = op.counts
+    pictures = picture_notes(op)
     msg("%s: %d components (%d subassemblies), %d of %d mates, read without the other CAD program" % (
         os.path.basename(path), c["components"], c["subassemblies"], c["mates_made"], c["mates"]))
-    open_notice(path, c, op.notes)
+    open_notice(path, c, op.notes, pictures)
     state = _state(path, res["assemblies"][reader._key(path)], asm)
     subs = {}
     for key, sub in op.built.items():
@@ -1436,7 +1608,7 @@ def component_adds(state, now):
         if key in before["components"] or key in ren:
             continue
         linked = now["components"][key].get("linked")
-        srcs = [n for n, b in before["components"].items() if linked and b.get("linked") == linked
+        srcs = [n for n, b in before["components"].items() if linked and b.get("linked") and _same_linked(b["linked"], linked)
                 and (parts is None or n in parts)]        # a subassembly's record is not copied yet
         if not srcs:
             continue
@@ -1777,7 +1949,7 @@ def plan_states(state, now, renames=None):
         n = now["components"].get(name)
         if n is None:
             continue
-        if b.get("linked") and n.get("linked") and b["linked"] != n["linked"]:
+        if b.get("linked") and n.get("linked") and not _same_linked(b["linked"], n["linked"]):
             why.append("%s now uses another part or configuration (not written yet)" % name)
         # a component hidden, shown, suppressed or resolved since open: the file's own state for it is not
         # written yet, and saving would quietly keep the old one (round-trip check, 12-04)
@@ -1904,6 +2076,12 @@ def plan_states(state, now, renames=None):
                 why.append("%s: its depth is not stored where it can be changed" % name)
             else:
                 depths[name] = n["depth"] / 1000.0
+    if "patterns" in before and not why:            # a deleted or added copy is named above already
+        pb, pn = before["patterns"], now.get("patterns", {})
+        changed = sorted(n for n in set(pb) | set(pn) if pb.get(n) != pn.get(n))
+        if changed:
+            why.append("the component pattern%s %s changed; changes to component patterns are not written to SOLIDWORKS files yet"
+                       % ("" if len(changed) == 1 else "s", ", ".join(changed)))
     if why:
         raise Refused("; ".join(sorted(set(why))) + REFUSED_HINT)
     return values, limits, moves, aligns, depths, gears
@@ -2124,6 +2302,27 @@ def _check_solved(asm):
                       "fix the mates, then save." % (", ".join(sorted(bad)), "does" if len(bad) == 1 else "do"))
 
 
+def hold_again(doc):
+    """A mate whose face or edge lost its history takes the one it was opened with. FreeCAD writes "?Face1" then, for
+    instance when a changed part is taken back with Undo, and such a mate reads as changed. Only for an assembly whose
+    parts are what they were when it was opened: their faces have the same numbers."""
+    import FreeCAD as App
+    state = json.loads(doc.Meta[MARKER])
+    opened = [(doc.RootObjects, state)]
+    for sub in (state.get("subs") or {}).values():
+        held = App.listDocuments().get(sub["doc"])
+        if held is not None:
+            opened.append(([held.getObject(sub["asm"])], sub))
+    for tops, was in opened:
+        for asm in (o for o in tops if o is not None and o.TypeId == "Assembly::AssemblyObject"):
+            for joint in _joints(asm):
+                refs = was["fc"]["mates"].get(joint.Label, {}).get("refs") or ()
+                for prop, ref in zip(("Reference1", "Reference2"), refs):
+                    now = getattr(joint, prop, None)
+                    if now and now[0] and now[1] and now[1][0] == "?" + ref[1] and now[0].Name == ref[0]:
+                        setattr(joint, prop, (now[0], [ref[1]] * len(now[1])))
+
+
 def save_native(doc, path):
     """Save As SOLIDWORKS assembly for a document this reader opened."""
     from .. import msg
@@ -2141,8 +2340,15 @@ def save_native(doc, path):
     asm = next((o for o in doc.RootObjects if o.TypeId == "Assembly::AssemblyObject"), None)
     if asm is None:
         raise Refused("The document has no assembly to save.")
-    _check_solved(asm)
-    values, limits, moves, aligns, depths, gears = plan(asm, state)
+    try:
+        _check_solved(asm)
+        unsolved = None
+    except Refused as exc:
+        unsolved = exc          # stops a changed assembly below; an unchanged one is saved as an exact copy
+    try:
+        values, limits, moves, aligns, depths, gears = plan(asm, state)
+    except Refused as exc:
+        raise unsolved or exc
     renames = component_renames(state, snapshot(asm))
     remove_mates, remove_components, _why = structure(state, _added(state, _unrenamed(state, snapshot(asm))))
     adds_c = component_adds(state, _added(state, _unrenamed(state, snapshot(asm))))
@@ -2166,8 +2372,10 @@ def save_native(doc, path):
     # Only the 2024 layout (swVersion 17000) and older have been checked against SOLIDWORKS; a newer file (2025
     # writes 18000) is saved only when nothing in it changes (that save is a byte copy)
     newest = max([state.get("version") or 0] + [s_.get("version") or 0 for s_ in state.get("subs", {}).values()])
-    if newest > CHECKED_VERSION and (values or limits or moves or aligns or depths or gears or extra or
-                                     any(any(e) for _s, _t, e in subs)):
+    changed = (values or limits or moves or aligns or depths or gears or extra or any(any(e) for _s, _t, e in subs))
+    if unsolved and changed:
+        raise unsolved
+    if newest > CHECKED_VERSION and changed:
         raise Refused("This assembly was saved by a newer SOLIDWORKS (file version %d) than FreeCAD has been "
                       "checked against, so changes to it are not written yet. Save it as a FreeCAD file instead."
                       % newest)

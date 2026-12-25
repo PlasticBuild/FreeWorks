@@ -21,6 +21,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import itertools
 import os
 import re
 import time
@@ -31,7 +32,7 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
 from swfiles import native_supporting
-from . import paths
+from . import paths, viewpixel
 from .i18n import tr
 
 Qt = QtCore.Qt
@@ -46,10 +47,12 @@ PART_TYPES = (
     ("STEP AP242 (*.step;*.stp)", ("step", "stp"), "step242"),
     # fh196: SolidWorks' part Save as type order: STEP, IFC, VRML, STL, 3MF, AMF, then Dxf, PDF and the pictures
     ("IFC 4 (*.ifc)", ("ifc",), "ifc"),
+    ("IFC 2x3 (*.ifc)", ("ifc",), "ifc23"),
     ("VRML (*.wrl)", ("wrl",), "vrml"),
     ("STL (*.stl)", ("stl",), "stl"),
     ("3D Manufacturing Format (*.3mf)", ("3mf",), "3mf"),
     ("Additive Manufacturing File (*.amf)", ("amf",), "mesh"),
+    ("Polygon File Format (*.ply)", ("ply",), "ply"),
     ("Dxf (*.dxf)", ("dxf",), "partdxf"),
     ("Dwg (*.dwg)", ("dwg",), "partdwg"),       # fh265: SolidWorks lists Dwg after Dxf for a part too
     ("Adobe Portable Document Format (*.pdf)", ("pdf",), "partpdf"),
@@ -77,6 +80,11 @@ DRAWING_TYPES = (
     ("Tif (*.tif)", ("tif", "tiff"), "drawimage"),
     ("Scalable Vector Graphics (*.svg)", ("svg",), "svg"),
 )
+
+# types055: SOLIDWORKS 2024's Save as type list for a part or an assembly does not have these (writer or extension).
+# A script can still save them by name; param SaveAsMoreTypes lists them in the box again.
+NOT_OFFERED = {"Part": ("step242", "obj", "3dm"), "Assembly": ("step242", "obj", "3dm")}
+MORE_TYPES = "SaveAsMoreTypes"
 
 # SolidWorks' Open: All Files, its own types, then the others; each opened by FreeCAD's reader
 OPEN_TYPES = (
@@ -117,7 +125,10 @@ STL_RESOLUTION = "STLResolution"      # Coarse, Fine, Custom
 STL_DEVIATION = "STLDeviation"        # mm
 STL_ANGLE = "STLAngle"                # degrees
 STL_UNIT = "STLUnit"                  # SolidWorks' Unit: the units the file's numbers are in
-STL_INFO = "STLShowInfo"              # Show STL info before file saving
+STL_INFO = "STLShowInfo"              # Show STL info before file saving (on, as SolidWorks ships it)
+STL_FACET = "STLMaxFacet"             # Define Maximum Facet Size
+STL_FACET_SIZE = "STLMaxFacetSize"    # Maximum Size, mm: the longest side a triangle may have
+STL_FACET_DEFAULT = 10.0
 STL_PREVIEW = "STLPreview"            # Preview before saving file
 STL_KEEP_SPACE = "STLKeepSpace"       # Do not translate STL output data to positive space
 STL_SINGLE = "STLSingleFile"          # Save all components of an assembly in a single file
@@ -126,17 +137,40 @@ STL_SINGLE_DEFAULT = False
 STL_UNITS = (("Millimeters", 1.0), ("Centimeters", 0.1), ("Meters", 0.001), ("Inches", 1 / 25.4), ("Feet", 1 / 304.8),
              ("Microns", 1000.0))
 RESOLUTIONS = {"Coarse": (0.5, 30.0), "Fine": (0.05, 10.0)}
+STL_KEYS = {"binary": STL_BINARY, "unit": STL_UNIT, "resolution": STL_RESOLUTION, "deviation": STL_DEVIATION,
+            "angle": STL_ANGLE}
+# SolidWorks keeps PLY's settings apart from STL's (File Format > PLY)
+PLY_KEYS = {"binary": "PLYBinary", "unit": "PLYUnit", "resolution": "PLYResolution", "deviation": "PLYDeviation",
+            "angle": "PLYAngle"}
+PLY_APPEARANCES = "PLYIncludeAppearances"
+AMF_COMPRESS, AMF_MATERIALS, AMF_APPEARANCES = "AMFCompress", "AMFIncludeMaterials", "AMFIncludeAppearances"
+AMF_ROWS = ((AMF_COMPRESS, "Compressed file", False), (AMF_MATERIALS, "Include materials", True),
+            (AMF_APPEARANCES, "Include appearances", True))
+
+# STEP has its own rows in SolidWorks (they followed the IGES rows here): key, text, default
+STEP_WIRE = "STEPWireframe"           # Output as: Wireframe geometry in place of Solid/Surface geometry
+STEP_CURVES, STEP_SKETCHES = "STEPCurves", "STEPSketches"
+STEP_SPLIT, STEP_SEPARATE = "STEPSplitPeriodic", "STEPSeparateFiles"
+STEP_ROWS = ((STEP_CURVES, "Export 3D Curve features", False),
+             (STEP_SKETCHES, "Export sketch entities", False),
+             (STEP_SPLIT, "Split periodic faces", True),
+             (STEP_SEPARATE, "Export assembly components as separate STEP files", False))
+STEP_TIPS = {STEP_SPLIT: "Round faces are written in two halves. An assembly that keeps its components as levels in the file "
+                         "is written with whole round faces, ticked or not."}
+STEP_GEOMETRY = (("Solid/Surface geometry", False), ("Wireframe geometry", True))
 
 # export87: SolidWorks' Export options for VRML, PDF and the picture types (System Options > Export, and
 # Save As > Options...). Each is read by its writer below.
 VRML_UNIT = "VRMLUnit"                # Output units
+VRML_UNIT_DEFAULT = "Meters"          # as SolidWorks ships it, and the unit VRML itself is in
 VRML_SINGLE = "VRMLSingleFile"        # Save all components of an assembly in one file
 PDF_COLOR = "PDFInColor"              # Export PDF in color (off: grayscale)
-PDF_HEADER = "PDFHeader"              # Print header: the document's name and the date
+PDF_HEADER = "PDFHeader"              # Print header: the document's name and the date (off, as SolidWorks ships it)
 PDF_PAPER = "PDFPaper"
 IMG_TYPE = "ImageType"                # RGB, Grayscale, Black and White
 IMG_OUTPUT = "ImageOutput"            # Screen capture (the view's own size), Print capture (paper size at DPI)
 IMG_DPI = "ImageDPI"
+IMG_SHEETS = "ImageSheets"            # a drawing with several sheets: drawexport.IMAGE_SHEETS
 IMG_PAPER = "ImagePaper"
 PAPERS = (("A4", 297.0, 210.0), ("A3", 420.0, 297.0), ("A2", 594.0, 420.0), ("A1", 841.0, 594.0),
           ("A0", 1189.0, 841.0), ("Letter", 279.4, 215.9), ("Legal", 355.6, 215.9), ("Tabloid", 431.8, 279.4))
@@ -213,7 +247,7 @@ def kind_of(doc):
         return "Part"
     types = {o.TypeId for o in doc.Objects}
     if "TechDraw::DrawPage" in types and (
-        doc.Meta.get("FreeWorksSourceKind") == "slddrw"
+        str(doc.Meta.get("FreeWorksSourceKind", "")).startswith("slddrw")       # (any drawing file: its models are in doc)
         or _native_front_drawing(doc)
         or not types & {"PartDesign::Body", "Assembly::AssemblyObject"}
     ):
@@ -267,9 +301,137 @@ def _bound_to_file(doc, path):
     """A copy or export alone does not save the editable document."""
     if getattr(doc, "Partial", False) or not path or not doc.FileName or not os.path.isfile(path):
         return False
-    if os.path.getsize(path) == 0:
+    if os.path.getsize(path) == 0 or not _whole(path):
         return False
     return os.path.normcase(os.path.realpath(doc.FileName)) == os.path.normcase(os.path.realpath(path))
+
+
+def _whole(path):
+    """False for a file that was cut off while it was written. FreeCAD asks for a full disk only: with a stick
+    pulled out, a network drive gone or a quota used up its save ends like a good one. The list of what is in the
+    file is the last thing written, so a file that has it is complete."""
+    import zipfile
+    try:
+        with open(path, "rb") as file:
+            return zipfile.is_zipfile(file)
+    except OSError as error:
+        _fw_log("saveas.py:whole", error)
+        return True             # another program holds it for a moment: nothing is known against it
+
+
+class _CutOffWrite(OSError):
+    """The file was not written to its end."""
+
+
+def _file_id(path):
+    """What a file is known by after FreeCAD has renamed it to a backup; None without a file."""
+    try:
+        info = os.stat(path)
+        return info.st_size, info.st_mtime_ns
+    except OSError:
+        return None
+
+
+def _look_alikes(path):
+    """(_file_id(path), the names beside it that have the same one); None without a file. A copy made in the file
+    manager keeps the size and the date: gear_v1.FCStd is the user's, not the backup that FreeCAD is about to make."""
+    own = _file_id(path)
+    folder, name = os.path.split(path)
+    stem = os.path.splitext(name)[0]
+    try:
+        return own and (own, {row for row in os.listdir(folder)
+                              if row.startswith(stem) and _file_id(os.path.join(folder, row)) == own})
+    except OSError:
+        return None
+
+
+def _put_back(doc, path, kept):
+    """A cut-off save has replaced the good file. FreeCAD keeps that one as a backup, but only until the next save,
+    so it goes back to its place now. kept: _look_alikes(path) from before the save. True when the good file is back."""
+    folder, name = os.path.split(path)
+    stem = os.path.splitext(name)[0]
+    for row in sorted(os.listdir(folder), reverse=True) if kept else ():
+        backup = os.path.join(folder, row)
+        if row.startswith(stem) and row not in kept[1] and _file_id(backup) == kept[0] and _whole(backup):
+            os.replace(backup, path)
+            if doc is not None:
+                from . import filelock
+                filelock.take(doc)      # or the next Save says that another program changed the file
+            return True
+    return False
+
+
+def _check_cut_off(doc, path, kept):
+    """After a save in place that failed: raises _CutOffWrite, in plain words, when the file was cut off."""
+    if not os.path.isfile(path) or (_whole(path) and os.path.getsize(path)):
+        return
+    try:
+        back = _put_back(doc, path, kept)
+    except OSError as error:            # the drive is gone
+        _fw_log("saveas.py:put back", error)
+        back = False
+    raise _CutOffWrite(
+        "%s could not be written to its end: the disk or the network drive stopped taking data.\n\n%s Your changes "
+        "are only in FreeCAD now. Keep the model open and use Save As to save it in another folder."
+        % (os.path.basename(path), "The file is again as it was before this save." if back
+           else "The file cannot be opened any more."))
+
+
+_STOPPED = "%s could not be written to its end: the disk or the network drive stopped taking data."
+
+
+def save_copy(doc, path, name=""):
+    """doc.saveCopy(path) that raises when the copy is not whole. FreeCAD says nothing about a full disk here, and a
+    copy that nobody can open was reported as saved. name: the file's name for the message, when path is a staging
+    file."""
+    new = not os.path.lexists(path)
+    if doc.saveCopy(path) is False:
+        raise OSError("FreeCAD did not save the copy.")
+    if os.path.isfile(path) and os.path.getsize(path) and _whole(path):
+        return
+    if new:
+        try:
+            os.unlink(path)
+        except OSError as error:
+            _fw_log("saveas.py:cut-off copy", error)
+    raise _CutOffWrite(_STOPPED % (name or os.path.basename(path)))
+
+
+class _OverFile:
+    """Save As under the name of a file that is there: when the new one is cut off, the old one comes back."""
+
+    def __init__(self, doc, path):
+        self.path, self.kept = path, _look_alikes(path)
+        self.own = _file_key(doc.FileName) == _file_key(path)
+        self.doc = doc
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, error, trace):
+        if not isinstance(error, Exception) or not os.path.isfile(self.path) or (
+                os.path.getsize(self.path) and _whole(self.path)):
+            return False
+        if self.kept and self.kept[0] == _file_id(self.path):
+            return False                    # not touched: it was no FreeCAD file before, and error says what is wrong
+        try:
+            back = _put_back(self.doc if self.own else None, self.path, self.kept)
+        except OSError as fault:            # the drive is gone
+            _fw_log("saveas.py:put back over", fault)
+            back = False
+        text = _STOPPED % os.path.basename(self.path)
+        if back:
+            text += "\n\nThe file that was there before is back as it was."
+        elif self.kept:
+            text += "\n\nThe file cannot be opened any more."
+        text += (" Your changes are only in FreeCAD now. Keep the model open and use Save As to save it in another "
+                 "folder.")
+        raise (_PrimaryWriteError if isinstance(error, _PrimaryWriteError) else _CutOffWrite)(text) from error
+
+
+def _file_key(path):
+    from . import filecmds
+    return filecmds._pack_key(path) if path else ""
 
 
 def _require_full_document(doc):
@@ -332,6 +494,120 @@ class _AssemblyWrittenError(OSError):
     """The main write succeeded, but finishing the assembly failed."""
 
 
+class _NewName:
+    """A drawing's title block and linked notes get the new file name before the file is written. The sheet tick wrote
+    it a moment after the save: the file lacked it, and the drawing counted as changed again. A save hook is too late,
+    FreeCAD has moved the sheet format's own file by then and the sheet would lose its title block."""
+
+    def __init__(self, doc, path):
+        self.doc, self.path = doc, path
+        self.sheets = App.GuiUp and bool(doc.findObjects("TechDraw::DrawPage"))
+
+    def _show(self):
+        from . import drawlayout, drawsheet
+        doc = self.doc
+        old = {o.Name for o in doc.Objects if "Touched" in o.State}
+        n = sum(bool(drawlayout.refresh_fields(p)) + drawsheet.refresh_linked_notes(p) for p in drawsheet.pages(doc))
+        new = [o for o in doc.Objects if "Touched" in o.State and o.Name not in old] if n else []
+        if new:                                 # with their sheets, or those stay marked and the next save asks to rebuild
+            doc.recompute(new + [p for p in drawsheet.pages(doc) if p.Template in new and p not in new])
+
+    def __enter__(self):
+        if self.sheets:
+            from . import drawannot
+            drawannot.SAVING_AS[self.doc.Name] = self.path
+            self.name = self.doc.Name
+            try:
+                self._show()
+            except Exception as error:
+                _fw_log("saveas.py:title block", error)
+
+    def __exit__(self, kind, error, trace):
+        if self.sheets:
+            from . import drawannot, scratchdoc
+            drawannot.SAVING_AS.pop(self.name, None)
+            if kind is not None and scratchdoc.is_open(self.doc):
+                try:
+                    self._show()            # not written: the name it has
+                except Exception as again:
+                    _fw_log("saveas.py:title block back", again)
+
+
+def _unfinished(path):
+    """What FreeCAD writes first and then gives the file's name: Part.FCStd.<36 letters>. A refused save leaves it."""
+    found = set()
+    try:
+        start = os.path.basename(path).lower() + "."
+        for name in os.listdir(os.path.dirname(os.path.abspath(path))):
+            if name.lower().startswith(start) and re.fullmatch(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}",
+                                                               name[len(start):]):
+                found.add(os.path.join(os.path.dirname(os.path.abspath(path)), name))
+    except OSError:
+        pass                    # no such folder
+    return found
+
+
+class _KeepName:
+    """FreeCAD gives a document the new file name before it writes. When the file is refused (another program holds it,
+    it is read-only, the path is too long, the folder is gone) the model keeps the name, path and star it had: with the
+    new ones its own file could not be saved any more, and a later save could have gone over the other file."""
+
+    def __init__(self, doc, path):
+        self.doc, self.path = doc, path
+        self.file, self.label = doc.FileName, doc.Label
+        self.there, self.left = os.path.exists(path), _unfinished(path)
+        self.clean = [d for d in App.listDocuments().values() if App.GuiUp and not Gui.getDocument(d.Name).Modified]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, error, trace):
+        from . import scratchdoc
+        doc = self.doc
+        if (not isinstance(error, Exception) or not scratchdoc.is_open(doc) or doc.FileName == self.file
+                or _file_key(doc.FileName) != _file_key(self.path)):
+            return False
+        doc.FileName = self.file
+        if doc.Label != self.label:
+            doc.Label = self.label
+        if not self._links_back():
+            doc.FileName = self.path            # unconfirmed: neither it nor the models that use it are saved so
+        else:
+            for d in self.clean:                # nothing in them changed
+                if scratchdoc.is_open(d):
+                    Gui.getDocument(d.Name).Modified = False
+        if os.path.exists(self.path) == self.there:         # nothing was moved aside for it
+            for name in _unfinished(self.path) - self.left:
+                try:
+                    os.remove(name)
+                except OSError as fault:
+                    _fw_log("saveas.py:unfinished file", fault)
+        return False
+
+    def _links_back(self):
+        """The other open models that use this one follow its new file name while it is written, before the refusal: they
+        would name the other file in theirs, and show what is in it the next time. They follow its own name again when
+        a copy of it is written. False when that could not be done."""
+        doc = self.doc
+        if not self.file or not any(d is not doc and doc in d.getDependentDocuments()
+                                    for d in App.listDocuments().values()):
+            return True
+        import shutil
+        import tempfile
+        folder, changed = "", App.GuiUp and Gui.getDocument(doc.Name).Modified
+        try:
+            folder = tempfile.mkdtemp()
+            save_copy(doc, os.path.join(folder, "links.FCStd"))
+            return True
+        except Exception as fault:
+            _fw_log("saveas.py:links back", fault)
+            return False
+        finally:
+            if changed:                         # a copy is no save
+                Gui.getDocument(doc.Name).Modified = True
+            shutil.rmtree(folder, ignore_errors=True)
+
+
 def _save_native_as(doc, path, holding=""):
     """FreeCAD sets FileName before writing. A failed move cannot authorize Save."""
     from . import scratchdoc
@@ -339,9 +615,10 @@ def _save_native_as(doc, path, holding=""):
     prior = _reference_retry(doc)
     token = _REFERENCE_RETRIES.get(name)
     try:
-        result = doc.saveAs(path)
-        if result is False or not scratchdoc.is_open(doc) or not _bound_to_file(doc, path):
-            raise OSError("FreeCAD did not confirm the editable file.")
+        with _NewName(doc, path), _KeepName(doc, path):
+            result = doc.saveAs(path)
+            if result is False or not scratchdoc.is_open(doc) or not _bound_to_file(doc, path):
+                raise OSError("FreeCAD did not confirm the editable file.")
         return result
     except Exception as error:
         # Leave both files and any later edit untouched. Never claim a
@@ -401,6 +678,16 @@ class _ReviewWrite(RuntimeError):
     """A disk write succeeded but it does not authorize Close."""
 
 
+_WRITING = []
+PLACES = ("Placement", "LinkPlacement")
+
+
+def writing(doc):
+    """True while doc's own file is being written: work that runs by itself waits, a change of doc then is reported as
+    an edit made during the save."""
+    return any(watch.doc is doc for watch in _WRITING)
+
+
 class _WriteWatch:
     """Observe this model only for the synchronous write and flag cleanup."""
 
@@ -408,6 +695,8 @@ class _WriteWatch:
         self.doc = doc
         self.name = doc.Name
         self.changed = False
+        self.shown = {}         # object name -> its visibility before this save first touched it
+        self.placed = {}        # (object name, property) -> where it was before this save first moved it
 
     def _markers(self):
         doc = self.doc
@@ -417,6 +706,8 @@ class _WriteWatch:
         if doc is not self.doc or self.started:
             return
         self.started = True
+        self.changed = False    # this observer came last: what the others changed for the save (the values a drawing
+                                # keeps with its dimensions, its picture) is in the file that is written now
         # The file label and configuration cache may have changed before
         # serialization. Only take the first snapshot, so a later copy
         # cannot hide an edit made after writing the primary file.
@@ -427,11 +718,14 @@ class _WriteWatch:
             self.changed = True
 
     def __enter__(self):
-        from . import scratchdoc
+        from . import scratchdoc, tdclose
+        if tdclose._has_views(self.doc):
+            tdclose.finish()        # views still being worked out: their results change them, during the write too
         self.properties = scratchdoc.document_properties(self.doc)
         self.started = False
         self.before = self._markers()
         App.addDocumentObserver(self)
+        _WRITING.append(self)
         return self
 
     def __exit__(self, *exc):
@@ -440,7 +734,16 @@ class _WriteWatch:
         except Exception as error:
             _fw_log("saveas.py:remove write observer", error)
         finally:
+            _WRITING.remove(self)
             self.doc = None
+
+    def slotBeforeChangeObject(self, obj, prop):
+        if self.doc is None or obj.Document is not self.doc:
+            return
+        if prop == "Visibility":
+            self.shown.setdefault(obj.Name, obj.Visibility)
+        elif prop in PLACES:
+            self.placed.setdefault((obj.Name, prop), App.Placement(getattr(obj, prop)))
 
     def slotChangedObject(self, obj, *args):
         # A direct property assignment in an earlier finish-save callback
@@ -457,6 +760,17 @@ class _WriteWatch:
                     pictures = sys.modules.get(__package__ + ".drawdocprops")
                     if pictures is not None and pictures._writing_picture(obj):
                         return
+                import sys
+                dimundo = sys.modules.get(__package__ + ".dimundo")
+                if args and dimundo is not None and dimundo.after_save(obj, args[0]):
+                    return      # after an Undo a dimension has the places of its lines only while the file is written
+                from . import cleanfiles
+                if args and cleanfiles.swapping(obj, args[0]):
+                    return      # every folder row of a part: each plain Save warned about edits
+                if args in (("Visibility",), ("_GroupTouched",)):
+                    return      # with a sketch open FreeCAD shows and hides around the write: finish() compares
+                if args and args[0] in PLACES:
+                    return      # an exploded assembly is written with its parts in place: finish() compares
                 self.changed = True
         except Exception:
             # A deleted object may no longer expose a document.
@@ -473,6 +787,9 @@ class _WriteWatch:
         def unchanged():
             from . import scratchdoc
             return (current() and not self.changed and self.before == self._markers()
+                    and all(doc.getObject(row).Visibility == was for row, was in self.shown.items())
+                    and all(getattr(doc.getObject(row), prop).isSame(was, 1e-9)
+                            for (row, prop), was in self.placed.items())
                     and self.properties == scratchdoc.document_properties(doc))
 
         try:
@@ -541,7 +858,7 @@ def _save_model_as(doc, path, *, with_refs=False, first_path=""):
     if (not source and not managed and not protected and not with_refs
             and not first_path and retry is None):
         with _WriteWatch(doc) as watch:
-            with filecmds._without_session_locks(doc):
+            with filecmds._without_session_locks(doc), _OverFile(doc, path):
                 _save_native_as(doc, path)
             watch.finish(path)
         return
@@ -553,18 +870,20 @@ def _save_model_as(doc, path, *, with_refs=False, first_path=""):
     # handler records the holding file and protects partial link writes.
     # A second, inner finish() would raise before that handler runs.
     with (nullcontext() if managed or first_path else _WriteWatch(doc)) as watch:
-        if managed:
-            saved = assembly.save_held_as(doc, path, held, with_refs)
-        else:
-            with filecmds._without_session_locks(doc):
-                if same and assembly is not None:
-                    saved = assembly.save_with_links(doc, path, lambda: doc.saveAs(path))
-                else:
-                    saved = _save_native_as(doc, path, first_path)
-        if saved is False or App.listDocuments().get(name) is not doc or not _bound_to_file(doc, path):
-            raise OSError("FreeCAD did not finish saving the document to the selected file.")
+        with _OverFile(doc, path):
+            if managed:
+                saved = assembly.save_held_as(doc, path, held, with_refs)
+            else:
+                with filecmds._without_session_locks(doc):
+                    if same and assembly is not None:
+                        saved = assembly.save_with_links(doc, path, lambda: doc.saveAs(path))
+                    else:
+                        saved = _save_native_as(doc, path, first_path)
+            if saved is False or App.listDocuments().get(name) is not doc or not _bound_to_file(doc, path):
+                raise OSError("FreeCAD did not finish saving the document to the selected file.")
         link_source = retry[2] if retry is not None else source
-        if not managed and not with_refs and link_source and (not same or retry is not None) and _is_assembly(doc):
+        if (not managed and not with_refs and link_source and (not same or retry is not None)
+                and (_is_assembly(doc) or (not first_path and referenced_documents(doc)))):     # drawings._write_first has its own
             try:
                 from . import asmpm
                 asmpm.follow_saved_assembly(doc, link_source, path)
@@ -611,7 +930,7 @@ def save_types(doc):
     out = []
     for t in types:
         # fh265: Dwg is always listed, as SolidWorks lists it; without a DWG converter Save says what to do first
-        if t[2] == "ifc" and not _have_ifc():
+        if t[2] in IFC_WRITERS and not _have_ifc():
             continue
         if t[2] in ("step203", "step242") and not _have_ap203():
             continue
@@ -622,7 +941,7 @@ def save_types(doc):
     if t is not None and t not in out:
         out.insert(1, t)
     if kind == "Assembly":
-        try:        # asmaspart-050: Save As > FreeCAD Part, the Save Assembly as Part PropertyManager (off by default)
+        try:        # Save As > FreeCAD Part, with Geometry to save
             from . import asmaspart
             if asmaspart.enabled():
                 out.insert(1, asmaspart.TYPE)
@@ -634,6 +953,27 @@ def save_types(doc):
         label = native_supporting.FORMATS[extension]
         out.insert(2, (f"{label} (*.{extension})", (extension,), "cad"))
     return tuple(out)
+
+
+def offered_types(doc):
+    """save_types as the Save as type list shows them: only what SOLIDWORKS lists for this kind of document."""
+    types = save_types(doc)
+    if _fw_params().GetBool(MORE_TYPES, False):
+        return types
+    kind = kind_of(doc)
+    hidden = set(NOT_OFFERED.get(kind, ()))
+    if kind == "Assembly" and not _solidworks_writes():
+        hidden.add("sldprt")        # only SOLIDWORKS makes a part file of an assembly; without it Save always refused
+    return tuple(t for t in types if t[2] not in hidden and t[1][0] not in hidden)
+
+
+def _solidworks_writes():
+    try:
+        from swfiles import save, swapp
+        return bool(save.solidworks_allowed() and swapp.solidworks_installed())
+    except Exception as _fw_err:
+        _fw_log("saveas.py:solidworks", _fw_err)
+        return False
 
 
 def open_types():
@@ -666,44 +1006,224 @@ def export_option(text, default):
         return default
 
 
-def _solids(doc, writer=None, *, flat_copies=None):
+def _top_assemblies(doc):
+    """The assemblies of the file that no other one holds, in it or through links. A sub-assembly made before the
+    assembly that uses it comes first in the file, and was written in its place. Empty ones, and hidden ones beside
+    a shown one, are left out."""
+    every = [o for o in doc.Objects if o.TypeId == "Assembly::AssemblyObject"]
+    if len(every) < 2:
+        return every
+    held = set()
+
+    def walk(o, seen):
+        if o is None or (o.Document.Name, o.Name) in seen:
+            return
+        seen.add((o.Document.Name, o.Name))
+        target = getattr(o, "LinkedObject", None)       # App::Link and Assembly::AssemblyLink
+        walk(target[0] if isinstance(target, tuple) else target, seen)
+        for k in getattr(o, "Group", None) or []:
+            walk(k, seen)
+    for a in every:
+        seen = set()
+        walk(a, seen)
+        held |= seen - {(a.Document.Name, a.Name)}
+    tops = [a for a in every if (doc.Name, a.Name) not in held] or every
+    import Part
+    full = [a for a in tops if not Part.getShape(a).isNull()] or tops
+    return [a for a in full if a.Visibility] or full
+
+
+def _step_misplaces(tops):
+    """True when FreeCAD's STEP writer would put a component in the wrong place: it leaves out the own placement of an
+    assembly, App::Part or link that is shown through a link with Link Transform on."""
+    seen = set()
+
+    def walk(o, follow):
+        if o is None:
+            return False
+        if o.isDerivedFrom("App::Link"):
+            if follow and (o.ElementCount or not o.Placement.isIdentity()):
+                return True
+            target = o.LinkedObject
+            return walk(target[0] if isinstance(target, tuple) else target, follow or bool(o.LinkTransform))
+        kids = getattr(o, "Group", None)
+        if kids is None or o.TypeId == "PartDesign::Body":
+            return False
+        if follow and not o.Placement.isIdentity():
+            return True
+        key = (o.Document.Name, o.Name)
+        if key in seen:
+            return False
+        seen.add(key)
+        return any(walk(k, False) for k in kids)
+    return any(walk(a, False) for a in tops)
+
+
+def _resized(tops):
+    """True when a component is shown larger or smaller than its part. FreeCAD's STEP and IGES writer keeps one shape
+    for a part and all its components, so the others of that part would get this size too."""
+    seen = set()
+
+    def walk(o):
+        if o is None or (o.Document.Name, o.Name) in seen:
+            return False
+        seen.add((o.Document.Name, o.Name))
+        if o.isDerivedFrom("App::Link"):
+            if _link_scale(o) is not None or any(_link_scale(o, i) is not None for i in range(o.ElementCount or 0)):
+                return True
+            target = o.LinkedObject
+            return walk(target[0] if isinstance(target, tuple) else target)
+        return o.TypeId != "PartDesign::Body" and any(walk(k) for k in getattr(o, "Group", None) or [])
+    return any(walk(a) for a in tops)
+
+
+def _step_tears(tops):
+    """True when a component has a face that STEP only holds in two halves: just a copy of its own can be cut."""
+    import Part
+    from . import stepdomes
+    return any(stepdomes.needs_halves(Part.getShape(a)) for a in tops)
+
+
+def _iges_halves(shape):
+    """The balls, eggs and rings that an IGES file only holds in two halves: as trimmed surfaces all of them, as a solid
+    the ones with a hole."""
+    from . import stepdomes
+    faces = stepdomes.closed_faces(shape)
+    if iges_brep_mode() == b"Faces":
+        return faces
+    return [f for f in faces if not all(e.Degenerated or e.isSeam(f) for e in f.Edges)]
+
+
+def _iges_loses(tops):
+    """True when a component has a ball or ring that IGES only holds in two halves: just a copy of its own can be cut."""
+    import Part
+    return any(_iges_halves(Part.getShape(a)) for a in tops)
+
+
+def step_option(key):
+    """A STEP row. The rows STEP shared with IGES keep what was set there until they are set for STEP."""
+    text, default = next((t, d) for k, t, d in STEP_ROWS if k == key)
+    if key in (STEP_SKETCHES, STEP_SPLIT):
+        default = export_option(text, default)
+    return paths.params().GetBool(key, default)
+
+
+def _shape_option(writer, key):
+    """The row for this file type: STEP's own, or the one System Options > Export keeps for IGES and the others."""
+    if writer in STEP_WRITERS:
+        return step_option(key)
+    text = next(t for k, t, _d in STEP_ROWS if k == key)
+    return export_option(text, key != STEP_SKETCHES)
+
+
+def _wants_flat(writer, tops, copies, assembly=True, one=False):
+    """True when this type is written without levels: each body by itself, where it stands."""
+    if writer in STEP_WRITERS:
+        return copies and (not one and (paths.params().GetBool(STEP_WIRE, False) or
+                                        assembly and step_option(STEP_SEPARATE)) or _step_misplaces(tops)
+                           or _step_tears(tops) or _resized(tops))
+    if writer in IFC_WRITERS:
+        from . import ifcout
+        return copies and any(ifcout.building(top.Document) for top in tops)     # else it keeps the levels itself
+    return writer != "partpdf" and (writer not in (None, "iges") or export_option("Flatten assembly hierarchy", True)
+                                    or copies and (_resized(tops) or iges_nurbs() or _iges_loses(tops)))
+
+
+def _solids(doc, writer=None, *, flat_copies=None, one=False):
     """What a part export writes: the bodies (the assembly), else the visible top shapes. SolidWorks'
     Export options add the 3D Curve features and the sketches when ticked. "Flatten assembly
     hierarchy" sits under IGES assembly structure in SolidWorks and is for IGES only: a STEP export
     keeps the assembly's structure."""
-    tops = [o for o in doc.Objects if o.TypeId == "Assembly::AssemblyObject"]
+    tops = _top_assemblies(doc)
+    # what a STEP or IGES file takes beside the bodies, and what was found in the components and containers
+    asked = _line_kinds(writer) if flat_copies is not None else ()
+    lines = [] if asked else None
+    flat = groups = None
     if tops:
-        out = tops[:1]
-        if writer not in ("step203", "step214", "step242", "partpdf") and export_option("Flatten assembly hierarchy", True):
+        out = list(tops)
+        if _wants_flat(writer, tops, flat_copies is not None, one=one):
             # x123: every instance where it sits (temporary copies, removed after the export); the dxf panel keeps
             # its objects while it is open, so it still gets the bodies themselves
-            flat = None
             if flat_copies is not None and writer not in (None, "partdxf", "partdwg"):
-                flat = _flatten_placed(doc, tops[0], flat_copies)
-            flat = flat or _flatten(tops[0])
-            if flat:
+                # (nothing: every component or what it holds is hidden, and there is nothing to export)
+                flat = _flatten_placed(doc, tops, flat_copies, drawn=writer in DRAWN, lines=lines) or []
+            if flat is None:
+                flat = [o for a in tops for o in _flatten(a)] or None
+            if flat is not None:
                 out = flat
     else:
         # gui146: a Body with nothing in it (a new part's own Body) has no shape and is left out, and the visible
         # top-level shapes beside the Bodies (a Part workbench Cube) are written with them: SolidWorks exports
         # every solid and surface body of the part. Before, any Body hid the loose shapes, so a part made of an
         # empty Body and a Cube exported nothing.
-        bodies = [o for o in doc.Objects if o.TypeId == "PartDesign::Body" and not _null_shape(o)]
+        # containers, link groups and links (an imported STEP assembly): the top ones, so a STEP export keeps the
+        # structure. What they hold is written with them.
+        groups = [o for o in doc.Objects if o.TypeId in _GROUPS and o.Visibility and _outside(o)
+                  and (o.TypeId == "App::Part" or not _no_shape(o))]
+        bodies = [o for o in doc.Objects if o.TypeId == "PartDesign::Body" and not _null_shape(o) and _outside(o)]
         # sv107: a parent counts in this document only (an assembly linking the part is not one)
         # fh201: a sketch (a Part::Feature too) only with Export sketch entities, below (it was always written)
         loose = [o for o in doc.Objects if o.isDerivedFrom("Part::Feature") and o.TypeId != "PartDesign::Body"
-                 and not _parents(o) and o.Visibility and not _is_curve_feature(o)
-                 and not o.isDerivedFrom("Sketcher::SketchObject") and not o.isDerivedFrom("Part::Datum")]
-        # parts grouped in App::Part containers (an imported STEP assembly): the top containers,
-        # so a STEP export keeps the structure
-        loose += [o for o in doc.Objects if o.TypeId == "App::Part" and not _parents(o) and o.Visibility]
-        out = [b for b in bodies if b.Visibility] or ([] if loose else bodies)
-        out += loose
-    if export_option("Export 3D Curve features", True):
-        out += [o for o in doc.Objects if o not in out and _is_curve_feature(o)]
-    if export_option("Export sketch entities", False):
+                 and o.Visibility and _outside(o) and not _is_curve_feature(o)
+                 and not o.isDerivedFrom("Sketcher::SketchObject") and not o.isDerivedFrom("Part::Datum")
+                 and _own_body(o)]
+        meshes = _mesh_bodies(doc) if writer in MESH_WRITERS else []
+        out = [b for b in bodies if b.Visibility] or ([] if loose or groups or meshes else bodies)
+        out += loose + groups
+        # a mesh file has no levels: each body in the containers is written by itself, with its name and color. VRML
+        # draws what a body shows, its shape binders too: copies hold the body alone.
+        # VRML and glTF take the triangles of the screen: a copy can have its own.
+        if flat_copies is not None and writer not in (None, "partdxf", "partdwg", "image") and \
+                (writer in DRAWN or groups and _wants_flat(writer, groups, True, False, one)):
+            out = flat = _flatten_placed(doc, out, flat_copies, in_place=True, drawn=writer in DRAWN, lines=lines) or []
+        out += meshes
+    if tops or groups:
+        # the curves and sketches of components stand in other files and places. Without them (another file type)
+        # the lines of this file alone, as they are.
+        if asked:
+            return out + _lines_beside(doc, out, flat, lines, flat_copies, asked, in_place=not tops)
+        if _line_kinds(writer, False):
+            return out
+    if _shape_option(writer, STEP_CURVES):
+        from . import partlines
+        out += [o for o in doc.Objects if o not in out and partlines.kind(o) == "curve"]
+    if _shape_option(writer, STEP_SKETCHES):
         out += [o for o in doc.Objects if o not in out and o.isDerivedFrom("Sketcher::SketchObject") and o.Visibility]
     return out
+
+
+def _line_kinds(writer, asked=True):
+    """"curve" and "sketch", as the options for this STEP or IGES type say (asked) or both; () for any other type."""
+    if writer not in STEP_WRITERS and writer != "iges":
+        return ()
+    return tuple(k for key, k in ((STEP_CURVES, "curve"), (STEP_SKETCHES, "sketch"))
+                 if not asked or _shape_option(writer, key))
+
+
+def _lines_beside(doc, out, flat, lines, flat_copies, kinds, in_place):
+    """Copies of the 3D curves and sketches to write beside out: those of every component where it stands, and those
+    that stand by themselves in this file. A file with levels gets what its containers hold from FreeCAD itself."""
+    from . import exportguard, partlines
+    if not flat:
+        lines = []
+        _shown_bodies(out, in_place, lines)
+        lines = [entry for entry in lines if entry[2] is not None]
+    lines = list(lines) + [(o, partlines.place(o, App.Placement(), None), None) for o in doc.Objects
+                           if o not in out and partlines.kind(o) and _outside(o)]
+    exportguard.require([o for o, _shape, _home in lines if partlines.kind(o) in kinds], rebuild=False)
+    copies = partlines.copies(doc, lines, flat_copies, kinds)
+    for t, home in copies:
+        if not flat:
+            _LINE_HOME[id(t)] = (t, out[0])
+        elif home is not None and home < len(flat):
+            _LINE_HOME[id(t)] = (t, flat[home])
+    return [t for t, _home in copies]
+
+
+def whole(doc, writer="step214"):
+    """The whole model, for the commands that write or print it without Save As: the assembly, else every body shown
+    (mesh bodies too for a mesh writer)."""
+    return _top_assemblies(doc) or _solids(doc, writer)
 
 
 def _null_shape(o):
@@ -712,6 +1232,78 @@ def _null_shape(o):
         return o.Shape.isNull()
     except Exception:
         return True
+
+
+_GROUPS = ("App::Part", "App::LinkGroup", "App::Link")
+MESH_WRITERS = ("stl", "3mf", "mesh", "ply", "vrml")
+DRAWN = ("vrml", "gltf")
+IFC_WRITERS = ("ifc", "ifc23")
+# SolidWorks' list goes on with the names of other CAD and CAM systems, each with its own mix of entity types
+IGES_SURFACE_AS, IGES_REPRESENTATIONS = "IGESSurfaceRepresentation", ("STANDARD", "NURBS")
+# Part workbench features that go on with the shapes they are made of
+_TAKES = ("Part::Compound", "Part::Boolean", "Part::MultiFuse", "Part::MultiCommon", "Part::FilletBase",
+          "Part::Thickness", "Part::Refine", "Part::Reverse")
+
+
+def _outside(o):
+    """True when no container of its own file holds o (a Body, App::Part, assembly or link group), nor a simulation or
+    a CAM Job. A folder is no container, and neither is a sketch, plane, member or drawing that uses o."""
+    from . import solidbody
+    if o.getParentGeoFeatureGroup() is not None or solidbody._in_cam_job(o):
+        return False
+    return not any(p.TypeId == "App::LinkGroup" or (p.isDerivedFrom("App::DocumentObjectGroup") and
+                                                    not p.TypeId.startswith("App::DocumentObjectGroup"))
+                   for p in _parents(o))
+
+
+def _taken(o, seen=()):
+    """True when a later feature of the file goes on with o: o is no body of its own then, even where it still shows."""
+    for p in _parents(o):
+        if getattr(p, "BaseFeature", None) is o:
+            return True
+        if p.Name not in seen and any(p.isDerivedFrom(t) for t in _TAKES) and (
+                p.Visibility or _taken(p, seen + (o.Name,))):
+            return True
+    return False
+
+
+def _own_body(o):
+    """True for a solid or surface body of the part. One that did not rebuild counts: the check before writing names
+    it. The sheet of a section plane, a plane or a used-up surface does not."""
+    if "Invalid" in o.State or _null_shape(o):
+        return True
+    if _taken(o):
+        return False
+    from . import surfacebodies
+    return bool(o.Shape.Solids) or (surfacebodies.is_surface_body(o) and not surfacebodies._consumed(o))
+
+
+def _mesh_bodies(doc):
+    """The mesh bodies shown (an opened STL, Convert to Mesh Body)."""
+    return [o for o in doc.Objects if o.isDerivedFrom("Mesh::Feature") and o.Visibility and _outside(o)
+            and o.Mesh.CountFacets]
+
+
+def _check_meshes(doc, objs, writer):
+    """STEP, IGES and the other surface files cannot hold a mesh body: says so."""
+    if writer in MESH_WRITERS + ("image", "partpdf") or _top_assemblies(doc):
+        return
+    left = _mesh_bodies(doc)
+    if left and not objs:
+        raise RuntimeError("Cannot export %s to this file type. It is a mesh body. Save it as STL, 3MF, AMF or PLY, or "
+                           "convert it to a solid first." % left[0].Label)
+    for o in left:
+        App.Console.PrintWarning("FreeCAD: %s is a mesh body and is not in the exported file. STL, 3MF, AMF and PLY "
+                                 "can hold it.\n" % o.Label)
+
+
+def _shown_in(group):
+    """What a container, link group or assembly shows of what it holds."""
+    if group.TypeId == "App::LinkGroup":            # it has its own eye for each of them
+        eyes = list(group.VisibilityList or [])
+        return [k for i, k in enumerate(group.ElementList) if i >= len(eyes) or eyes[i]]
+    kids = [k for k in getattr(group, "Group", None) or [] if k.Visibility]
+    return [k for k in kids if not k.isDerivedFrom("Part::Feature") or k.TypeId == "PartDesign::Body" or not _taken(k)]
 
 
 def _parents(o):
@@ -755,7 +1347,8 @@ def _flatten(asm):
 
 
 FLAT = "FWFlat"           # x123: name of the temporary placed copies of a flat assembly export
-_FLAT_LABEL = {}         # wrapper identity -> (temporary feature, original instance label)
+_FLAT_LABEL = {}         # wrapper identity -> (temporary feature, original instance label, the body it copies)
+_LINE_HOME = {}          # wrapper identity -> (temporary curve or sketch, what it is written with: one file for both)
 
 
 def _comp_label(o):
@@ -763,34 +1356,130 @@ def _comp_label(o):
     return entry[1] if entry is not None and entry[0] is o else o.Label
 
 
+def _own_look(link):
+    """The appearance set on a component itself (Appearance > component), else None."""
+    from . import linkmat
+    vo = getattr(link, "ViewObject", None)
+    return linkmat.get(vo) if getattr(vo, "OverrideMaterial", False) else None
+
+
+def _material_name(o):
+    """The material of a body or component: the body's own, else its file's, "" for none."""
+    entry = _FLAT_LABEL.get(id(o))
+    if entry is not None and entry[0] is o:
+        o = entry[2]
+    try:
+        from . import material
+        o = o.getLinkedObject(True)
+        name = getattr(getattr(o, "ShapeMaterial", None), "Name", "")
+        if name and name.lower() != "default":
+            return name
+        return material.shown_name(material.of(o)[1])
+    except Exception as _fw_err:
+        _fw_log("saveas.py:material-name", _fw_err)
+        return ""
+
+
 def _comp_file(o):
-    """A component's part of a file-component.ext name: 'MmPart (1)' -> MmPart_1."""
-    return "".join(ch if ch.isalnum() else "_" for ch in _comp_label(o)).strip("_") or "Component"
+    """A component's part of a file name, as SolidWorks writes it: the component Pin A<1> is Pin A-1."""
+    # FreeCAD puts 001 after a label that is there twice (a component of a sub-assembly)
+    name = re.sub(r"\s*(?:<(\d+)>\d*|\((\d+)\))$", lambda m: "-" + (m[1] or m[2]), _comp_label(o))
+    return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(" .") or "Component"
 
 
-def _flatten_placed(doc, asm, flat_copies):
-    """x123: a flat export of an assembly wrote each part once, where the part itself sits: a part used twice came
-    out once (IGES / STL / 3MF / OBJ / AMF / VRML). Now one temporary copy per instance, at its place in the
-    assembly (sub-assemblies followed), named as the instance. The caller owns just these copies."""
+def _element_places(link):
+    """[(number, place)] of the shown copies of a link array, from the link; (None, no move) for a plain link."""
+    count = getattr(link, "ElementCount", 0)
+    if not count:
+        return [(None, App.Placement())]
+    # Show Elements on: each copy is an object with its own placement, and PlacementList does not count
+    places = [e.Placement for e in getattr(link, "ElementList", None) or []] or list(link.PlacementList)[:count]
+    places += [App.Placement()] * (count - len(places))
+    shown = list(getattr(link, "VisibilityList", None) or [])
+    return [(i, p) for i, p in enumerate(places) if i >= len(shown) or shown[i]]
+
+
+def _link_scale(link, index=None):
+    """The scale of a link, or of one copy of a link array, as a matrix; None for the usual 1:1. A negative one
+    mirrors the part."""
+    if index is None:
+        v = getattr(link, "ScaleVector", None)
+    else:
+        elements = getattr(link, "ElementList", None) or []
+        if elements:
+            v = getattr(elements[index], "ScaleVector", None)
+        else:
+            sizes = getattr(link, "ScaleList", None) or []
+            v = sizes[index] if index < len(sizes) else None
+    if v is None or max(abs(v.x - 1.0), abs(v.y - 1.0), abs(v.z - 1.0)) < 1e-9:
+        return None
+    m = App.Matrix()
+    m.scale(v)
+    return m
+
+
+def _scaled(shape, matrix):
+    """shape made larger, smaller or mirrored by matrix, with nothing left in its placement. The same size in every
+    direction keeps planes and round faces; different sizes turn them into splines, as FreeCAD's own link does."""
+    a, b, c = (App.Vector(*matrix.A[i:i + 3]) for i in (0, 4, 8))
+    long, even = a.Length, 1e-7 * a.Length
+    same = (abs(b.Length - long) < even and abs(c.Length - long) < even
+            and max(abs(a.dot(b)), abs(b.dot(c)), abs(c.dot(a))) < even * long)
+    if same:
+        out = shape.copy()
+        out.transformShape(matrix, True, True)
+        return out
+    return shape.transformGeometry(matrix)
+
+
+def _shown_bodies(tops, in_place=False, lines=None):
+    """[(name, shape, body, component's look, trail)]: every shown body under tops, where it stands.
+    lines: a list to fill with the 3D curves and sketches shown on the way, [(object, shape, number of the body in
+    the result it belongs to; None: a container holds it)].
+    in_place: tops are the containers, links and bodies of a part, and stand where they are.
+    trail: ((path, object, holder), ...) from the top down to the body. path is what getSubObject and a pick in the
+    view call it; holder is the container the object is in, or the link array it is a copy of."""
     import Part
+    from . import partlines
     out = []
 
     def leaf(o):
-        return o.TypeId == "PartDesign::Body" or (o.isDerivedFrom("Part::Feature") and not o.isDerivedFrom("App::Link")
-                                                  and o.TypeId != "Assembly::AssemblyObject")
+        if o.TypeId == "PartDesign::Body":
+            return True
+        return (o.isDerivedFrom("Part::Feature") and not o.isDerivedFrom("Sketcher::SketchObject")
+                and not o.isDerivedFrom("Part::Datum") and not _is_curve_feature(o))
 
-    def walk(o, pl, label, depth):
+    def walk(o, pl, label, depth, trail, linked_in=False, look=None, grow=None):
+        """pl: where o's parent stands. linked_in: o is the target of a link, whose own placement (in pl already)
+        takes the place of o's. look: the appearance set on the component (the outermost one counts).
+        grow: a scaled link was passed on the way; the whole way down to its target, as a matrix. pl starts there."""
         if o is None or depth > 12:
             return
         linked = getattr(o, "LinkedObject", None) if o.isDerivedFrom("App::Link") else None
         if linked is not None:
-            try:
-                if getattr(o, "ViewObject", None) is not None and not o.ViewObject.Visibility:
-                    return              # a hidden component: not in the export (as SolidWorks)
-            except Exception as _fw_err:
-                _fw_log("saveas.py:flat-vis", _fw_err)
+            # a hidden component is not in the export (as SolidWorks): _shown_in left it out. A link shows its target
+            # whatever the target's own eye says.
             target = linked[0] if isinstance(linked, tuple) else linked
-            walk(target, pl.multiply(o.Placement), o.Label, depth + 1)
+            look = look or _own_look(o)
+            own = App.Placement() if linked_in else o.Placement
+            size = _link_scale(o)
+            for i, place in _element_places(o):
+                step = trail if i is None else trail + (("%s%d." % (trail[-1][0], i), o, o),)
+                there, big = pl.multiply(own), grow
+                for more, by in ((App.Placement(), size), (place, None if i is None else _link_scale(o, i))):
+                    there = there.multiply(more)
+                    if by is not None:
+                        way = there.toMatrix() * by
+                        there, big = App.Placement(), way if big is None else big * way
+                first, moved = len(out), getattr(o, "LinkTransform", False)
+                walk(target, there, label or o.Label, depth + 1, step, not moved, look, big)
+                if lines is not None:
+                    part, more = partlines.beside(target, tops[0].Document)
+                    base = there if moved else there.multiply(part.Placement.inverse())
+                    lines.extend((c, partlines.place(c, base, big), first if len(out) > first else None) for c in more)
+            return
+        if lines is not None and depth and partlines.kind(o):
+            lines.append((o, partlines.place(o, pl if not linked_in else pl.multiply(o.Placement.inverse()), grow), None))
             return
         if leaf(o):
             try:
@@ -798,31 +1487,68 @@ def _flatten_placed(doc, asm, flat_copies):
                 if sh.isNull():
                     return
                 sh = sh.copy()
-                sh.Placement = pl.multiply(sh.Placement)
-                out.append((label or o.Label, sh, o))
+                sh.Placement = pl if linked_in else pl.multiply(sh.Placement)
+                if grow is not None:
+                    sh = _scaled(sh, grow)
+                out.append((label or o.Label, sh, o, look, trail))
+                if lines is not None:
+                    at = pl if linked_in else pl.multiply(o.Placement)
+                    lines.extend((c, partlines.place(c, at, grow), len(out) - 1) for c in partlines.in_body(o))
             except Exception as _fw_err:
                 _fw_log("saveas.py:flat-shape", _fw_err)
             return
-        if o.TypeId in ("Assembly::AssemblyObject", "App::Part") or o.isDerivedFrom("App::Part"):
-            inner = pl.multiply(o.Placement) if depth else pl      # the top assembly's own place is the origin
-            for k in list(getattr(o, "Group", []) or []):
-                walk(k, inner, None, depth + 1)
+        if o.TypeId in ("Assembly::AssemblyObject", "App::LinkGroup") or o.isDerivedFrom("App::Part"):
+            inner = pl.multiply(o.Placement) if depth and not linked_in else pl     # the top assembly's own place is the origin
+            for k in _shown_in(o):
+                walk(k, inner, None, depth + 1, trail + (("%s%s." % (trail[-1][0], k.Name), k, o),), look=look,
+                     grow=grow)
 
-    walk(asm, App.Placement(), None, 0)
-    if len(out) < 2:
-        return None             # nothing gained over the bodies themselves
+    for top in tops:
+        walk(top, App.Placement(), None, 1 if in_place else 0, (("", top, None),))
+    return out
+
+
+def _flatten_placed(doc, tops, flat_copies, in_place=False, drawn=False, lines=None):
+    """x123: a flat export of an assembly wrote each part once, where the part itself sits: a part used twice came
+    out once (IGES / STL / 3MF / OBJ / AMF / VRML). Now one temporary copy per instance, at its place in the
+    assembly (sub-assemblies followed), named as the instance. The caller owns just these copies.
+    in_place: tops are the containers, links and bodies of a part, and stand where they are.
+    drawn: the writer takes the triangles of the screen, so they must miss nothing.
+    lines: as _shown_bodies fills it."""
+    from . import exportguard, meshsafe
+    exportguard.fresh(tops)
+    out = _shown_bodies(tops, in_place, lines)
+    if not out:
+        return None
+    # a copy has no history: a part that did not rebuild can only be seen here
+    exportguard.require([o for _label, _sh, o, *_rest in out], rebuild=False)
     # The list returned to _solids may be extended with real sketches and
     # curves. Keep the cleanup records separate from the export selection.
-    temps = []
-    for label, sh, src in out:
-        t = doc.addObject("Part::Feature", FLAT)
+    temps, fits = [], {}
+    for label, sh, src, look, _trail in out:
+        t = doc.addObject("Part::FeaturePython", FLAT)
         flat_copies.append((t.Name, t))
+        _UnitLinkProxy(t)           # may carry the component's own name
+        if t.ViewObject is not None:
+            t.ViewObject.Proxy = 0
+            if not drawn:
+                t.ViewObject.Visibility = False         # else each copy gets the triangles of a picture nobody sees
+            if drawn and sh.Faces:
+                for prop in ("Deviation", "AngularDeflection"):         # as fine as the model is on the screen
+                    if hasattr(src.ViewObject, prop):
+                        setattr(t.ViewObject, prop, getattr(src.ViewObject, prop))
+                key = (src.Document.Name, src.Name)
+                if key not in fits:
+                    fits[key] = meshsafe.view_settings(sh, t.ViewObject)
+                if fits[key] is not None:
+                    t.ViewObject.Deviation, t.ViewObject.AngularDeflection = fits[key]
+                    sh = sh.copy(True, False)       # without the triangles it has
         t.Shape = sh
         t.Label = label
-        _FLAT_LABEL[id(t)] = (t, label)
+        _FLAT_LABEL[id(t)] = (t, label, src)
         try:
             if t.ViewObject is not None and src.ViewObject is not None:
-                t.ViewObject.ShapeAppearance = src.ViewObject.ShapeAppearance
+                t.ViewObject.ShapeAppearance = (look,) if look is not None else src.ViewObject.ShapeAppearance
         except Exception as _fw_err:
             _fw_log("saveas.py:flat-colour", _fw_err)
         temps.append(t)
@@ -836,6 +1562,7 @@ def _drop_export_features(doc, owned):
     from . import scratchdoc
     for name, obj in reversed(owned):
         _FLAT_LABEL.pop(id(obj), None)
+        _LINE_HOME.pop(id(obj), None)
         try:
             # A nested dialog can close a model or reuse a feature name.
             if scratchdoc.is_open(doc) and doc.getObject(name) is obj:
@@ -845,37 +1572,190 @@ def _drop_export_features(doc, owned):
     # Do not restore an old GUI flag. A real edit can follow the preview.
 
 
-def _split_periodic(objs, doc, owned):
-    """Split periodic faces: a copy of each shape with its periodic faces cut at the half-period
-    (SolidWorks writes such faces in two halves). Returns temporary objects to export, cleaned up by the caller."""
+def _points_on(f):
+    """Points of the face f, one after the other: first a few of its middle, then those of its mesh."""
+    u0, u1, v0, v1 = f.ParameterRange
+    for a, b in ((0.5, 0.5), (0.2, 0.3), (0.8, 0.7), (0.3, 0.8), (0.7, 0.2)):
+        u, v = u0 + a * (u1 - u0), v0 + b * (v1 - v0)
+        if f.isPartOfDomain(u, v):
+            yield f.valueAt(u, v)
+    pts, tris = f.tessellate(0.5)                       # near the face will do
+    tris = sorted(tris, key=lambda t: (pts[t[1]] - pts[t[0]]).cross(pts[t[2]] - pts[t[0]]).Length, reverse=True)
+    for t in tris[:5]:
+        yield (pts[t[0]] + pts[t[1]] + pts[t[2]]) / 3.0
+
+
+def _face_under(f, faces, boxes):
+    """The number of the face that f is a piece of. A point on an edge lies on two of them (the middle of a half disc):
+    the next one is asked then."""
     import Part
-    temps = []
+    first = 0
+    for k, p in enumerate(_points_on(f)):
+        # only faces that can hold the point: to measure to all 69 of a part for each piece took 22 s
+        near = [n for n, box in enumerate(boxes) if box.isInside(p)] or range(len(faces))
+        if len(near) == 1:
+            return near[0]
+        far = sorted((faces[n].distToShape(Part.Vertex(p))[0], n) for n in near)
+        if far[1][0] - far[0][0] > 1e-4:
+            return far[0][1]
+        if k == 0:
+            first = far[0][1]
+    return first
+
+
+def _split_look(src, old, tmp, new):
+    """The colours of src on its split copy tmp: one for the whole body, or the colour of the face each piece is from."""
+    try:
+        looks = tuple(src.ViewObject.ShapeAppearance)
+        if len(looks) > 1 and len(looks) == len(old.Faces):
+            faces = old.Faces
+            whole = {f.hashCode(): i for i, f in enumerate(faces)}
+            boxes, picked = [f.BoundBox for f in faces], []
+            for box in boxes:
+                box.enlarge(0.5 + 0.02 * box.DiagonalLength)        # a shown face has the box of its mesh, a little too small
+            for f in new.Faces:
+                i = whole.get(f.hashCode())
+                if i is None:
+                    i = _face_under(f, faces, boxes)
+                picked.append(looks[i])
+            looks = tuple(picked)
+        else:
+            looks = looks[:1]
+        if looks:
+            tmp.ViewObject.ShapeAppearance = looks
+    except Exception as _fw_err:
+        _fw_log("saveas.py:split-colour", _fw_err)
+
+
+def _shares_faces(o, sh):
+    """True when a body painted face by face has one face at two places, as the two ends of a plain extrusion are.
+    FreeCAD's STEP and IGES writer takes them for one face and mixes their colors up: only a copy keeps them apart."""
+    if o.ViewObject is None or len(getattr(o.ViewObject, "ShapeAppearance", ())) < 2:
+        return False
+    alike = {}          # one face has the same range at both places: only such faces need a closer look
+    for face in sh.Faces:
+        at = tuple(round(v, 9) for v in face.Placement.toMatrix().A)
+        alike.setdefault((len(face.Edges), face.ParameterRange), {}).setdefault(at, []).append(face)
+    return any(a.isPartner(b) for moved in alike.values()
+               for one, two in itertools.combinations(moved.values(), 2) for a in one for b in two)
+
+
+def _split_once(o, sh, known, split=None):
+    """stepdomes.split(sh), or split(sh), done once for all the copies of a body in an assembly: 60 equal plates took a minute."""
+    from . import stepdomes
+    split = split or stepdomes.split
+    src = _FLAT_LABEL.get(id(o), (None, None, None))[2]
+    if src is None:
+        return split(sh)
+    key, corners = (src.Document.Name, src.Name), [v.Point for v in sh.Vertexes]
+    for first, points, cut in known.setdefault(key, []):
+        move = sh.Placement.multiply(first.Placement.inverse())
+        # a scaled or mirrored component is another shape
+        if len(points) == len(corners) and len(first.Faces) == len(sh.Faces) and abs(first.Area - sh.Area) <= 1e-9 * sh.Area \
+                and all((move.multVec(p) - q).Length < 1e-7 for p, q in zip(points, corners)) \
+                and (move.multVec(first.CenterOfGravity) - sh.CenterOfGravity).Length < 1e-6 * sh.BoundBox.DiagonalLength:
+            if cut is None:
+                return None
+            again = cut.copy(True, False)
+            again.Placement = move.multiply(cut.Placement)
+            return again
+    cut = split(sh)
+    known[key].append((sh, corners, cut))
+    return cut
+
+
+def _nurbs(sh, cut):
+    """(cut with every face and edge a B-spline, a shape with its faces in the same order). In some places the halves of
+    a ring cannot be turned into B-splines, and those of a ball come out bad: read back, one is gone. The whole one
+    can, and is cut after that. Of several solids each is done for itself."""
+    from . import stepdomes
+    if sh.ShapeType in ("Compound", "CompSolid") and sh.Solids and stepdomes.holed_round(sh):
+        import Part
+        new = Part.makeCompound([stepdomes.as_splines(s) if s.ShapeType == "Solid" and stepdomes.holed_round(s)
+                                 else _nurbs(s, stepdomes.split(s) or s)[0] for s in sh.childShapes()])
+        return new, new
+    sound = cut.isValid()
+    for whole in (False, True):
+        try:
+            # toNurbs of a shape with the mesh it is shown by can end FreeCAD
+            new = (sh if whole else cut).copy(True, False).toNurbs()
+            if whole:
+                new = stepdomes.split(new)
+            for mend in (False, True):
+                if new is None or len(new.Faces) != len(cut.Faces):
+                    break
+                if mend:
+                    new.fix(1e-7, 1e-7, 1e-3)       # an outline that lies a little beside its face
+                if not sound or new.isValid() and _same_rounds(new, cut, whole):
+                    return new, new if whole else cut
+        except Exception as error:
+            App.Console.PrintLog("FreeCAD: NURBS: %s\n" % error)
+    raise ValueError("no valid NURBS shape")
+
+
+def _same_rounds(new, cut, whole):
+    """False when a face of a ball or ring got larger or smaller as a B-spline: beside a hole its outline can run the wrong
+    way round. The shape counts as valid then, only its mesh shows it. whole: the faces come in another order."""
+    import Part
+    pairs = [(a, b) for a, b in zip(new.Faces, cut.Faces) if isinstance(b.Surface, (Part.Sphere, Part.Toroid))]
+    if not pairs:
+        return True
+    pairs = [(new, cut)] if whole else pairs
+    return all(abs(_mesh_area(a) - _mesh_area(b)) <= 0.003 * _mesh_area(b) for a, b in pairs)
+
+
+def _mesh_area(face):
+    points, triangles = face.copy(True, False).tessellate(face.BoundBox.DiagonalLength / 1000.0)
+    return sum((points[j] - points[i]).cross(points[k] - points[i]).Length for i, j, k in triangles) / 2.0
+
+
+def _split_periodic(objs, doc, owned, step, halves=True, nurbs=False):
+    """Split periodic faces: a copy of each shape with its periodic faces cut at the half-period
+    (SolidWorks writes such faces in two halves). halves off: only what a STEP or an IGES file cannot hold otherwise.
+    nurbs: every face and edge of the copy is a B-spline. Returns temporary objects to export, cleaned up by the caller."""
+    from . import stepdomes
+    temps, known, holed = [], {}, {}
+
+    def copy_of(o, nurbs):
+        sh = o.Shape
+        if halves or nurbs:
+            cut = _split_once(o, sh, known)
+        elif step:
+            cut = stepdomes.split(sh) if stepdomes.needs_halves(sh) else None
+        else:
+            cut = stepdomes.split(sh, _iges_halves)
+        apart = not nurbs and _shares_faces(o, cut or sh)
+        if cut is None and not nurbs and not apart:
+            return
+        cut = cut or sh
+        like = cut          # the faces of a copy come in the same order
+        if nurbs and sh.Solids and stepdomes.holed_round(sh):
+            new = like = _split_once(o, sh, holed, stepdomes.as_splines if sh.ShapeType == "Solid" else lambda s: _nurbs(s, cut)[0])
+        elif nurbs:
+            new, like = _nurbs(sh, cut)
+        else:
+            new = cut.copy() if apart else cut
+        tmp = doc.addObject("Part::FeaturePython", "ExportSplit")
+        owned.append((tmp.Name, tmp))
+        _UnitLinkProxy(tmp)         # the body's own name: a second "Pin" was written as "Pin001"
+        tmp.ViewObject.Proxy = 0
+        tmp.ViewObject.Visibility = False
+        tmp.Shape = new
+        tmp.Label = o.Label
+        _split_look(o, sh, tmp, like)
+        temps.append((o, tmp))
+
     for o in objs:
         if o.TypeId in ("App::Part", "Assembly::AssemblyObject") or o.isDerivedFrom("App::Link"):
             continue        # a container: one split copy of it would flatten its structure in the file
-        try:
-            sh = o.Shape
-            cutters = []
-            for face in sh.Faces:
-                surf = face.Surface
-                if getattr(surf, "isUPeriodic", lambda: False)():
-                    u0, u1, v0, v1 = face.ParameterRange
-                    cutters.append(Part.Edge(surf.uIso((u0 + u1) / 2.0).trim(v0, v1)))
-                elif getattr(surf, "isVPeriodic", lambda: False)():
-                    u0, u1, v0, v1 = face.ParameterRange
-                    cutters.append(Part.Edge(surf.vIso((v0 + v1) / 2.0).trim(u0, u1)))
-            if not cutters:
-                continue
-            res = sh.generalFuse(cutters)[0]
-            solids = res.Solids or res.Shells or res.Faces
-            new = Part.makeCompound(solids) if len(solids) != 1 else solids[0]
-            tmp = doc.addObject("Part::Feature", "ExportSplit")
-            owned.append((tmp.Name, tmp))
-            tmp.Shape = new
-            tmp.Label = o.Label
-            temps.append((o, tmp))
-        except Exception as error:
-            App.Console.PrintLog("FreeCAD: split periodic faces on %s: %s\n" % (o.Label, error))
+        for way in ((True, False) if nurbs else (False,)):      # a half ring can fail as NURBS: still in halves then, else the file loses it
+            try:
+                copy_of(o, way)
+                break
+            except Exception as error:
+                if way:
+                    App.Console.PrintWarning("%s: its surfaces could not be turned into NURBS and are written as they are.\n" % o.Label)
+                App.Console.PrintLog("FreeCAD: split periodic faces on %s: %s\n" % (o.Label, error))
     return temps
 
 
@@ -953,6 +1833,9 @@ def _step(objs, path, scheme):
         except Exception:
             import Import
             Import.export(objs, path)
+        import Part
+        from . import stepdomes
+        stepdomes.try_mend(path, [Part.getShape(o) for o in objs])
     finally:
         for k, v in zip(STEP_SCHEME_KEYS, kept):
             if v:
@@ -1124,7 +2007,17 @@ def to_dwg(dxf, dwg):
         os.remove(out)
     if convert is None or not convert(dxf, out) or not os.path.isfile(out):
         raise RuntimeError("the DWG converter did not write the file")
-    os.replace(out, dwg)
+    try:
+        os.replace(out, dwg)
+    except OSError:                 # dwg is on another drive than the folder for temporary files
+        import shutil
+        beside = "%s.%d.new" % (dwg, os.getpid())
+        try:
+            shutil.copyfile(out, beside)
+            os.replace(beside, dwg)
+        finally:
+            if os.path.exists(beside):
+                os.remove(beside)
     return dwg
 
 
@@ -1201,6 +2094,42 @@ def _with_static(key, value, fn):
         put(key, old or (b"MM" if key.endswith(b".unit") else value))
 
 
+_STEP_CONVERTS = []
+
+
+def _step_converts():
+    """True when OpenCASCADE itself turns the model's millimetres into the STEP file's unit (FreeCAD 26.3's does,
+    FreeCAD 1.1.4's only named the unit). Scaling the model as well made an inch part 25.4 times too small, so it is
+    measured once on a 25.4 mm cube: its corners are at 1 or at 25.4."""
+    if _STEP_CONVERTS:
+        return _STEP_CONVERTS[0]
+    import tempfile
+    from . import scratchdoc
+    active, folder = App.ActiveDocument, tempfile.mkdtemp(prefix="fw-unit-")
+    path = os.path.join(folder, "cube.step")
+    scratch = scratchdoc.new("FwUnitCheck")     # in the model's units: another unit would change the model's
+    try:
+        cube = scratch.addObject("Part::Box", "Cube")
+        cube.Length = cube.Width = cube.Height = 25.4
+        scratch.recompute()
+        _with_static(b"write.step.unit", b"INCH", lambda: _step([cube], path, STEP_WRITERS["step214"]))
+        with open(path, encoding="utf-8", errors="replace") as f:
+            points = re.findall(r"CARTESIAN_POINT\s*\(\s*'[^']*'\s*,\s*\(([^)]*)\)", f.read())
+        largest = max(abs(float(v)) for p in points for v in p.split(","))
+        _STEP_CONVERTS.append(largest < 5.0)
+    finally:
+        scratchdoc.close_temporary(scratch)
+        if active is not None and App.ActiveDocument is not active:
+            App.setActiveDocument(active.Name)
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+            os.rmdir(folder)
+        except OSError as error:
+            _fw_log("saveas.py:unit check", error)
+    return _STEP_CONVERTS[0]
+
+
 class _UnitLinkProxy:
     """The temporary link of a unit export carries its object's own label (it is gone after the export)."""
     def __init__(self, obj=None):
@@ -1235,29 +2164,58 @@ def _name_products(doc, done=None):
     except Exception as _fw_err:
         _fw_log("saveas.py:_name_products", _fw_err)
         return done
-    seen = set()
-    for asm in [o for o in doc.Objects if o.TypeId == "Assembly::AssemblyObject"]:
+
+    def of_file(o):
+        return os.path.splitext(os.path.basename(o.Document.FileName or ""))[0] or o.Document.Label
+
+    def own(o):
+        return o.Label.split("^")[0]            # a virtual part or assembly: Plate^Asm
+
+    def call(o, name):
+        if not name or o.Label == name:
+            return
+        old = o.Label
         try:
-            comps = ac.components(asm)
+            o.Label = name
+            done.append((o.Document, o.Name, o, old, o.Label))
         except Exception as _fw_err:
-            _fw_log("saveas.py:_name_products comps", _fw_err)
+            _fw_log("saveas.py:_name_products label", _fw_err)
+
+    top = ac.assembly_of(doc)
+    waiting = [(o, o is top) for o in doc.Objects if o.TypeId == "Assembly::AssemblyObject"]
+    seen, homes = set(), []
+    while waiting:          # (object, it is what its file holds), with the parts of the subassemblies
+        target, whole = waiting.pop(0)
+        key = (target.Document.Name, target.Name)
+        if key in seen:
             continue
-        for c in comps:
-            target = c.getLinkedObject(True) if hasattr(c, "getLinkedObject") else None
-            if target is None or target.TypeId == "Assembly::AssemblyObject" or id(target) in seen:
+        seen.add(key)
+        if target.TypeId == "Assembly::AssemblyObject":
+            if target.Document not in homes:
+                homes.append(target.Document)
+            try:
+                for c in ac.components(target):
+                    o = c.LinkedObject if c.TypeId == "Assembly::AssemblyLink" else c.getLinkedObject(True)
+                    while o is not None and o.TypeId == "Assembly::AssemblyLink":
+                        o = o.LinkedObject
+                    if o is not None:
+                        waiting.append((o, o.Document is not target.Document))
+            except Exception as _fw_err:
+                _fw_log("saveas.py:_name_products comps", _fw_err)
+        call(target, of_file(target) if whole else own(target))
+    for home in homes:      # a subassembly is written as an assembly of its own at each place: Gearbox, Gearbox-2
+        count = {}
+        for link in home.Objects:
+            if link.TypeId != "Assembly::AssemblyLink":
                 continue
-            seen.add(id(target))
-            if target.Document is doc:
-                name = target.Label.split("^")[0]         # a virtual part: Plate^Asm
-            else:
-                name = os.path.splitext(os.path.basename(target.Document.FileName or ""))[0] or target.Document.Label
-            if name and target.Label != name:
-                owner, key, old = target.Document, target.Name, target.Label
-                try:
-                    target.Label = name
-                    done.append((owner, key, target, old, target.Label))
-                except Exception as _fw_err:
-                    _fw_log("saveas.py:_name_products label", _fw_err)
+            sub = link.LinkedObject
+            while sub is not None and sub.TypeId == "Assembly::AssemblyLink":
+                sub = sub.LinkedObject              # the subassembly of a subassembly
+            if sub is None:
+                continue
+            name = of_file(sub) if sub.Document is not home and sub is ac.assembly_of(sub.Document) else own(sub)
+            count[name] = count.get(name, 0) + 1
+            call(link, name if count[name] == 1 else "%s-%d" % (name, count[name]))
     return done
 
 
@@ -1344,33 +2302,132 @@ def _curves_object(doc, objs, owned):
     return o
 
 
+_WRITER_ROWS = {"ExportKeepPlacement": True, "ExportHiddenObject": False}
+
+
 def _keep_placement(fn):
     """fh237: SolidWorks writes a part where it sits in the model. FreeCAD's STEP/IGES writer drops the placement
-    of a single object unless its Keep placement setting is on, so it is on for this export and put back after."""
+    of a single object unless its Keep placement setting is on, so it is on for this export and put back after.
+    Its Export hidden objects setting is off for the export: a hidden component was written to STEP and glTF, and to
+    no other type."""
     g = App.ParamGet("User parameter:BaseApp/Preferences/Mod/Import")
-    had = "ExportKeepPlacement" in (g.GetBools() or [])
-    old = g.GetBool("ExportKeepPlacement", False)
-    g.SetBool("ExportKeepPlacement", True)
+    kept = {k: g.GetBool(k, False) for k in g.GetBools() or [] if k in _WRITER_ROWS}
+    for key, on in _WRITER_ROWS.items():
+        g.SetBool(key, on)
     try:
         return fn()
     finally:
-        if had:
-            g.SetBool("ExportKeepPlacement", old)
-        else:
-            g.RemBool("ExportKeepPlacement")
+        for key in _WRITER_ROWS:
+            if key in kept:
+                g.SetBool(key, kept[key])
+            else:
+                g.RemBool(key)
 
 
-def _solid_export(doc, objs, path, writer):
+def _step_wires(doc, objs, owned, named, cs):
+    """Output as > Wireframe geometry: the edges of each body or component, without faces."""
+    import Part
+    out, factor = [], _wire_scale(doc)
+    for o in objs:
+        shape = Part.getShape(o)
+        if shape.isNull() or not shape.Edges:
+            continue
+        shape.Placement = _placed(o, cs or App.Placement())
+        edges = Part.makeCompound([e.copy() for e in shape.Edges])
+        if factor:
+            edges.scale(factor)
+        wire = doc.addObject("Part::FeaturePython", "FwWireExport")
+        owned.append((wire.Name, wire))
+        _UnitLinkProxy(wire)
+        wire.Shape = edges
+        wire.Label = named if named and len(objs) == 1 else _comp_label(o)
+        out.append(wire)
+    if not out:
+        raise RuntimeError("nothing to export")
+    return out
+
+
+def _wire_scale(doc):
+    """The factor the file's unit needs where OpenCASCADE does not convert by itself, None where it does."""
+    unit = export_unit(doc)
+    return 1.0 / unit[1] if unit and not _step_converts() else None
+
+
+def _needs_step_root(source, occurrence):
+    """Only a placed container needs an extra root, never a simple solid."""
+    if occurrence.Placement.isIdentity():
+        return False
+    if source.isDerivedFrom("App::Link"):
+        if source.ElementCount:
+            return True
+        source = source.getLinkedObject(True)
+    return source is not None and source.TypeId in ("App::Part", "App::LinkGroup", "Assembly::AssemblyObject")
+
+
+def _placed_root(doc, link, helpers, suffix=""):
+    """An extra level around link: FreeCAD's writers leave out the place of a container that is written alone."""
+    root = doc.addObject("App::Part", "FwStepRoot")
+    helpers.append((root.Name, root))
+    root.Label = link.Label + suffix
+    root.addObject(link)
+    link.Visibility = True
+    doc.recompute([root])
+    return root
+
+
+def _gltf(doc, objs, path):
+    """glTF, each body where it stands. FreeCAD writes a file with nothing in it for one body that stands away from
+    the origin when it keeps the place, and puts the body at the origin when it does not."""
+    import ImportGui
+    helpers = []
+    try:
+        if len(objs) == 1 and not objs[0].Placement.isIdentity():
+            objs = [_placed_root(doc, _unit_links(doc, objs, 1.0, helpers, cs=App.Placement())[0], helpers)]
+        _keep_placement(lambda: ImportGui.export(objs, path))
+    finally:
+        _drop_export_features(doc, helpers)
+
+
+def write_one(doc, path, writer="step214", objs=None):
+    """The whole model (or objs) in one STEP or IGES file, where it stands and in the document's units: for the
+    commands beside Save As (Share, Publish STEP 242, Task Scheduler...), which need that one file and ask nothing."""
+    from . import exportguard, importloss
+    if objs is None:
+        for obj in doc.Objects:
+            importloss.require_complete(obj)
+    flat_copies = []
+    with _NoEdit():
+        try:
+            objs = objs or _solids(doc, writer, flat_copies=flat_copies, one=True)
+            exportguard.require(objs)
+            _check_meshes(doc, objs, writer)
+            if not objs or all(_no_shape(o) for o in objs):
+                raise RuntimeError("nothing to export")
+            _solid_export(doc, objs, path, writer, single=True)
+        finally:
+            _drop_export_features(doc, flat_copies)
+    return path
+
+
+def _solid_export(doc, objs, path, writer, single=None):
     """STEP/IGES with SolidWorks' Export options: split periodic faces, trim accuracy, and an assembly
     saved as one file or one file per component."""
-    single = export_option("Save all components of an assembly in one file", True)
+    step = writer in STEP_WRITERS
+    # Wireframe is a row of Save As: the one file of another command (write_one) holds the solids
+    wires = step and single is None and paths.params().GetBool(STEP_WIRE, False)
+    curved = writer == "iges" and single is None and iges_wireframe()
+    if single is None:
+        single = not step_option(STEP_SEPARATE) if step else \
+            export_option("Save all components of an assembly in one file", True)
     parts = _component_parts(doc, objs, path, single)
     plan = _review_split(doc, parts)
     if plan is False:
         return False
     owned = []
     try:
-        temps = _split_periodic(objs, doc, owned) if export_option("Split periodic faces", True) else []
+        halves = _shape_option(writer, STEP_SPLIT)
+        nurbs = writer == "iges" and iges_nurbs()
+        temps = _split_periodic(objs, doc, owned, step, halves, nurbs)
         swap = {id(o): t for o, t in temps}
         groups = [(p, [swap.get(id(o), o) for o in group]) for p, group in parts]
         objs = [swap.get(id(o), o) for o in objs]
@@ -1383,22 +2440,40 @@ def _solid_export(doc, objs, path, writer):
         def write_piece(p, group):
             helpers = []
             try:
-                if writer in STEP_WRITERS:
+                if wires:
+                    edges = _step_wires(doc, group, helpers, named, cs)
+                    return _with_static(b"write.step.unit", unit and unit[0],
+                                        lambda: _step(edges, p, STEP_WRITERS[writer]))
+                if step:
                     labels = [named] if named and len(group) == 1 else None
                     # A single STEP object still needs its scaled placement.
-                    links = _unit_links(doc, group, unit[1] if unit else 1.0,
+                    links = _unit_links(doc, group, unit[1] if unit and not _step_converts() else 1.0,
                                         helpers, labels, cs or App.Placement())
+                    # The native writer drops an assembly root's placement when
+                    # it is the only selection. Carry it on an occurrence instead.
+                    if len(links) == 1 and _needs_step_root(group[0], links[0]):
+                        links = [_placed_root(doc, links[0], helpers, " (STEP)")]
                     return _with_static(b"write.step.unit", unit and unit[0],
                                         lambda: _step(links or group, p, STEP_WRITERS[writer]))
-                if writer == "iges" and iges_wireframe() and not iges_surfaces():
+                if curved and not iges_surfaces():
                     return _with_static(b"write.iges.unit", unit and unit[0], lambda: _iges_wireframe(group, p))
-                import Import
-                curves = _curves_object(doc, group, helpers) if writer == "iges" and iges_wireframe() else None
-                moved = _unit_links(doc, group, 1.0, helpers, cs=cs) if cs is not None else []
+                try:
+                    import ImportGui as igs
+                except ImportError:         # FreeCAD without a window: no colors
+                    import Import as igs
+                curves = _curves_object(doc, group, helpers) if curved else None
+                alone = len(group) == 1 and _needs_step_root(group[0], group[0])
+                moved = _unit_links(doc, group, 1.0, helpers, cs=cs or App.Placement()) if cs is not None or alone else []
+                places = [m.Placement for m in moved]
+                if alone and _needs_step_root(group[0], moved[0]):
+                    moved = [_placed_root(doc, moved[0], helpers)]
                 items = (moved or group) + ([curves] if curves else [])
-                return _with_static(b"write.iges.brep.mode", iges_brep_mode(),
+                done = _with_static(b"write.iges.brep.mode", iges_brep_mode(),
                                     lambda: _with_static(b"write.iges.unit", unit and unit[0],
-                                                         lambda: Import.export(items, p)))
+                                                         lambda: igs.export(items, p)))
+                from . import igeslook
+                igeslook.put(p, group, places)
+                return done
             finally:
                 _drop_export_features(doc, helpers)
 
@@ -1409,9 +2484,11 @@ def _solid_export(doc, objs, path, writer):
                 return None
             return _publish_parts(groups, write_piece, *plan)
         try:
+            from . import partlines
             if writer in STEP_WRITERS:
                 _name_products(doc, renamed)
-            return _with_precision(lambda: _keep_placement(go))
+            with partlines.hidden(objs, _line_kinds(writer)):
+                return _with_precision(lambda: _keep_placement(go))
         finally:
             _unname_products(renamed)
     finally:
@@ -1422,6 +2499,11 @@ def iges_brep_mode():
     """System Options > Export > IGES > Output as: b"BRep" (Manifold Solid, type 186) or b"Faces" (Trimmed Surface, 144)."""
     mode = App.ParamGet("User parameter:BaseApp/Preferences/Mod/Part/IGES").GetInt("BrepMode", 0)
     return b"BRep" if mode == 1 else b"Faces"
+
+
+def iges_nurbs():
+    """System Options > Export > IGES > Surface representation: NURBS, every surface as type 128."""
+    return paths.params().GetString(IGES_SURFACE_AS, IGES_REPRESENTATIONS[0]) == "NURBS"
 
 
 def iges_wireframe():
@@ -1463,33 +2545,129 @@ def _iges_wireframe(objs, path):
     Part.makeCompound(edges).exportIges(path)
 
 
-def stl_settings():
+def stl_settings(keys=STL_KEYS):
+    """(binary, resolution name, deviation mm, angle deg) of STL, or of PLY with PLY_KEYS."""
     p = paths.params()
-    res = p.GetString(STL_RESOLUTION, "Fine")
+    res = p.GetString(keys["resolution"], "Fine")
     if res in RESOLUTIONS:
         dev, ang = RESOLUTIONS[res]
     else:
-        dev, ang = p.GetFloat(STL_DEVIATION, 0.05), p.GetFloat(STL_ANGLE, 10.0)
-    return p.GetBool(STL_BINARY, True), res, dev, ang
+        dev, ang = p.GetFloat(keys["deviation"], 0.05), p.GetFloat(keys["angle"], 10.0)
+    return p.GetBool(keys["binary"], True), res, dev, ang
 
 
 def stl_flags():
     p = paths.params()
-    return {"unit": p.GetString(STL_UNIT, "Millimeters"), "info": p.GetBool(STL_INFO, False),
+    return {"unit": p.GetString(STL_UNIT, "Millimeters"), "info": p.GetBool(STL_INFO, True),
             "preview": p.GetBool(STL_PREVIEW, False), "keep": p.GetBool(STL_KEEP_SPACE, False),
             "single": p.GetBool(STL_SINGLE, STL_SINGLE_DEFAULT)}
 
 
-def _stl_mesh(objs, dev, ang):
+MAX_FACETS = 3000000
+
+
+class FacetLimit(RuntimeError):
+    """The Maximum Size picked gives more triangles than MAX_FACETS."""
+
+
+def facet_limit():
+    """Define Maximum Facet Size: the longest side a triangle may have in mm, 0 when it is off."""
+    p = paths.params()
+    return max(0.0, p.GetFloat(STL_FACET_SIZE, STL_FACET_DEFAULT)) if p.GetBool(STL_FACET, False) else 0.0
+
+
+def _cut_facets(mesh, limit):
+    """The mesh with no triangle side longer than limit."""
     import Mesh
-    import MeshPart
+    if not mesh.CountFacets:
+        return mesh
+    pts, tris, _colour = _cut_triangles(mesh, [0] * mesh.CountFacets, limit)
+    return Mesh.Mesh(([App.Vector(*p) for p in pts], tris))
+
+
+def _cut_triangles(mesh, colour, limit):
+    """Triangles with a side longer than limit are cut at the middle of that side until none is left. Both triangles
+    of a side get the same new corner, so a closed mesh stays closed. The pieces keep their triangle's colour number.
+    Returns (points as tuples, triangles, colour numbers)."""
+    pts, tris = mesh.Topology
+    too_many = FacetLimit("Cannot export with a Maximum Size of %g mm: it would give more than %d triangles. Set a "
+                          "larger size in Options." % (limit, MAX_FACETS))
+    if mesh.CountFacets + mesh.Area / (0.433 * limit * limit) > MAX_FACETS:
+        raise too_many          # the least it can come to
+    pts, longest = [(p.x, p.y, p.z) for p in pts], limit * limit * (1 + 1e-9)
+    while True:
+        mid, out, kept = {}, [], []
+
+        def cut(a, b):
+            key = (a, b) if a < b else (b, a)
+            got = mid.get(key)
+            if got is None:
+                p, q = pts[key[0]], pts[key[1]]
+                got = -1
+                if (p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2 + (p[2] - q[2]) ** 2 > longest:
+                    got = len(pts)
+                    pts.append(((p[0] + q[0]) / 2, (p[1] + q[1]) / 2, (p[2] + q[2]) / 2))
+                mid[key] = got
+            return got
+        for (a, b, c), k in zip(tris, colour):
+            ab, bc, ca = cut(a, b), cut(b, c), cut(c, a)
+            n = (ab >= 0) + (bc >= 0) + (ca >= 0)
+            kept += [k] * (n + 1)
+            if n == 0:
+                out.append((a, b, c))
+            elif n == 3:
+                out += [(a, ab, ca), (ab, b, bc), (ca, bc, c), (ab, bc, ca)]
+            else:
+                # turn the triangle so that the cut side (n = 1) or the whole side (n = 2) is the first one
+                while (ab < 0) == (n == 1):
+                    a, b, c, ab, bc, ca = b, c, a, bc, ca, ab
+                if n == 1:
+                    out += [(a, ab, c), (ab, b, c)]
+                else:
+                    out += [(a, b, bc), (a, bc, ca), (ca, bc, c)]
+        if len(out) == len(tris):
+            break
+        if len(out) > MAX_FACETS:
+            raise too_many
+        tris, colour = out, kept
+    return pts, tris, colour
+
+
+def _hex(c):
+    return "#%02X%02X%02X" % tuple(int(round(max(0.0, min(1.0, x)) * 255)) for x in c[:3])
+
+
+def _coloured_mesh(o, dev, ang, limit, cs):
+    """The triangles of a body or component where it stands: (points as tuples, triangles, colors as #RRGGBB, the
+    number of each triangle's color). Faces with their own appearance keep it."""
+    looks = []
+    try:
+        looks = [_hex(m.DiffuseColor) for m in o.ViewObject.ShapeAppearance]
+    except Exception as _fw_err:
+        _fw_log("saveas.py:face-colours", _fw_err)
+    many = len(set(looks)) > 1 and not _is_mesh(o) and len(looks) == len(o.Shape.Faces)
+    mesh = _mesh_of(o, dev, ang, cs, many)
+    palette, colour = [_colour_of(o)], [0] * mesh.CountFacets
+    if many and mesh.countSegments() == len(looks):         # one segment per face
+        palette = list(dict.fromkeys(looks))
+        for i, look in enumerate(looks):
+            k = palette.index(look)
+            for f in mesh.getSegment(i):
+                colour[f] = k
+    if limit and mesh.CountFacets:
+        pts, tris, colour = _cut_triangles(mesh, colour, limit)
+        return pts, tris, palette, colour
+    pts, tris = mesh.Topology
+    return [(p.x, p.y, p.z) for p in pts], tris, palette, colour
+
+
+def _stl_mesh(objs, dev, ang, limit=None):
+    import Mesh
     mesh = Mesh.Mesh()
     cs = output_cs(objs[0].Document) if objs else None      # fh237: Output coordinate system
     for o in objs:
-        shape = o.Shape.copy(False)
-        shape.Placement = _placed(o, cs) if hasattr(o, "getGlobalPlacement") or cs is not None else shape.Placement
-        mesh.addMesh(MeshPart.meshFromShape(Shape=shape, LinearDeflection=dev, AngularDeflection=ang * 3.14159265 / 180,
-                                            Relative=False))
+        part = _mesh_of(o, dev, ang, cs)
+        mesh.addMesh(_cut_facets(part, limit) if limit else part)
     return mesh
 
 
@@ -1520,6 +2698,9 @@ def _stl_wire(mesh):
     return sep
 
 
+_ASKED = []         # the document a person is saving from the Save As or Export box
+
+
 def _stl_info(doc, groups, binary):
     """SolidWorks' STL info box (Show STL info before file saving), with the triangles shown in the
     view first when Preview before saving file is on. True: save."""
@@ -1548,6 +2729,11 @@ def _stl_info(doc, groups, binary):
             lines.append("File: %s\nFile format: %s\nNumber of triangles: %d%s" % (
                 path, "Binary" if binary else "ASCII", mesh.CountFacets,
                 "\nFile size: %d (Bytes)" % size if size is not None else ""))
+        if len(groups) > 1:
+            total = sum(mesh.CountFacets for _p, mesh in groups)
+            lines[-len(groups):] = ["No of Files: %d\nTotal Triangles: %d%s\nFile Format: %s" % (
+                len(groups), total, "\nTotal File Size: %d (Bytes)" % (84 * len(groups) + 50 * total) if binary else "",
+                "Binary" if binary else "ASCII")]
         box = QtWidgets.QMessageBox(Gui.getMainWindow())
         box.setObjectName("FW_StlInfo")
         box.setWindowTitle("Save As")
@@ -1701,24 +2887,26 @@ def _publish_parts(groups, write_piece, tickets, ticket_for):
 def _stl(objs, path, doc=None):
     """STL with SolidWorks' Export Options: Binary/ASCII, resolution, Unit, moved to positive space
     unless 'Do not translate...' is on, one file per component of an assembly unless 'Save all
-    components... in a single file' is on, and the STL info box before saving when asked."""
+    components... in a single file' is on, and the STL info box before saving when asked.
+    The files of an assembly are moved together, so they still fit each other (measured in SolidWorks' files)."""
     binary, _res, dev, ang = stl_settings()
     flags = stl_flags()
     scale = dict(STL_UNITS).get(flags["unit"], 1.0)
     parts = _component_parts(doc, objs, path, flags["single"])
     tickets, ticket_for = _component_tickets(doc, parts)
-    groups = []
-    for p, group in parts:
-        mesh = _stl_mesh(group, dev, ang)
-        if not flags["keep"] and mesh.CountPoints:
-            box = mesh.BoundBox
+    groups = [(p, _stl_mesh(group, dev, ang, facet_limit())) for p, group in parts]
+    box = App.BoundBox()
+    for _p, mesh in groups:
+        if mesh.CountPoints:
+            box.add(mesh.BoundBox)
+    for _p, mesh in groups:
+        if not flags["keep"] and box.isValid():
             mesh.translate(-box.XMin, -box.YMin, -box.ZMin)
         if abs(scale - 1.0) > 1e-12:
             m = App.Matrix()
             m.scale(scale, scale, scale)
             mesh.transform(m)
-        groups.append((p, mesh))
-    if flags["info"] and App.GuiUp:
+    if flags["info"] and App.GuiUp and doc is not None and doc in _ASKED:
         if not _stl_info(doc, groups, binary):
             return False
     if not _confirm_components(parts, tickets, ticket_for):
@@ -1734,7 +2922,7 @@ TMF_UNITS = (("Millimeters", "millimeter", 1.0), ("Centimeters", "centimeter", 1
 
 def tmf_settings():
     p = paths.params()
-    return p.GetString(TMF_UNIT, "Millimeters"), p.GetBool(TMF_MATERIALS, True), p.GetBool(TMF_APPEARANCES, True)
+    return p.GetString(TMF_UNIT, "Millimeters"), p.GetBool(TMF_MATERIALS, False), p.GetBool(TMF_APPEARANCES, False)
 
 
 def _colour_of(o):
@@ -1747,48 +2935,69 @@ def _colour_of(o):
         return "#B4B4B4"
 
 
+def _is_mesh(o):
+    return o.isDerivedFrom("Mesh::Feature")
+
+
+def _mesh_of(o, dev, ang, cs, segments=False):
+    """The triangles of a body, component or mesh body where it stands (in the output coordinate system cs)."""
+    if _is_mesh(o):
+        import Mesh
+        mesh = o.Mesh.copy()
+        mesh.Placement = _placed(o, cs)
+        return Mesh.Mesh(mesh.Topology)     # its points where they stand: joining meshes leaves out a mesh's placement
+    from . import meshsafe
+    shape = o.Shape.copy(False)
+    shape.Placement = _placed(o, cs) if hasattr(o, "getGlobalPlacement") or cs is not None else shape.Placement
+    return meshsafe.mesh(shape, dev, ang * 3.14159265 / 180, segments, o.Label)
+
+
+def _with_faces(objs):
+    """The objects a mesh file can hold: a 3D curve or a sketch has no face to cut into triangles."""
+    out = [o for o in objs if _is_mesh(o) or (getattr(o, "Shape", None) is not None and o.Shape.Faces)]
+    if not out:
+        raise RuntimeError("nothing to export")
+    return out
+
+
 def _3mf(doc, objs, path):
     """SolidWorks' 3MF with its Export Options: the unit, the resolution (STL's), and the part's
     material name and appearance colour as the 3MF base material of each body."""
     import zipfile
-    import MeshPart
     from xml.sax.saxutils import quoteattr
+    objs = _with_faces(objs)
     unit, with_mat, with_app = tmf_settings()
     _label, unit_name, scale = next((u for u in TMF_UNITS if u[0] == unit), TMF_UNITS[0])
     _binary, _res, dev, ang = stl_settings()
-    try:
-        from . import material as mat
-        mat_name = mat.current(doc)[1] or "Material"
-    except Exception:
-        mat_name = "Material"
+    cs, longest = output_cs(doc), facet_limit()     # fh237: Output coordinate system
+    meshes = [_coloured_mesh(o, dev, ang, longest, cs) for o in objs]
     out = ['<?xml version="1.0" encoding="UTF-8"?>',
            '<model unit="%s" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">' % unit_name,
            ' <metadata name="Application">FreeCAD</metadata>', ' <resources>']
     materials = with_mat or with_app
+    first, bases = [], 0            # the number of each object's first base material
     if materials:
         out.append('  <basematerials id="1">')
-        for o in objs:
-            out.append('   <base name=%s displaycolor="%s" />' % (quoteattr(mat_name if with_mat else _comp_label(o)),
-                                                                  _colour_of(o) if with_app else "#B4B4B4"))
+        for o, (_pts, _tris, palette, _colour) in zip(objs, meshes):
+            name = quoteattr((_material_name(o) or "Material") if with_mat else _comp_label(o))
+            colours = palette if with_app else ["#B4B4B4"]
+            out += ['   <base name=%s displaycolor="%s" />' % (name, c) for c in colours]
+            first.append(bases)
+            bases += len(colours)
         out.append('  </basematerials>')
     ids = []
-    cs = output_cs(doc)         # fh237: Output coordinate system
-    for i, o in enumerate(objs):
-        shape = o.Shape.copy(False)
-        shape.Placement = _placed(o, cs) if hasattr(o, "getGlobalPlacement") or cs is not None else shape.Placement
-        mesh = MeshPart.meshFromShape(Shape=shape, LinearDeflection=dev, AngularDeflection=ang * 3.14159265 / 180,
-                                      Relative=False)
-        pts, tris = mesh.Topology
+    for i, (o, (pts, tris, palette, colour)) in enumerate(zip(objs, meshes)):
         oid = i + 2
         ids.append(oid)
         out.append('  <object id="%d" name=%s type="model"%s>' % (oid, quoteattr(_comp_label(o)),
-                                                                ' pid="1" pindex="%d"' % i if materials else ""))
+                                                                ' pid="1" pindex="%d"' % first[i] if materials else ""))
         out.append('   <mesh>')
         out.append('    <vertices>')
-        out += ['     <vertex x="%.6g" y="%.6g" z="%.6g" />' % (p.x / scale, p.y / scale, p.z / scale) for p in pts]
+        out += ['     <vertex x="%.7g" y="%.7g" z="%.7g" />' % (x / scale, y / scale, z / scale) for x, y, z in pts]
         out.append('    </vertices>')
         out.append('    <triangles>')
-        out += ['     <triangle v1="%d" v2="%d" v3="%d" />' % t for t in tris]
+        own = ['' if not k or not with_app else ' pid="1" p1="%d"' % (first[i] + k) for k in colour]
+        out += ['     <triangle v1="%d" v2="%d" v3="%d"%s />' % (t + (c,)) for t, c in zip(tris, own)]
         out.append('    </triangles>')
         out.append('   </mesh>')
         out.append('  </object>')
@@ -1815,30 +3024,115 @@ def _is_asm(doc):
 
 def _per_component(doc, objs, path, single):
     """[(path, objects)]: one file, or (an assembly, 'Save all components ... in one file' off) one file per
-    component named file-component.ext, as SolidWorks writes them."""
+    component named "file - component-1.ext", as SolidWorks writes them."""
     if single or len(objs) < 2 or not _is_asm(doc):
         return [(path, objs)]
     stem, ext = os.path.splitext(path)
-    return [("%s-%s%s" % (stem, _comp_file(o), ext), [o]) for o in objs]
+    homes = [_LINE_HOME.get(id(o), (None, None)) for o in objs]
+    with_it = [home if t is o else None for o, (t, home) in zip(objs, homes)]
+    parts = [(o, [o] + [x for x, home in zip(objs, with_it) if home is o]) for o, home in zip(objs, with_it)
+             if home is None]
+    if len(parts) < 2:
+        return [(path, objs)]
+    return [("%s - %s%s" % (stem, _comp_file(o), ext), group) for o, group in parts]
+
+
+def _amf(objs, path, dev, ang):
+    """AMF: one object per body or component with its name, and with SolidWorks' AMF options its material name and
+    colors (FreeCAD's own writer melts them into one object called Mesh). Compressed: the same file in a zip."""
+    from xml.sax.saxutils import escape
+    p = paths.params()
+    with_mat, with_app = p.GetBool(AMF_MATERIALS, True), p.GetBool(AMF_APPEARANCES, True)
+    names = [_material_name(o) if with_mat else "" for o in objs]
+    materials = list(dict.fromkeys(n for n in names if n))
+
+    def rgb(c):
+        return '<color><r>%.4g</r><g>%.4g</g><b>%.4g</b></color>' % tuple(int(c[k:k + 2], 16) / 255.0 for k in (1, 3, 5))
+    out = ['<?xml version="1.0" encoding="UTF-8"?>', '<amf unit="millimeter" version="1.1">',
+           ' <metadata type="cad">FreeCAD</metadata>']
+    for k, name in enumerate(materials):
+        out.append(' <material id="%d"><metadata type="name">%s</metadata></material>' % (k + 1, escape(name)))
+    cs = output_cs(objs[0].Document)
+    for i, o in enumerate(objs):
+        pts, tris, palette, colour = _coloured_mesh(o, dev, ang, facet_limit(), cs)
+        out.append(' <object id="%d">' % i)
+        out.append('  <metadata type="name">%s</metadata>' % escape(_comp_label(o)))
+        if with_app:
+            out.append('  ' + rgb(palette[0]))
+        out.append('  <mesh>')
+        out.append('   <vertices>')
+        out += ['    <vertex><coordinates><x>%.7g</x><y>%.7g</y><z>%.7g</z></coordinates></vertex>' % p for p in pts]
+        out.append('   </vertices>')
+        out.append('   <volume%s>' % (' materialid="%d"' % (materials.index(names[i]) + 1) if names[i] else ''))
+        own = ['' if not k or not with_app else rgb(palette[k]) for k in colour]
+        out += ['    <triangle>%s<v1>%d</v1><v2>%d</v2><v3>%d</v3></triangle>' % ((c,) + t) for t, c in zip(tris, own)]
+        out.append('   </volume>')
+        out.append('  </mesh>')
+        out.append(' </object>')
+    out.append('</amf>')
+    data = ("\n".join(out) + "\n").encode("utf-8")
+    if p.GetBool(AMF_COMPRESS, False):
+        import zipfile
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr(os.path.basename(path), data)
+        return
+    with open(path, "wb") as f:
+        f.write(data)
+
+
+def _ply(objs, path):
+    """PLY with SolidWorks' options: Binary or ASCII, Unit, its own Resolution and the appearances, as the colors of
+    the corners. All bodies and components go in one file, where they stand. A face with its own appearance gets
+    corners of its own, so its color does not run into the next face."""
+    import struct
+    objs = _with_faces(objs)
+    p = paths.params()
+    binary, _res, dev, ang = stl_settings(PLY_KEYS)
+    unit, with_app = p.GetString(PLY_KEYS["unit"], "Millimeters"), p.GetBool(PLY_APPEARANCES, True)
+    scale = dict(STL_UNITS).get(unit, 1.0)
+    cs = output_cs(objs[0].Document)
+    corners, faces = [], []
+    for o in objs:
+        pts, tris, palette, colour = _coloured_mesh(o, dev, ang, 0.0, cs)
+        rgb = [tuple(int(c[k:k + 2], 16) for k in (1, 3, 5)) if with_app else () for c in palette]
+        number = {}
+        for t, k in zip(tris, colour):
+            face = []
+            for v in t:
+                key = (v, k if with_app else 0)
+                n = number.get(key)
+                if n is None:
+                    n = number[key] = len(corners)
+                    x, y, z = pts[v]
+                    corners.append((x * scale, y * scale, z * scale) + rgb[key[1]])
+                face.append(n)
+            faces.append(face)
+    head = ["ply", "format %s 1.0" % ("binary_little_endian" if binary else "ascii"), "comment Created by FreeCAD",
+            "comment Unit: %s" % unit, "element vertex %d" % len(corners),
+            "property float x", "property float y", "property float z"]
+    if with_app:
+        head += ["property uchar red", "property uchar green", "property uchar blue"]
+    head += ["element face %d" % len(faces), "property list uchar int vertex_indices", "end_header"]
+    with open(path, "wb") as f:
+        f.write(("\n".join(head) + "\n").encode("ascii"))
+        if binary:
+            corner, face = struct.Struct("<3f3B" if with_app else "<3f"), struct.Struct("<B3i")
+            f.write(b"".join(corner.pack(*c) for c in corners))
+            f.write(b"".join(face.pack(3, *t) for t in faces))
+        else:
+            row = "%.7g %.7g %.7g" + (" %d %d %d" if with_app else "") + "\n"
+            f.write("".join(row % c for c in corners).encode("ascii"))
+            f.write("".join("3 %d %d %d\n" % tuple(t) for t in faces).encode("ascii"))
 
 
 def _mesh_file(objs, path):
     """AMF and OBJ: triangles at the STL/3MF/AMF resolution (SolidWorks' one Resolution for its mesh types)."""
     _binary, _res, dev, ang = stl_settings()
-    mesh = _stl_mesh(objs, dev, ang)
-    try:
-        mesh.write(path)
-        return
-    except Exception as _fw_err:           # AMF: FreeCAD writes it from a mesh object only
-        _fw_log("saveas.py:mesh_write", _fw_err)
-    import Mesh
-    scratch = App.newDocument("FwMeshExport", hidden=True, temp=True)
-    try:
-        f = scratch.addObject("Mesh::Feature", "Mesh")
-        f.Mesh = mesh
-        Mesh.export([f], path)
-    finally:
-        App.closeDocument(scratch.Name)
+    objs = _with_faces(objs)
+    if path.lower().endswith(".amf"):
+        _amf(objs, path, dev, ang)
+    else:
+        _stl_mesh(objs, dev, ang, facet_limit()).write(path)
 
 
 def _vrml(doc, objs, path):
@@ -1846,7 +3140,7 @@ def _vrml(doc, objs, path):
     file or one file per component."""
     import tempfile
     p = paths.params()
-    unit = p.GetString(VRML_UNIT, "Millimeters")
+    unit = p.GetString(VRML_UNIT, VRML_UNIT_DEFAULT)
     scale = dict(VRML_UNITS).get(unit, 1.0)
     parts = _component_parts(doc, objs, path, p.GetBool(VRML_SINGLE, True))
     plan = _review_split(doc, parts)
@@ -1889,18 +3183,22 @@ def paper_mm(name):
 
 def image_settings():
     p = paths.params()
+    from . import pictureout as P
     return {"type": p.GetString(IMG_TYPE, "RGB"), "output": p.GetString(IMG_OUTPUT, "Screen capture"),
-            "dpi": p.GetInt(IMG_DPI, 300), "paper": p.GetString(IMG_PAPER, "A4")}
+            "dpi": p.GetInt(IMG_DPI, 300), "paper": p.GetString(IMG_PAPER, "A4"),
+            "paper_size": (p.GetFloat(P.PAPER_WIDTH, P.USER_SIZE[0]), p.GetFloat(P.PAPER_HEIGHT, P.USER_SIZE[1])),
+            "no_background": p.GetBool(P.NO_BACKGROUND, False), "tif": p.GetString(P.TIF_COMPRESSION, P.TIF_DEFAULT),
+            "jpeg": p.GetInt(P.JPEG_QUALITY, P.JPEG_DEFAULT), "sheets": p.GetString(IMG_SHEETS, "Active sheet only")}
 
 
 def image_size(doc=None):
-    """The picture's size in pixels: the graphics area's own (Screen capture) or the paper at the DPI (Print
-    capture), as SolidWorks' TIF/JPG/PNG options."""
+    """(width, height, dots per inch) of the picture: the graphics area's own pixels (Screen capture; None dots per
+    inch) or the paper at the DPI (Print capture), as SolidWorks' TIF/JPG/PNG options."""
+    from . import pictureout
     st = image_settings()
     if st["output"] == "Print capture":
-        w, h = paper_mm(st["paper"])
-        k = max(50, min(1200, st["dpi"])) / 25.4
-        return min(14000, int(round(w * k))), min(14000, int(round(h * k)))
+        w, h = st["paper_size"] if st["paper"] == pictureout.USER_PAPER else paper_mm(st["paper"])
+        return pictureout.pixels(w, h, st["dpi"])
     try:
         view = Gui.getDocument((doc or App.ActiveDocument).Name).ActiveView
         size = view.getSize()
@@ -1910,48 +3208,35 @@ def image_size(doc=None):
         if doc is not None and front is not None and front.Document is not doc and hasattr(front.ActiveView, "getSize"):
             size = front.ActiveView.getSize()
         if size[0] > 10 and size[1] > 10:
-            return int(size[0]), int(size[1])
+            return int(size[0]), int(size[1]), None
     except Exception as _fw_err:
         _fw_log("saveas.py:image_size", _fw_err)
-    return 1920, 1080
-
-
-def _toned(image, kind):
-    from PySide import QtGui
-    if kind == "Grayscale":
-        return image.convertToFormat(QtGui.QImage.Format_Grayscale8)
-    if kind == "Black and White":
-        return image.convertToFormat(QtGui.QImage.Format_Mono, QtCore.Qt.ThresholdDither)
-    return image
+    return 1920, 1080, None
 
 
 def _image(doc, path):
-    """TIF, JPG or PNG with SolidWorks' options: Image type (RGB, Grayscale, Black and White) and Output (Screen
-    capture at the graphics area's size, or Print capture: the paper at the DPI)."""
+    """TIF, JPG or PNG with SolidWorks' options: Image type (RGB, Grayscale, Black and White), Remove background, Output
+    (Screen capture at the graphics area's size, or Print capture: the paper at the DPI) and each type's compression."""
+    import shutil
+    import tempfile
     from PySide import QtGui
+    from . import pictureout, viewpicture
     st = image_settings()
-    w, h = image_size(doc)
-    view = Gui.getDocument(doc.Name).ActiveView
-    if st["type"] == "RGB":
-        view.saveImage(path, w, h, "Current")
-    else:
-        import tempfile
-        tmp = os.path.join(tempfile.mkdtemp(prefix="fw-img-"), "view.png")
-        view.saveImage(tmp, w, h, "White")
-        image = _toned(QtGui.QImage(tmp), st["type"])
-        if not image.save(path):
-            raise RuntimeError("the picture could not be written")
-        try:
-            os.remove(tmp)
-        except OSError as _fw_err:
-            _fw_log("saveas.py:image_tmp", _fw_err)
-    if st["output"] == "Print capture":
-        image = QtGui.QImage(path)
-        if not image.isNull():
-            dpm = int(round(st["dpi"] / 0.0254))
-            image.setDotsPerMeterX(dpm)
-            image.setDotsPerMeterY(dpm)
-            image.save(path)
+    w, h, dpi = image_size(doc)
+    behind = "Transparent" if pictureout.is_clear(st, path) else (
+        "White" if st["no_background"] or st["type"] != "RGB" else "Current")
+    folder = tempfile.mkdtemp(prefix="fw-img-")
+    try:
+        tmp = os.path.join(folder, "view.png")
+        viewpicture.save(Gui.getDocument(doc.Name).ActiveView, tmp, w, h, behind)
+        image = pictureout.read(tmp)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    if image.isNull():
+        raise RuntimeError("the picture could not be made")
+    if behind != "Transparent":
+        image = image.convertToFormat(QtGui.QImage.Format_RGB32)
+    pictureout.write(pictureout.toned(image, st["type"]), path, st, dpi)
     return path
 
 
@@ -1961,12 +3246,13 @@ def _part_pdf(doc, path):
     date, on an A4 landscape sheet. A rough match beats a missing type."""
     import tempfile, time
     from PySide import QtGui
+    from . import pictureout, viewpicture
     view = Gui.getDocument(doc.Name).ActiveView
     tmp = os.path.join(tempfile.gettempdir(), "freeworks_pdf_view_%d.png" % os.getpid())     # pkg321: per session
     p = paths.params()
-    in_colour, header = p.GetBool(PDF_COLOR, True), p.GetBool(PDF_HEADER, True)
+    in_colour, header = p.GetBool(PDF_COLOR, True), p.GetBool(PDF_HEADER, False)
     pw, ph = paper_mm(p.GetString(PDF_PAPER, "A4"))
-    view.saveImage(tmp, 2400, int(2400 * ph / pw), "White")
+    viewpicture.save(view, tmp, 2400, int(2400 * ph / pw), "White")
     writer = QtGui.QPdfWriter(path)
     try:
         writer.setPageSize(QtGui.QPageSize(QtCore.QSizeF(ph, pw), QtGui.QPageSize.Millimeter))
@@ -1980,7 +3266,7 @@ def _part_pdf(doc, path):
         page = painter.viewport()
         image = QtGui.QImage(tmp)
         if not in_colour:
-            image = _toned(image, "Grayscale")
+            image = pictureout.toned(image, "Grayscale")
         margin = int(page.height() * 0.06)
         area = QtCore.QRect(margin, margin, page.width() - 2 * margin, page.height() - 3 * margin)
         scaled = image.scaled(area.size(), QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation)
@@ -2012,12 +3298,141 @@ def write(doc, path, writer, *, part_save_year=None, with_refs=False):
     if writer == "native":
         _save_model_as(doc, path, with_refs=with_refs)
         return
-    # An export is a copy. Clearing a model's modified flag here or on a
-    # timer can hide genuine edits to it or another open document.
-    return _write_export(doc, path, writer, part_save_year=part_save_year)
+    # An export is a copy: it does not make the model ask to be saved again. An edit made meanwhile still does.
+    with _NoEdit():
+        result = _write_export(doc, path, writer, part_save_year=part_save_year)
+    for file in result if isinstance(result, (tuple, list)) else (path,):
+        if isinstance(file, str) and _cut_off(file):
+            raise _CutOffWrite(_STOPPED % os.path.basename(file))
+    return result
+
+
+def _cut_off(path):
+    """True for an exported file without its end. The writers of these types say nothing when the disk is full."""
+    ends = {".pdf": b"%%EOF", ".dxf": b"EOF", ".svg": b"</svg>"}
+    kind = os.path.splitext(path)[1].lower()
+    if kind not in ends and kind != ".stl" or not os.path.isfile(path):
+        return False
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as file:
+            head = file.read(84)
+            file.seek(max(0, size - 1024))
+            tail = file.read()
+    except OSError as error:
+        _fw_log("saveas.py:cut off", error)
+        return False                # another program holds it for a moment: nothing is known against it
+    if kind != ".stl":
+        return ends[kind] not in tail
+    if len(head) == 84 and size == 84 + 50 * int.from_bytes(head[80:], "little"):
+        return False
+    return not (head.lstrip().lower().startswith(b"solid") and b"endsolid" in tail)
+
+
+class _NoEdit:
+    """Takes back the "changed" mark that an export gives saved models: the one it writes gets temporary objects, and
+    the parts of an assembly get another name for a moment."""
+
+    def __enter__(self):
+        self.watched = [_Unchanged(d) for d in App.listDocuments().values()]
+        return self
+
+    def __exit__(self, *_error):
+        for watch in reversed(self.watched):
+            watch.finish()
+        return False
+
+
+class _Unchanged:
+    """Watches one model. Its mark stays when anything of its own was made, removed or changed (a rebuild before the
+    export, for one)."""
+    # cleanfiles: the class of our own features, noted whenever a file is written. _GroupTouched: FreeCAD's own sign that
+    # something in a container was shown or hidden, which is watched itself
+    NOTES = ("FreeWorksClass", "FreeWorksView", "_GroupTouched")
+
+    def __init__(self, doc):
+        self.doc, self.gui, self.edited, self.kept = doc, None, False, {}
+        try:
+            gui = Gui.getDocument(doc.Name)
+            if not gui.Modified:
+                self.names, self.meta, self.comment = {o.Name for o in doc.Objects}, dict(doc.Meta), doc.Comment
+                App.addDocumentObserver(self)
+                self.gui = gui
+        except Exception as _fw_err:
+            _fw_log("saveas.py:no-edit", _fw_err)
+
+    def finish(self):
+        if self.gui is None:
+            return
+        App.removeDocumentObserver(self)
+        from . import scratchdoc
+        try:
+            if scratchdoc.is_open(self.doc) and not self.edited and self._as_before():
+                if dict(self.doc.Meta) != self.meta:
+                    self.doc.Meta = self.meta       # the body named for the file for a moment: "last modified" was set to now
+                self.gui.Modified = False
+        except Exception as _fw_err:
+            _fw_log("saveas.py:no-edit", _fw_err)
+
+    def _as_before(self):
+        """The same objects, the same names, and the same notes (Meta), but for the dates kept of each feature."""
+        from .featuredates import PREFIX
+        now, old = ({k: v for k, v in dict(m).items() if not k.startswith(PREFIX)} for m in (self.doc.Meta, self.meta))
+        if {o.Name for o in self.doc.Objects} != self.names or now != old:
+            return False
+        return all(self._same(prop, old, getattr(self.doc.getObject(name), prop))
+                   for (name, prop), old in self.kept.items())
+
+    @staticmethod
+    def _same(prop, old, new):
+        """autoslack gives an old feature FreeCAD's own small tolerance before a rebuild: no edit either."""
+        return new == old or (prop == "FuzzyTolerance" and old == 0 and new == -1)
+
+    def _own(self, obj):
+        return obj.Document is self.doc and obj.Name in self.names
+
+    def slotDeletedObject(self, obj):
+        if self._own(obj):
+            self.edited = True
+
+    def slotBeforeChangeObject(self, obj, prop):
+        """A name that is changed for the file and put back is no edit: keep what it was."""
+        if self._own(obj) and (obj.Name, prop) not in self.kept and prop not in self.NOTES:
+            old = getattr(obj, prop, None)
+            if isinstance(old, (str, bool, int, float)) or prop == "Proxy":      # a Proxy: FreeCAD sets the same one again
+                self.kept[(obj.Name, prop)] = old
+
+    def slotChangedObject(self, obj, prop):
+        if self._own(obj) and (obj.Name, prop) not in self.kept and prop not in self.NOTES:
+            self.edited = True
+
+    def slotChangedDocument(self, doc, prop):
+        if doc is not self.doc or prop in ("Meta", "LastModifiedBy", "LastModifiedDate"):       # a copy sets the last two
+            return
+        if prop != "Comment" or doc.Comment != self.comment:    # FreeCAD: the same text again, in the assembly of a copied part
+            self.edited = True
 
 
 def _write_export(doc, path, writer, *, part_save_year=None):
+    if writer == "cad" and path.lower().endswith(".sldasm"):
+        from swfiles import save
+        if save.writes_copy(doc):       # no shape is written: the checks below are for shapes
+            return save.export_assembly([o for o in doc.RootObjects if o.TypeId == "Assembly::AssemblyObject"], path)
+    if writer == "cad" and path.lower().endswith(".slddrw"):
+        from swfiles.slddrw import fcbridge, writer as drawing
+        if doc.Meta.get("FreeWorksSourceKind") == fcbridge.META_KIND:
+            try:
+                return fcbridge.save_as(doc, path)  # a copy of the opened drawing; it checks its models itself
+            except drawing.SaveRefused as exc:      # save_as shows a text with this beginning as it is
+                if str(exc).startswith("Cannot export "):
+                    raise
+                raise drawing.SaveRefused("Cannot export %s. %s" % (doc.Label, exc)) from exc
+    # Whole-part exports may drop hidden inputs or flatten them to copies.
+    # Explicit selection uses only its own dependency graph in _write_objs.
+    if writer in ("step203", "step214", "step242", "iges", "cad", "stl", "3mf", "mesh", "ply", "vrml", "gltf") + IFC_WRITERS:
+        from . import importloss
+        for obj in doc.Objects:
+            importloss.require_complete(obj)
     if writer == "cad":
         extension = os.path.splitext(path)[1].lower()
         if extension == ".sldprt":
@@ -2078,15 +3493,228 @@ def _write_export(doc, path, writer, *, part_save_year=None):
 
 def _no_shape(o):
     try:
+        if _is_mesh(o):
+            return not o.Mesh.CountFacets
         sh = getattr(o, "Shape", None)
         return sh is None or sh.isNull() or not (sh.Faces or sh.Edges)
     except Exception:
         return False
 
 
+def _profile_failed(sketch):
+    """A spreadsheet edit can precede the propagation of Touched to its sketch."""
+    if not sketch.isValid() or "Invalid" in sketch.State:
+        return True
+    if not sketch.ExpressionEngine:
+        return False
+    if "Touched" in sketch.State:
+        return True
+    return any(dep.TypeId == "Spreadsheet::Sheet"
+               and ("Touched" in dep.State or not dep.isValid())
+               for dep in sketch.OutList)
+
+
+_EXPORT_INPUTS = {
+    "Part::Cut": ("Base", "Tool"),
+    "Part::Fuse": ("Base", "Tool"),
+    "Part::Common": ("Base", "Tool"),
+    "Part::Section": ("Base", "Tool"),
+    "Part::MultiFuse": ("Shapes",),
+    "Part::MultiCommon": ("Shapes",),
+    "Part::Compound": ("Links",),
+    "Part::Extrusion": ("Base",),
+    "Part::Mirroring": ("Source",),
+    "Part::Revolution": ("Source",),
+    "Part::Loft": ("Sections",),
+    "Part::Sweep": ("Sections", "Spine"),
+    "App::Link": ("LinkedObject",),
+    "App::LinkPython": ("LinkedObject",),
+}
+_EXPORT_GROUPS = ("App::Part", "Assembly::AssemblyObject", "App::DocumentObjectGroup")
+_EXPORT_OPTIONAL = frozenset(("Base", "Tool", "Shapes", "Links", "Source", "Sections",
+                              "Spine", "Profile", "Originals", "BaseFeature", "Tools"))
+
+
+def _shape_inputs(obj):
+    """Only forward shape links. Never walk InList, expressions or an entire document."""
+    if obj.TypeId in _EXPORT_GROUPS:
+        yield from obj.Group
+        return
+    if obj.TypeId == "PartDesign::Body":
+        if obj.Tip is not None:
+            yield obj.Tip
+        return
+    required = _EXPORT_INPUTS.get(obj.TypeId)
+    if required:
+        fields = required
+    elif obj.TypeId.startswith(("Part::", "PartDesign::")):
+        fields = _EXPORT_OPTIONAL.intersection(getattr(obj, "PropertiesList", ()))
+    else:
+        return
+    for name in fields:
+        if not required and "PropertyLink" not in obj.getTypeIdOfProperty(name):
+            continue
+        value = getattr(obj, name, None)
+        if not value and not required:
+            continue
+        # LinkSub is (object, names). LinkList contains objects and LinkSubList
+        # contains pairs. The subelement names are not additional inputs.
+        items = value if isinstance(value, list) else [value]
+        if not items:
+            raise RuntimeError("Cannot export %s. Repair the empty %s." % (obj.Label, name))
+        for item in items:
+            if isinstance(item, tuple):
+                item = item[0] if item else None
+            if not getattr(item, "Name", None):
+                raise RuntimeError("Cannot export %s. Repair the missing %s." % (obj.Label, name))
+            yield item
+
+
+def _export_sources(objs):
+    """Check each dependency once. A shared input is valid, a back edge is not."""
+    active, done = set(), set()
+    stack = [(obj, None) for obj in objs]
+    while stack:
+        obj, finished = stack.pop()
+        if finished is not None:
+            active.remove(finished)
+            done.add(finished)
+            continue
+        key = (getattr(getattr(obj, "Document", None), "Name", None), obj.Name)
+        if key in active:
+            raise RuntimeError("Cannot export %s. Repair the circular link." % obj.Label)
+        if key in done:
+            continue
+        active.add(key)
+        stack.append((None, key))
+        if obj.TypeId not in _EXPORT_GROUPS and obj.TypeId not in ("App::Link", "App::LinkPython"):
+            yield obj
+        stack.extend((child, None) for child in _shape_inputs(obj))
+
+
+def _check_pattern_rim(obj, sketch):
+    """A terminal converted rim can sit after Body.Tip and survive a count edit."""
+    if not any(hasattr(sketch, key) for key in ("FwRimBound", "FwRimEvidence")):
+        return
+    try:
+        from swfiles import rim_link
+        reason = rim_link.reason(sketch)
+    except Exception:
+        reason = None
+    if reason != "":
+        raise RuntimeError("Cannot export %s. Verify the original pattern instance in %s "
+                           "and rebuild the sketch." % (obj.Label, sketch.Label))
+
+
+def _require_export_references(objs):
+    # The stored shape can still be live before the queued file-open check.
+    from . import contours, deleteface, importloss, lostbind, planarsurface, simplefeature
+    for obj in _export_sources(objs):
+        importloss.require_complete(obj)
+        if obj.TypeId in ("PartDesign::Pad", "PartDesign::Pocket") and (
+                hasattr(obj, "SWNormalOffsetScale") or hasattr(obj, "SWNormalOffsetScale2")):
+            from . import pmfields
+            pmfields.check_distance(obj)
+        # A marked terminal sketch belongs to this body but is not a solid tip.
+        if obj.TypeId == "PartDesign::Body":
+            for sketch in obj.Group:
+                if sketch.TypeId == "Sketcher::SketchObject":
+                    _check_pattern_rim(obj, sketch)
+        # Keep an explicit selection of a healthy earlier feature independent.
+        tip = obj
+        seen = set()
+        while tip is not None:
+            if tip.Name in seen:
+                raise RuntimeError("Cannot verify the references of %s." % obj.Label)
+            seen.add(tip.Name)
+            # A failed expression can leave a valid-looking solid from the
+            # previous solve. Profile is a separate link from BaseFeature.
+            profile = tip
+            if tip.TypeId in ("PartDesign::Pad", "PartDesign::Pocket",
+                              "PartDesign::Revolution", "PartDesign::Groove"):
+                profile = tip.Profile
+                if isinstance(profile, (tuple, list)):
+                    profile = profile[0] if profile else None
+            if contours.is_helper(profile):
+                # Thin walls and picked contours put a hidden profile between the feature and its sketch.
+                if profile.Sketch is None or not profile.isValid() or _profile_failed(profile.Sketch):
+                    raise RuntimeError("Cannot export %s. Repair the missing or failed sketch of %s "
+                                       "and rebuild." % (obj.Label, tip.Label))
+            if getattr(profile, "TypeId", None) == "Sketcher::SketchObject":
+                _check_pattern_rim(obj, profile)
+            if (getattr(profile, "TypeId", None) == "Sketcher::SketchObject"
+                    and _profile_failed(profile)):
+                raise RuntimeError("Cannot export %s. Repair the dimensions or expressions in %s "
+                                   "and rebuild." % (obj.Label, profile.Label))
+            if tip.TypeId in ("PartDesign::Pad", "PartDesign::Pocket", "Sketcher::SketchObject"):
+                from . import capguard
+                failure = capguard.reason(tip)
+                if failure:
+                    raise RuntimeError("Cannot export %s. %s" % (obj.Label, failure))
+            if simplefeature.lost_fillet_pick(tip):
+                raise RuntimeError("Cannot export %s. Reselect the missing reference in %s and rebuild."
+                                   % (obj.Label, tip.Label))
+            from . import lostpicks         # a pattern without its direction is valid and hands on the part before it
+            failure = lostpicks.text(tip)
+            if failure:
+                raise RuntimeError("Cannot export %s. %s" % (obj.Label, failure))
+            if getattr(tip, "SWStyleKind", "") in ("FullRoundFillet", "FaceFillet"):
+                # A saved shape can outlive its executable Python feature on file restore.
+                if not isinstance(getattr(tip, "Proxy", None), simplefeature.Feature):
+                    raise RuntimeError("Cannot export %s. Reopen with FreeWorks enabled and rebuild %s."
+                                       % (obj.Label, tip.Label))
+                if not tip.isValid() or "Touched" in tip.State or tip.Shape.isNull():
+                    raise RuntimeError("Cannot export %s. Repair and rebuild %s first." % (obj.Label, tip.Label))
+            # On a failed dress-up the Body can present the unfilleted base as a valid solid.
+            if hasattr(tip, "SetbackRefs") or getattr(tip, "FreeWorksClass", "").startswith(
+                    "swstyle.setbackfillet:SetbackFilletFeature|"):
+                from . import setbackfillet
+                if (not setbackfillet.is_setback_fillet(tip) or not tip.isValid()
+                        or "Touched" in tip.State or tip.Shape.isNull()
+                        or any("?" in sub for link in (tip.Base, tip.SetbackRefs) if link for sub in link[1])):
+                    raise RuntimeError("Cannot export %s. Repair the fillet edges and corner "
+                                       "in %s and rebuild." % (obj.Label, tip.Label))
+            if getattr(tip, "SWStyleKind", "") == "ExtendSurface":
+                from . import surfacefeatures
+                if (not isinstance(getattr(tip, "Proxy", None), surfacefeatures.SurfaceFeature)
+                        or not tip.isValid() or "Touched" in tip.State or tip.Shape.isNull()
+                        or surfacefeatures.missing_extension_pick(tip)):
+                    raise RuntimeError("Cannot export %s. Repair the extension references "
+                                       "in %s and rebuild." % (obj.Label, tip.Label))
+            active = isinstance(getattr(tip, "Proxy", None), deleteface.DeleteFaceFeature)
+            saved = getattr(tip, "FreeWorksClass", "").startswith("swstyle.deleteface:DeleteFaceFeature|")
+            if active or saved:
+                if (not active or deleteface.lost_selection(tip) or not tip.isValid()
+                        or "Touched" in tip.State or tip.Shape.isNull()):
+                    raise RuntimeError("Cannot export %s. Repair the missing Delete Face selection "
+                                       "in %s and rebuild." % (obj.Label, tip.Label))
+            # A failed feature keeps an earlier solid: without this the file silently lacks its cut or fillet.
+            if (tip.TypeId.startswith(("PartDesign::", "Part::")) and tip.TypeId != "PartDesign::Body"
+                    and not tip.isValid()):
+                raise RuntimeError("Cannot export %s. %s did not rebuild. Repair it and rebuild."
+                                   % (obj.Label, tip.Label))
+            tip = tip.Tip if tip.TypeId == "PartDesign::Body" else getattr(tip, "BaseFeature", None)
+        if obj.TypeId == "Part::Mirroring":
+            source = obj.Source
+        elif obj.TypeId == "Part::Extrusion":
+            source = obj.Base
+            if source is None or not source.isValid() or not obj.isValid():
+                raise RuntimeError("Cannot export %s. Repair the extrusion and its profile and rebuild." % obj.Label)
+        else:
+            source = obj
+        if isinstance(getattr(source, "Proxy", None), planarsurface.PlanarSurface) and planarsurface.missing_boundary(source):
+            raise RuntimeError("Cannot export %s. Repair the extrusion or its missing Planar Surface boundary." % obj.Label)
+        if lostbind.lost(source):
+            raise RuntimeError("Cannot export %s. Restore the missing selection in %s's Support and rebuild."
+                               % (obj.Label, source.Label))
+
+
 def _write_objs(doc, objs, path, writer):
     if writer == "image":
         return _image(doc, path)
+    from . import exportguard
+    exportguard.require(objs)
+    _check_meshes(doc, objs, writer)
     if writer == "partpdf":
         return _part_pdf(doc, path)
     if not objs or all(_no_shape(o) for o in objs):
@@ -2106,16 +3734,17 @@ def _write_objs(doc, objs, path, writer):
         _3mf(doc, objs, path)
     elif writer == "mesh":
         _mesh_file(objs, path)
+    elif writer == "ply":
+        _ply(objs, path)
     elif writer == "vrml":
         result = _vrml(doc, objs, path)
         if result is False or isinstance(result, tuple):
             return result
     elif writer == "gltf":
-        import ImportGui
-        ImportGui.export(objs, path)
-    elif writer == "ifc":
-        import importers.exportIFC as exportIFC
-        exportIFC.export(objs, path)
+        _gltf(doc, objs, path)
+    elif writer in IFC_WRITERS:
+        from . import ifcout
+        ifcout.write(doc, objs, path, writer)
     elif writer == "cad":
         # SolidWorks part / assembly through our SolidWorks, Rhino through cadmpeg (swfiles)
         from swfiles import save
@@ -2141,11 +3770,13 @@ class StlOptions(QtWidgets.QDialog):
     """SolidWorks' Export Options for STL: output as Binary or ASCII, Resolution Coarse, Fine or
     Custom, with the deviation and angle tolerance."""
 
+    KEYS = STL_KEYS
+
     def __init__(self, parent=None):
         super().__init__(parent or Gui.getMainWindow())
         self.setObjectName("FW_StlOptions")
         self.setWindowTitle("Export Options")
-        binary, res, dev, ang = stl_settings()
+        binary, res, dev, ang = stl_settings(self.KEYS)
         lay = QtWidgets.QVBoxLayout(self)
         out = QtWidgets.QGroupBox("Output as")
         ol = QtWidgets.QHBoxLayout(out)
@@ -2154,13 +3785,12 @@ class StlOptions(QtWidgets.QDialog):
         (self.binary if binary else self.ascii).setChecked(True)
         ol.addWidget(self.binary)
         ol.addWidget(self.ascii)
-        flags = stl_flags()
         ol.addStretch(1)
         ol.addWidget(QtWidgets.QLabel("Unit:"))
         self.unit = QtWidgets.QComboBox()
         self.unit.setObjectName("FW_StlUnit")
         self.unit.addItems([n for n, _s in STL_UNITS])
-        self.unit.setCurrentText(flags["unit"])
+        self.unit.setCurrentText(paths.params().GetString(self.KEYS["unit"], "Millimeters"))
         ol.addWidget(self.unit)
         lay.addWidget(out)
         box = QtWidgets.QGroupBox("Resolution")
@@ -2196,11 +3826,27 @@ class StlOptions(QtWidgets.QDialog):
         self.ang_slider.setRange(0, 100)
         rl.addWidget(self.dev_slider, 1, 2)
         rl.addWidget(self.ang_slider, 2, 2)
+        self.facet = QtWidgets.QCheckBox("Define Maximum Facet Size")
+        self.facet.setObjectName("FW_" + STL_FACET)
+        self.facet_size = QtWidgets.QDoubleSpinBox()
+        self.facet_size.setObjectName("FW_" + STL_FACET_SIZE)
+        self.facet_size.setDecimals(3)
+        self.facet_size.setRange(0.01, 100000.0)
+        self.facet_size.setSuffix(" mm")
+        self.facet_size.setToolTip("Maximum Size: the longest side a triangle may have")
+        self.facet_size.setValue(paths.params().GetFloat(STL_FACET_SIZE, STL_FACET_DEFAULT))
+        self.facet.setChecked(paths.params().GetBool(STL_FACET, False))
+        self.facet_size.setVisible(self.facet.isChecked())
+        self.facet.toggled.connect(self.facet_size.setVisible)
+        rl.addWidget(self.facet, 3, 0, 1, 2)
+        rl.addWidget(self.facet_size, 3, 2)
         self._sync_sliders()
         self.dev_slider.valueChanged.connect(self._slid)
         self.ang_slider.valueChanged.connect(self._slid)
         self.dev.valueChanged.connect(self._typed)
         self.ang.valueChanged.connect(self._typed)
+        self.facet.toggled.connect(lambda _on: self._preview_timer.start())
+        self.facet_size.valueChanged.connect(lambda _v: self._preview_timer.start())
         lay.addWidget(box)
         # export87: the result of the resolution on this document, and the triangles in the graphics area
         prev = QtWidgets.QGroupBox("Preview")
@@ -2217,14 +3863,15 @@ class StlOptions(QtWidgets.QDialog):
         self._preview_timer = QtCore.QTimer(self)
         self._preview_timer.setSingleShot(True)
         self._preview_timer.setInterval(150)
-        self._preview_timer.timeout.connect(self._refresh_preview)
+        from . import safetimer
+        self._preview_timer.timeout.connect(safetimer.calm(self._refresh_preview))
         self.checks = {}
         for key, text in ((STL_INFO, "Show STL info before file saving"), (STL_PREVIEW, "Preview before saving file"),
                           (STL_KEEP_SPACE, "Do not translate STL output data to positive space"),
                           (STL_SINGLE, "Save all components of an assembly in a single file")):
             c = QtWidgets.QCheckBox(text)
             c.setObjectName("FW_" + key)
-            c.setChecked(paths.params().GetBool(key, STL_SINGLE_DEFAULT if key == STL_SINGLE else False))
+            c.setChecked(paths.params().GetBool(key, {STL_SINGLE: STL_SINGLE_DEFAULT, STL_INFO: True}.get(key, False)))
             self.checks[key] = c
             lay.addWidget(c)
         # exportopts-1119: Preview is shown under Show STL info only when that is on (no greyed box)
@@ -2281,32 +3928,36 @@ class StlOptions(QtWidgets.QDialog):
             return None
         flat_copies = []
         try:
-            objs = [o for o in _solids(doc, "stl", flat_copies=flat_copies)
-                    if getattr(o, "Shape", None) is not None and not o.Shape.isNull()]
+            objs = [o for o in _solids(doc, "stl", flat_copies=flat_copies) if not _no_shape(o)]
             if not objs:
                 return None
             dev, ang = self.resolution()
-            return _stl_mesh(objs, dev, ang)
+            return _stl_mesh(objs, dev, ang, self.facet_size.value() if self.facet.isChecked() else 0.0)
         finally:
             _drop_export_features(doc, flat_copies)
 
     def _refresh_preview(self):
+        why = "Open a part or an assembly to see its triangles here."
         try:
             mesh = self.preview_mesh()
         except Exception as error:
             mesh = None
             _fw_log("saveas.py:stl_preview", error)
+            if isinstance(error, FacetLimit):
+                why = str(error)
         if mesh is None:
-            self.preview_info.setText("Open a part or an assembly to see its triangles here.")
+            self.preview_info.setText(why)
             self._hide_overlay()
             return
         n = mesh.CountFacets
-        size = 84 + 50 * n if self.binary.isChecked() else 250 * n
-        self.preview_info.setText("%d triangles, file size about %s." % (n, _kb(size)))
+        self.preview_info.setText("%d triangles, file size about %s." % (n, _kb(self.file_size(n))))
         self.preview_count = n
         self._hide_overlay()
         if self.show_preview.isChecked():
             self._show_overlay(mesh)
+
+    def file_size(self, triangles):
+        return 84 + 50 * triangles if self.binary.isChecked() else 250 * triangles
 
     def _show_overlay(self, mesh):
         try:
@@ -2347,14 +3998,20 @@ class StlOptions(QtWidgets.QDialog):
         self._sync_sliders()
         self._preview_timer.start()
 
-    def accept(self):
+    def keep(self):
+        """Output as, Unit and Resolution, for STL or PLY."""
         p = paths.params()
-        p.SetBool(STL_BINARY, self.binary.isChecked())
-        name = next((n for n, b in self.res.items() if b.isChecked()), "Fine")
-        p.SetString(STL_RESOLUTION, name)
-        p.SetFloat(STL_DEVIATION, self.dev.value())
-        p.SetFloat(STL_ANGLE, self.ang.value())
-        p.SetString(STL_UNIT, self.unit.currentText())
+        p.SetBool(self.KEYS["binary"], self.binary.isChecked())
+        p.SetString(self.KEYS["resolution"], next((n for n, b in self.res.items() if b.isChecked()), "Fine"))
+        p.SetFloat(self.KEYS["deviation"], self.dev.value())
+        p.SetFloat(self.KEYS["angle"], self.ang.value())
+        p.SetString(self.KEYS["unit"], self.unit.currentText())
+
+    def accept(self):
+        self.keep()
+        p = paths.params()
+        p.SetBool(STL_FACET, self.facet.isChecked())
+        p.SetFloat(STL_FACET_SIZE, self.facet_size.value())
         for key, c in self.checks.items():
             p.SetBool(key, c.isChecked())
         super().accept()
@@ -2399,6 +4056,39 @@ class TmfOptions(StlOptions):
         p.SetString(STL_RESOLUTION, name)
         p.SetFloat(STL_DEVIATION, self.dev.value())
         p.SetFloat(STL_ANGLE, self.ang.value())
+        p.SetBool(STL_FACET, self.facet.isChecked())
+        p.SetFloat(STL_FACET_SIZE, self.facet_size.value())
+        QtWidgets.QDialog.accept(self)
+
+
+class PlyOptions(StlOptions):
+    """SolidWorks' Export Options for PLY: Output as, Unit, Resolution (PLY's own) and Include appearances."""
+    KEYS = PLY_KEYS
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("FW_PlyOptions")
+        for w, name in ((self.unit, "Unit"), (self.dev_slider, "DeviationSlider"), (self.ang_slider, "AngleSlider"),
+                        (self.show_preview, "ShowPreview"), (self.preview_info, "PreviewInfo")):
+            w.setObjectName("FW_Ply" + name)
+        self.facet.setChecked(False)
+        for w in [self.facet] + list(self.checks.values()):       # STL's own rows
+            w.hide()
+        self.appearances = QtWidgets.QCheckBox("Include appearances")
+        self.appearances.setObjectName("FW_PlyAppearances")
+        self.appearances.setChecked(paths.params().GetBool(PLY_APPEARANCES, True))
+        self.layout().insertWidget(2, self.appearances)
+
+    def file_size(self, triangles):
+        corners = triangles // 2 + 2            # a closed body has half as many corners as triangles
+        colours = self.appearances.isChecked()
+        if self.binary.isChecked():
+            return 250 + corners * (15 if colours else 12) + 13 * triangles
+        return 250 + corners * (36 if colours else 26) + 16 * triangles
+
+    def accept(self):
+        self.keep()
+        paths.params().SetBool(PLY_APPEARANCES, self.appearances.isChecked())
         QtWidgets.QDialog.accept(self)
 
 
@@ -2407,13 +4097,10 @@ DRAWING_WRITERS = ("pdf", "dxf", "dwg", "svg")
 # exportopts-1119: SolidWorks' Export Options box (Save As > Options...): File Format, then that format's rows
 # export87: SolidWorks 2024's File Format list, the formats FreeCAD writes (no ACIS, Parasolid, eDrawings, HCG)
 FORMATS = (("IGES 5.3", ("iges",)), ("STEP", ("step203", "step214", "step242")), ("VRML", ("vrml",)),
-           ("STL/3MF/AMF", ("stl", "3mf", "mesh")), ("PDF", ("partpdf",)), ("TIF/JPG/PNG", ("image", "drawimage")),
-           ("DXF/DWG", ("partdxf", "partdwg")), ("IFC", ("ifc",)))
-IFC_PARAMS = "User parameter:BaseApp/Preferences/Mod/Arch"     # FreeCAD's IFC writer settings (BIM)
-IFC_UNIT_DEFAULT = 0          # ifcUnit: 0 metric (metre), 1 imperial (foot); BIM exportIFC.getPreferences
-IFC_BREP_DEFAULT = False      # ifcExportAsBrep: "Force export as BREP", off in FreeCAD 26.3
+           ("STL/3MF/AMF", ("stl", "3mf", "mesh")), ("PLY", ("ply",)), ("PDF", ("partpdf",)), ("TIF/JPG/PNG", ("image", "drawimage")),
+           ("DXF/DWG", ("partdxf", "partdwg")), ("IFC", ("ifc", "ifc23")), ("Part from assembly", ("asmpart",)))
 # The Save as types whose writer follows Output coordinate system (fh237): SolidWorks shows the drop-down for them
-CS_WRITERS = ("step203", "step214", "step242", "iges", "stl", "3mf", "mesh")
+CS_WRITERS = ("step203", "step214", "step242", "iges", "stl", "3mf", "mesh", "ply", "ifc", "ifc23")
 FORMAT_ALIASES = {"IGES": "IGES 5.3", "STL": "STL/3MF/AMF", "3MF": "STL/3MF/AMF", "AMF": "STL/3MF/AMF"}
 STEP_SCHEMES = (("AP203", "step203"), ("AP214", "step214"), ("AP242", "step242"))
 # stepopts94: SolidWorks' Export > STEP "Output as" is FreeCAD's own STEP scheme setting (Preferences >
@@ -2491,10 +4178,11 @@ class ExportOptions(QtWidgets.QDialog):
         self.panes["STEP"] = self._step(writer, schemes)
         self.stl = self._embed(StlOptions)
         self.panes["STL/3MF/AMF"] = self._mesh_pane()
+        self.ply = self._embed(PlyOptions)
+        self.panes["PLY"] = self._ply_pane()
         self.rows = {}
-        for f in ("VRML", "PDF", "TIF/JPG/PNG", "DXF/DWG"):
+        for f in ("VRML", "PDF", "TIF/JPG/PNG", "DXF/DWG", "IFC", "Part from assembly"):
             self.panes[f] = self._rows_pane(f)
-        self.panes["IFC"] = self._ifc()
         for f, _w in FORMATS:
             self.stack.addWidget(self.panes[f])
         self.format.currentTextChanged.connect(lambda f: self.stack.setCurrentWidget(self.panes[f]))
@@ -2531,7 +4219,26 @@ class ExportOptions(QtWidgets.QDialog):
         bl.addWidget(self.tmf_materials, 1, 0, 1, 2)
         bl.addWidget(self.tmf_appearances, 2, 0, 1, 2)
         lay.addWidget(box)
+        box = QtWidgets.QGroupBox("AMF")
+        bl = QtWidgets.QVBoxLayout(box)
+        self.amf_rows = {}
+        for key, text, default in AMF_ROWS:
+            c = QtWidgets.QCheckBox(text)
+            c.setObjectName("FW_" + key)
+            c.setChecked(paths.params().GetBool(key, default))
+            bl.addWidget(c)
+            self.amf_rows[key] = c
+        lay.addWidget(box)
         self._cs_row(lay, "STL/3MF/AMF")
+        lay.addStretch(1)
+        return pane
+
+    def _ply_pane(self):
+        pane = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(pane)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.ply)
+        self._cs_row(lay, "PLY")
         lay.addStretch(1)
         return pane
 
@@ -2575,6 +4282,7 @@ class ExportOptions(QtWidgets.QDialog):
 
     def done(self, r):
         self.stl._hide_overlay()
+        self.ply._hide_overlay()
         super().done(r)
 
     def _embed(self, cls):
@@ -2624,6 +4332,12 @@ class ExportOptions(QtWidgets.QDialog):
         bl.addWidget(self.iges_out, 0, 1)
         bl.addWidget(self.iges_wire, 1, 0)
         bl.addWidget(wire_type, 1, 1)
+        self.iges_as = QtWidgets.QComboBox()
+        self.iges_as.setObjectName("FW_ExportIgesRepresentation")
+        self.iges_as.addItems(IGES_REPRESENTATIONS)
+        self.iges_as.setCurrentText(fw.GetString(IGES_SURFACE_AS, IGES_REPRESENTATIONS[0]))
+        bl.addWidget(QtWidgets.QLabel("Surface representation/System preference:"), 2, 0)
+        bl.addWidget(self.iges_as, 2, 1)
         bl.setColumnStretch(1, 1)
         lay.addWidget(box)
         self._shared(lay, "IGES")
@@ -2633,40 +4347,6 @@ class ExportOptions(QtWidgets.QDialog):
         self._check(al, "IGES", "Flatten assembly hierarchy", True)
         lay.addWidget(asm)
         self._cs_row(lay, "IGES 5.3")
-        lay.addStretch(1)
-        return pane
-
-    def _ifc(self):
-        """SolidWorks' System Options - IFC rows FreeCAD's IFC writer has: Units (Meters / Feet) and how solids are
-        written (BREP, or FreeCAD's own choice: extrusions where it can). OmniClass / Uniclass, Custom Properties
-        and Material and Mass Properties are left out: FreeCAD's IFC writer has nothing for them."""
-        pane = QtWidgets.QWidget()
-        lay = QtWidgets.QVBoxLayout(pane)
-        arch = App.ParamGet(IFC_PARAMS)
-        box = QtWidgets.QGroupBox("Output as")
-        bl = QtWidgets.QGridLayout(box)
-        bl.addWidget(QtWidgets.QLabel("Units:"), 0, 0)
-        self.ifc_unit = QtWidgets.QComboBox()
-        self.ifc_unit.setObjectName("FW_ExportIfcUnit")
-        self.ifc_unit.addItem("Meters", 0)
-        self.ifc_unit.addItem("Feet", 1)
-        self.ifc_unit.setCurrentIndex(max(0, self.ifc_unit.findData(arch.GetInt("ifcUnit", IFC_UNIT_DEFAULT))))
-        bl.addWidget(self.ifc_unit, 0, 1)
-        lay.addWidget(box)
-        how = QtWidgets.QGroupBox("IFC4 Export / Save")
-        hl = QtWidgets.QVBoxLayout(how)
-        self.ifc_brep = QtWidgets.QRadioButton("BREP")
-        self.ifc_brep.setObjectName("FW_ExportIfcBrep")
-        self.ifc_auto = QtWidgets.QRadioButton("Extrusions where possible, else BREP")
-        self.ifc_auto.setObjectName("FW_ExportIfcAuto")
-        # FreeCAD 26.3's own defaults (BIM preferences-ifc-export.ui): ifcUnit 0 = metric, ifcExportAsBrep off
-        # ("Force export as BREP" unticked = extrusions where possible). Read with those so an unset key shows
-        # what FreeCAD writes today, and OK only writes a key the user changed.
-        self._ifc_was = (arch.GetInt("ifcUnit", IFC_UNIT_DEFAULT), arch.GetBool("ifcExportAsBrep", IFC_BREP_DEFAULT))
-        (self.ifc_brep if self._ifc_was[1] else self.ifc_auto).setChecked(True)
-        hl.addWidget(self.ifc_brep)
-        hl.addWidget(self.ifc_auto)
-        lay.addWidget(how)
         lay.addStretch(1)
         return pane
 
@@ -2710,8 +4390,25 @@ class ExportOptions(QtWidgets.QDialog):
         if self.schemes and not any(b.isChecked() for b in self.schemes.values()):
             next(iter(self.schemes.values())).setChecked(True)
         lay.addWidget(box)
+        geometry = QtWidgets.QGroupBox("Geometry")
+        gl = QtWidgets.QHBoxLayout(geometry)
+        self.step_wire = {}
+        for text, wire in STEP_GEOMETRY:
+            b = QtWidgets.QRadioButton(text)
+            b.setObjectName("FW_ExportStepWireframe" if wire else "FW_ExportStepSolid")
+            b.setChecked(paths.params().GetBool(STEP_WIRE, False) == wire)
+            gl.addWidget(b)
+            self.step_wire[wire] = b
+        lay.addWidget(geometry)
         self._check(lay, "STEP", "Export face/edge properties", True)
-        self._shared(lay, "STEP")
+        self.step_rows = {}
+        for key, text, _default in STEP_ROWS:
+            c = QtWidgets.QCheckBox(text)
+            c.setObjectName("FW_Export_STEP_%s" % "".join(w.title() for w in text.split())[:40])
+            c.setChecked(step_option(key))
+            c.setToolTip(STEP_TIPS.get(key, ""))
+            lay.addWidget(c)
+            self.step_rows[key] = c
         self._cs_row(lay, "STEP")
         lay.addStretch(1)
         return pane
@@ -2737,24 +4434,26 @@ class ExportOptions(QtWidgets.QDialog):
             fw = paths.params()          # fh253: the same settings System Options > Export keeps (fh236)
             fw.SetBool("IGESSurfaces", self.iges_surf.isChecked())
             fw.SetBool("IGESWireframe", self.iges_wire.isChecked())
+            fw.SetString(IGES_SURFACE_AS, self.iges_as.currentText())
             App.ParamGet("User parameter:BaseApp/Preferences/Mod/Part/IGES").SetInt("BrepMode",
                                                                                    int(self.iges_out.currentData()))
-        elif fmt == "STEP" and self.schemes:
-            set_step_scheme(self.scheme())       # stepopts94: the STEP type picked is kept, as SolidWorks
-        elif fmt == "IFC":
-            arch = App.ParamGet(IFC_PARAMS)
-            unit, brep = int(self.ifc_unit.currentData()), self.ifc_brep.isChecked()
-            was = getattr(self, "_ifc_was", (IFC_UNIT_DEFAULT, IFC_BREP_DEFAULT))
-            if unit != was[0]:
-                arch.SetInt("ifcUnit", unit)
-            if brep != was[1]:
-                arch.SetBool("ifcExportAsBrep", brep)
+        elif fmt == "STEP":
+            if self.schemes:
+                set_step_scheme(self.scheme())       # stepopts94: the STEP type picked is kept, as SolidWorks
+            p = paths.params()
+            p.SetBool(STEP_WIRE, self.step_wire[True].isChecked())
+            for key, c in self.step_rows.items():
+                p.SetBool(key, c.isChecked())
         elif fmt == "STL/3MF/AMF":
             self.stl.accept()
             p = paths.params()
             p.SetString(TMF_UNIT, self.tmf_unit.currentText())
             p.SetBool(TMF_MATERIALS, self.tmf_materials.isChecked())
             p.SetBool(TMF_APPEARANCES, self.tmf_appearances.isChecked())
+            for key, c in self.amf_rows.items():
+                p.SetBool(key, c.isChecked())
+        elif fmt == "PLY":
+            self.ply.accept()
         cs = getattr(self, "cs_combos", {}).get(fmt)
         if cs is not None:
             paths.params().SetString(OUTPUT_CS, cs.currentData() or "")
@@ -2878,6 +4577,7 @@ def show_pdf(path, opener=None):
 SHORT_TYPE_NAMES = {
     "3D Manufacturing Format": "3MF",
     "Additive Manufacturing File": "AMF",
+    "Polygon File Format": "PLY",
     "Adobe Portable Document Format": "PDF",
     "Portable Network Graphics": "PNG",
     "Wavefront OBJ": "OBJ",
@@ -2925,13 +4625,14 @@ def save_dialog(doc):
     # Keep all Qt glob patterns and writer keys intact. Unattended callers of
     # save_types() and save_as(path, label) still use their original English IDs.
     types = []
-    for label, extensions, writer in save_types(doc):
+    for label, extensions, writer in offered_types(doc):
         name, sep, pattern = label.partition(" (")
         types.append((tr(type_name(name)) + sep + pattern, extensions, writer))
     box.setNameFilters([t[0] for t in types])
     start = doc.FileName or os.path.join(last_folder(), doc.Label + ".FCStd")
     box.setDirectory(os.path.dirname(start))
-    box.selectFile(os.path.splitext(os.path.basename(start))[0])
+    box._fw_name = _FileName(types, os.path.splitext(os.path.basename(start))[0])
+    box.selectFile(box._fw_name.stem)
     options = QtWidgets.QPushButton(tr("Options..."))
     options.setObjectName("FW_SaveAsOptions")
     part_options = native_export.available("sldprt")
@@ -2967,6 +4668,7 @@ def save_dialog(doc):
                 if label:
                     box.selectNameFilter(label)       # Output as AP203 / AP214 / AP242 picks that Save as type
                     chosen(label)
+                    settled(label)
             return
         try:
             from . import options as optionsdlg
@@ -2999,6 +4701,8 @@ def save_dialog(doc):
     box.description.setVisible(has_text)
     box.description_link.setVisible(not has_text)
     _output_cs_combo(box, doc)
+    from . import asmaspart
+    geometry = asmaspart.add_rows(box, box)
     lay = box.layout()
     # SolidWorks' Save As rows under the type: Save as copy and continue / open, Include all referenced
     # components with Add prefix / Add suffix, and Advanced (the referenced files one by one)
@@ -3085,6 +4789,7 @@ def save_dialog(doc):
         lay.addWidget(options, r, 2)
         lay.addWidget(box.output_cs_label, r + 1, 0)
         lay.addWidget(box.output_cs, r + 1, 1)
+        lay.addWidget(geometry, lay.rowCount(), 0, 1, lay.columnCount())
         lay.addWidget(extras, lay.rowCount(), 0, 1, lay.columnCount())
 
     def chosen(label):
@@ -3098,13 +4803,31 @@ def save_dialog(doc):
             box.setDirectory(templates_dir())   # SolidWorks goes to the templates folder for a template type
         box.setDefaultSuffix(ext)
         _follow_copy_mode(box, writer)
+
+    def picked(label):
+        chosen(label)
+        # before Qt changes the ending itself: it takes whatever stands after the last dot ("v2" of "bracket.v2")
+        edit = box.findChild(QtWidgets.QLineEdit, "fileNameEdit")
+        kind = next((t for t in types if t[0] == label), None)
+        name = box._fw_name.fit(edit.text(), kind) if edit is not None and kind else None
+        if name:
+            fitted[label] = name
+            edit.setText(name)
+
+    def settled(label):
+        # Qt's own ending is the last of the type's ("stp" of "*.step;*.stp"): the first one is the type's own
+        name = fitted.pop(label, None)
+        if name:
+            box.findChild(QtWidgets.QLineEdit, "fileNameEdit").setText(name)
+    fitted = {}
     # The non-native dialog's selection also changes from the keyboard and
     # selectNameFilter(). Qt does not emit filterSelected for all those paths.
     type_combo = box.findChild(QtWidgets.QComboBox, "fileTypeCombo")
     if type_combo is not None:
-        type_combo.currentTextChanged.connect(chosen)
+        type_combo.currentTextChanged.connect(picked)
+        box.filterSelected.connect(settled)
     else:
-        box.filterSelected.connect(chosen)
+        box.filterSelected.connect(picked)
     chosen(types[0][0])
     _save_size(box)             # lookaudit-1120 AB1
     if native_save_as():
@@ -3129,16 +4852,67 @@ def native_save_as():
         return False
 
 
+def _has_ending(path, extensions):
+    return any(path.lower().endswith("." + e.lower()) for e in extensions)
+
+
+# Types that end in .FCStd too but make another kind of file: they are offered under a name of their own
+OTHER_NAME = {"detached": "-detached", "asmpart": "-part"}
+
+
+class _FileName(object):
+    """The name in the File name box: it takes the ending of the Save as type picked, as in SOLIDWORKS. Only an ending
+    that a Save as type writes is taken off, so the dots in "bracket.v2" stay."""
+
+    def __init__(self, types, stem):
+        every = (*PART_TYPES, PART_TEMPLATE_TYPE, *ASSEMBLY_TYPES, *DRAWING_TYPES, *types)
+        self._endings = sorted({e.lower() for t in every for e in t[1]}, key=len, reverse=True)
+        self.stem = stem[:-6] if stem.lower().endswith(".fcstd") else stem
+        self._own = self.stem
+        self._name = self.stem
+
+    def fit(self, typed, kind):
+        """typed as kind (a Save as type) needs it, or None to leave it (nothing typed yet, a folder, a search for files)."""
+        text = typed.strip()
+        if not text or text[-1] in "\\/" or any(c in text for c in '"*?<>|'):
+            return None
+        low, ending = text.lower(), "." + kind[1][0]
+        if low == self.stem.lower():        # Windows can hide the endings: "gear.step" may be the part's whole name
+            stem = text
+        elif low == self._name.lower():
+            stem = text[:len(text) - (len(self._name) - len(self.stem))]
+        else:
+            stem = next((text[:-len(e) - 1] for e in self._endings if low.endswith("." + e)), text)
+            if _has_ending(text, kind[1]):
+                ending = text[len(stem):]
+        stem = stem.rstrip(". ")
+        if not stem or stem[-1] in "\\/:":
+            return None
+        own, other = self._own.lower(), OTHER_NAME.get(kind[2], "")
+        if stem.lower() in [own] + [own + s for s in OTHER_NAME.values()]:
+            stem = stem[:len(self._own)] + other
+        self.stem, self._name = stem, stem + ending
+        return self._name
+
+
+def _require_other_file(doc, path, writer):
+    """ValueError when path is the document's own file: a Detached Drawing written there would take the models out of
+    the drawing itself, a part of the assembly would replace the assembly."""
+    from . import filecmds
+    if writer in OTHER_NAME and doc.FileName and filecmds._pack_key(path) == filecmds._pack_key(doc.FileName):
+        raise ValueError("%s is the open file itself. Choose another name." % os.path.basename(path))
+
+
 class _NativeBox(object):
     """The Windows Save As box in place of the Qt box: the same calls as the QFileDialog that save_as and
     the first-save box use (exec, selectedFiles, selectedNameFilter, setDirectory, selectFile), and every
     other name (description, save_mode, include_refs, affix, show_pdf, part_save_year...) is the Qt box's,
     which takes the rows' values back when Save is pressed. If the Windows box cannot be made, the Qt box shows."""
-    DESC, MODE, REFS, AFFIX_MODE, AFFIX, ADVANCED, SHOW_PDF, OPTIONS, OUTPUT_CS = range(1, 10)
+    DESC, MODE, REFS, AFFIX_MODE, AFFIX, ADVANCED, SHOW_PDF, OPTIONS, OUTPUT_CS, GEOMETRY, OVERRIDE = range(1, 12)
 
     def __init__(self, box, types, options, advanced):
         self.__dict__.update(_box=box, _types=types, _options=options, _advanced=advanced, _files=[],
-                             _filter=None, _folder=None, _file=None, _used_qt=False, _dlg=None)
+                             _filter=None, _folder=None, _file=None, _used_qt=False, _dlg=None, _name=None)
 
     def __getattr__(self, name):
         return getattr(self.__dict__["_box"], name)
@@ -3157,6 +4931,10 @@ class _NativeBox(object):
         self._box.selectFile(name)
         self.__dict__["_file"] = name
 
+    def setNameFilters(self, labels):
+        self._box.setNameFilters(labels)
+        self.__dict__["_types"] = [t for t in self._types if t[0] in labels]
+
     def selectNameFilter(self, label):
         self._box.selectNameFilter(label)
 
@@ -3166,11 +4944,25 @@ class _NativeBox(object):
     def selectedNameFilter(self):
         return self._filter or self._box.selectedNameFilter()
 
-    def _file_name(self):
-        if self._file is not None:
-            return os.path.basename(self._file)
-        edit = self._box.findChild(QtWidgets.QLineEdit, "fileNameEdit")
-        return edit.text() if edit is not None else ""
+    def _file_name(self, index):
+        """The name the box opens with, with the ending of the type it opens on."""
+        stem = os.path.basename(self._file) if self._file is not None else self._box._fw_name.stem
+        self.__dict__["_name"] = _FileName(self._types, stem)
+        return self._name.fit(self._name.stem, self._types[index]) or stem
+
+    def _fit_name(self, index):
+        """The name follows the type picked. Windows keeps the ending it opened with, and then asks to replace the
+        model's own file when an export is saved."""
+        typed = self._dlg.file_name_text()
+        name = self._name.fit(typed, self._types[index])
+        if name and name != typed:
+            self._dlg.set_file_name(name)
+
+    def _other_file(self, path):
+        """Windows is about to ask to replace path. A name without the type's ending is not the file that Save As writes:
+        save_as gives it that ending and asks about the right file."""
+        index = self._dlg.type_index()
+        return 0 <= index < len(self._types) and not _has_ending(path, self._types[index][1])
 
     def _sync(self):
         """Show the rows the Qt box shows for the type picked (Options... only for a type with options...)."""
@@ -3187,6 +4979,8 @@ class _NativeBox(object):
         dlg.hide(self.OPTIONS, self._options.isHidden())
         dlg.hide(self.MODE, box.save_plain.isHidden())      # hidden for an export type (SW 2024 read)
         dlg.hide(self.OUTPUT_CS, box.output_cs.isHidden())
+        dlg.hide(self.GEOMETRY, box.geometry_rows.isHidden())
+        dlg.hide(self.OVERRIDE, box.geometry_rows.isHidden() or box.override.isHidden())
 
     def _item(self, cid, item):
         """A save mode picked in the Windows box: the Qt box keeps it (a type change then leaves it alone)."""
@@ -3199,6 +4993,9 @@ class _NativeBox(object):
             (box.add_suffix if item == 1 else box.add_prefix).setChecked(True)
         elif cid == self.OUTPUT_CS and 0 <= item < box.output_cs.count():
             box.output_cs.setCurrentIndex(item)
+        elif cid == self.GEOMETRY and box.geometry.button(item) is not None:
+            box.geometry.button(item).setChecked(True)
+            self._sync()                    # Override defaults goes with the third
 
     def _pick_type(self, index):
         """A type picked in the Windows box: the Qt box follows (Options..., templates folder, Show PDF)."""
@@ -3214,6 +5011,7 @@ class _NativeBox(object):
         if after != before:
             dlg.set_folder(after)       # a template type goes to the templates folder
         dlg.set_default_ext(self._types[index][1][0])
+        self._fit_name(index)
         self._sync()
 
     def _button(self, cid):
@@ -3227,6 +5025,7 @@ class _NativeBox(object):
                 if now in labels:
                     dlg.set_type(labels.index(now))
                     dlg.set_default_ext(self._types[labels.index(now)][1][0])
+                    self._fit_name(labels.index(now))
             self._sync()
         elif cid == self.ADVANCED:
             gone = []
@@ -3252,11 +5051,16 @@ class _NativeBox(object):
         current = box.selectedNameFilter()
         index = labels.index(current) if current in labels else 0
         folder = self._folder or box.directory().absolutePath()
+        opened = self._file_name(index)
+        stem = self._name.stem
         dlg = winsavedlg.SaveDialog(tr("Save As"), [(t[0], t[1]) for t in types], index, folder,
-                                    self._file_name(), types[index][1][0])
+                                    opened, types[index][1][0])
         dlg.add_edit(self.DESC, tr("Description:"), box.description.text())
         dlg.add_radios(self.MODE, [(0, tr("Save as")), (1, tr("Save as copy and continue")),
                                    (2, tr("Save as copy and open"))], max(0, box.save_mode.checkedId()))
+        dlg.add_radios(self.GEOMETRY, [(box.geometry.id(b), b.text()) for b in box.geometry.buttons()],
+                       max(0, box.geometry.checkedId()), tr("Geometry to save:"))
+        dlg.add_check(self.OVERRIDE, box.override.text(), box.override.isChecked())
         dlg.add_check(self.REFS, tr("Include all referenced components"), box.include_refs.isChecked())
         dlg.add_radios(self.AFFIX_MODE, [(0, tr("Add prefix")), (1, tr("Add suffix"))],
                        1 if box.add_suffix.isChecked() else 0)
@@ -3271,12 +5075,15 @@ class _NativeBox(object):
         for cid, hidden in ((self.REFS, not linked), (self.ADVANCED, self._advanced.isHidden()),
                             (self.AFFIX_MODE, not refs_on), (self.AFFIX, not refs_on),
                             (self.SHOW_PDF, box.show_pdf.isHidden()), (self.OPTIONS, self._options.isHidden()),
-                            (self.MODE, box.save_plain.isHidden()), (self.OUTPUT_CS, box.output_cs.isHidden())):
+                            (self.MODE, box.save_plain.isHidden()), (self.OUTPUT_CS, box.output_cs.isHidden()),
+                            (self.GEOMETRY, box.geometry_rows.isHidden()),
+                            (self.OVERRIDE, box.geometry_rows.isHidden() or box.override.isHidden())):
             dlg.hide(cid, hidden)
         dlg.on_type = self._pick_type
         dlg.on_button = self._button
         dlg.on_check = self._check
         dlg.on_item = self._item
+        dlg.on_overwrite = self._other_file
         self.__dict__["_dlg"] = dlg
         try:
             owner = int(Gui.getMainWindow().winId())
@@ -3296,7 +5103,14 @@ class _NativeBox(object):
         self.__dict__["_dlg"] = None
         if not path:
             return 0
-        label = labels[dlg.result_index if dlg.result_index is not None and dlg.result_index < len(labels) else index]
+        if dlg.result_index is not None and dlg.result_index < len(labels):
+            index = dlg.result_index
+        label = labels[index]
+        if os.path.basename(path).lower() == opened.lower() and not _has_ending(path, types[index][1]):
+            # the box did not take the new name: the ending changes here, and with it the file to ask about
+            path = os.path.join(os.path.dirname(path), _FileName(types, stem).fit(stem, types[index]) or opened)
+            if os.path.exists(path) and not _replace_ok(path):
+                return 0
         box.selectNameFilter(label)
         box.description.setText(dlg.value(self.DESC, box.description.text()) or "")
         mode = dlg.value(self.MODE)
@@ -3310,6 +5124,10 @@ class _NativeBox(object):
         cs = dlg.value(self.OUTPUT_CS)
         if cs is not None and 0 <= cs < box.output_cs.count():
             box.output_cs.setCurrentIndex(cs)
+        geometry = dlg.value(self.GEOMETRY)
+        if geometry is not None and box.geometry.button(geometry) is not None:
+            box.geometry.button(geometry).setChecked(True)
+        box.override.setChecked(bool(dlg.value(self.OVERRIDE, box.override.isChecked())))
         self.__dict__.update(_files=[path], _filter=label)
         return 1
 
@@ -3343,6 +5161,7 @@ def _follow_copy_mode(box, writer):
             shown = writer in CS_WRITERS
             cs.setVisible(shown)
             box.output_cs_label.setVisible(shown)
+        box.geometry_rows.setVisible(writer == "asmpart")
     except Exception as error:
         _fw_log("saveas.py:copy mode", error)
 
@@ -3433,6 +5252,8 @@ def save_as(doc=None, path=None, label=None, mode="save", refs=None, *, _accepte
     doc = doc or App.ActiveDocument
     if doc is None:
         return None
+    from . import pagesave
+    pagesave.before_save(doc)       # a page is open: its feature as OK would make it
     interactive = path is None
     old_file = doc.FileName
     open_pdf = False
@@ -3478,11 +5299,14 @@ def save_as(doc=None, path=None, label=None, mode="save", refs=None, *, _accepte
     else:
         types = save_types(doc)
     entry = next((t for t in types if t[0] == label), types[0])
-    if not any(path.lower().endswith("." + e.lower()) for e in entry[1]):
+    if not _has_ending(path, entry[1]):
+        if path.lower().endswith(".fcstd") and os.path.basename(path[:-6]):
+            path = path[:-6]        # the model's own ending, typed or left there: Part.step, not Part.FCStd.step
         path += "." + entry[1][0]
-    if entry[2] in ("native", "asmpart") or entry[2] in TEMPLATE_WRITERS:
+    if entry[2] in ("native", "asmpart", "detached") or entry[2] in TEMPLATE_WRITERS:
         try:
             _require_native_target(path)
+            _require_other_file(doc, path, entry[2])
         except ValueError as error:
             if interactive:
                 QtWidgets.QMessageBox.warning(Gui.getMainWindow(), "Save As", str(error))
@@ -3573,9 +5397,10 @@ def save_as(doc=None, path=None, label=None, mode="save", refs=None, *, _accepte
                 open_pdf = box.show_pdf.isChecked()
                 _fw_params().SetBool(SHOW_PDF_PARAM, open_pdf)
         if entry[2] == "asmpart":
-            # asmaspart-050: the Save Assembly as Part PropertyManager writes the part on OK; the assembly stays as it is
+            # the assembly stays as it is. None: the Save Assembly as Part page writes the part on OK
             from . import asmaspart
-            asmaspart.write(doc, path)
+            if asmaspart.write(doc, path, box if interactive else None) is None:
+                return None
             remember_folder(path)
             return path
         if copy_row is not None:
@@ -3595,7 +5420,12 @@ def save_as(doc=None, path=None, label=None, mode="save", refs=None, *, _accepte
             if write(doc, path, entry[2], part_save_year=part_save_year) is False:
                 raise OSError("The file was not saved.")
         else:
-            result = write(doc, path, entry[2])
+            if interactive:
+                _ASKED.append(doc)
+            try:
+                result = write(doc, path, entry[2])
+            finally:
+                _ASKED.clear()
             if result is False:
                 if entry[2] in _COMPONENT_WRITERS:
                     # Cancel can leave an older file or a matching component
@@ -3619,7 +5449,7 @@ def save_as(doc=None, path=None, label=None, mode="save", refs=None, *, _accepte
         pending_description = None
         native_written = entry[2] == "native" or entry[2] in TEMPLATE_WRITERS
         if refs is not None:
-            after_save = ("FreeWorks could not finish saving or linking the referenced components. "
+            after_save = ("FreeCAD could not finish saving or linking the referenced components. "
                           "Some copies may already exist. Check the files and links before retrying.")
             before = retry[2] if retry else old_file
             if mode != "save":
@@ -3637,20 +5467,23 @@ def save_as(doc=None, path=None, label=None, mode="save", refs=None, *, _accepte
                         raise OSError("The main file changed while copying components. Check the file before reopening.")
                     _relink_copies(copies + [(doc, before, path)])
                     if mode == "save":
-                        after_save = "FreeWorks could not reopen the saved model. Check the files and links."
+                        after_save = "FreeCAD could not reopen the saved model. Check the files and links."
                         doc = _reopen(doc, path)
                         incomplete_parent = None
                 else:
                     # Only the FCStd component copies have editable links.
                     _relink_copies(copies)
         if native_written or refs is not None:
-            after_save = "FreeWorks could not remember the save location."
+            after_save = "FreeCAD could not remember the save location."
         remember_folder(path)
+        if entry in ASSEMBLY_TYPES and entry[2] not in ("native", "image"):
+            from swfiles import asmpicture
+            asmpicture.tell_left_out(doc)
         if open_pdf and entry[2] in PDF_WRITERS:
             show_pdf(path)              # Show PDF after saving
         if mode == "copy_open":
             if native_written:
-                after_save = "FreeWorks could not open the saved copy. Try opening the file directly."
+                after_save = "FreeCAD could not open the saved copy. Try opening the file directly."
                 from . import scratchdoc
                 opened = App.openDocument(path)
                 if not scratchdoc.is_open(opened) or not _bound_to_file(opened, path):
@@ -3671,7 +5504,7 @@ def save_as(doc=None, path=None, label=None, mode="save", refs=None, *, _accepte
             after_save = "Keep the model open and review your edits before closing."
         if isinstance(error, _AssemblyWrittenError):
             pending_description = None
-            after_save = ("FreeWorks could not finish connecting the assembly components. "
+            after_save = ("FreeCAD could not finish connecting the assembly components. "
                           "Keep the original files and check the links before closing or saving again.")
         _restore_dialog_description(doc, old_file, pending_description)
         if isinstance(error, _PartialComponentExport):
@@ -3699,6 +5532,11 @@ def save_as(doc=None, path=None, label=None, mode="save", refs=None, *, _accepte
             QtWidgets.QMessageBox.warning(Gui.getMainWindow(), "Save As", (
                 "%s was not saved: %s has no solid or surface body to export yet."
                 % (os.path.basename(path), doc.Label)))
+            return None
+        if str(error).startswith("Cannot export "):
+            # The model needs a repair: the folder and other programs have nothing to do with it.
+            QtWidgets.QMessageBox.warning(Gui.getMainWindow(), "Save As", (
+                "%s was not saved.\n\n%s" % (os.path.basename(path), error)))
             return None
         QtWidgets.QMessageBox.warning(Gui.getMainWindow(), "Save As", (
             "%s was not saved. Check that the folder can be written to and that the file is not open in another "
@@ -3738,7 +5576,7 @@ def _open_export(path):
 
 # er102: writers whose file is looked for after Save As (an assembly's components may each get "<name>-<part>.ext")
 WRITERS_CHECKED = ("native", "step203", "step214", "step242", "iges", "partpdf", "pdf", "3mf", "gltf", "stl", "vrml",
-                   "partdwg", "dwg")
+                   "mesh", "ply", "partdwg", "dwg")
 
 
 def _written(path):
@@ -3905,9 +5743,10 @@ def _stage_references(rows, staged):
         if primary:
             continue
         tmp = filecmds._pack_pending(target)
-        with filecmds._without_session_locks(d):
-            if d.saveCopy(tmp) is False or not os.path.getsize(tmp):
-                raise OSError("Could not save the copy of %s." % d.Label)
+        # a copy: neither the open model nor the assembly it is in asks to be saved
+        with _NoEdit(), filecmds._without_session_locks(d):
+            save_copy(d, tmp, os.path.basename(target))
+        asmpackgo.rebase_copy(d, tmp)
         staged[target] = (tmp, asmpackgo._packed_stamp(tmp))
     for row in rows:
         _check_reference_row(row)
@@ -3997,7 +5836,7 @@ def _save_table(dialog, choices):
         if incomplete_parent and _protect_reference_parent(*incomplete_parent):
             detail += "\n\nUse Save As again and review the component locations."
         if written:
-            detail = ("The files were saved, but FreeWorks could not finish updating or opening them. "
+            detail = ("The files were saved, but FreeCAD could not finish updating or opening them. "
                       "Check the files and links before retrying.\n\n%s\n\n%s" % ("\n".join(written[:6]), detail))
         QtWidgets.QMessageBox.warning(dialog, "Save As with References", detail)
         return False
@@ -4642,7 +6481,7 @@ class _NativeOpenBox(object):
     def __init__(self, box, filters, refs):
         d = self.__dict__
         d.update(_n_box=box, _n_filters=list(filters), _n_refs=refs, _n_files=[], _n_folder=None, _n_file=None,
-                 _n_used_qt=False, _n_dlg=None, _n_lists={})
+                 _n_used_qt=False, _n_dlg=None, _n_lists={}, _n_choice={})
 
     def __getattr__(self, name):
         return getattr(self.__dict__["_n_box"], name)
@@ -4693,6 +6532,7 @@ class _NativeOpenBox(object):
     def _picked(self, path):
         """A file clicked in the Windows list: the Qt box's own picking, then the rows follow it."""
         box = self._n_box
+        self._n_choice.clear()
         box._fw_picked = path or ""
         _open_file_picked(box, path or "")
         _follow_import_options(box)
@@ -4720,7 +6560,10 @@ class _NativeOpenBox(object):
         if combo is not None and 0 <= item < combo.count():
             combo.setCurrentIndex(item)
             if cid == self.CONFIG:
+                self._n_choice.pop(self.STATE, None)
                 self._fill(self.STATE, box.display_states)      # the states of that configuration
+            if cid != self.MODE:
+                self._n_choice[cid] = combo.currentText()
 
     def _check(self, cid, on):
         box = self._n_box
@@ -4786,13 +6629,17 @@ class _NativeOpenBox(object):
             del box.selectedFiles
             return 0
         if len(files) == 1:
+            clicked = os.path.normcase(os.path.abspath(getattr(box, "_fw_picked", "") or "")) == \
+                os.path.normcase(os.path.abspath(files[0]))
+            choice = dict(self._n_choice) if clicked else {}
             self._picked(files[0])      # the rows of the file opened (a name typed was never clicked)
-            for cid, combo in ((self.MODE, box.mode), (self.CONFIG, box.configurations),
-                               (self.STATE, box.display_states)):
-                item = dlg.value(cid)
-                if item is not None and 0 <= item < combo.count() and \
-                        self._n_lists.get(cid, self._combo_items(combo)) == self._combo_items(combo):
-                    combo.setCurrentIndex(item)
+            item = dlg.value(self.MODE)
+            if item is not None and 0 <= item < box.mode.count() and \
+                    self._n_lists.get(self.MODE) == self._combo_items(box.mode):
+                box.mode.setCurrentIndex(item)
+            for cid, combo in ((self.CONFIG, box.configurations), (self.STATE, box.display_states)):
+                if cid in choice:       # picked by the user for this file; else it opens as it was saved
+                    combo.setCurrentText(choice[cid])
         box.speedpak.setChecked(bool(dlg.value(self.SPEEDPAK, False)))
         box.skip_hidden.setChecked(bool(dlg.value(self.SKIP, False)))
         box.selectedFiles = lambda: list(files)
@@ -4806,7 +6653,8 @@ class _NativeOpenBox(object):
             box.previous_version = dlgv.chosen
         self.__dict__["_n_files"] = files
         remember_folder(files[0])
-        box.accept()            # the Qt box's accepted hooks (the choices kept for the files)
+        box.accept()
+        _remember_choices(box)  # Qt's accept says nothing when its own File name box is empty, as it is here
         return 1
 
     exec_ = exec
@@ -4936,11 +6784,18 @@ def _remember_choices(box):
     """Open's choices, kept for the files picked: whichever opener runs (asmldr wraps this one) applies them."""
     _PENDING.clear()
     files = box.selectedFiles()
-    one = len(files) == 1
     for p in files:
-        _PENDING[os.path.normcase(os.path.abspath(p))] = (box.configurations.currentText() if one else None,
-                                                          box.display_states.currentText() if one else None,
-                                                          bool(getattr(box, "read_only", False)))
+        _PENDING[os.path.normcase(os.path.abspath(p))] = _picked_choices(box, files) + (
+            bool(getattr(box, "read_only", False)),)
+
+
+def _picked_choices(box, files):
+    """(configuration, display state) of the one file picked. None opens the file as it was saved: several files, or a
+    path typed in, for which the two lists were never filled."""
+    if len(files) != 1 or not getattr(box, "_fw_info", None) or os.path.normcase(os.path.abspath(files[0])) != \
+            os.path.normcase(os.path.abspath(getattr(box, "_fw_info_path", None) or "")):
+        return None, None
+    return box.configurations.currentText(), box.display_states.currentText()
 
 
 def _selected_fcstd(box):
@@ -5129,7 +6984,7 @@ def _open_file_picked(box, path):
     box.configurations.addItems(info["configurations"] if info else ["Default"])
     if info and info.get("saved_configuration"):
         box.configurations.setCurrentText(info["saved_configuration"])
-    box._fw_info = info
+    box._fw_info, box._fw_info_path = info, path
     _fill_display_states(box)
     # open110: SolidWorks shows Configuration and Display State for a part or assembly picked, and References...
     # for a document that references other files; nothing picked, a drawing or another file type: not shown
@@ -5152,6 +7007,8 @@ def _fill_display_states(box):
     box.display_states.blockSignals(True)
     box.display_states.clear()
     box.display_states.addItems(mine or states or ["<Default>_Display State 1"])
+    if config == info.get("saved_configuration", config):
+        box.display_states.setCurrentText(info.get("saved_display_state") or box.display_states.currentText())
     box.display_states.blockSignals(False)
 
 
@@ -5453,7 +7310,9 @@ def _read_only_on_disk(path):
 
 
 def drawing_models(path):
-    """refs129: {view name: [(stored file, object name)]} of a drawing's views, from the saved file."""
+    """refs129: {object name: [(property, stored file, object name)]} of the links of a drawing to other files, from the
+    saved file: its views', and those of the shapes a view shows in place of its model (see drawings._bind_links)."""
+    import html
     import zipfile
     out = {}
     try:
@@ -5462,11 +7321,12 @@ def drawing_models(path):
     except Exception:
         return out
     for m in re.finditer(r'<Object name="([^"]+)"[^>]*>(.*?)</Object>', xml, re.S):
-        x = re.search(r'<Property name="XSource"[^>]*>(.*?)</Property>', m.group(2), re.S)
-        if x:
-            refs = re.findall(r'<XLink file="([^"]+)"[^>]*name="([^"]+)"', x.group(1))
-            if refs:
-                out[m.group(1)] = refs
+        refs = [(x.group(1), html.unescape(file), name)
+                for x in re.finditer(r'<Property name="([^"]+)" type="App::PropertyXLink(?:List)?"[^>]*>(.*?)</Property>',
+                                     m.group(2), re.S)
+                for file, name in re.findall(r'<XLink file="([^"]+)"[^>]*name="([^"]+)"', x.group(2))]
+        if refs:
+            out[m.group(1)] = refs
     return out
 
 
@@ -5475,21 +7335,84 @@ def _missing_models(doc, path):
     says the model was not found and lets you browse to it. Browse puts the views back on the file picked."""
     if not any(o.TypeId.startswith("TechDraw::") for o in doc.Objects):
         return None
-    base = os.path.dirname(path)
-    lost = {}
-    for view, refs in drawing_models(path).items():
-        v = doc.getObject(view)
-        if v is None or list(getattr(v, "XSource", []) or []):
-            continue
-        for stored, name in refs:
-            full = os.path.normpath(stored if os.path.isabs(stored) else os.path.join(base, stored))
-            if not os.path.isfile(full):
-                lost.setdefault(full, []).append((v, name))
+    lost = _models_near(doc, path)
     if not lost or not App.GuiUp:
         return lost or None
     # asked once the drawing is up (as SolidWorks), after the open has settled (it clears "changed")
     QtCore.QTimer.singleShot(1200, lambda n=doc.Name, l=lost: _ask_missing_models(n, l))
     return lost
+
+
+def _lost_models(doc, path):
+    """{model file that is not there: (as the drawing names it, [(view, its property, object name)])} of the views (and
+    shapes for them) without a model."""
+    base = os.path.dirname(path)
+    lost = {}
+    for view, refs in drawing_models(path).items():
+        v = doc.getObject(view)
+        for prop, stored, name in refs:
+            if v is None or getattr(v, prop, None):
+                continue
+            full = os.path.normpath(stored if os.path.isabs(stored) else os.path.join(base, stored))
+            if not os.path.isfile(full):
+                lost.setdefault(full, (stored, []))[1].append((v, prop, name))
+    return lost
+
+
+def _models_near(doc, path):
+    """The models still missing after a look where they can be (SolidWorks looks in the drawing's folder before it asks).
+
+    FreeWorks 0.5.4 and earlier could write a new drawing's first file with links worked out from the folder of its
+    holding file: the model is where that path leads from the holding folder, or it was moved along with the drawing and
+    lies beside it. The views go back on it without a question, and the next Save writes its right place. A file of that
+    name beside the drawing can be another part: it is taken only as it was when the drawing was saved."""
+    from . import drawings
+    here = os.path.dirname(os.path.abspath(path))
+    holding = os.path.join(drawings._holding_root(), "Drawing-0")       # any folder there: only its depth counts
+    left, stamps = {}, None
+    for full, (stored, views) in _lost_models(doc, path).items():
+        stamps = _link_stamps(path) if stamps is None else stamps
+        tries = [(os.path.normpath(os.path.join(holding, stored)), None),
+                 (os.path.join(here, os.path.basename(full)), stamps.get(stored, ""))]
+        found = next((t for t, stamp in tries if os.path.isfile(t) and not os.path.samefile(t, path)
+                      and _holds_objects(t, [n for _v, _p, n in views], stamp)), None)
+        try:
+            if found is None or not relink_drawing(doc, views, found, step=False):
+                left[full] = views
+                continue
+        except Exception as error:
+            App.Console.PrintWarning("FreeCAD: %s: its model could not be opened: %s\n" % (doc.Label, error))
+            left[full] = views
+            continue
+        App.Console.PrintMessage("FreeCAD: %s: its model was found at %s. Save the drawing to keep that place.\n"
+                                 % (doc.Label, found))
+    return left
+
+
+def _link_stamps(path):
+    """{file as a link of the FreeCAD file names it: when that file was last saved then}"""
+    import html
+    import zipfile
+    with zipfile.ZipFile(path) as z:
+        xml = z.read("Document.xml").decode("utf-8", "replace")
+    return {html.unescape(file): stamp for file, stamp in re.findall(r'<XLink file="([^"]+)" stamp="([^"]*)"', xml)}
+
+
+def _holds_objects(path, names, stamp=None):
+    """True when the FreeCAD file has an object of each of these names, and was last saved at stamp when that is given
+    (another part can have the same file name, and most have a "Body")."""
+    import zipfile
+    try:
+        with zipfile.ZipFile(path) as z:
+            xml = z.read("Document.xml").decode("utf-8", "replace")
+    except Exception:
+        return False
+    if stamp is not None:
+        saved = re.search(r'<Property name="LastModifiedDate"[^>]*>\s*<String value="([^"]*)"', xml)
+        if not stamp or saved is None or saved.group(1) != stamp:
+            return False
+    have = set(re.findall(r'<Object type="[^"]*" name="([^"]+)"', xml))
+    return bool(names) and have.issuperset(names)
 
 
 def _ask_missing_models(name, lost):
@@ -5502,32 +7425,47 @@ def _ask_missing_models(name, lost):
         if QtWidgets.QMessageBox.question(Gui.getMainWindow(), "File Not Found", msg,
                                           QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
             continue
-        pick, _f = QtWidgets.QFileDialog.getOpenFileName(Gui.getMainWindow(), "Open", os.path.dirname(full),
+        near = os.path.join(os.path.dirname(doc.FileName), os.path.basename(full))      # that name beside the drawing
+        pick, _f = QtWidgets.QFileDialog.getOpenFileName(Gui.getMainWindow(), "Open",
+                                                         near if os.path.isfile(near) else os.path.dirname(full),
                                                          "FreeCAD files (*.FCStd)")
         if pick:
             relink_drawing(doc, views, pick)
     return lost
 
 
-def relink_drawing(doc, views, pick):
-    """refs129: [(view, object name)] of doc onto the same objects in the file pick; True when any moved."""
+def relink_drawing(doc, views, pick, step=True):
+    """refs129: [(view, its property, object name)] of doc onto the same objects in the file pick; True when any moved.
+    step=False: not an undo step (the model was found without a question: Undo must not take it away)."""
+    front = App.ActiveDocument
     model = next((d for d in App.listDocuments().values() if d.FileName and os.path.isfile(d.FileName)
                   and os.path.samefile(d.FileName, pick)), None) or App.openDocument(pick, True)
     done = False
-    doc.openTransaction("Browse to the model")      # an undo step: the open's settling leaves it changed
+    if step:
+        doc.openTransaction("Browse to the model")      # an undo step: the open's settling leaves it changed
     try:
-        for v, name in views:
+        for v, prop, name in views:
             obj = model.getObject(name)
             if obj is None:
                 continue
-            v.XSource = list(v.XSource) + [obj]
+            setattr(v, prop, list(getattr(v, prop)) + [obj] if v.getTypeIdOfProperty(prop).endswith("List") else obj)
             done = True
     finally:
-        doc.commitTransaction()
+        if step:
+            doc.commitTransaction()
+    if front is not None and App.ActiveDocument is not front:
+        App.setActiveDocument(front.Name)       # opening the model put it in front of the drawing
     if done:
         doc.recompute()
         try:
-            Gui.getDocument(doc.Name).Modified = True     # Save keeps the model's new place
+            from . import drawdocprops
+            drawdocprops.models_found(doc)
+        except Exception as _fw_err:
+            _fw_log("saveas.py:models found", _fw_err)
+        try:
+            from . import filecmds
+            if step or not filecmds.is_read_only(doc):
+                Gui.getDocument(doc.Name).Modified = True     # Save keeps the model's new place
         except Exception as _fw_err:
             _fw_log("saveas.py:relink-drawing", _fw_err)
     return done
@@ -5604,6 +7542,8 @@ def _open_file(path, mode="Resolved", speedpak=False, skip_hidden=False, *, conf
         from . import dxfimport
         return dxfimport.open_wizard(path)
     mods = App.getImportType(ext) or App.getImportType(ext.lower()) or []
+    if ext.lower() == "amf" and not mods:
+        mods = ["Mesh"]                 # tmfread reads it
     if not mods:
         raise RuntimeError(NO_READER.get(ext.lower(), "FreeCAD has no reader for .%s files") % ext)
     if ext.lower() in ("igs", "iges", "step", "stp", "brep", "brp"):
@@ -5665,15 +7605,22 @@ def _open_file(path, mode="Resolved", speedpak=False, skip_hidden=False, *, conf
         doc.recompute()
         if ext.lower() in ("igs", "iges", "step", "stp"):
             _file_units(doc, path)          # imp144/fh236: Import > Unit (file or document template)
+        if ext.lower() in ("igs", "iges"):
+            from . import igeslook
+            igeslook.show(path, doc)
         if ext.lower() in ("step", "stp"):
             try:
-                if as_assembly(doc):        # imp144: a STEP assembly opens as an assembly of its parts
+                from . import optionsextras4
+                if not optionsextras4.keeps_structure():
+                    if as_one_part(doc):
+                        doc.recompute()
+                elif as_assembly(doc):      # imp144: a STEP assembly opens as an assembly of its parts
                     _STEP_ASM.add(doc.Name)
                     doc.recompute()
             except Exception as error:
                 App.Console.PrintWarning("FreeCAD: the STEP assembly is shown as it was read (%s)\n" % error)
         if App.GuiUp:
-            Gui.SendMsgToActiveView("ViewFit")
+            viewpixel.fit_active()
         return doc
     raise RuntimeError(str(error or "nothing was read from the file"))
 
@@ -5754,23 +7701,35 @@ def _iges_params(text):
     return out
 
 
+def _step_unit(path):
+    """The length unit of a STEP file. Its line can stand anywhere: FreeCAD writes it after the shape, so in a large
+    file it is far from the start."""
+    import mmap
+    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as text:
+        def after(word):
+            at = text.find(word)
+            while at >= 0:
+                yield re.sub(rb"\s+", b"", text[at + len(word):at + len(word) + 80]).upper()
+                at = text.find(word, at + 1)
+        for rest in after(b"CONVERSION_BASED_UNIT"):
+            if rest.startswith((b"('INCH'", b"('FOOT'")):
+                return "in" if rest.startswith(b"('INCH'") else "ft"
+        units = [rest for rest in after(b"SI_UNIT")]
+        for start, unit in ((b"(.MILLI.,.METRE.", "mm"), (b"(.CENTI.,.METRE.", "cm"), (b"($,.METRE.", "m")):
+            if any(rest.startswith(start) for rest in units):
+                return unit
+    return None
+
+
 def file_length_unit(path):
     """"in", "mm", "cm", "m" or "ft": the length unit a STEP or IGES file says it was written in, None when unknown."""
     ext = os.path.splitext(path)[1].lower()
     try:
+        if ext in (".step", ".stp"):
+            return _step_unit(path)
         with open(path, "r", errors="replace") as f:
             head = f.read(2000000)
-    except OSError:
-        return None
-    if ext in (".step", ".stp"):
-        m = re.search(r"CONVERSION_BASED_UNIT\s*\(\s*'(INCH|FOOT)'", head, re.I)
-        if m:
-            return "in" if m.group(1).upper() == "INCH" else "ft"
-        for rx, unit in ((r"SI_UNIT\s*\(\s*\.MILLI\.\s*,\s*\.METRE\.", "mm"),
-                         (r"SI_UNIT\s*\(\s*\.CENTI\.\s*,\s*\.METRE\.", "cm"),
-                         (r"SI_UNIT\s*\(\s*\$\s*,\s*\.METRE\.", "m")):
-            if re.search(rx, head):
-                return unit
+    except (OSError, ValueError):
         return None
     lines = [ln[:72] for ln in head.splitlines() if len(ln) > 72 and ln[72] == "G"]
     params = _iges_params("".join(lines))
@@ -5816,8 +7775,23 @@ def _kids(o):
     return []
 
 
+def _painted(o):
+    """The part behind the first component that has a color of its own: FreeCAD reads it as a compound of the part, with
+    the color on the compound. None for anything else."""
+    links = o.Links if o.TypeId == "Part::Compound2" else ()
+    return links[0] if len(links) == 1 and links[0].isDerivedFrom("Part::Feature") else None
+
+
+def _step_look(child):
+    """The color that a component of an opened STEP file has of its own, else None."""
+    if child.isDerivedFrom("App::Link"):
+        return _own_look(child)
+    looks = child.ViewObject.ShapeAppearance if child.ViewObject is not None and _painted(child) is not None else ()
+    return looks[0] if len(looks) == 1 else None
+
+
 def _step_tree(o, place):
-    """[(kind, source, placement, label)] of a container's children: ("part", shape owner) or ("asm", container)."""
+    """[(kind, source, placement, child)] of a container's children: ("part", shape owner) or ("asm", container)."""
     out = []
     for k in _kids(o):
         if k.TypeId == "App::Link":
@@ -5826,14 +7800,21 @@ def _step_tree(o, place):
             if getattr(k, "LinkTransform", False):
                 pl = pl.multiply(target.Placement)
             if target.TypeId in _CONTAINERS:
-                out.append(("asm", target, pl, k.Label))
+                out.append(("asm", target, pl, k))
             elif hasattr(target, "Shape") and not target.Shape.isNull():
-                out.append(("part", target, pl, k.Label))
+                out.append(("part", target, pl, k))
         elif k.TypeId in _CONTAINERS:
-            out.append(("asm", k, place.multiply(k.Placement), k.Label))
+            out.append(("asm", k, place.multiply(k.Placement), k))
         elif k.isDerivedFrom("Part::Feature") and not k.Shape.isNull() and (k.Shape.Faces or k.Shape.Edges):
-            out.append(("part", k, place.multiply(k.Placement), k.Label))
+            src, pl = _painted(k), place.multiply(k.Placement)
+            out.append(("part", src, pl.multiply(src.Placement), k) if src is not None else ("part", k, pl, k))
     return out
+
+
+def _file_label(src):
+    """The name a part has in the file. FreeCAD numbers a second "Bolt" Bolt001; "Screw M6x100" keeps its 100."""
+    short = re.sub(r"\d{3}$", "", src.Label)
+    return short if short != src.Label and src.Document.getObjectsByLabel(short) else src.Label
 
 
 def _step_roots(doc):
@@ -5846,7 +7827,9 @@ def _copy_look(src, dst):
         a, b = src.ViewObject, dst.ViewObject
         if a is None or b is None:
             return
-        for prop in ("ShapeAppearance", "DiffuseColor", "ShapeColor", "LineColor", "Transparency"):
+        # (each of the older three gives every face one color, or one transparency, in FreeCAD 26.3)
+        looks = ("ShapeAppearance",) if hasattr(a, "ShapeAppearance") else ("DiffuseColor", "ShapeColor", "Transparency")
+        for prop in looks + ("LineColor",):
             if hasattr(a, prop) and hasattr(b, prop):
                 try:
                     setattr(b, prop, getattr(a, prop))
@@ -5869,14 +7852,14 @@ def as_assembly(doc):
     tree = _step_tree(root, App.Placement())
     if len(tree) < 2 and not any(k == "asm" for k, _s, _p, _l in tree):
         return False
-    from . import asmcore as ac, asminsert
+    from . import asmcore as ac, asminsert, linkmat
     old = [o.Name for o in doc.Objects]
     parts, subs = {}, {}
 
     def part_body(src):
         if src.Name in parts:
             return parts[src.Name]
-        name = re.sub(r"\d{3}$", "", src.Label) or src.Label      # Body001: FreeCAD's second "Body"
+        name = _file_label(src)
         if any(b.Label.split("^")[0] == name for b in parts.values()):
             name = src.Label
         feat = doc.addObject("Part::Feature", "Imported")
@@ -5905,7 +7888,7 @@ def as_assembly(doc):
         link.Label = asminsert._instance(asm, "[%s]" % link.LinkedObject.Label, link)
 
     def fill(asm, items):
-        for kind, src, pl, _label in items:
+        for kind, src, pl, child in items:
             if kind == "part":
                 target = part_body(src)
             else:
@@ -5913,11 +7896,20 @@ def as_assembly(doc):
                 if target is None:
                     from . import asmcomp
                     target = asmcomp.virtual_assembly(doc)
+                    name = _file_label(src)         # as the file calls it (Gearbox), not Assem1
+                    if any(o.Label.split("^")[0] == name for o in list(parts.values()) + list(subs.values())):
+                        name = src.Label
+                    if name:
+                        target.Label = "%s^%s" % (name, doc.Label)
                     subs[src.Name] = target
                     fill(target, _step_tree(src, App.Placement()))
             link = ac.insert(asm, target, pl)
             link.Placement = pl
             virtual(asm, link)
+            look = _step_look(child)            # a component that has a color of its own in the file
+            if look is not None and hasattr(link.ViewObject, "OverrideMaterial"):
+                linkmat.put(link.ViewObject, look)
+                link.ViewObject.OverrideMaterial = True
 
     top = ac.make_assembly(doc)
     fill(top, tree)
@@ -5929,6 +7921,48 @@ def as_assembly(doc):
         o = doc.getObject(name)
         if o is not None and not [p for p in o.InList if p.Document is doc]:
             doc.removeObject(name)
+    return True
+
+
+def as_one_part(doc):
+    """Import > Enable 3D Interconnect off: the parts of a STEP assembly as bodies of one part, each where it sits.
+    False when the file holds a single part."""
+    old, found = [o.Name for o in doc.Objects], []
+
+    def walk(items, place):
+        for kind, src, pl, child in items:
+            if kind == "part":
+                found.append((src, place.multiply(pl), _step_look(child)))
+            else:
+                walk(_step_tree(src, App.Placement()), place.multiply(pl))
+
+    for root in _step_roots(doc):
+        walk(_step_tree(root, App.Placement()), App.Placement())
+    if len(found) < 2:
+        return False
+    names = [_file_label(src) for src, _pl, _look in found]
+    count, made = dict.fromkeys(names, 0), []
+    for (src, place, look), name in zip(found, names):
+        body = doc.addObject("Part::Feature", "Imported")
+        shape = src.Shape.copy()
+        shape.Placement = App.Placement()
+        body.Shape = shape
+        body.Placement = place
+        count[name] += 1
+        _copy_look(src, body)
+        if look is not None and body.ViewObject is not None:
+            body.ViewObject.ShapeAppearance = (look,)
+        made.append((body, "%s-%d" % (name, count[name]) if names.count(name) > 1 else name))
+    parts = {src.Name for src, _pl, _look in found}
+    # the compound that holds a component's own color goes with its part, or it stays in the tree, empty
+    parts |= {o.Name for o in doc.Objects if o.Name in old and _painted(o) is not None and o.Links[0].Name in parts}
+    for held in (lambda o: o.TypeId in _CONTAINERS + ("App::Link",), lambda o: o.Name in parts):
+        for name in reversed(old):
+            o = doc.getObject(name)
+            if o is not None and held(o):
+                doc.removeObject(name)
+    for body, label in made:            # last, when the names are free again
+        body.Label = label
     return True
 
 
@@ -6039,8 +8073,7 @@ def open_files(paths_=None, mode="Resolved", speedpak=False, skip_hidden=False, 
         mode = box.mode.currentText()
         speedpak = box.speedpak.isEnabled() and box.speedpak.isChecked()
         skip_hidden = box.skip_hidden.isEnabled() and box.skip_hidden.isChecked()
-        configuration = box.configurations.currentText() if len(paths_) == 1 else None
-        display_state = box.display_states.currentText() if len(paths_) == 1 else None
+        configuration, display_state = _picked_choices(box, paths_)
         read_only = bool(box.read_only)
     out, failed = [], []
     for p in paths_:
@@ -6088,15 +8121,21 @@ def _export_label(types):
     for t in types:
         if t[0].partition(" (")[0] == want:
             return t[0]
-    for t in types:
-        if t[2] == "stl":
-            return t[0]
+    for writer in ("stl", "pdf"):       # a drawing has no STL
+        for t in types:
+            if t[2] == writer:
+                return t[0]
     return next((t[0] for t in types if t[2] not in ("native",) and t[2] not in TEMPLATE_WRITERS), types[0][0])
 
 
 def _preset_export(box, types):
     """Export opens Save As set to export: the last export type and Save as copy and continue, so the model
-    stays bound to its own file. The whole part or assembly is written; nothing has to be picked first."""
+    stays bound to its own file. The whole part or assembly is written; nothing has to be picked first.
+    The document's own types and templates are left to Save As."""
+    exports = [t for t in types if t[2] not in ("native", "detached", "asmpart") and t[2] not in TEMPLATE_WRITERS]
+    if exports:
+        types = exports
+        box.setNameFilters([t[0] for t in types])
     label = _export_label(types)
     box.selectNameFilter(label)
     try:
@@ -6296,6 +8335,10 @@ class _SmartSave(object):
         # make the open assembly eligible for cosmetic clean-up.
         try:
             if not _name or not _bound_to_file(doc, _name):
+                if (_name and doc.FileName and os.path.isfile(_name) and not _whole(_name)
+                        and os.path.normcase(os.path.abspath(_name)) == os.path.normcase(os.path.abspath(doc.FileName))):
+                    from . import restorehook       # after FreeCAD has marked it as saved
+                    restorehook.later_in_document(doc, 0, lambda _: _still_unsaved(doc))
                 return
             from . import restorehook
             restorehook.later_in_document(doc, 0, lambda _: _opened_clean(doc))
@@ -6396,6 +8439,16 @@ class _SmartSaveGui(object):
 
 
 _SMART = []
+
+
+def _still_unsaved(doc):
+    """The save of this document was cut off: Close must ask."""
+    name = doc.Name
+    _SmartSave.dirty.add(name)
+    App.Console.PrintError("%s was not written to its end. Save it in another folder before closing.\n" % doc.Label)
+    gui = Gui.getDocument(name) if App.GuiUp else None
+    if gui is not None:
+        gui.Modified = True
 
 
 def _opened_clean(doc):
@@ -6558,6 +8611,7 @@ def damaged_text(doc, expected, why, read):
 
 DAMAGED = []        # (document name, text) of the files opened read-only as damaged (checks read it)
 _READ_FROM = {}     # dmg153: document name -> the file it is being read from (FileName when it was created)
+_DELETED = {}       # document name -> items deleted between reading the file and the check (a macro is that quick)
 
 
 class _ReadFrom:
@@ -6580,8 +8634,17 @@ class _ReadFrom:
             except Exception as _fw_err:
                 _fw_log("saveas.py:read-from name", _fw_err)
 
+    def slotDeletedObject(self, obj):
+        try:
+            name = obj.Document.Name
+            if _READ_FROM.get(name):
+                _DELETED[name] = _DELETED.get(name, 0) + 1
+        except Exception as _fw_err:
+            _fw_log("saveas.py:read-from deleted", _fw_err)
+
     def slotDeletedDocument(self, doc):
         _READ_FROM.pop(getattr(doc, "Name", ""), None)
+        _DELETED.pop(getattr(doc, "Name", ""), None)
 
 
 def _module_loads(module):
@@ -6609,9 +8672,9 @@ def _opened_damaged(doc):
     file. Such a document now says it is damaged and is read-only: Save, Save All and the close prompt do not
     write over it; Save As keeps what was read. The file itself is not touched."""
     path = _READ_FROM.pop(doc.Name, "") or getattr(doc, "FileName", "") or ""
+    read = len(doc.Objects) + _DELETED.pop(doc.Name, 0)
     if not path.lower().endswith(".fcstd") or not os.path.isfile(path):
         return
-    read = len(doc.Objects)
     partial = bool(getattr(doc, "Partial", False))
     quick = _quick_whole(path) if _quick_open_on() else None
     if quick is not None and (read >= quick or partial):

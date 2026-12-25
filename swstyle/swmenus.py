@@ -1045,6 +1045,9 @@ def _command_item(name, label):
         icon = action.icon()
 
         def run(action=action, name=name):
+            from . import pmundo
+            if pmundo.take(name):       # pageopen-055: Undo / Redo while a page is open
+                return
             if alive(action):
                 action.trigger()
             else:

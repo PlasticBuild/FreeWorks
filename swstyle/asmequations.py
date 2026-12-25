@@ -117,7 +117,8 @@ def _component(asm, label):
 
 def _component_doc(c):
     try:
-        linked = c.getLinkedObject(True)
+        from . import asmfeature
+        linked = asmfeature.linked(c)
         return linked.Document if linked is not None else None
     except Exception:
         return None
@@ -397,7 +398,8 @@ class _Rebuilt:
         _Rebuilt.busy = True
         try:
             if push(doc):
-                doc.recompute()             # the components show the parts as rebuilt
+                from . import asmrebuild
+                asmrebuild.part_driven(doc)     # the mates on the parts as rebuilt
         except Exception as _fw_err:
             _fw_log("asmequations:rebuilt", _fw_err)
         finally:

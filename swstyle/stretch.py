@@ -23,7 +23,6 @@ def _fw_log(site, err):
 
 import FreeCAD as App
 import FreeCADGui as Gui
-from PySide import QtWidgets
 
 from . import contextbar, dimtools, relationspm, sketchmove, sketchtoolpm
 
@@ -60,10 +59,15 @@ def moving_points(sketch, entities, points):
     return out
 
 
+def _joined(c):
+    """The relation holds two points together: Coincident, and Tangent or Perpendicular between two ends."""
+    return c.Type == "Coincident" or c.Type in ("Tangent", "Perpendicular") and c.FirstPos and c.SecondPos
+
+
 def _with_coincident(sketch, moving):
     """The moving points and every point coincident with one: the same point to SolidWorks."""
     pairs = [((c.First, c.FirstPos), (c.Second, c.SecondPos)) for c in sketch.Constraints
-             if c.Type == "Coincident"]
+             if _joined(c)]
     out = set(moving)
     grown = True
     while grown:
@@ -75,68 +79,148 @@ def _with_coincident(sketch, moving):
     return out
 
 
-def _hold_the_rest(sketch, moving):
-    """SolidWorks' Stretch leaves what was not picked where it is: every other point is held by a
-    temporary horizontal and vertical distance from the origin while the picked ones move (a hold
-    the sketch's own relations already give, or that they forbid, is dropped). Returns the
-    temporary constraints' indices, last first."""
-    import Sketcher
-    held = []
-    for g, geo in enumerate(sketch.Geometry):
-        for pos in _points_of(geo):
-            if (g, pos) in moving:
-                continue
-            p = sketch.getPoint(g, pos)
-            for kind, value in (("DistanceX", p.x), ("DistanceY", p.y)):
-                try:
-                    held.append(sketch.addConstraint(Sketcher.Constraint(kind, -1, 1, g, pos, value)))
-                except Exception as _fw_err:
-                    _fw_log("stretch.py:93", _fw_err)
-    if not held:
-        return []
-    sketch.solve()
-    bad = {i - 1 for i in list(sketch.RedundantConstraints) + list(sketch.ConflictingConstraints)}
-    for i in sorted((i for i in held if i in bad), reverse=True):
-        sketch.delConstraint(i)
-    n = len(sketch.Constraints)
-    keep = len([i for i in held if i not in bad])
-    return list(range(n - keep, n))[::-1]
+_LINES = (("DistanceX", "Vertical"), ("DistanceY", "Horizontal"))
 
 
-def _send(sketch, moving, offset, held, before):
-    """fix288: temporary horizontal and vertical distances from the origin to each moving point's new
-    place, then a solve. A hold or a distance that makes the sketch redundant or conflicting is taken
-    off (holds first: a point the relations already fix, or tie to a moving one, need none) until the
-    sketch solves; FreeCAD's solver moves nothing while any is left (gaps: a 160-constraint sketch).
-    Returns the temporary constraints' indices, holds and distances together."""
-    import Sketcher
-    held = sorted(held)
-    count = len(sketch.Constraints)
-    for g, pos in sorted(moving):
+def _together(sketch, kind, line):
+    """find((geometry, point)): the same answer for points that Coincident, and level or upright lines, keep at one x
+    (kind DistanceX, line Vertical) or one y (DistanceY, Horizontal). None stands for what can't move: origin and model."""
+    up = {}
+
+    def find(p):
+        while p in up:
+            p = up[p]
+        return p
+
+    def join(p, q):
+        p, q = [None if x is not None and x[0] < 0 else x for x in (p, q)]
+        p, q = find(p), find(q)
+        if p != q:
+            up[q if p is None else p] = p if p is None else q
+    for c in sketch.Constraints:
+        first, second = (c.First, c.FirstPos), (c.Second, c.SecondPos)
+        if _joined(c) and first[1] and second[1]:
+            join(first, second)
+        elif c.Type == line and first[1] == 0 and c.Second <= -2000:
+            join((c.First, START), (c.First, END))
+        elif c.Type == line and first[1] and second[1]:
+            join(first, second)
+    return find
+
+
+def _go_along(sketch, moving, offset):
+    """The points that a level or upright line takes along with the moving ones."""
+    out = set()
+    points = [(g, p) for g, geo in enumerate(sketch.Geometry) for p in _points_of(geo)]
+    for (kind, line), way in zip(_LINES, (offset.x, offset.y)):
+        if abs(way) > 1e-9:
+            find = _together(sketch, kind, line)
+            groups = {find(gp) for gp in moving} - {None}
+            out.update(gp for gp in points if find(gp) in groups)
+    return out
+
+
+def _linked(sketch, moving):
+    """The geometries that relations tie to the moving points, straight or through others. Nothing else can move."""
+    beside = {}
+    for c in sketch.Constraints:
+        refs = [g for g in sketchmove._refs(c) if g >= 0]
+        for g in refs:
+            beside.setdefault(g, set()).update(refs)
+    todo = [g for g, _p in moving]
+    out = set(todo)
+    while todo:
+        new = beside.get(todo.pop(), set()) - out
+        out |= new
+        todo += new
+    return out
+
+
+def _sizes(sketch, moving):
+    """What must not shrink to nothing: the radius of an arc, the length of a line that is not itself stretched."""
+    own = {g for g, _p in moving}
+    return {g: geo.Radius if hasattr(geo, "Radius") else (geo.EndPoint - geo.StartPoint).Length
+            for g, geo in enumerate(sketch.Geometry)
+            if hasattr(geo, "Radius") or g not in own and geo.TypeId == "Part::GeomLineSegment"}
+
+
+def _mirror_lines(sketch, moving):
+    """The mirror lines with a point that is stretched on one side only: its partner on the other side follows."""
+    own = {g for g, _p in moving}
+    return {c.Third for c in sketch.Constraints if c.Type == "Symmetric" and c.ThirdPos == 0 and c.Third not in own
+            and ((c.First, c.FirstPos) in moving) != ((c.Second, c.SecondPos) in moving)}
+
+
+def _add_all(sketch, wanted, moving=()):
+    """Adds the temporary distances that hold: several at once, fewer when they don't all fit, down to one.
+    FreeCAD's solver may also meet them with arcs of no size (a slot shrunk to a line) or a mirror line of no
+    length, where nothing solves afterwards: the sketch then goes back to how it was, and they don't fit."""
+    from . import geomkeep
+    free, bad = dimtools.state(sketch)
+    if bad:
+        return
+    at, many, stale, sizes = 0, max(1, len(wanted)), False, _sizes(sketch, moving)
+    while at < len(wanted) and free > 0:
+        some = wanted[at:at + many]
+        first = len(sketch.Constraints)
+        shape = geomkeep.read(sketch) if sizes else None
         try:
-            p = before[(g, pos)] + App.Vector(offset.x, offset.y, 0)
+            sketch.addConstraint(some)
+            after, bad = dimtools.state(sketch)
+            good = not bad and sketch.solve() == 0 and free - after == len(some)
         except Exception as _fw_err:
-            _fw_log("stretch.py: point", _fw_err)
+            _fw_log("stretch.py:add", _fw_err)
+            good = False
+        lost = any(now < 1e-3 * sizes[g] for g, now in _sizes(sketch, moving).items())
+        if good and not lost:
+            free, stale = after, False
+            at += len(some)
+            many *= 2
             continue
-        for kind, value in (("DistanceX", p.x), ("DistanceY", p.y)):
-            try:
-                sketch.addConstraint(Sketcher.Constraint(kind, -1, 1, g, pos, value))
-            except Exception as _fw_err:
-                _fw_log("stretch.py:send", _fw_err)
-    temp = list(range(count, len(sketch.Constraints)))
-    for _round in range(12):
-        result = sketch.solve()
-        bad = {i - 1 for i in list(sketch.RedundantConstraints) + list(sketch.ConflictingConstraints)}
-        if result == 0 and not bad:
-            break
-        drop = [i for i in held if i in bad] or [i for i in temp if i in bad]
-        if not drop:
-            break
-        for i in sorted(drop, reverse=True):
-            sketch.delConstraint(i)
-            held = [h - (h > i) for h in held if h != i]
-            temp = [t - (t > i) for t in temp if t != i]
-    return sorted(held + temp)
+        dimtools._drop(sketch, range(first, len(sketch.Constraints)))
+        if lost:
+            sketch.Geometry = shape
+        stale = True
+        if len(some) > 1:
+            many = max(1, len(some) // 2)
+        else:
+            at += 1         # the sketch's own relations say it already, or forbid it
+    if stale:
+        sketch.solve()
+
+
+def _send(sketch, moving, offset):
+    """The moving points go to their new places and every other point stays (SOLIDWORKS' Stretch leaves what was not
+    picked where it is): temporary horizontal and vertical distances from the origin, first for a mirror line (a free
+    one could go far away while the copy on its other side follows), next for the points that move, then for the ends
+    of the rest, last for the centres of arcs that keep both ends. What goes along by a relation needs none, and one
+    that the relations forbid is left out."""
+    import Sketcher
+    geometry = sketch.Geometry
+    places = {(g, p): App.Vector(sketch.getPoint(g, p)) for g, geo in enumerate(geometry) for p in _points_of(geo)}
+    find = {kind: _together(sketch, kind, line) for kind, line in _LINES}
+    done = {kind: {None} for kind in find}
+    arcs = {g for g, geo in enumerate(geometry) if len(_points_of(geo)) == 3}
+    bent = {g for g, p in moving if g in arcs}
+    linked = _linked(sketch, moving)
+    rest = [gp for gp in places if gp not in moving and gp[0] in linked]
+    sent = [gp for gp in sorted(moving) if gp in places]
+    first = len(sketch.Constraints)
+    mirrors = _mirror_lines(sketch, moving)
+    for points, by in (([gp for gp in rest if gp[0] in mirrors], App.Vector()), (sent, offset),
+                       ([gp for gp in rest if gp[1] != MID or gp[0] not in arcs], App.Vector()),
+                       ([gp for gp in rest if gp[1] == MID and gp[0] in arcs - bent], App.Vector())):
+        wanted = []
+        for gp in points:
+            p = places[gp] + by
+            for kind, value in (("DistanceX", p.x), ("DistanceY", p.y)):
+                group = find[kind](gp)
+                if group in done[kind]:
+                    continue
+                done[kind].add(group)
+                wanted.append(Sketcher.Constraint(kind, -1, 1, gp[0], gp[1], value))
+        _add_all(sketch, wanted, moving)
+    dimtools._drop(sketch, range(first, len(sketch.Constraints)))
 
 
 def stretch(sketch, entities, points, offset):
@@ -145,7 +229,8 @@ def stretch(sketch, entities, points, offset):
     moving = moving_points(sketch, entities, points)
     if not moving:
         return []
-    touched = {g for g, _p in _with_coincident(sketch, moving) if g >= 0}
+    moving_too = _with_coincident(sketch, moving)
+    touched = {g for g, _p in moving_too | _go_along(sketch, moving_too, offset) if g >= 0}
     toggled = []
     for i, c in enumerate(sketch.Constraints):
         if c.Type not in relationspm.DIMENSIONS or not c.Driving:
@@ -153,19 +238,17 @@ def stretch(sketch, entities, points, offset):
         if any(r in touched for r in sketchmove._refs(c)):
             toggled.append(i)
     before = {gp: App.Vector(sketch.getPoint(*gp)) for gp in moving}
+    sizes, formulas = sketch.Constraints, {path.lstrip("."): text for path, text in sketch.ExpressionEngine}
     for i in toggled:
-        sketch.setDriving(i, False)
+        sketch.setDriving(i, False)         # its equation goes with that
     sketch.solve()
-    held = _hold_the_rest(sketch, _with_coincident(sketch, moving))
-    sketch.moveGeometries(sorted(moving), App.Vector(offset.x, offset.y, 0), True)
-    if any((App.Vector(sketch.getPoint(*gp)) - (p + offset)).Length > TOLERANCE for gp, p in before.items()):
-        # fix288: in an open sketch moveGeometries can move nothing once the holds are on (Stretch did
-        # nothing): the points go by temporary distances and a solve instead
-        held = _send(sketch, moving, offset, held, before)
-    for i in sorted(held, reverse=True):
-        sketch.delConstraint(i)
+    _send(sketch, moving_too, App.Vector(offset.x, offset.y, 0))
     for i in toggled:
         sketch.setDriving(i, True)
+    for i in toggled:                       # a size that is what it was keeps its equation
+        text = formulas.get("Constraints.%s" % sizes[i].Name if sizes[i].Name else "Constraints[%d]" % i)
+        if text is not None and abs(sketch.Constraints[i].Value - sizes[i].Value) < 1e-6:
+            sketch.setExpression("Constraints[%d]" % i, text)
     sketch.solve()
     stuck = []
     for gp, p in before.items():
@@ -180,34 +263,40 @@ class StretchPage(sketchmove.MovePage):
     ICON = "SKETCH_STRETCH_ENTITIES"
     PIXMAP = "Sketcher_Translate"
     TRANSACTION = "Stretch Entities"
+    POINT = "Base point"
 
     def build(self):
         self.points_picked = []          # (geo, pos)
-        self.base_active = False
+        self._rows = []                  # the list's rows: a geometry number, or (geo, pos)
         super().build()
         self.keep.hide()                 # SolidWorks' Stretch always keeps the relations
-        self.list.itemPressed.connect(lambda *a: self._activate(False))
-        body = self.from_to.parentWidget()
-        self.base_box = QtWidgets.QPushButton("Base point", body)
-        self.base_box.setObjectName("SWStretchBasePoint")
-        self.base_box.setCheckable(True)
-        self.base_box.setToolTip("Pick the point the stretch is measured from")
-        self.base_box.clicked.connect(lambda on: self._activate(on))
-        layout = body.layout()
-        layout.insertWidget(layout.indexOf(self.from_to) + 1, self.base_box)
-        self.from_to.toggled.connect(lambda *a: self.base_box.setVisible(self.from_to.isChecked()))
-        self.base_box.setVisible(self.from_to.isChecked())
         if self.entities or self.points_picked:
-            self._activate(True)         # picked before the command: the base point comes next
+            self.activate("base")        # picked before the command: the base point comes next
         self.show_note("" if self.entities or self.points_picked else
                        "Pick the entities and points to stretch, or drag a box round them.")
 
     def _activate(self, base):
-        self.base_active = bool(base) and self.from_to.isChecked()
-        self.base_box.setChecked(self.base_active)
-        self.list.setProperty("swActive", not self.base_active)
-        self.list.style().unpolish(self.list)
-        self.list.style().polish(self.list)
+        self.activate("base" if base else "entities")
+
+    # only the Base point box takes the point here: a click on a point is one more point to stretch
+    base_active = property(lambda self: self.active == "base" and self.from_to.isChecked())
+
+    def adds(self, item):
+        return self.active == "entities"
+
+    def _take_out(self, row):
+        """The rows are the entities and the points in the order they were picked."""
+        rows = getattr(self, "_rows", [])
+        if 0 <= row < len(rows):
+            what = rows.pop(row)
+            (self.points_picked if isinstance(what, tuple) else self.entities).remove(what)
+            self.list.takeItem(row)
+            self.activate("entities")
+            self.changed()
+
+    def _take_all_out(self):
+        self.points_picked, self._rows = [], []
+        super()._take_all_out()
 
     def picked(self, sub):
         item = sketchtoolpm.item_of(self.sketch, sub)
@@ -215,7 +304,7 @@ class StretchPage(sketchmove.MovePage):
             Gui.Selection.clearSelection()
         except Exception as _fw_err:
             _fw_log("stretch.py:176", _fw_err)
-        if item is None:
+        if item is None or getattr(self, "_point_click", False):
             return
         if self.wants_point():
             if item.pos in (START, END, MID) or item.geo < 0 or dimtools._kind(self.sketch.Geometry[item.geo]) == "point":
@@ -229,32 +318,33 @@ class StretchPage(sketchmove.MovePage):
                 if item.geo in self.entities:
                     return
                 self.entities.append(item.geo)
+                self._rows.append(item.geo)
                 self.list.addItem(relationspm._entity_names(self.sketch.Geometry)[item.geo])
             else:
                 key = (item.geo, item.pos)
                 if key in self.points_picked:
                     return
                 self.points_picked.append(key)
+                self._rows.append(key)
                 self.list.addItem(sketchtoolpm.point_name(self.sketch, *key))
         else:
             if item.geo in self.entities:
                 return
             self.entities.append(item.geo)
+            self._rows.append(item.geo)
             self.list.addItem(relationspm._entity_names(self.sketch.Geometry)[item.geo])
         self.show_note("")
         self.changed()
 
     def _after_kept(self):
-        super()._after_kept()
-        self._activate(self.from_to.isChecked())     # the next stretch starts at its base point
+        super()._after_kept()       # the next stretch starts at its base point
 
     def wants_point(self):
         return self.base_active and self.from_to.isChecked() and self._to_point is None
 
     def point_picked(self, point, item):
         super().point_picked(point, item)
-        if self._to_point is not None:
-            self._activate(False)
+        self.activate("base" if self._to_point is None else "entities")
 
     def changed(self, *args):
         if self._filling:

@@ -31,8 +31,9 @@ import Part
 from PySide import QtCore
 
 from . import geom
-from . import glyphs
+from . import glyphrows, glyphs
 from . import inference as I
+from . import placepick
 from .scene import Scene
 from .toolbase import ViewMath
 
@@ -180,7 +181,7 @@ class Overlay(ViewMath):
         self.brown = []              # the last dangling geo ids
         self.clash = ([], [])        # the last (yellow, red) constraint indexes
         self._pending = False
-        self.repaint = glyphs.SelectionRepaint(self.paint_nodes)
+        self.repaint = glyphs.SelectionRepaint(self.paint_nodes, self.paint_names, self.view)
 
     def _live(self):
         if self._retired:
@@ -190,6 +191,11 @@ class Overlay(ViewMath):
         except NameError:
             return False
         return doc is self._owner and doc.getObject(self._name) is self.sketch
+
+    def paint_names(self):
+        if self._live():
+            glyphs.paint_named(self.view, self.sketch)
+            glyphs.paint_doubled(self.view, self.sketch)
 
     def paint_nodes(self):
         if self._live():
@@ -272,6 +278,7 @@ class Overlay(ViewMath):
         # Queued singleShot callbacks survive observer removal.
         self._retired = True
         self.repaint.stop()
+        glyphrows.drop()
         try:        # fix317: the sketch left edit: no dangling dots
             from . import danglingdrag
             if danglingdrag.dragger() is not None:
@@ -288,6 +295,7 @@ class Watcher:
 
     def __init__(self):
         self.overlay = None
+        self.solved_since = False       # the sketch was solved after the last change taken back
         App.addDocumentObserver(self)
         # the Gui side gets its own observer with only the edit slots: a Gui observer that has
         # slotChangedObject breaks FreeCAD's FEM mesh objects ("Cannot add static property")
@@ -332,7 +340,8 @@ class Watcher:
             obj = vp.Object
             if not obj.isDerivedFrom("Sketcher::SketchObject"):
                 return
-            gdoc = Gui.getDocument(obj.Document.Name)
+            # a part edited in its assembly: its sketch is open in the assembly's window
+            gdoc = placepick.edited_in(obj) or Gui.getDocument(obj.Document.Name)
         except Exception:
             return
         self.attach(gdoc, obj)
@@ -353,6 +362,29 @@ class Watcher:
                 if stale:
                     self._settling = True
                     QtCore.QTimer.singleShot(0, lambda s=obj: self._settle(s))
+
+    def slotAbortTransaction(self, doc):
+        """A refused change is taken back (a relation, Replace, a size, a dimension): the relations and the shape are as
+        they were, but FreeCAD keeps what its solver said of the refused sketch, and what it drew for it, until the next
+        solve. The sketch stayed yellow and Over Defined."""
+        o = self.overlay
+        self.solved_since = False
+        if o is not None and doc is o._owner and not getattr(self, "_taken_back", False):
+            self._taken_back = True
+            QtCore.QTimer.singleShot(0, lambda s=o.sketch: self._after_abort(s))
+
+    def _after_abort(self, sketch):
+        self._taken_back = False
+        o = self.overlay
+        if o is None or o.sketch is not sketch or not o._live():
+            return
+        try:
+            if not self.solved_since:
+                sketch.solve()
+        except Exception as _fw_err:
+            _fw_log("fwsketch/overdefined.py:after abort", _fw_err)
+        o.schedule()
+        self._settle(sketch)
 
     def _settle(self, sketch):
         """The clash deleted (Display/Delete, the Delete key): FreeCAD only solves, and the sketch keeps
@@ -419,3 +451,9 @@ def stop():
 
 def watcher():
     return _watcher
+
+
+def solved():
+    """A tool has solved the sketch after it took a change back: once is enough (0.2 s in a sketch with 475 relations)."""
+    if _watcher is not None:
+        _watcher.solved_since = True

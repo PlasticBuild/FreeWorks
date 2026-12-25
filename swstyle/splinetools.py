@@ -256,6 +256,7 @@ def flip_arc_end(sketch, geo):
     its ends; an end-to-end Tangent is put back the new way round."""
     import Part
     import Sketcher
+    from .relationspm import via_point
     arc = sketch.Geometry[geo]
     if arc.TypeId != "Part::GeomArcOfCircle":
         raise ValueError("Pick the end of an arc or spline")
@@ -298,7 +299,10 @@ def flip_arc_end(sketch, geo):
                 else:
                     n = Sketcher.Constraint(c.Type, f, fp, sg, sp)
             else:
-                n = Sketcher.Constraint(c.Type, f, fp, sg, sp, t, tp)
+                via = via_point(c.Type, ends)
+                if via and c.Type == "Angle":
+                    via.append(c.Value)
+                n = Sketcher.Constraint(*(via or (c.Type, f, fp, sg, sp, t, tp)))
             k = sketch.addConstraint(n)
             if c.Name:
                 sketch.renameConstraint(k, c.Name)

@@ -245,6 +245,7 @@ class CircleTool(SketchTool):
         self._place(dimension=value if param_bool(GENERAL_GROUP, "NumericInputAddsDimension", True) else None)
 
     def on_move(self, p, px):
+        self.center_alignments = ()
         if self.state == self.FIRST:
             self.snapper.set_reference(None)
             d = self.snap(p, px)
@@ -264,6 +265,7 @@ class CircleTool(SketchTool):
             # SolidWorks: "R = 13.32" with a dashed radius line from the centre to the pointer
             self.readout(pos, "R = %s" % fmt_length(self.radius))
             self.sug[1] = self.seek(pos, sub(pos, self.center), R.CURVE)
+            self.center_alignments = self.center_level(d, self.center)
             return self.sug[1]
         self.snapper.set_reference(self.points[0])
         d = self.snap(p, px, allow_angle=False)
@@ -343,15 +345,21 @@ class CircleTool(SketchTool):
         if self.method == PERIMETER and getattr(self, "fit_failed", False):
             sugs = [[x for x in s if x.type != "Tangent"] for s in sugs]
         center, radius = self.center, self.radius
+        if self.method == CENTER and dimension is None:
+            from .toolbase import automatic_relations
+            if automatic_relations():
+                radius = R.touching_radius(self.snapper.geometry, center, radius, sugs[1])
         sk = self.sketch
 
         def body():
             geo = self.add_geometry(Part.Circle(App.Vector(center[0], center[1], 0), App.Vector(0, 0, 1), radius))
             if self.method == CENTER:
                 centre_sug = sugs[0]
-                if param_bool(GENERAL_GROUP, "FwCircleCentreEndFree", True):
-                    # SolidWorks (snap read 03 case 10, read 97): a centre clicked on a sketch line's end
-                    # adds no Coincident; the origin and curves keep theirs
+                if param_bool(GENERAL_GROUP, "FwCircleCentreEndFree", False):
+                    # Off by default. A centre clicked on a line's end becomes the same point in SolidWorks (read 97
+                    # redo: "the snapped centre is the same point, no relation listed"). FreeCAD needs a Coincident
+                    # for that; Display/Delete Relations leaves such a merged point out, as SolidWorks does. On: the
+                    # centre is not tied and stays behind when the line's end moves.
                     centre_sug = [x for x in centre_sug if not (getattr(x, "type", None) == "Coincident"
                                   and getattr(x, "geo", -1) >= 0 and getattr(x, "pos", 0) in (1, 2))]
                 self.add_relations(centre_sug, geo, I.MID)

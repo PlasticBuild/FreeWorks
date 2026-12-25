@@ -31,6 +31,8 @@ import math
 import FreeCAD as App
 import Part
 
+from . import viewpixel
+
 V = App.Vector
 KINDS = ("Bounding box", "Cylindrical", "Polygon outline", "Tight fit outline")
 OUTPUTS = ("Save as New Document", "Create New Configuration")
@@ -203,7 +205,7 @@ def to_new_document(body, kind, normal, keep_loops):
         try:
             import FreeCADGui as Gui
             Gui.ActiveDocument.ActiveView.viewIsometric()
-            Gui.SendMsgToActiveView("ViewFit")
+            viewpixel.fit_active()
         except Exception as _fw_err:
             _fw_log("defeatsil.py:207", _fw_err)
     return doc, obj

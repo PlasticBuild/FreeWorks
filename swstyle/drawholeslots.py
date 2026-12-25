@@ -14,7 +14,7 @@ model at its end cap as a hole's is (the depth leaves with Document Properties' 
 same sizes and Combine same tags group slots of one size as they do holes; a Holes box pick takes a slot when one
 of its cap centres or its centre is picked. Fillets and other partial arcs are left out.
 
-Off by default until the PC check passes: Preferences parameter "HoleTableSlots" (Mod/FreeWorks/Drawings) = True,
+On by default. Switch: Preferences parameter "HoleTableSlots" (Mod/FreeWorks/Drawings) = True,
 read live (off: the table as before). install() (drawannot calls it when it loads) wraps drawtables.hole_rows,
 at once when drawtables is loaded, else on the first sheet tick (drawattach.follow_scale).
 """
@@ -43,7 +43,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -155,7 +155,7 @@ def _picked(pick, s):
 
 
 def slot_rows(DA, DT, DV, view, origin, rows, tags, control="Alpha", start="A", combine_sizes=False,
-              combine_tags=False, picked=None, digits=None):
+              combine_tags=False, picked=None, digits=None, axis=0.0):
     """The slot rows to put after the holes', and their tags."""
     found = [s for s in slots(DA, view) if _picked(picked, s)]
     if not found:
@@ -178,9 +178,11 @@ def slot_rows(DA, DT, DV, view, origin, rows, tags, control="Alpha", start="A", 
     width = len(rows[0]) if rows else (5 if combine_sizes else 4)
     fx = lambda v: pmlength._shown(v / factor, digits, converted=factor != 1.)
     out, out_tags = [], []
+    from .drawtabletags import location
+    loc = lambda p: tuple(round(n, 6) + 0.0 for n in location(view, origin, p, axis))
     keys = sorted({s[1] for s in found}, key=lambda k: (k[0], k[1:]))
     for gi, key in enumerate(keys):
-        same = sorted([s for s in found if s[1] == key], key=lambda s: (-s[0].y, s[0].x))
+        same = sorted([s for s in found if s[1] == key], key=lambda s: (-loc(s[0])[1], loc(s[0])[0]))
         desc = size_text(key[:-1] + (depth_text(DA, view, key[-1], digits),), digits, factor)
         for n, (mid, _k, _caps) in enumerate(same):
             if combine_tags:
@@ -190,7 +192,7 @@ def slot_rows(DA, DT, DV, view, origin, rows, tags, control="Alpha", start="A", 
                 count += 1
             else:
                 tag = "%s%d" % (letter, n + 1)
-            row = [tag, fx(mid.x - origin.x), fx(mid.y - origin.y), desc]
+            row = [tag, fx(loc(mid)[0]), fx(loc(mid)[1]), desc]
             if combine_sizes:
                 if n == 0:
                     row.append(str(len(same)))
@@ -212,17 +214,17 @@ def _wrap_tables(DA):
     rows0 = DT.hole_rows
 
     def hole_rows(view, origin, control="Alpha", start="A", combine_sizes=False, combine_tags=False, picked=None,
-                  ansi=False, header=True, _rows0=rows0, *, use_slots=None):
+                  ansi=False, header=True, _rows0=rows0, *, use_slots=None, axis=0.0):
         use_slots = enabled() if use_slots is None else use_slots
         if not use_slots:
-            return _rows0(view, origin, control, start, combine_sizes, combine_tags, picked, ansi, header)
+            return _rows0(view, origin, control, start, combine_sizes, combine_tags, picked, ansi, header, axis=axis)
         # Supply full circles to just this table. Nested calls must
         # still be able to see the cap arcs through DA.circles.
         rows, tags = _rows0(view, origin, control, start, combine_sizes, combine_tags, picked, ansi, header,
-                            circles=DA.round_edges(view)["holes"])
+                            circles=DA.round_edges(view)["holes"], axis=axis)
         try:
             more, more_tags = slot_rows(DA, DT, DV, view, origin, rows, tags, control, start, combine_sizes,
-                                        combine_tags, picked)
+                                        combine_tags, picked, axis=axis)
             rows, tags = list(rows) + more, list(tags) + more_tags
         except Exception as error:
             _fw_log("drawholeslots rows", error)

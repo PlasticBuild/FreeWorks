@@ -33,6 +33,7 @@ import Part
 
 from . import asmcore as ac
 from . import smtabslot as ts
+from .facemerge import tidy
 
 GROUP = "Tab and Slot"
 V = App.Vector
@@ -142,7 +143,7 @@ class AsmTool:
         shape = _baked(base.Shape)
         tool = obj.Tool
         if not tool.isNull() and tool.Solids:
-            shape = shape.fuse(tool).removeSplitter() if obj.Mode == "tabs" else shape.cut(tool)
+            shape = tidy(shape.fuse(tool)) if obj.Mode == "tabs" else shape.cut(tool)
             if len(shape.Solids) == 1:
                 shape = shape.Solids[0]
         obj.Shape = shape
@@ -315,7 +316,7 @@ class Panel(ts.Panel):
         active = next((k for k, w in self.lists.items() if w is self.active), "Edge")
         kind = element.rstrip("0123456789")
         if kind == "Edge":
-            edge = ts._nearest([e for e in shape.Edges if e.Curve.TypeId == "Part::GeomLine"], at)
+            edge = ts._nearest([e for e in shape.Edges if not e.Degenerated and e.Curve.TypeId == "Part::GeomLine"], at)
             if edge is None:
                 self.pick_error = "The tab edge must be a straight edge."
                 self._report()

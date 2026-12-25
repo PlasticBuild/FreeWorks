@@ -16,6 +16,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import html
 import json
 import os
 import re
@@ -32,8 +33,23 @@ def _xml(path):
         return ""
 
 
+def _configurations(xml):
+    """The Configuration property of the document's own table (configmanager.table), not of a part's table that was
+    copied for a component of an assembly."""
+    sheets = set(re.findall(r'<Object type="Spreadsheet::Sheet" name="([^"]+)"', xml))
+    for m in re.finditer(r'<Object name="CopyOnChangeGroup', xml):
+        end = xml.find('</Object>', m.start())
+        sheets.difference_update(re.findall(r'<Link value="([^"]+)"', xml[m.start():end]))
+    for m in re.finditer(r'<Property name="Configuration" type="App::PropertyEnumeration".*?</Property>', xml, re.S):
+        i = xml.rfind('<Object name="', 0, m.start())
+        if i >= 0 and xml[i + 14:xml.find('"', i + 14)] in sheets:
+            return m
+    return None
+
+
 def info(path):
-    """{'kind', 'configurations', 'display_states', 'references', 'top_level'} for an FCStd file."""
+    """{'kind', 'configurations', 'display_states', 'references', 'top_level'} for an FCStd file, and the ones it was
+    saved in as 'saved_configuration' and 'saved_display_state', where it has any."""
     try:
         stamp = os.path.getmtime(path)
     except OSError:
@@ -52,11 +68,14 @@ def info(path):
             out["kind"] = "assembly"
         elif types:
             out["kind"] = "part"
-        m = re.search(r'<Property name="Configuration" type="App::PropertyEnumeration".*?</Property>', xml, re.S)
+        m = _configurations(xml)
         if m:
-            names = re.findall(r'<Enum value="([^"]*)"', m.group(0))
+            names = [html.unescape(n) for n in re.findall(r'<Enum value="([^"]*)"', m.group(0))]
             if names:
                 out["configurations"] = names
+                now = re.search(r'<Integer value="(\d+)"', m.group(0))
+                if now and int(now.group(1)) < len(names):
+                    out["saved_configuration"] = names[int(now.group(1))]
         m = re.search(r'<Item key="SWDisplayStates" value="([^"]*)"', xml)
         if m:
             try:
@@ -66,6 +85,8 @@ def info(path):
                 if isinstance(data, dict) and "order" in data:
                     out["display_states"] = [n for n in data.get("order") or [] if isinstance(n, str)]
                     out["display_state_configs"] = dict(data.get("cfg") or {})
+                    if data.get("active") in out["display_states"]:
+                        out["saved_display_state"] = data["active"]
                 else:
                     out["display_states"] = list(data.keys()) if isinstance(data, dict) else []
             except Exception as _fw_err:

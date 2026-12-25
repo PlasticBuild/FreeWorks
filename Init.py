@@ -73,9 +73,14 @@ def _fw_register_cad_types():
     native_grid_drawing.install()
     install_d_profile_observer()
     asmpersist.install_observer()
+    if _App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks/SolidWorksFiles").GetInt(
+            "DrawingSectionArrowsUser", -1) >= 0:
+        from swfiles.slddrw import fcbridge
+        fcbridge._arrows(False)             # the last run ended before it put the section line arrows back
     for extension, label in native_supporting.FORMATS.items():
         _App.addImportType(f"{label} (*.{extension} *.{extension.upper()})", "importFreeWorksCAD")
-        _App.addExportType(f"{label} (*.{extension})", "importFreeWorksCAD")
+        # types055: not an export type. Only a document opened from such a file can be saved as one (Save As lists it
+        # then); FreeCAD's own Export box listed all of them for every part.
     _App.addImportType("Parasolid (*.x_t *.X_T *.x_b *.X_B)", "importFreeWorksCAD")
     try:
         from swfiles import cadconv
@@ -113,3 +118,11 @@ except Exception as _fw_err:
     _App.Console.PrintLog("FreeCAD: CAD file types: %s\n" % _fw_err)
 del _fw_register_cad_types
 del _App
+
+# a copy of a sketch's areas that an opened part was built from follows the sketch, in a saved .FCStd too
+try:
+    from swfiles import sketch_follow as _fw_follow
+    del _fw_follow
+except Exception as _fw_err:
+    import FreeCAD as _fw_app
+    _fw_app.Console.PrintLog("FreeCAD: copied sketches: %s\n" % _fw_err)

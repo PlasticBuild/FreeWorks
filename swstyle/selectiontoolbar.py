@@ -784,7 +784,8 @@ class Strip(QtWidgets.QFrame):
             return
         try:
             view = Gui.ActiveDocument.ActiveView
-            x, y = view.getPointOnViewport(self.anchor)
+            from .filletpm import on_screen
+            x, y = on_screen(view, self.panel.base, self.anchor)
         except Exception:
             self.hide()
             return

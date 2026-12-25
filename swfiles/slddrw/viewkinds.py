@@ -139,7 +139,8 @@ def _feature_records(data, kw, kind):
 
 
 def detail_circles(data, kw):
-    """[{offset, letter, name, centre (sheet m), radius (sheet m)}] for every detail circle."""
+    """[{offset, letter, name, centre, radius}] for every detail circle, in metres of the model from the view's middle, or
+    in sheet metres in a file made by a program."""
     out = []
     for at, letter, name in _feature_records(data, kw, "Detail Circle"):
         for i, (c, p) in _triples(data, at, min(at + 1200, len(data)), 2):
@@ -223,9 +224,13 @@ def attach(views, data, kw, warnings):
         px, py = parent["position"]
         rec["parent"] = parent["name"]
         rec["direction"], rec["x_direction"] = parent.get("direction"), parent.get("x_direction")
-        rec["scale"] = ps * (rec.get("detail_ratio") or 2.0)
-        rec["detail"] = {"letter": c["letter"], "anchor": ((c["centre"][0] - px) / ps, (c["centre"][1] - py) / ps),
-                         "radius": c["radius"] / ps, "ratio": rec.get("detail_ratio")}
+        ratio, (cx, cy), k = rec.get("detail_ratio") or 2.0, c["centre"], 1.0
+        o = parent.get("outline")
+        if o and (abs(cx) > (o[2] - o[0]) / 2 / ps or abs(cy) > (o[3] - o[1]) / 2 / ps):    # sheet metres: made by a program
+            cx, cy, k = (cx - px) / ps, (cy - py) / ps, 1.0 / ps
+            ratio *= ps
+        rec["scale"] = ratio
+        rec["detail"] = {"letter": c["letter"], "anchor": (cx, cy), "radius": c["radius"] * k, "ratio": ratio / ps}
     used = set()
     for rec in sections:
         ln = pick(lines, rec, used)

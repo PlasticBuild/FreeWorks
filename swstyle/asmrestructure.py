@@ -33,34 +33,6 @@ MIME = "application/x-freeworks-features"
 
 
 # ----------------------------------------------------------------------------- the model
-def _value(j):
-    kind = ac.mate_type(j)
-    if kind == "Distance":
-        return ac.distance_value(j)
-    if kind == "Angle":
-        return getattr(j, "Angle", None)
-    return None
-
-
-def _refs(j):
-    out = []
-    for p in ("Reference1", "Reference2"):
-        r = getattr(j, p, None)
-        if not r:
-            return None
-        out.append((r[0], r[1][0] if r[1] else ""))
-    return out
-
-
-def _remake(asm, j, refs):
-    try:
-        return ac.add_mate(asm, ac.mate_type(j), refs[0], refs[1], value=_value(j), name=j.Label.split(" (")[0],
-                           side=ac.distance_side(j) if ac.mate_type(j) == "Distance" else None)
-    except Exception as error:
-        App.Console.PrintLog("FreeCAD: restructure, mate %s: %s\n" % (j.Label, error))
-        return None
-
-
 def holder(obj):
     """The subassembly component (in the top document) that obj sits in, else None."""
     for p in getattr(obj, "InList", []) or []:
@@ -74,22 +46,14 @@ def _source_of(sub, inner):
     src = getattr(sub, "LinkedObject", None)
     if src is None:
         return None
-    mine = ac.sub_components(sub)
-    theirs = ac.components(src)
-    if inner in mine and mine.index(inner) < len(theirs):
-        return theirs[mine.index(inner)]
-    return None
+    return next((its for mine, its in ac.pair(ac.sub_components(sub), ac.components(src)) if mine == inner), None)
 
 
 def _inner_of(sub, source_comp):
     src = getattr(sub, "LinkedObject", None)
     if src is None:
         return None
-    theirs = ac.components(src)
-    mine = ac.sub_components(sub)
-    if source_comp in theirs and theirs.index(source_comp) < len(mine):
-        return mine[theirs.index(source_comp)]
-    return None
+    return next((mine for mine, its in ac.pair(ac.sub_components(sub), ac.components(src)) if its == source_comp), None)
 
 
 def _global(asm, comp):
@@ -133,6 +97,9 @@ def move_into(asm, comps, sub):
     """Components of asm move into the subassembly component sub, where they are now."""
     src = getattr(sub, "LinkedObject", None)
     comps = [c for c in comps if c is not sub and c in ac.components(asm)]
+    from . import asmcpattern, asmreorg
+    if src is not None:
+        comps = asmreorg.can_go(comps, src, "Move to Subassembly")
     if src is None or not comps:
         return []
     doc = asm.Document
@@ -140,23 +107,26 @@ def move_into(asm, comps, sub):
     sub_g = App.Placement(sub.Placement)
     made = {}
     for c in comps:
-        target = c.LinkedObject if c.TypeId in ("App::Link", "Assembly::AssemblyLink") else c
-        link = ac.insert(src, target, sub_g.inverse().multiply(c.Placement))
-        link.Placement = sub_g.inverse().multiply(c.Placement)
-        made[c] = link
+        made[c] = link = asmreorg.put(src, c, sub_g.inverse().multiply(c.Placement))
+        asmreorg.same_look(link, c)
         if c in fixed:
             ac.fix(src, link)
-    keep, inside = [], []
-    for j in list(ac.mates(asm)):
-        refs = _refs(j)
-        if refs is None or not any(r[0] in made for r in refs):
-            continue
-        if all(r[0] in made for r in refs):
-            inside.append((j, [(made[r[0]], r[1]) for r in refs]))
-        else:
-            keep.append((j, refs))
-    for j, refs in inside:
-        _remake(src, j, refs)
+        asmreorg.settle(sub, [link])
+    from . import asmremake
+    onto = asmremake.onto(made)
+    inside, keep = asmremake.of(asm, [c.Name for c in made])
+
+    def in_it(p):
+        there = onto(p)
+        head, dot, rest = p[1].partition(".")
+        inner = doc.getObject(head) if there is None and dot and p[0] == sub.Name else None
+        theirs = _source_of(sub, inner) if inner is not None else None
+        return there if theirs is None else (theirs, asmremake.along(inner, theirs, rest))
+    lost = asmremake.make(src, inside, onto)
+    if not ac.is_flexible(sub):         # both its components are in the rigid subassembly now: a mate of its own
+        down = [r for r in keep if r["picks"] and all(in_it(p) is not None for p in r["picks"])]
+        lost += asmremake.make(src, down, in_it)
+        inside, keep = inside + down, [r for r in keep if r not in down]
     src.Document.recompute()
     try:
         ac.solve(src)
@@ -166,24 +136,22 @@ def move_into(asm, comps, sub):
         if c in fixed:
             doc.removeObject(fixed[c].Name)
     doc.recompute()                     # the subassembly's copies of its new components
-    for j, refs in keep:
-        new = []
-        for owner, path in refs:
-            if owner in made:
-                inner = _inner_of(sub, made[owner])
-                if inner is None:
-                    new = None
-                    break
-                new.append((sub, inner.Name + "." + path))
-            else:
-                new.append((owner, path))
-        if new:
-            _remake(asm, j, new)
-    for j, _r in inside + keep:
-        if doc.getObject(j.Name) is not None:
-            doc.removeObject(j.Name)
+    asmreorg.settle(sub, list(made.values()))
+    asmreorg.hidden_too(sub, list(made.values()))
+
+    def inside_it(p):
+        there = onto(p)
+        if there is not None:
+            inner = _inner_of(sub, there[0])
+            return (sub, inner.Name + "." + asmremake.along(there[0], inner, there[1])) if inner is not None else None
+        comp = doc.getObject(p[0])
+        return (comp, p[1]) if comp is not None else None
+    lost += asmremake.make(asm, keep, inside_it)
+    asmremake.delete(inside + keep)
+    asmremake.tell("Move to Subassembly", lost)
     for c in comps:
-        doc.removeObject(c.Name)
+        asmcpattern.deleted(asm, c)
+        asmreorg.take_away(c)
     doc.recompute()
     ac.solve(asm)
     return list(made.values())
@@ -199,75 +167,60 @@ def move_out(asm, inners, before=None, after=False):
         sub = holder(m)
         if sub is not None and sub in ac.components(asm):
             groups.setdefault(sub, []).append(m)
-    out = []
+    from . import asmremake, asmreorg
+    out, lost, left = [], [], []
     for sub, ms in groups.items():
         src = sub.LinkedObject
         sources = {m: _source_of(sub, m) for m in ms}
         if None in sources.values():
             continue
+        may = asmreorg.can_go(list(sources.values()), asm, "Move out of Subassembly")
+        ms = [m for m in ms if sources[m] in may]
+        sources = {m: sources[m] for m in ms}
+        if not ms:
+            continue
+        left += [n for m in ms for n in asmreorg.copies_in(m)]
         src_fixed = ac.grounded(src)
         new = {}
         for m in ms:
             s = sources[m]
-            target = s.LinkedObject if s.TypeId in ("App::Link", "Assembly::AssemblyLink") else s
-            plc = ax.gplacement(m)
-            link = ac.insert(asm, target, plc)
-            link.Placement = plc
-            new[s] = link
+            new[s] = link = asmreorg.put(asm, s, ax.gplacement(m))
+            asmreorg.same_look(link, m, s)
             if s in src_fixed:
                 ac.fix(asm, link)
         # the subassembly's mates on them: up here (the other end still inside: through the subassembly)
-        up, gone = [], []
-        for j in list(ac.mates(src)):
-            refs = _refs(j)
-            if refs is None or not any(r[0] in new for r in refs):
-                continue
-            mapped = []
-            for owner, path in refs:
-                if owner in new:
-                    mapped.append((new[owner], path))
-                else:
-                    inner = _inner_of(sub, owner)
-                    mapped.append((sub, inner.Name + "." + path) if inner is not None else (None, path))
-            if all(o is not None for o, _p in mapped):
-                up.append((j, mapped))
-            gone.append(j)
+        up = asmremake.onto(new)
+
+        def from_inside(p):
+            comp = src.Document.getObject(p[0])
+            inner = _inner_of(sub, comp)
+            return up(p) or ((sub, inner.Name + "." + asmremake.along(comp, inner, p[1])) if inner is not None else None)
+        gone = [r for part in asmremake.of(src, [s.Name for s in new]) for r in part]
+        lost += asmremake.make(asm, gone, from_inside)
         # top mates that held them through the subassembly
-        top = []
-        names = {m.Name: new[sources[m]] for m in ms}
-        for j in list(ac.mates(asm)):
-            refs = _refs(j)
-            if refs is None:
-                continue
-            mapped, hit = [], False
-            for owner, path in refs:
-                first, _dot, rest = path.partition(".")
-                if owner is sub and first in names:
-                    mapped.append((names[first], rest))
-                    hit = True
-                else:
-                    mapped.append((owner, path))
-            if hit:
-                top.append((j, mapped))
-        for j, refs in up + top:
-            _remake(asm, j, refs)
-        for j, _r in top:
-            if doc.getObject(j.Name) is not None:
-                doc.removeObject(j.Name)
+        out_of = asmremake.onto({m: new[sources[m]] for m in ms})
+
+        def through_it(p):
+            comp = doc.getObject(p[0])
+            return (p[0] == sub.Name and "." in p[1] and out_of(p[1].split(".", 1))) or \
+                ((comp, p[1]) if comp is not None else None)
+        top = [r for part in asmremake.of(asm, [sub.Name]) for r in part
+               if any(c == sub.Name and "." in e and out_of(e.split(".", 1)) for c, e in r["picks"])]
+        lost += asmremake.make(asm, top, through_it)
+        asmremake.delete(top + gone)
         sdoc = src.Document
-        for j in gone:
-            if sdoc.getObject(j.Name) is not None:
-                sdoc.removeObject(j.Name)
         for s in sources.values():
             if s in src_fixed and sdoc.getObject(src_fixed[s].Name) is not None:
                 sdoc.removeObject(src_fixed[s].Name)
-            sdoc.removeObject(s.Name)
+            asmreorg.take_away(s)
         sdoc.recompute()
         out += list(new.values())
     doc.recompute()
+    asmreorg.remove_all(doc, left)
     if out and before is not None and before in ac.components(asm):
         reorder(asm, out, before, after)
     ac.solve(asm)
+    asmremake.tell("Move out of Subassembly", lost)
     return out
 
 
@@ -368,23 +321,27 @@ def plan(asm, objs, target, row, parent_obj, parent_is_top):
 
 
 def run(asm, action):
+    from . import asmreorg
     kind = action[0]
     doc = asm.Document
+
+    def step(name, subs, work):         # these change the subassembly's file too
+        return asmreorg.one_step(asm, name, list(subs), work)
     if kind == "reorder":
         return lambda objs: _transaction(doc, "Reorder", lambda: reorder(asm, objs, action[1]))
     if kind == "reorder_inside":
-        return lambda objs: reorder_inside(action[1], objs, action[2])
+        return lambda objs: step("Reorder", [action[1]], lambda: reorder_inside(action[1], objs, action[2]))
     if kind == "into":
-        return lambda objs: _transaction(doc, "Move to Subassembly", lambda: move_into(asm, objs, action[1]))
+        return lambda objs: step("Move to Subassembly", [action[1]], lambda: move_into(asm, objs, action[1]))
     if kind == "out":
-        return lambda objs: _transaction(doc, "Move out of Subassembly",
-                                         lambda: move_out(asm, objs, action[1], action[2]))
+        return lambda objs: step("Move out of Subassembly", map(holder, objs),
+                                 lambda: move_out(asm, objs, action[1], action[2]))
     if kind == "out_into":
         def both(objs):
             def go():
                 up = move_out(asm, objs)
                 return move_into(asm, up, action[1])
-            return _transaction(doc, "Move to Subassembly", go)
+            return step("Move to Subassembly", [action[1]] + [holder(o) for o in objs], go)
         return both
     return None
 

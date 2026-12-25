@@ -49,6 +49,36 @@ def tangent_arc(start, tangent, pos, snap45=False):
     return center, radius, start_angle, start_angle + arc_angle, arc_angle
 
 
+def sweep_step_point(start, tangent, pos, step, tolerance, along=None, reach=0.0):
+    """The point near pos where the arc that leaves start along tangent sweeps a whole number of steps (radians),
+    or None. An arc's chord turns half as far from the tangent as the arc sweeps, so each step is a ray from
+    start; pos is moved onto the ray when the chord is within tolerance (radians) of it. With along, a line's
+    direction that pos must stay on (a dotted line, an axis), it is where the ray meets that line, no further
+    than reach from pos."""
+    away = sub(pos, start)
+    n = length(away)
+    if n < 1e-12 or not step > 1e-9 or not math.isfinite(step):
+        return None
+    chord = math.atan2(tangent[0] * away[1] - tangent[1] * away[0], tangent[0] * away[0] + tangent[1] * away[1])
+    sweep = 2.0 * abs(chord)
+    steps = round(sweep / step)
+    if steps < 1 or steps * step > TWO_PI - 0.5 * step or abs(sweep - steps * step) > 2.0 * tolerance:
+        return None
+    turn = math.copysign(0.5 * steps * step, chord) + math.atan2(tangent[1], tangent[0])
+    ray = (math.cos(turn), math.sin(turn))
+    if along is None:
+        t = away[0] * ray[0] + away[1] * ray[1]
+    else:
+        den = ray[0] * along[1] - ray[1] * along[0]
+        if abs(den) < 1e-6:         # the line runs along the ray: pos is on both already, or never
+            return pos if abs(ray[0] * away[1] - ray[1] * away[0]) <= 1e-9 * (1.0 + n) else None
+        t = (away[0] * along[1] - away[1] * along[0]) / den
+    at = (start[0] + ray[0] * t, start[1] + ray[1] * t)
+    if t <= 0.0 or (along is not None and length(sub(at, pos)) > reach):
+        return None
+    return at
+
+
 def arc_points(center, radius, start_angle, arc_angle, n=29):
     """n + 1 points along the arc, start first (the preview polyline)."""
     r = abs(radius)

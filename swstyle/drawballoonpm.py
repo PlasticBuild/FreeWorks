@@ -29,6 +29,8 @@ import re
 import FreeCAD as App
 from PySide import QtCore, QtWidgets
 
+from . import symbolbox
+
 ARROWS = ("Default", "Filled arrow", "Open arrow", "Dot", "Filled triangle", "None")
 SHOULDER = 4.0          # mm, a bent leader's horizontal shoulder
 _installed = []
@@ -94,16 +96,16 @@ def leader_arrow(arrow0, arrow, bent):
 
 
 def _font_size(sym):
-    m = re.search(r'font-size="([\d.]+)"', sym or "")
+    m = re.search(r'font-size="([\d.]+)"', symbolbox.plain(sym))
     return float(m.group(1)) if m else 3.5
 
 
 def balloon_text_look(sym, size, family, look=""):
     """The balloon's SVG with its text at size (mm) in family (look: the font's bold / italic attributes)."""
-    out = re.sub(r'font-size="[\d.]+"', 'font-size="%g"' % size, sym)
+    out = re.sub(r'font-size="[\d.]+"', 'font-size="%g"' % size, symbolbox.plain(sym))
     if family and family != "osifont, Arial" or look:
         out = re.sub(r'font-family="[^"]*"', 'font-family="%s"%s' % (family or "osifont, Arial", look), out)
-    return out
+    return symbolbox.whole(out)
 
 
 def more_properties_panel(page, balloon):

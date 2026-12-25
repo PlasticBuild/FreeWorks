@@ -156,7 +156,7 @@ def remove_folder(folder, label="Dissolve Folder"):
 def lay_out(model, node, index, doc):
     """fmtree: the Mates folder's rows, each folder's mates under it (FreeCAD's own rows)."""
     from . import fmtree
-    kids = [(i, fmtree._object(doc, i.data(0))) for i in model._children(index)]
+    kids = [(i, fmtree.row_object(i, doc)) for i in model._children(index)]
     in_folders = {}
     for i, o in kids:
         if is_folder(o):

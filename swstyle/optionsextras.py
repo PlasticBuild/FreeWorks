@@ -713,19 +713,27 @@ def new_drawing_view(view):
             except Exception as _fw_err:
                 _fw_log("optionsextras.py:534", _fw_err)
     if view.TypeId == "TechDraw::DrawViewSection":
-        hatch = _kept("Area Hatch/Fill", "Hatch", "Hatch")
-        if not getattr(view, "SWAutoHatch", False):     # Auto hatching set the view's own (drawings)
-            view.CutSurfaceDisplay = {"None": "Hide", "Solid": "Color", "Hatch": "PatHatch"}.get(hatch, "PatHatch")
-        pattern = str(_kept("Area Hatch/Fill", "Pattern", "ANSI31 (Iron BrickStone)")).split(" ")[0].lower()
+        section_hatch(view)
+
+
+def section_hatch(view):
+    """System Options > Drawings > Area Hatch/Fill on a new section. An offset or aligned section takes it when it is made
+    (drawviews): its cut is worked out for longer, and FreeCAD ends when the hatch is changed meanwhile."""
+    hatch = _kept("Area Hatch/Fill", "Hatch", "Hatch")
+    if not getattr(view, "SWAutoHatch", False):     # Auto hatching set the view's own (drawings)
+        view.CutSurfaceDisplay = {"None": "Hide", "Solid": "Color", "Hatch": "PatHatch"}.get(hatch, "PatHatch")
+        if hatch == "Solid" and getattr(view.ViewObject, "CutSurfaceTransparency", 0) >= 100:
+            view.ViewObject.CutSurfaceTransparency = 0      # FreeCAD's own setting: a fill nobody sees
+    pattern = str(_kept("Area Hatch/Fill", "Pattern", "ANSI31 (Iron BrickStone)")).split(" ")[0].lower()
+    try:
+        view.NameGeomPattern = pattern
+    except Exception as _fw_err:
+        _fw_log("optionsextras.py:543", _fw_err)
+    for prop, text, default in (("HatchScale", "Scale", 1.0), ("HatchRotation", "Angle", 0.0)):
         try:
-            view.NameGeomPattern = pattern
+            setattr(view, prop, float(str(_kept("Area Hatch/Fill", text, default)).rstrip("deg") or default))
         except Exception as _fw_err:
-            _fw_log("optionsextras.py:543", _fw_err)
-        for prop, text, default in (("HatchScale", "Scale", 1.0), ("HatchRotation", "Angle", 0.0)):
-            try:
-                setattr(view, prop, float(str(_kept("Area Hatch/Fill", text, default)).rstrip("deg") or default))
-            except Exception as _fw_err:
-                _fw_log("optionsextras.py:548", _fw_err)
+            _fw_log("optionsextras.py:548", _fw_err)
 
 
 def _new_feature(obj):
@@ -779,7 +787,9 @@ def _comment_stamp(obj, prop):
 
 
 def _rebuild_errors(doc):
-    return [o for o in doc.Objects if "Invalid" in (o.State or []) or "Error" in (o.State or [])]
+    from .whatswrong import _all_suppressed     # a body that is switched off is empty, not in error
+    return [o for o in doc.Objects if ("Invalid" in (o.State or []) or "Error" in (o.State or []))
+            and not _all_suppressed(o)]
 
 
 class _Watch:
@@ -792,8 +802,9 @@ class _Watch:
             return
         tid = obj.TypeId
         if tid in ("TechDraw::DrawViewPart", "TechDraw::DrawViewSection", "TechDraw::DrawProjGroupItem"):
-            if getattr(obj.Document, "Restoring", False):
-                return      # extapps/69: a view read from the file keeps its own settings (not a new view)
+            if getattr(obj.Document, "Restoring", False) or getattr(obj.Document, "Transacting", False):
+                return      # extapps/69: a view read from the file keeps its own settings (not a new view), so does one
+                            # that Undo or Redo brings back: a section lost its hatch, a view its hidden lines
             QtCore.QTimer.singleShot(0, lambda o=obj: _safe(new_drawing_view, o))
         elif tid in ("App::Plane", "PartDesign::Plane"):
             QtCore.QTimer.singleShot(0, lambda d=obj.Document: _safe(apply_plane_display, d))

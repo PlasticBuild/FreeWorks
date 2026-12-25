@@ -1197,11 +1197,12 @@ def document_ready(sketch):
     # Focus loss on a document switch can deliver editingFinished to a
     # still-live tool. Never start another operation inside a pending edit.
     try:
+        from .fwsketch import placepick
         doc = sketch.Document
         # An open operation has an ID before its first write. At that
         # point HasPendingTransaction is still false, but opening another
         # transaction would close it and steal its caller's undo boundary.
-        return (doc is not None and doc is App.ActiveDocument and not doc.HasPendingTransaction
+        return (doc is not None and placepick.in_front(doc) and not doc.HasPendingTransaction
                 and App.getActiveTransaction() is None)
     except (AttributeError, ReferenceError, RuntimeError):
         return False

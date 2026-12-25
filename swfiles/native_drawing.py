@@ -10,7 +10,7 @@ import struct
 
 from .sldtree.container import read_streams
 from .sldtree.keywords import _parse_xml
-from . import native_detail_set, native_drawing_copy_refs, native_drawing_detail, native_drawing_section
+from . import fcsheets, native_detail_set, native_drawing_copy_refs, native_drawing_detail, native_drawing_section
 
 
 @dataclass(frozen=True)
@@ -243,8 +243,7 @@ def open_drawing(path):
         page = doc.addObject("TechDraw::DrawPage", "Sheet")
         page.Label = data.sheet
         template = doc.addObject("TechDraw::DrawSVGTemplate", "DrawingTemplate")
-        template.Template = str(Path(App.getResourceDir()) / "Mod" / "TechDraw" / "Templates" /
-                                "ISO" / "A4_Landscape_blank.svg")
+        template.Template = fcsheets.stock("ISO/A4_Landscape_blank.svg")
         page.Template = template
         page.Scale = data.view_scale
 

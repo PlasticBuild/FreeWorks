@@ -27,6 +27,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+from . import viewpixel
 import csv
 import json
 import math
@@ -770,7 +771,7 @@ if Gui is not None:
         try:
             v = _view(a.Document)
             getattr(v, "view" + {"Isometric": "Isometric"}.get(view_name, view_name))()
-            v.fitAll()
+            viewpixel.fit(v)
         except Exception as _fw_err:
             _fw_log("simplots.py:orient", _fw_err)
 
@@ -1192,7 +1193,7 @@ if Gui is not None:
             at = []
             try:
                 for text, q in self.points:
-                    x, y = self.view.getPointOnViewport(q)
+                    x, y = viewpixel.on_screen(self.view, q)
                     at.append((text, QtCore.QPointF(x / ratio, host.height() - y / ratio)))
             except Exception:
                 at = []
@@ -1281,6 +1282,8 @@ if Gui is not None:
             w, h = vpr.getViewportSizePixels().getValue()
             cam = rm.getCamera()
             vv = cam.getViewVolume(float(w) / float(h or 1))
+            if w < h:
+                vv.scale(float(h) / w)      # as FreeCAD draws a view taller than wide
             m = np.array([[vv.getMatrix().getValue()[i][j] for j in range(4)] for i in range(4)])
             ids, pts = drawn
             P = np.c_[np.asarray(pts, dtype=float), np.ones(len(pts))] @ m     # Coin: row vectors
@@ -2585,7 +2588,8 @@ if Gui is not None:
                                                                  "%s-probe.png" % self.name, "PNG (*.png)")
             if not path:
                 return None
-            _view(self.a.Document).saveImage(path, 1200, 800, "Current")
+            from . import viewpicture
+            viewpicture.save(_view(self.a.Document), path, 1200, 800, "Current")
             return path
 
         def save_rows(self, path=None):

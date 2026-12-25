@@ -10,8 +10,8 @@ edit PropertyManager (drawselect.DrawingViewPanel) did not have yet:
   Section Scope  Exclude fasteners                 (sections of assemblies)
   Detail Circle  Circle / Profile, Document font / Font...
 
-OFF by default (ENABLED). drawselect calls section_more()/detail_more() at the end of its section/detail
-groups when ENABLED; every control acts live inside the PM's one undo step (panel.change) and none is greyed."""
+drawselect calls section_more()/detail_more() at the end of its section/detail
+groups while ENABLED is on; every control acts live inside the PM's one undo step (panel.change) and none is greyed."""
 
 
 _FW_SEEN = set()
@@ -32,7 +32,7 @@ from PySide import QtCore, QtWidgets
 
 from . import drawings as D
 
-ENABLED = False                 # off by default (coordinator 12-04 14:53Z)
+ENABLED = True
 
 
 def _group_named(panel, title):
@@ -150,7 +150,7 @@ def _scope(panel, s):
     base = getattr(s, "BaseView", None)
     if base is None:
         return
-    real = App.ActiveDocument.getObject(getattr(base, "SWDepthTwinOf", "")) if getattr(base, "SWDepthTwinOf", "") \
+    real = s.Document.getObject(getattr(base, "SWDepthTwinOf", "")) if getattr(base, "SWDepthTwinOf", "") \
         else base
     try:
         comps = DV.components(DV.source_shapes(real or base))
@@ -207,12 +207,7 @@ def detail_more(panel, dt):
 def _square_of(dt):
     """Sheet corners of the square around the detail circle on its parent view."""
     from . import drawviews as DV
-    base = dt.BaseView
-    k = DV.view_scale(base)
-    cx, cy = D.view_position(base)
-    a = App.Vector(dt.AnchorPoint)
-    r = float(dt.Radius) * k
-    x, y = cx + a.x * k, cy + a.y * k
+    (x, y), r = DV.detail_circle_on_sheet(dt)
     return [(x - r, y - r), (x + r, y - r), (x + r, y + r), (x - r, y + r)]
 
 

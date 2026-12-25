@@ -14,7 +14,8 @@ MirrorComponent1, each with its instances under it.
   a checked one is not made.
 - Linear Component Pattern: Direction 1 and Direction 2, each a picked edge, axis or flat face
   (its normal), or the assembly's X, Y or Z; Spacing, Instances, Reverse direction; Pattern seed
-  only (Direction 2 copies the seed alone).
+  only (Direction 2 copies the seed alone). Rotate instances (Direction 1): each instance is turned
+  the angle further about an axis; with Align to seed it goes round without turning itself.
 """
 
 _FW_SEEN = set()
@@ -29,8 +30,10 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import contextlib
 import json
 import math
+import re
 
 import FreeCAD as App
 
@@ -78,6 +81,12 @@ def is_pattern(obj):
 
 def patterns(asm):
     return [o for o in asm.Group if is_pattern(o)]
+
+
+def copies(asm):
+    """The components that stand where a pattern of asm, not suppressed, has them."""
+    return [c for feat in patterns(asm) if not getattr(feat, "Suppressed", False) for c in instances(feat)
+            if getattr(c, SEED_PROP, None) is not None]
 
 
 def instances(feat):
@@ -132,8 +141,10 @@ def make_feature(asm, kind, entries, values, label=None):
     """entries: [(seed, index, link, mirror spec or None)] in order. The pattern feature, its
     instances driven by their seeds. label: the feature being edited (it is kept, its old
     instances are already gone) or None for a new one."""
+    mated = False
     if label is not None and not isinstance(label, str) and is_pattern(label):
         feat = label
+        mated = _keep_old(asm, feat, entries)
     else:
         feat = asm.newObject("App::FeaturePython", NAMES[kind])
         PatternFeature(feat)
@@ -141,7 +152,7 @@ def make_feature(asm, kind, entries, values, label=None):
         feat.Label = _name(asm, kind)
         if App.GuiUp and feat.ViewObject is not None:
             ViewProviderPattern(feat.ViewObject)
-    setattr(feat, DATA_PROP, json.dumps(values))
+    setattr(feat, DATA_PROP, json.dumps(_keep_reference(asm, kind, values, [e[2] for e in entries])))
     order = []
     for seed, _i, _l, _m in entries:
         if seed not in order:
@@ -149,12 +160,62 @@ def make_feature(asm, kind, entries, values, label=None):
     feat.FwPatternSeeds = order
     for seed, index, link, mirror in entries:
         _drive(asm, feat, seed, link, index, mirror)
+    for seed in order:
+        _as_seed(seed, [e[2] for e in entries if e[0] is seed])
     feat.FwPatternInstances = [e[2] for e in entries]
     asm.Document.recompute()
+    if mated:
+        from . import asmrebuild
+        asmrebuild.after(asm)       # what is mated to the copies comes along, and the copies of these copies
     return feat
 
 
+_making = []        # assemblies whose pattern is being made (build): one rebuild at the end
+
+
+def rebuilt(asm):
+    """After a run of new components. Inside build() the pattern's own rebuild does it, once for all of them."""
+    if asm.Document.Name not in _making:
+        asm.Document.recompute()
+
+
+@contextlib.contextmanager
+def _still(doc):
+    """The file's 3D views wait with drawing: FreeCAD's progress bar draws them again and again meanwhile, for a
+    pattern of 500 components several seconds."""
+    held = []
+    try:
+        gd = Gui.getDocument(doc.Name) if App.GuiUp else None
+        for view in gd.mdiViewsOfType("Gui::View3DInventor") if gd is not None else ():
+            widget = view.graphicsView()
+            if widget.updatesEnabled():
+                widget.setUpdatesEnabled(False)
+                held.append(widget)
+    except Exception as _fw_err:
+        _fw_log("asmcpattern._still", _fw_err)
+    try:
+        yield
+    finally:
+        for widget in held:
+            try:
+                widget.setUpdatesEnabled(True)
+            except RuntimeError:        # the view is gone
+                pass
+
+
 def build(asm, kind, comps, generate, values, skip=(), label=None, mirror=None):
+    """_build() with one rebuild and the views' drawing held."""
+    name = asm.Document.Name
+    _making.append(name)
+    try:
+        with _still(asm.Document):
+            return _build(asm, kind, comps, generate, values, skip, label, mirror)
+    finally:
+        if name in _making:
+            _making.remove(name)
+
+
+def _build(asm, kind, comps, generate, values, skip, label, mirror):
     """Runs generate(seed) for each seed: [(index, link)] in order. Skipped indexes are taken
     away again; the rest become the pattern's instances. mirror(seed, link): the link's mirror
     spec, for Mirror Components."""
@@ -168,7 +229,9 @@ def build(asm, kind, comps, generate, values, skip=(), label=None, mirror=None):
                 doc.removeObject(link.Name)
                 continue
             entries.append((seed, index, link, mirror(seed, link) if mirror else None))
+    _making.remove(asm.Document.Name)
     if not entries and label is None:
+        asm.Document.recompute()
         return None
     values = dict(values, skip=sorted(skip), seeds=[c.Name for c in comps])
     feat = make_feature(asm, kind, entries, values, label)
@@ -182,16 +245,298 @@ def numbered(links, first=2):
     return [("(%d)" % (i + first), l) for i, l in enumerate(links)]
 
 
+def _parameters():
+    return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks")
+
+
+def _stand(comp):
+    """[name, place now, its own number]. A name is given again as soon as its component is deleted: the next part inserted is
+    "Component" too, and the pattern would jump to it. The number is never given twice, and is kept in the file."""
+    return [comp.Name, list(comp.Placement.toMatrix().A), comp.ID]
+
+
+def _spot(comp, elem):
+    """What a pattern's reference is on, to find it again when its part has changed: FreeCAD's history name of the face or
+    edge, what the history says it is (as for a mate's picks), and where it is in the part. None for an element without
+    such a name."""
+    try:
+        from . import asmtrail, persistrefs
+        part = comp.LinkedObject
+        shape = part.Shape
+        name = shape.getElementMappedName(elem)
+        g = ac.geometry(comp.getSubObject(elem))
+        if not isinstance(name, str) or ";" not in name or g is None:
+            return None
+        back = comp.Placement.inverse()
+        way = back.Rotation.multVec(V(g[2])).normalize() if len(g) > 2 else None
+        spot = {"e": elem, "m": name, "kind": g[0], "p": list(back.multVec(V(g[1]))), "d": list(way) if way else None}
+        rec = asmtrail._record((shape, part, elem), asmtrail._cache(part))
+        if rec:
+            look = persistrefs.signature(shape, elem, persistrefs._norm(shape))
+            spot["r"], spot["s"] = rec, look and [list(x) if isinstance(x, (tuple, V)) else x for x in look]
+        return json.loads(json.dumps(spot))
+    except Exception as error:
+        _fw_log("asmcpattern._spot", error)
+        return None
+
+
+def _same_spot(a, b):
+    """Both lie in one plane, on one line or in one point."""
+    if a["kind"] != b["kind"]:
+        return False
+    off = V(*b["p"]) - V(*a["p"])
+    if not a["d"]:
+        return off.Length < 1e-6
+    way = V(*a["d"])
+    if abs(way.dot(V(*b["d"]))) < 1.0 - 1e-12:
+        return False
+    along = abs(off.dot(way))
+    return (along if a["kind"] == "plane" else math.sqrt(max(off.Length ** 2 - along ** 2, 0.0))) < 1e-6
+
+
+_seen = {}          # (document, component, history name, place) -> (the part's shape, the reference in it)
+
+
+def _by_history(comp, was):
+    """The name of the face or edge now, "" when the part has it no more, None when its history doesn't tell."""
+    if not was.get("r"):
+        return None
+    try:
+        from . import asmtrail
+        part, s = comp.LinkedObject, was.get("s")
+        look = s and (s[0], s[1], tuple(s[2]), V(*s[3]) if s[3] is not None else None, s[4], s[5], tuple(s[6]))
+        got = asmtrail._find(was["r"], None, part, part.Shape, was["e"], look, asmtrail._cache(part))
+        return None if got is None else got[1] or ""
+    except Exception as error:
+        _fw_log("asmcpattern._by_history", error)
+        return None
+
+
+def _spot_now(comp, was):
+    """The reference was of _spot() as the part has it now: by its history name, or what its history says it is (a later
+    feature that cuts into a face renames it), or else the face or edge that lies where it lay. None when there is none."""
+    shape = comp.LinkedObject.Shape
+    key = comp.Document.Name, comp.Name, was["m"], tuple(was["p"])
+    if key in _seen and _seen[key][0].isSame(shape):
+        return _seen[key][1]
+    elem = shape.getElementName(was["m"])
+    if not re.match(r"(Face|Edge|Vertex)\d+$", elem or ""):
+        elem = _by_history(comp, was)
+    now = _spot(comp, elem) if elem else None
+    if elem is None:
+        kind = re.match("[A-Za-z]*", was["e"]).group()
+        count = len({"Face": shape.Faces, "Edge": shape.Edges}.get(kind, ()))
+        like = [x for x in (_spot(comp, "%s%d" % (kind, i + 1)) for i in range(count)) if x and _same_spot(was, x)]
+        now = min(like, key=lambda x: (V(*x["p"]) - V(*was["p"])).Length, default=None)
+    if now is not None and now["kind"] != was["kind"]:
+        now = None
+    if len(_seen) > 2000:
+        _seen.clear()
+    _seen[key] = shape, now
+    return now
+
+
+def _shift(was, now):
+    """The way from the reference was to now, in the part: no turn about it and no slide in it."""
+    if _same_spot(was, now):
+        return App.Placement()
+    turn, off = App.Rotation(), V(*now["p"]) - V(*was["p"])
+    if was["d"]:
+        one, two = V(*was["d"]), V(*now["d"])
+        if one.dot(two) < 0.0:
+            two = two * -1.0
+        turn, along = App.Rotation(one, two), two * off.dot(two)
+        off = along if was["kind"] == "plane" else off - along
+    at = V(*was["p"])
+    return App.Placement(at + off, turn).multiply(App.Placement(at * -1.0, App.Rotation()))
+
+
+def _leads(feat):
+    """The names of what places this pattern's copies: its originals, and the parts with its axis, directions or plane."""
+    on = data(feat).get("on") or []
+    return [c.Name for c in seeds(feat)] + [at[0] for at in ([on] if isinstance(on, list) else on.values()) if at]
+
+
+def _in_order(asm):
+    """The patterns, each one after those that place its originals or the part with its axis (after an edit they can stand in
+    another order, and the copies were one solve behind)."""
+    feats = patterns(asm)
+    maker = {link.Name: feat for feat in feats for link in instances(feat)}
+    out = []
+
+    def put(feat, above):
+        if feat in out or feat in above:
+            return
+        for name in _leads(feat):
+            if name in maker:
+                put(maker[name], above + [feat])
+        out.append(feat)
+    for feat in feats:
+        put(feat, [])
+    return out
+
+
+def _placed_by(asm, links):
+    """The names of links and of every copy that other patterns make from them or about them: they all stand where the
+    pattern with these links puts them, so none of them can lead it."""
+    names = {link.Name for link in links}
+    for feat in _in_order(asm):
+        if names.intersection(_leads(feat)):
+            names.update(link.Name for link in instances(feat))
+    return names
+
+
+def _reference(asm, label, led=()):
+    """_stand() of the component that a reference like "Edge3@Plate<1>" is on; None when it isn't on one (an origin axis or
+    plane), or on one of led: with its axis on its own copy a pattern went on turning with every solve."""
+    elem, name = _parse_label(label if isinstance(label, str) else "")
+    comp = next((c for c in ac.components(asm) if c.Label == name), None) if name else None
+    if comp is None or comp.Name in led:
+        return None
+    spot = _spot(comp, elem)
+    return _stand(comp) + ([spot] if spot else [])
+
+
+def _linear_references(v):
+    """[(label, the values it belongs to, names of its points, names of its directions)]: the references of a linear pattern can
+    be on different parts, and a direction without one is the assembly's own axis."""
+    labels = (list(v.get("labels") or ()) + ["", ""])[:2]
+    out = [(label, v, (), ("d%d" % (k + 1),)) for k, label in enumerate(labels)]
+    if v.get("rot"):
+        out.append((v["rot"].get("label"), v["rot"], ("point",), ("dir",)))
+    for up in v.get("upto") or ():
+        out.append((up.get("label"), up, ("point",), ("normal",)))
+        out.append((up.get("seed_label"), up, ("seed_point",), ()))
+    return out
+
+
+def _keep_reference(asm, kind, v, links=()):
+    """v with "on": the component its axis or plane is on and where that one stands now; of a linear pattern {label: the same}.
+    links: the pattern's own copies."""
+    if len(v.get("on") or ()) == 2 and isinstance(v["on"], list):       # read from a file: name and place
+        comp = asm.Document.getObject(v["on"][0])
+        return v if comp is None else dict(v, on=v["on"] + [comp.ID])
+    if "on" in v or v.get("src") or kind not in ("circular", "linear", "mirror"):
+        return v
+    try:
+        led = _placed_by(asm, links)
+        if kind == "linear":
+            on = {label: _reference(asm, label, led) for label, *_rest in _linear_references(v)}
+            on = {label: at for label, at in on.items() if at is not None}
+        else:
+            on = _reference(asm, v.get("axis_label" if kind == "circular" else "plane"), led)
+    except Exception as error:
+        _fw_log("asmcpattern._keep_reference", error)
+        return v
+    return dict(v, on=on) if on else v
+
+
+def _moved(asm, on):
+    """(how what the reference is on moved since, on for now): its component, see _stand, or the face or edge in the
+    component's part, see _spot. None when it didn't, or is gone."""
+    comp = asm.Document.getObject(on[0])
+    if comp is None or (len(on) > 2 and comp.ID != on[2]):
+        return None
+    was = App.Placement(App.Matrix(*on[1]))
+    spot = on[3] if len(on) > 3 else None
+    now = _spot_now(comp, spot) if spot else None
+    # (the last digits differ after saving and opening: written again, the assembly would open as changed)
+    if comp.Placement.isSame(was, 1e-9) and (now is None or (now["e"], now["m"]) == (spot["e"], spot["m"])
+                                             and _same_spot(now, spot)):
+        return None
+    way = comp.Placement.multiply(_shift(spot, now)) if now else comp.Placement
+    return way.multiply(was.inverse()), _stand(comp) + ([now or spot] if spot else [])
+
+
+def _take_along(d, values, points, ways):
+    for key in points:
+        if values.get(key):
+            values[key] = list(d.multVec(V(*values[key])))
+    for key in ways:
+        if values.get(key):
+            values[key] = list(d.Rotation.multVec(V(*values[key])))
+
+
+def _one_plane(feat, v):
+    """The copies of a mirror mirrored about the plane its values name. (An Undo can take back one of the two only.)"""
+    if not (v.get("point") and v.get("normal")):
+        return
+    for link in instances(feat):
+        spec = getattr(link, MIRROR_PROP, "")
+        if spec:
+            m = json.loads(spec)
+            if m["point"] != v["point"] or m["normal"] != v["normal"]:
+                m["point"], m["normal"] = v["point"], v["normal"]
+                setattr(link, MIRROR_PROP, json.dumps(m))
+
+
+def _carry(asm, feat, v):
+    """The component with the pattern's axis, direction or plane was moved, or its part changed there: they go along, as in
+    SolidWorks. Without this the copies turned about the place where the axis was when the pattern was made."""
+    kind, on = getattr(feat, KIND_PROP, ""), v.get("on")
+    if not on or kind not in ("circular", "linear", "mirror") or not _parameters().GetBool("PatternsFollowReference", True):
+        return v
+    out = json.loads(json.dumps(v))
+    if kind == "linear":
+        moved = {label: got for label, got in ((label, _moved(asm, at)) for label, at in on.items()) if got is not None}
+        if not moved:
+            return v
+        for label, values, points, ways in _linear_references(out):
+            if label in moved:
+                _take_along(moved[label][0], values, points, ways)
+        out["on"].update({label: now for label, (_d, now) in moved.items()})
+        for link in instances(feat):
+            seed = getattr(link, SEED_PROP, None)
+            if seed is None:
+                continue
+            i, j = (int(n) for n in (getattr(link, INDEX_PROP).strip("()") + ",1").split(",")[:2])
+            change = instance_move(out, i, j, seed).multiply(instance_move(v, i, j, seed).inverse())
+            setattr(link, MOVE_PROP, change.multiply(getattr(link, MOVE_PROP)))
+    else:
+        got = _moved(asm, on)
+        if got is None:
+            _one_plane(feat, v)
+            return v
+        d, out["on"] = got
+        _take_along(d, out, ("axis_point", "point"), ("axis", "normal"))
+        _one_plane(feat, out)
+        for link in instances(feat) if kind == "circular" else ():
+            if hasattr(link, MOVE_PROP):
+                setattr(link, MOVE_PROP, d.multiply(getattr(link, MOVE_PROP)).multiply(d.inverse()))
+    setattr(feat, DATA_PROP, json.dumps(out))
+    return out
+
+
+def drivers(asm):
+    """[(name, shape's code)] of what the component patterns go by in the assembly's own file: a driving sketch or curve.
+    A change of it is a reason to look at the patterns (asmrebuild), as the change of a part is."""
+    out, parts = [], ac.components(asm)
+    for feat in patterns(asm):
+        v = data(feat)
+        for src in (v.get("src"), v.get("src2")):
+            top = asm.Document.getObject(src[1]) if src else None
+            path = top.getSubObjectList(src[2]) if top is not None else ()
+            if any(obj in parts for obj in path):
+                continue
+            out += [(obj.Name, obj.Shape.hashCode()) for obj in path
+                    if obj.Document is asm.Document and obj.isDerivedFrom("Part::Feature")]
+    return out
+
+
 def follow(asm):
     """After a solve: every pattern instance back where its pattern keeps it."""
     from . import asmpattern
-    for feat in patterns(asm):
+    for feat in _in_order(asm):
         if getattr(feat, "Suppressed", False):
             continue
         v = data(feat)
+        try:
+            v = _carry(asm, feat, v)
+        except Exception as error:
+            App.Console.PrintLog("FreeCAD: pattern reference: %s\n" % error)
         if v.get("src") and getattr(feat, KIND_PROP, "") in ("curve", "sketch", "chain"):
             try:
-                nv = asmpattern.refollow(feat, v)
+                nv = asmpattern.refollow(asm, feat, v)
                 if nv is not None:
                     setattr(feat, DATA_PROP, json.dumps(nv))
                     v = nv
@@ -215,11 +560,22 @@ def follow(asm):
                 spec = getattr(link, MIRROR_PROP, "")
                 if spec:
                     m = json.loads(spec)
+                    if m.get("type"):       # the middle of the part as it is now
+                        ref = asmpattern.mirror_ref_now(seed, m["type"])
+                        if ref and (V(*ref) - V(*m["ref"])).Length > 1e-6:
+                            m["ref"] = ref
+                            setattr(link, MIRROR_PROP, json.dumps(m))
                     if m.get("hand"):
                         want = asmpattern.hand_placement(seed.Placement, V(*m["point"]), V(*m["normal"]), m["hand"])
                     else:
                         want = asmpattern.mirrored_placement(seed.Placement, V(*m["point"]), V(*m["normal"]), tuple(m["flip"]),
                                                              m.get("ref"))
+                elif (v.get("rot") or {}).get("align"):     # the point that goes round moves with the seed
+                    i, j = (int(n) for n in (getattr(link, INDEX_PROP).strip("()") + ",1").split(",")[:2])
+                    move = instance_move(v, i, j, seed)
+                    if not getattr(link, MOVE_PROP).isSame(move, 1e-9):
+                        setattr(link, MOVE_PROP, move)      # a Pattern Driven pattern reads it
+                    want = move.multiply(seed.Placement)
                 else:
                     want = getattr(link, MOVE_PROP).multiply(seed.Placement)
                 if not link.Placement.isSame(want, 1e-9):
@@ -238,10 +594,9 @@ def sync_flexible(seed, inst):
     if not ac.is_flexible(seed) or not ac.is_subassembly(inst):
         return False
     if getattr(inst, "Rigid", True):
-        inst.Rigid = False
-    mine, theirs = ac.sub_components(seed), ac.sub_components(inst)
+        ac.set_rigid(inst, False)
     moved = False
-    for a, b in zip(mine, theirs):
+    for b, a in ac.pair(ac.sub_components(inst), ac.sub_components(seed)):
         if not b.Placement.isSame(a.Placement, 1e-9):
             b.Placement = App.Placement(a.Placement)
             moved = True
@@ -311,13 +666,16 @@ def sync_configuration(seed, inst):
     """Synchronize configuration of patterned components to seed: the instance shows the seed's
     configuration. True when it changed."""
     try:
-        from . import asmcfginst
+        from . import asmcfginst, asminsert
         src = asmcfginst.source(seed)
         if src is None or asmcfginst.is_subassembly(seed) != asmcfginst.is_subassembly(inst):
             return False
         want = asmcfginst.configuration(seed)
         changed = False
-        if asmcfginst.source(inst) is not src and not asmcfginst.is_copy(inst):
+        part = asmcfginst.source(inst)
+        if part is not src and (asminsert.is_virtual(inst) or part is None or part.Document is not inst.Document):
+            return False                        # a part of its own by now (Make Virtual, Make Independent)
+        if part is not src and not asmcfginst.is_copy(inst):
             inst.LinkedObject = src             # made from the seed's own copy: the part itself, shown in want
             changed = True
         if want and asmcfginst.configuration(inst) != want:
@@ -382,18 +740,137 @@ def edit(feat):
 
 
 def replace_old(panel):
-    """On OK while editing: the old instances go; returns the feature, kept for the new ones."""
+    """On OK while editing: the old instances wait for the new ones (_keep_old); returns the feature, kept for them."""
     feat = getattr(panel, "editing", None)
     if feat is None:
         return None
     doc = feat.Document
     asm = ac.assembly_of(doc)
-    for link in instances(feat):
-        _unfix(asm, link)
-        doc.removeObject(link.Name)
+    _OLD[(doc.Name, feat.Name)] = instances(feat)
     feat.FwPatternInstances = []
     panel.editing = None
     return feat
+
+
+_OLD = {}           # (document, pattern being edited) -> its copies until then
+
+
+_HAND_VALUES = ("prefix", "suffix", "derived", "break_link", "folder", "transfer", "visual")
+
+
+def opposite_kept(feat, values, comps):
+    """{seed: its opposite-hand copy} of those that stay when feat is edited: the options they were made with are the same,
+    and their part is still the mirror image of the seed's. A new part file for each OK left the old one behind, and the
+    mates on the copy and what was changed in its part were gone."""
+    from . import asmcfginst
+    before = data(feat)
+    if any(before.get(k) != values.get(k) for k in _HAND_VALUES):
+        return {}
+    out = {}
+    for copy in instances(feat):
+        seed = getattr(copy, SEED_PROP, None)
+        if seed in comps and '"hand"' in getattr(copy, MIRROR_PROP, "") \
+                and _mirror_image(asmcfginst.source(copy), seed, json.loads(getattr(copy, MIRROR_PROP))["hand"]):
+            out[seed] = copy
+    return out
+
+
+def _mirror_image(part, seed, key):
+    """part was made as the mirror image of what the component seed shows, and still is (key: the matrix from part to
+    original)."""
+    from . import asmcfginst
+    original = seed.LinkedObject
+    if part is None or original is None:
+        return False
+    if part.TypeId == "Part::Mirroring":
+        source = part.Source
+        if asmcfginst.has_copy(seed):       # (each has a body of its own; in older files both had the seed's)
+            return asmcfginst.has_copy(source) and asmcfginst.source(source) is asmcfginst.source(seed) \
+                and asmcfginst.configuration(source) == asmcfginst.configuration(seed)
+        return source is not None and source.getLinkedObject(True) is original.getLinkedObject(True)
+    a, b = part.Shape, original.Shape        # (Break link to original part: nothing in it says what it came from)
+    if a.isNull() or b.isNull() or len(a.Vertexes) != len(b.Vertexes) or any(
+            abs(x - y) > 1e-6 * max(abs(x), abs(y)) for x, y in ((a.Volume, b.Volume), (a.Area, b.Area))):
+        return False
+    # as large, but maybe with a hole in another place, or the other hand: every corner must lie on its image
+    k, corners = App.Matrix(*key), {}
+    for v in b.Vertexes:        # (by cells of 0.01 mm: Shape.distToShape took half a minute for a thousand corners)
+        corners.setdefault(tuple(math.floor(q * 100) for q in v.Point), []).append(v.Point)
+
+    def there(p):
+        x, y, z = (math.floor(q * 100) for q in p)
+        return any((p - q).Length < 1e-3 for i in (-1, 0, 1) for j in (-1, 0, 1) for n in (-1, 0, 1)
+                   for q in corners.get((x + i, y + j, z + n), ()))
+    return (k.multVec(a.CenterOfGravity) - b.CenterOfGravity).Length < 1e-3 and all(
+        there(k.multVec(v.Point)) for v in a.Vertexes)
+
+
+def _keep_old(asm, feat, entries):
+    """A copy stays the same component when its pattern is edited: the old one takes the place of the new one with its
+    number, also when it has become a part of its own (Make Virtual, Make Independent) or shows another configuration. Its
+    mates, a pattern made on it, and that it is hidden or suppressed stay with it. The others go, and an opposite-hand copy
+    that has to be another part now. True when one stays that has a mate or the copies of another pattern: these come along."""
+    from . import asmcfginst
+    olds = _OLD.pop((asm.Document.Name, feat.Name), ())
+    if not olds:
+        return False
+    mated = {r[0] for j in ac.mates(asm) for r in (getattr(j, "Reference1", None), getattr(j, "Reference2", None)) if r}
+    mated.update(seed for other in patterns(asm) if other is not feat for seed in seeds(other))
+    at = {(seed.Name, index): k for k, (seed, index, _link, _mirror) in enumerate(entries)}
+    kept = False
+    for old in olds:
+        seed = getattr(old, SEED_PROP, None)
+        k = at.get((seed.Name, getattr(old, INDEX_PROP, ""))) if seed is not None else None
+        if k is not None:
+            _seed, index, link, mirror = entries[k]
+            if link is old:             # an opposite-hand copy that stayed as it is (opposite_kept)
+                kept = kept or old in mated
+                continue
+            plain = mirror is None or "hand" not in mirror and '"hand"' not in getattr(old, MIRROR_PROP, "")
+            if plain or old.TypeId == link.TypeId and asmcfginst.source(old) is asmcfginst.source(link):
+                old.Placement = link.Placement
+                entries[k] = (seed, index, old, mirror)
+                kept = kept or old in mated
+                old = link
+        _unfix(asm, old)
+        asm.Document.removeObject(old.Name)
+    return kept
+
+
+def deleted(asm, comp):
+    """A copy is deleted: SOLIDWORKS adds it to the pattern's Instances to Skip, so that it does not come back when the
+    pattern is edited or what drives it changes. (Where two seeds have copies with one number, once both are gone.) Mirror
+    Components has no such list: what was mirrored goes from its Components to Mirror."""
+    seed = getattr(comp, SEED_PROP, None)
+    feat = asm.Document.getObject(getattr(comp, OF_PROP, ""))
+    if seed is None or not is_pattern(feat):
+        return
+    v = data(feat)
+    if getattr(comp, MIRROR_PROP, ""):
+        feat.FwPatternSeeds = [c for c in feat.FwPatternSeeds if c is not seed]
+        setattr(feat, DATA_PROP, json.dumps(dict(v, seeds=[name for name in v.get("seeds") or [] if name != seed.Name])))
+        return
+    index = getattr(comp, INDEX_PROP, "")
+    if any(link is not comp and getattr(link, INDEX_PROP, "") == index for link in instances(feat)):
+        return
+    if index not in (v.get("skip") or []):
+        setattr(feat, DATA_PROP, json.dumps(dict(v, skip=sorted(set(v.get("skip") or []) | {index}))))
+
+
+def _as_seed(seed, links):
+    """Copies made while their seed is suppressed are suppressed with it, and come back with it."""
+    from . import asmcomp
+    if not asmcomp.is_suppressed(seed):
+        return
+    new = [link for link in links if not asmcomp.is_suppressed(link)]
+    for link in new:
+        asmcomp.suppress(link, True, solve=False)
+    if new:
+        prop = asmcomp.WITH_SEED_PROP
+        if not hasattr(seed, prop):
+            seed.addProperty("App::PropertyStringList", prop, "FreeCAD", "Pattern instances suppressed with it")
+            seed.setEditorMode(prop, 2)
+        setattr(seed, prop, list(getattr(seed, prop) or []) + [link.Name for link in new])
 
 
 class PatternFeature:
@@ -441,8 +918,13 @@ class ViewProviderPattern:
         return "Default"
 
     def claimChildren(self):
+        if _SHOW_ALL[0]:
+            return []           # every_component(): the writers walk past what a row holds
         obj = getattr(self, "Object", None)
-        return instances(obj) if obj is not None else []
+        if obj is None:
+            return []
+        _give_back_later(obj.Document)
+        return instances(obj)
 
     def doubleClicked(self, vobj):
         edit(vobj.Object)
@@ -509,9 +991,33 @@ if Gui is not None:
 
 
 # ---------------------------------------------------------------- Linear Component Pattern
-def linear_instances(asm, seed, d1, s1, n1, d2=None, s2=0.0, n2=1, seed_only=False):
+def turned(v, i, seed):
+    """Rotate instances: what turns instance i of Direction 1 before it moves along the directions,
+    (i - 1) times the angle about the axis. Align to seed: only the seed's bounding box center or
+    origin goes round, the instance keeps the seed's orientation."""
+    r = v.get("rot")
+    if not r:
+        return App.Placement()
+    axis = V(*r["dir"]) * (-1 if r.get("reverse") else 1)
+    turn = App.Placement(V(), App.Rotation(axis, r["angle"] * (i - 1)), V(*r["point"]))
+    if not r.get("align"):
+        return turn
+    c = V(seed.Placement.Base) if r.get("ref") == "origin" else _bbox_center([seed])
+    return App.Placement(turn.multVec(c) - c, App.Rotation())
+
+
+def instance_move(v, i, j, seed):
+    """The placement that takes the seed to instance (i, j) of a Linear Component Pattern."""
+    move = V(*v["d1"]).normalize() * (v["s1"] * (i - 1))
+    if j > 1:
+        move = move + V(*v["d2"]).normalize() * (v["s2"] * (j - 1))
+    return App.Placement(move, App.Rotation()).multiply(turned(v, i, seed))
+
+
+def linear_instances(asm, seed, d1, s1, n1, d2=None, s2=0.0, n2=1, seed_only=False, turn=None):
     """[(index, link)]: (i) along Direction 1, (i,j) with Direction 2 ((1,j) the seed's own
-    column; Pattern seed only: Direction 2 copies the seed alone)."""
+    column; Pattern seed only: Direction 2 copies the seed alone). turn(i): Rotate instances."""
+    from . import asmcfginst
     out = []
     d1 = V(d1).normalize()
     d2 = V(d2).normalize() if d2 is not None and n2 > 1 else None
@@ -524,12 +1030,12 @@ def linear_instances(asm, seed, d1, s1, n1, d2=None, s2=0.0, n2=1, seed_only=Fal
             move = d1 * (s1 * (i - 1))
             if d2 is not None:
                 move = move + d2 * (s2 * (j - 1))
-            pl = App.Placement(seed.Placement)
+            pl = App.Placement(seed.Placement) if turn is None else turn(i).multiply(seed.Placement)
             pl.Base = pl.Base + move
-            link = ac.insert(asm, seed.LinkedObject, pl)
+            link = asmcfginst.another(asm, seed, pl)
             link.Placement = pl
             out.append(("(%d)" % i if d2 is None else "(%d,%d)" % (i, j), link))
-    asm.Document.recompute()
+    rebuilt(asm)
     return out
 
 
@@ -669,9 +1175,10 @@ class InstancePreview:
         except Exception:
             return None
 
-    def show(self, comps, moves):
+    def show(self, comps, moves, only=None):
         """moves: each instance's offset from the seed in the assembly: a vector (a move) or an
-        App.Placement (a move and turn, e.g. round a circular pattern's axis)."""
+        App.Placement (a move and turn, e.g. round a circular pattern's axis). only: the component each
+        of them is for, where they differ (Align to seed)."""
         from pivy import coin
         self.clear()
         view = self._view()
@@ -684,7 +1191,7 @@ class InstancePreview:
             gp = self.asm.getGlobalPlacement()
         except Exception:
             gp = App.Placement()
-        for move in moves:
+        for k, move in enumerate(moves):
             sep = coin.SoSeparator()
             t = coin.SoTransform()
             delta = move if isinstance(move, App.Placement) else App.Placement(V(move), App.Rotation())
@@ -693,7 +1200,7 @@ class InstancePreview:
             q = pl.Rotation.Q
             t.rotation.setValue(q[0], q[1], q[2], q[3])
             sep.addChild(t)
-            for comp in comps:
+            for comp in comps if only is None else [only[k]]:
                 try:
                     node = comp.ViewObject.RootNode
                 except Exception:
@@ -716,26 +1223,31 @@ class InstancePreview:
         self.moves = []
 
     def hide_old(self, links):
+        from . import cleanopen
         for link in links:
             try:
                 if link.ViewObject.Visibility:
-                    link.ViewObject.Visibility = False
+                    with cleanopen.unchanged(link.Document):    # (Cancel left the file marked as changed)
+                        link.ViewObject.Visibility = False
                     self.hidden.append(link)
             except Exception as _fw_err:
                 _fw_log("asmcpattern.py:646", _fw_err)
 
     def restore_old(self):
+        from . import cleanopen
         for link in self.hidden:
             try:
-                link.ViewObject.Visibility = True
+                with cleanopen.unchanged(link.Document):
+                    link.ViewObject.Visibility = True
             except Exception as _fw_err:
                 _fw_log("asmcpattern.py:653", _fw_err)
         self.hidden = []
 
 
-def linear_moves(v, skipped=()):
+def linear_moves(v, skipped=(), seed=None):
     """[(label, offset)] of a Linear Component Pattern's instances from its PM values, less the
-    skipped ones (the same instances and labels as linear_instances makes)."""
+    skipped ones (the same instances and labels as linear_instances makes). With Rotate instances
+    each offset is the seed's placement change."""
     d1 = V(*v["d1"]).normalize()
     n2 = int(v.get("n2", 1) or 1)
     d2 = V(*v["d2"]).normalize() if n2 > 1 else None
@@ -746,6 +1258,9 @@ def linear_moves(v, skipped=()):
                 continue
             label = "(%d)" % i if d2 is None else "(%d,%d)" % (i, j)
             if label in skipped:
+                continue
+            if v.get("rot"):
+                out.append((label, instance_move(v, i, j, seed)))
                 continue
             move = d1 * (v["s1"] * (i - 1))
             if d2 is not None:
@@ -885,6 +1400,8 @@ if Gui is not None:
                 form.addRow("Spacing:", spacing)
                 form.addRow("Instances:", count)
                 lay.addLayout(form)
+                if n == 1:
+                    self._rotate_rows(lay)
                 f = {"pick": pick, "axis": axis, "reverse": rev, "spacing": spacing, "count": count,
                      "upto": mode_ur, "ref": ref, "offset": offset, "off_rev": off_rev, "set_spacing": set_sp,
                      "set_count": set_ct, "upto_box": upto, "refgeo": None,
@@ -926,8 +1443,83 @@ if Gui is not None:
                 for w in (f["reverse"], f["upto"], f["off_rev"], f["set_spacing"]):
                     w.toggled.connect(self.update_preview)
                 f["axis"].currentIndexChanged.connect(self.update_preview)
+            self.rot_angle.valueChanged.connect(self.update_preview)
+            for w in (self.rotate, self.rot_reverse, self.rot_align, self.rot_box_center):
+                w.toggled.connect(self.update_preview)
             self.seed_only.toggled.connect(self.update_preview)
             self.skip.list.itemChanged.connect(self.update_preview)
+            self.update_preview()
+
+        def _rotate_rows(self, lay):
+            """SolidWorks' Rotate instances below Direction 1's Instances: Axis of rotation with its Reverse
+            direction, Angle, and Align to seed with the point of the seed that goes round."""
+            from . import asmpm, asmpattern
+            self.rot_axis = None            # (point, direction, label) picked for Axis of rotation
+            self.rotate = QtWidgets.QCheckBox("Rotate instances")
+            self.rotate.setObjectName("FW_PatternRotate")
+            self.rotate.setToolTip("Turns each instance further about an axis")
+            lay.addWidget(self.rotate)
+            self.rot_rows = QtWidgets.QWidget()
+            rows = QtWidgets.QVBoxLayout(self.rot_rows)
+            rows.setContentsMargins(0, 0, 0, 0)
+            rows.addWidget(QtWidgets.QLabel("Axis of rotation:"))
+            self.rot_reverse = asmpm.reverse_button("FW_PatternRotateReverse")
+            self.rot_pick = QtWidgets.QLineEdit("")
+            self.rot_pick.setObjectName("FW_PatternRotateAxis")
+            self.rot_pick.setReadOnly(True)
+            self.rot_pick.setStyleSheet(asmpm.PICK_STYLE.replace("QListWidget", "QLineEdit"))
+            self.rot_pick.setToolTip("Axis of rotation: pick an axis, a straight edge, a circular edge or a round face")
+            asmpattern.click_box(self, "rot", self.rot_pick)
+            row = QtWidgets.QHBoxLayout()
+            row.addWidget(self.rot_reverse)
+            row.addWidget(self.rot_pick, 1)
+            rows.addLayout(row)
+            self.rot_angle = QtWidgets.QDoubleSpinBox()
+            self.rot_angle.setObjectName("FW_PatternRotateAngle")
+            self.rot_angle.setRange(0.0, 360.0)
+            self.rot_angle.setDecimals(2)
+            self.rot_angle.setSuffix("deg")
+            self.rot_angle.setValue(15.0)
+            form = QtWidgets.QFormLayout()
+            form.addRow("Angle:", self.rot_angle)
+            rows.addLayout(form)
+            self.rot_align = QtWidgets.QCheckBox("Align to seed")
+            self.rot_align.setObjectName("FW_PatternAlignToSeed")
+            self.rot_align.setToolTip("The instances go round the axis and keep the seed's orientation")
+            rows.addWidget(self.rot_align)
+            self.rot_refs = QtWidgets.QWidget()
+            refs = QtWidgets.QVBoxLayout(self.rot_refs)
+            refs.setContentsMargins(16, 0, 0, 0)
+            self.rot_box_center = QtWidgets.QRadioButton("Bounding box center")
+            self.rot_box_center.setObjectName("FW_PatternAlignBox")
+            self.rot_origin = QtWidgets.QRadioButton("Component origin")
+            self.rot_origin.setObjectName("FW_PatternAlignOrigin")
+            self.rot_box_center.setChecked(True)
+            refs.addWidget(self.rot_box_center)
+            refs.addWidget(self.rot_origin)
+            rows.addWidget(self.rot_refs)
+            lay.addWidget(self.rot_rows)
+            self.rot_rows.setVisible(False)
+            self.rot_refs.setVisible(False)
+            self.rot_align.toggled.connect(self.rot_refs.setVisible)
+            self.rotate.toggled.connect(self._rotate_shown)
+
+        def _rotate_shown(self, on):
+            self.rot_rows.setVisible(on)
+            if on and self.rot_axis is None and getattr(self, "comps", None) is not None:
+                self._use_box("rot", self.rot_pick)     # the next pick is its axis
+            elif not on and self.__dict__.get("_user_box") == "rot":
+                self._use_box("comps", self.list)
+
+        def _use_box(self, key, widget):
+            from . import asmpattern
+            self._user_box = key
+            for w in self.__dict__.get("_fw_boxes", []):
+                asmpattern.mark_active(w, w is widget)
+
+        def _rotate_about(self, point, direction, label):
+            self.rot_axis = (V(point), V(direction).normalize(), label)
+            _show(self.rot_pick, label)
             self.update_preview()
 
         def update_preview(self, *args):
@@ -945,7 +1537,12 @@ if Gui is not None:
                 if self.editing is not None and not self.preview.hidden:
                     self.preview.hide_old(instances(self.editing))
                 v = self.values()
-                self.preview.show(self.comps, [m for _l, m in linear_moves(v, self.skip.skipped())])
+                skipped = self.skip.skipped()
+                if v.get("rot"):
+                    rows = [(m, c) for c in self.comps for _l, m in linear_moves(v, skipped, c)]
+                    self.preview.show(self.comps, [m for m, _c in rows], [c for _m, c in rows])
+                else:
+                    self.preview.show(self.comps, [m for _l, m in linear_moves(v, skipped)])
             except Exception as error:
                 App.Console.PrintLog("FreeCAD: pattern preview: %s\n" % error)
 
@@ -971,7 +1568,9 @@ if Gui is not None:
                         panel.active = which
                     return False
             f = F()
-            setattr(self, "_filter%d" % which, f)
+            # one per box: kept under the direction's number, the next box's filter threw this one away, and
+            # a click in the Direction 2 box then left Direction 1 taking the pick
+            self.__dict__.setdefault("_focus_filters", []).append(f)
             return f
 
         def _add(self, comp):
@@ -1012,6 +1611,10 @@ if Gui is not None:
                     self._seen.add((sel.Object.Name, sub))
                     from . import asmpattern
                     found = asmpattern.datum(sel.Object, sub)
+                    if found is not None and asmpattern.user_box(self) == "rot":
+                        if found[0] == "axis":
+                            self._rotate_about(*found[1:])
+                        continue
                     if found is not None:
                         # an axis (its line) or a plane (its normal) from the tree: the direction
                         self.dirs[self.active] = (found[2], found[3])
@@ -1022,6 +1625,11 @@ if Gui is not None:
                     if ref is None:
                         continue
                     shape = ac.element(*ref)
+                    if asmpattern.user_box(self) == "rot":
+                        axis = asmpattern.axis_of(shape) if shape is not None else None
+                        if axis is not None:
+                            self._rotate_about(axis[0], axis[1], "%s@%s" % (ref[1].split(".")[-1], ref[0].Label))
+                        continue
                     d = _direction_of(shape) if shape is not None else None
                     which = self.active
                     f = self.fields[which]
@@ -1133,11 +1741,18 @@ if Gui is not None:
                             "seed": "selected" if f["seed_sel"].isChecked() else "box",
                             "seed_point": list(f["seedgeo"]) if f["seedgeo"] is not None else None,
                             "seed_label": _raw(f["seed_ref"])})
-            return {"d1": list(self.direction(0)), "s1": f1["spacing"].value(), "n1": f1["count"].value(),
+            out = {"d1": list(self.direction(0)), "s1": f1["spacing"].value(), "n1": f1["count"].value(),
                     "d2": list(self.direction(1)), "s2": f2["spacing"].value(), "n2": f2["count"].value(),
                     "seed_only": self.seed_only.isChecked(),
                     "labels": [self.dirs[0][1] if self.dirs[0] else "", self.dirs[1][1] if self.dirs[1] else ""],
                     "axes": [f1["axis"].currentIndex(), f2["axis"].currentIndex()], "upto": ups}
+            if self.rotate.isChecked() and self.rot_axis is not None:
+                point, direction, label = self.rot_axis
+                out["rot"] = {"point": list(point), "dir": list(direction), "label": label,
+                              "reverse": self.rot_reverse.isChecked(), "angle": self.rot_angle.value(),
+                              "align": self.rot_align.isChecked(),
+                              "ref": "box" if self.rot_box_center.isChecked() else "origin"}
+            return out
 
         def load(self, v):
             v = repair_references(self.asm, v)       # SolidWorks 2024: a substitute for a missing reference
@@ -1164,10 +1779,27 @@ if Gui is not None:
                 f["upto"].setChecked(bool(u.get("on")))
                 self._upto_shown(f)
             self.seed_only.setChecked(bool(v.get("seed_only")))
+            r = v.get("rot")
+            if r:
+                label, how = substitute_axis(self.asm, r["label"], r["point"], r["dir"])
+                self._rotate_about(V(*r["point"]), V(*r["dir"]), label or r["label"] + " (missing)")
+                if how != "ok":
+                    App.Console.PrintMessage("FreeCAD: pattern references: %s: %s\n" % (
+                        r["label"], "replaced by " + label if label else "missing (the axis is kept)"))
+                self.rot_reverse.setChecked(bool(r.get("reverse")))
+                self.rot_angle.setValue(r["angle"])
+                self.rot_align.setChecked(bool(r.get("align")))
+                (self.rot_origin if r.get("ref") == "origin" else self.rot_box_center).setChecked(True)
+            self.rotate.setChecked(bool(r))
             self.skip.refresh()
             self.skip.set(v.get("skip", []))
 
         def accept(self):
+            if self.comps and self.rotate.isChecked() and self.rot_axis is None:
+                Gui.getMainWindow().statusBar().showMessage("Select an edge or axis for Axis of rotation.", 6000)
+                self._use_box("rot", self.rot_pick)
+                self.rot_pick.setFocus()
+                return False
             Gui.Selection.removeObserver(self)
             self._end_preview(keep_old=False)
             if self.comps:
@@ -1179,7 +1811,8 @@ if Gui is not None:
                     d2 = V(*v["d2"]) if v["n2"] > 1 else None
                     build(self.asm, "linear", self.comps,
                           lambda seed: linear_instances(self.asm, seed, V(*v["d1"]), v["s1"], v["n1"], d2, v["s2"],
-                                                        v["n2"], v["seed_only"]),
+                                                        v["n2"], v["seed_only"],
+                                                        (lambda i: turned(v, i, seed)) if v.get("rot") else None),
                           v, self.skip.skipped(), label)
                 finally:
                     doc.commitTransaction()
@@ -1213,7 +1846,12 @@ def _bbox_center(comps):
     box = None
     for c in comps:
         try:
-            b = asmtools._global_shape(c).BoundBox
+            shape = asmtools._global_shape(c)
+            if ac.is_subassembly(c):        # with its hidden parts: the copies don't move when one is hidden or shown
+                shape = asmtools._with_hidden(c, shape)
+            b = shape.BoundBox
+            if not b.isValid():             # all its parts are suppressed
+                continue
         except Exception as _fw_err:
             _fw_log("asmcpattern.py:1108", _fw_err)
             continue
@@ -1237,3 +1875,125 @@ def _seed_point(shape):
         return V(shape.CenterOfMass)
     except Exception:
         return V(shape.BoundBox.Center)
+
+
+# --------------------------------------------------------------------------- every copy in every written file
+# FreeCAD marks a component that the tree shows under another row (a copy under its LocalLPattern or
+# MirrorComponent row) as left out of the assembly's sub-objects, and its STEP, IGES and mesh writers walk those:
+# the copies were missing from the file. While one of them writes, the rows claim nothing.
+_SHOW_ALL = [0]
+
+
+@contextlib.contextmanager
+def every_component():
+    """Every component of every open assembly is one of its sub-objects inside this block."""
+    views = []
+    for doc in App.listDocuments().values():
+        if any(is_pattern(o) for o in doc.Objects):
+            views += [o.ViewObject for o in doc.Objects
+                      if o.TypeId == "Assembly::AssemblyObject" and getattr(o, "ViewObject", None) is not None]
+    _SHOW_ALL[0] += 1
+    try:
+        for view in views:
+            view.claimChildren()        # asking the assembly for its rows works the marks out again
+        yield
+    finally:
+        _SHOW_ALL[0] -= 1
+        if not _SHOW_ALL[0]:
+            for view in views:
+                try:
+                    view.claimChildren()
+                except Exception as _fw_err:
+                    _fw_log("asmcpattern.py:every component", _fw_err)
+
+
+_GIVE_BACK = set()          # names of documents whose copies are given back to their assembly in a moment
+
+
+def _give_back_later(doc):
+    """The tree has just asked for the rows, so FreeCAD has marked the copies as left out. It needs the marks only for that
+    answer; everything that reads the shape of the whole assembly (a drawing view, Part.getShape, FreeCAD's own export)
+    would miss them. So they are taken away again as soon as the tree is done, or before the next rebuild if that comes
+    first. Its rows stay as they are."""
+    if doc.Name in _GIVE_BACK:
+        return
+    _GIVE_BACK.add(doc.Name)
+    QtCore.QTimer.singleShot(0, lambda name=doc.Name: _give_back(name))
+
+
+_WHOLE = {}                 # (document, assembly): what its shape held with every copy in it, and the names of what it shows
+
+
+def _read_again(group):
+    """FreeCAD keeps the shape of an assembly once it was read. Read while the copies were left out, it stayed without them:
+    the drawing's views showed no copies, and the parts list counted them. (Only then: the tree is drawn after it.)
+    Views drawn from it meanwhile, as after Undo of Delete Pattern, are drawn again."""
+    from . import cleanopen, drawmaint
+    if not hasattr(group, "Shape"):                 # every component is hidden or suppressed
+        return
+    key, names, had = (group.Document.Name, group.Name), [o.Name for o in group.Group if o.Visibility], len(group.Shape.childShapes())
+    if _WHOLE.get(key) == (had, names):
+        return
+    with cleanopen.unchanged(group.Document):       # no edit
+        waits = "Touched" in group.State
+        group.touch("_GroupTouched")
+        if not waits:
+            group.purgeTouched()
+    _WHOLE[key] = (len(group.Shape.childShapes()), names)
+    if _WHOLE[key][0] != had:
+        drawmaint.check_models(group.Document)
+
+
+def give_back_now():
+    """For whoever reads the shape of an assembly between two rebuilds."""
+    for name in list(_GIVE_BACK):
+        _give_back(name)
+
+
+class _BeforeRebuild:
+    def slotBeforeRecomputeDocument(self, doc):
+        give_back_now()
+
+
+def _give_back(name):
+    if name not in _GIVE_BACK:
+        return                      # a rebuild came first
+    _GIVE_BACK.discard(name)
+    doc = App.listDocuments().get(name)
+    if doc is None:
+        return
+    _SHOW_ALL[0] += 1
+    try:
+        for asm in doc.findObjects("Assembly::AssemblyObject"):
+            asm.ViewObject.claimChildren()
+            if patterns(asm):
+                for group in [asm] + [o for o in asm.InListRecursive if "_GroupTouched" in o.PropertiesList]:
+                    _read_again(group)
+    except Exception as _fw_err:
+        _fw_log("asmcpattern.py:give back", _fw_err)
+    finally:
+        _SHOW_ALL[0] -= 1
+
+
+def _guard_writers():
+    """Import.export, ImportGui.export and Mesh.export, whoever calls them (Save As, FreeCAD's own Export, a macro).
+    This module is loaded as soon as a pattern is made or a file that has one is opened."""
+    for name in ("Import", "ImportGui", "Mesh"):
+        try:
+            module = __import__(name)
+        except Exception:
+            continue
+        old = getattr(module, "export", None)
+        if old is None or getattr(old, "_fw_every", False):
+            continue
+
+        def export(*args, _old=old, **kwargs):
+            with every_component():
+                return _old(*args, **kwargs)
+        export._fw_every = True
+        module.export = export
+
+
+if Gui is not None:
+    _guard_writers()
+    App.addDocumentObserver(_BeforeRebuild())

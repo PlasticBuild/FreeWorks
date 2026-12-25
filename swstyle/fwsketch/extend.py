@@ -27,6 +27,7 @@ from PySide import QtCore
 
 from .vec import sub, length, dot
 from .toolbase import SketchTool, edited_sketch, other_buttons
+from . import toolbase
 from . import trim as T
 from . import helpers as H
 
@@ -71,12 +72,46 @@ def drop_middle(sketch, geo):
     return sorted(gone, reverse=True)
 
 
+def _offset_ends(sketch, geo, pos):
+    """The hidden lines of Offset Entities that hold this end square to the base's end (offsetentities.hidden_ends).
+    SolidWorks extends an offset entity, and its base, without a word: they go, the offset's distance stays."""
+    out = []
+    for c in sketch.Constraints:
+        if c.Type != "Coincident":
+            continue
+        for mine, other in (((c.First, c.FirstPos), c.Second), ((c.Second, c.SecondPos), c.First)):
+            if mine == (geo, pos) and other is not None and 0 <= other < sketch.GeometryCount:
+                tag = H.tag_of(sketch.Geometry[other])
+                if tag is not None and tag[0] == "offsetend" and other not in out:
+                    out.append(other)
+    return out
+
+
+def _drop(sketch, helpers):
+    """Deletes hidden helper lines; returns their ids, highest first."""
+    for h in sorted(helpers, reverse=True):
+        sketch.delGeometry(h)       # its relations go with it
+    return sorted(helpers, reverse=True)
+
+
+def _lengthen(sketch, g, inc, pos):
+    """FreeCAD's extend(), with the sketch written down first. It lengthens an arc in place and tells the undo step only
+    afterwards, so the step noted the long arc as the old one: Undo, or a refused Extend, left it long, and the next
+    solve pushed what hangs on it."""
+    from .. import geomkeep
+    sketch.Geometry = geomkeep.read(sketch)
+    sketch.extend(g, inc, pos)
+
+
 def _shift(i, gone):
     return i - sum(1 for h in gone if h < i) if i is not None and i >= 0 else i
 
 
 def _endpoint_attachments(sketch, geo, pos):
+    helpers = _offset_ends(sketch, geo, pos)
     for index, constraint in enumerate(sketch.Constraints):
+        if constraint.First in helpers or constraint.Second in helpers:
+            continue
         if (constraint.Type in ("Coincident", "PointOnObject", "Tangent", "Perpendicular")
                 and constraint.IsActive and constraint.Driving
                 and (geo, pos) in ((constraint.First, constraint.FirstPos),
@@ -97,7 +132,9 @@ def _can_keep_attachment(sketch, constraint, point):
 
 
 def _others(sketch, geo, geometry):
-    out = [(i, h) for i, h in enumerate(geometry) if i != geo]
+    from . import unseen
+    skip = unseen.ids(sketch)               # an ellipse's axes, a spline's circles, hidden helpers: nobody drew them
+    out = [(i, h) for i, h in enumerate(geometry) if i != geo and i not in skip]
     try:
         out += [(-(k + 1), h) for k, h in enumerate(sketch.ExternalGeo) if k >= 2]
     except Exception as _fw_err:
@@ -106,9 +143,10 @@ def _others(sketch, geo, geometry):
 
 
 def _hits(curve, sketch, geo, geometry):
+    """(index, point) where curve meets the others; curve is a curve, or a function that gives it for each other one."""
     for i, h in _others(sketch, geo, geometry):
         try:
-            points = curve.intersect(h)
+            points = (curve(h) if callable(curve) else curve).intersect(h)
         except Exception:
             continue
         for p in points:
@@ -134,7 +172,20 @@ def extension(sketch, geo, pointer, geometry=None):
         if n < EPS:
             return None
         u = (d[0] / n, d[1] / n)
-        ray = Part.Line(T.V(end), T.V((end[0] + u[0], end[1] + u[1])))
+        whole = Part.Line(T.V(end), T.V((end[0] + u[0], end[1] + u[1])))
+
+        def ray(h):
+            """The way ahead, as far as h goes. An endless line's intersect() misses one spline in seven."""
+            if h.TypeId in ("Part::GeomLineSegment", "Part::GeomArcOfParabola", "Part::GeomArcOfHyperbola"):
+                return whole        # (how far a parabola goes, its radius and center don't tell)
+            if hasattr(h, "getPoles"):
+                far = max((q - T.V(end)).Length for q in h.getPoles())
+            elif hasattr(h, "Location"):
+                far = (h.Location - T.V(end)).Length + getattr(h, "MajorRadius", 0.0) + getattr(h, "Radius", 0.0)
+            else:
+                return whole
+            far = 1.1 * far + 1.0
+            return Part.LineSegment(T.V(end), T.V((end[0] + u[0] * far, end[1] + u[1] * far)))
         for i, q in _hits(ray, sketch, geo, geometry):
             t = dot(sub(q, end), u)
             if t > 1e-6 and (best is None or t < best[1]):
@@ -246,6 +297,13 @@ class ExtendTool(SketchTool):
 
     def on_click(self, d):
         if self.hover is None or self.ext is None:
+            geo = T.hovered_edge(self.sketch, d.position, self.pixel)
+            if geo is None and not toolbase.preselected_subs(self.sketch):
+                return
+            known = geo is not None and 0 <= geo < self.sketch.GeometryCount and self.sketch.Geometry[geo].TypeId in (
+                "Part::GeomLineSegment", "Part::GeomArcOfCircle")
+            toolbase.tell("Nothing lies ahead of this end to extend to." if known else
+                          "Only lines and arcs can be extended.")
             return
         geo, (pos, inc, q, target, _) = self.hover, self.ext
         sk = self.sketch
@@ -256,10 +314,12 @@ class ExtendTool(SketchTool):
             remove = midpoints + ([replace] if replace is not None else [])
             for index in sorted(remove, reverse=True):
                 sk.delConstraint(index)
-            gone = drop_middle(sk, geo)
+            gone = _drop(sk, _offset_ends(sk, geo, pos))
             g, tgt = _shift(geo, gone), _shift(target, gone)
+            gone = drop_middle(sk, g)
+            g, tgt = _shift(g, gone), _shift(tgt, gone)
             at_end = _target_end(sk, tgt, q)
-            sk.extend(g, inc, pos)
+            _lengthen(sk, g, inc, pos)
             if at_end is not None:
                 constraint = Sketcher.Constraint("Coincident", g, pos, tgt, at_end)
             else:
@@ -301,6 +361,7 @@ class ExtendTool(SketchTool):
             except Exception as error:
                 _fw_log("extend.rollback", error)
             App.Console.PrintError("FreeCAD Extend: %s\n" % e)
+            Gui.getMainWindow().statusBar().showMessage(str(e), 6000)
         self.hover = self.ext = None
         self.preview([])
 
@@ -322,10 +383,12 @@ def extend_end(sketch, geo, pointer):
         if not _can_keep_attachment(sk, constraint, q):
             raise ValueError("Existing sketch relations prevent extending this endpoint.")
     stationary = sk.getPoint(geo, 3 - pos)
-    gone = drop_middle(sk, geo)
+    gone = _drop(sk, _offset_ends(sk, geo, pos))
     g, tgt = _shift(geo, gone), _shift(target, gone)
+    gone = drop_middle(sk, g)
+    g, tgt = _shift(g, gone), _shift(tgt, gone)
     at_end = _target_end(sk, tgt, q)
-    sk.extend(g, inc, pos)
+    _lengthen(sk, g, inc, pos)
     if at_end is not None:
         sk.addConstraint(Sketcher.Constraint("Coincident", g, pos, tgt, at_end))
     else:

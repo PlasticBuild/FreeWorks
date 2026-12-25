@@ -100,7 +100,8 @@ def turn(axis, modifiers, view=None):
             new = App.Rotation(cam.multVec(App.Vector(0, 1, 0)), 180).multiply(cam)
             action = "reverse"
         else:
-            new = App.Rotation(towards, axis).multiply(cam)
+            from . import leastturn
+            new = leastturn.onto(towards, axis).multiply(cam)
     view.setCameraOrientation(new.Q)
     return action
 

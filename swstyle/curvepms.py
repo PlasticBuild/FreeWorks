@@ -21,6 +21,8 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import time
+
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
@@ -28,7 +30,7 @@ from PySide import QtCore, QtWidgets
 from . import refgeom2
 from .refgeom2 import PM
 
-EDGE_KINDS = ("line", "circle", "curve", "sketch")
+EDGE_KINDS = ("line", "circle", "curve", "sketch", "sketch3d")
 
 
 def _proxy_name(obj):
@@ -119,6 +121,7 @@ class CompositeCurvePM(PM):
 
     def __init__(self, doc, picks=(), obj=None):
         super().__init__(doc)
+        from . import curves
         self.obj = obj
         if obj is not None:
             self.made = [obj]
@@ -126,6 +129,7 @@ class CompositeCurvePM(PM):
         self.entities = self.pick_box("SWCompositeEntities", EDGE_KINDS, many=True, height=96)
         lay.addWidget(self.entities)
         if obj is not None:
+            refgeom2.begin(obj, curves.CompositeCurve.sketches(obj))
             for link, subs in obj.Entities:
                 for s in (subs or ("",)):
                     self.entities.items.append((link, "" if s == "" else s))
@@ -140,6 +144,7 @@ class CompositeCurvePM(PM):
             raise RuntimeError("Select the edges, sketches or curves to join.")
         if self.obj is None:
             self.obj = curves._add_feature("CompositeCurve", curves.CompositeCurve, "Composite Curve")
+            refgeom2.begin(self.obj)
             self.made = [self.obj]
         groups = {}
         order = []
@@ -157,6 +162,10 @@ class CompositeCurvePM(PM):
         if len(shape.Wires) != 1 or len(shape.Wires[0].Edges) != len(shape.Edges):
             # SolidWorks: the entities of a composite curve must be contiguous
             raise RuntimeError("The entities must meet end to end, in one chain.")
+
+    def finish(self):
+        from . import curves
+        refgeom2.absorb(self.obj, curves.CompositeCurve.sketches(self.obj))
 
 
 class ReferencePointsCurvePM(PM):
@@ -319,6 +328,7 @@ class XYZCurvePM(PM):
         if self.obj is None:
             self.obj = curves._add_feature("CurveThroughXYZ", curves.CurveThroughPoints, "Curve")
             curves.ensure_xyz_props(self.obj)
+            curves.start_at_part(self.obj)
             self.made = [self.obj]
         cs = self.csys.first()
         self.obj.CoordSystem = cs[0] if cs else None
@@ -397,20 +407,56 @@ def edit_projected(obj):
 
 # --------------------------------------------------------------------------- sweep corners
 PIPES = ("PartDesign::AdditivePipe", "PartDesign::SubtractivePipe")
+LOFTS = ("PartDesign::AdditiveLoft", "PartDesign::SubtractiveLoft")
 
 
 class _PipeCorners:
     """SolidWorks sweeps along a path with sharp corners (a composite curve of a part's edges, a
     sketched L) and mitres the corners; FreeCAD's Pipe starts on its "Transformed" corners, which
     fail there ("A fatal error occurred when making the pipe"). A new Sweep starts on "Right
-    corner": the same result on a smooth path, the mitre at a corner. An App observer."""
+    corner": the same result on a smooth path, the mitre at a corner. An App observer.
+
+    It also keeps a Sweep or Loft that still waits for a pick on its page out of the rebuild (sweeploftpm.hold)."""
+
+    def __init__(self):
+        self.made = {}      # document -> {feature name: when it was made}
 
     def slotCreatedObject(self, obj):
         try:
             if obj.TypeId in PIPES and not obj.Document.Restoring and "Transition" in obj.PropertiesList:
                 obj.Transition = "Right corner"
+            if obj.TypeId in PIPES + LOFTS and not obj.Document.Restoring:
+                self.made.setdefault(obj.Document.Name, {})[obj.Name] = time.monotonic()
         except Exception as _fw_err:
             _fw_log("curvepms.py:400", _fw_err)
+
+    def slotChangedObject(self, obj, prop):
+        if prop not in ("Profile", "Spine", "Sections"):
+            return
+        try:
+            doc = obj.Document
+            if obj.TypeId in PIPES + LOFTS and not doc.Restoring and not getattr(doc, "Transacting", False):
+                from . import sweeploftpm
+                sweeploftpm.picked(obj, prop)
+        except Exception as _fw_err:
+            _fw_log("curvepms.py:picked", _fw_err)
+
+    def slotBeforeRecomputeDocument(self, doc):
+        try:
+            made = self.made.get(doc.Name)
+            if made:
+                now = time.monotonic()
+                for name in [n for n, t in made.items() if now - t > 5 or doc.getObject(n) is None]:
+                    del made[name]
+            if doc.Restoring or getattr(doc, "Transacting", False):
+                return
+            from . import sweeploftpm
+            sweeploftpm.hold(doc, list(made or ()))
+        except Exception as _fw_err:
+            _fw_log("curvepms.py:hold", _fw_err)
+
+    def slotDeletedDocument(self, doc):
+        self.made.pop(doc.Name, None)
 
 
 _WATCH = [None]

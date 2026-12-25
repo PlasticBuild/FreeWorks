@@ -24,7 +24,7 @@ as Template on a BOM keeps its columns (type, custom property, title, order: "bo
 saved template takes those columns and is filled from the model with them (User Defined columns come empty); its
 look follows. A BOM's other settings (type, numbering, configurations) stay the PM's.
 
-Off by default until the PC check passes: Preferences parameter "TableTemplateLook" (Mod/FreeWorks/Drawings) =
+On by default. Switch: Preferences parameter "TableTemplateLook" (Mod/FreeWorks/Drawings) =
 True, read live (off: templates as before). install() (drawtables calls it when it loads) wraps drawtables'
 save_table_template, _template_group and _apply_border (every table PM calls it on the table it made).
 """
@@ -55,14 +55,14 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
 
 def columns_enabled():
     try:
-        return enabled() and App.ParamGet(PARAM_GROUP).GetBool(PARAM_COLUMNS, False)
+        return enabled() and App.ParamGet(PARAM_GROUP).GetBool(PARAM_COLUMNS, True)
     except Exception:
         return False
 

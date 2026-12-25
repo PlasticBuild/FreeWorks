@@ -27,6 +27,7 @@ import Sketcher
 from PySide import QtCore
 
 from .toolbase import SketchTool, edited_sketch, other_buttons
+from . import toolbase
 from . import trim as T
 
 GENERAL = "User parameter:BaseApp/Preferences/Mod/Sketcher/General"
@@ -85,6 +86,8 @@ def split_line(sketch, geo, at):
     Endpoint Tangent on two lines is the sketcher's joined Collinear relation.
     The far endpoint and overall length are transferred by jogline.cut.
     """
+    from .. import onedge
+    held = onedge.read(sketch)
     import Sketcher as _S
     from .. import jogline
     g = sketch.Geometry[geo]
@@ -94,45 +97,77 @@ def split_line(sketch, geo, at):
         raise ValueError("Choose a point inside the line.")
     q = g.StartPoint + d * (distance / d.Length)
     last = jogline.cut(sketch, geo, q, q)
-    sketch.addConstraint(_S.Constraint("Tangent", geo, 2, last, 1))
+    edge = held.get(sketch.getGeometryId(geo), (None,))[0]
+    count, tied = sketch.ConstraintCount, None
+    if edge is not None:
+        # on a model edge the solver lost its way with the angle of a short piece when the part changed: the point is
+        # held to the edge itself
+        sketch.addConstraint([_S.Constraint("Coincident", geo, 2, last, 1), _S.Constraint("PointOnObject", geo, 2, edge)])
+        tied = sketch.solve()
+        if tied != 0:       # beside a chamfer the corner point already holds the piece to the edge: once is enough
+            sketch.delConstraints(list(range(count, sketch.ConstraintCount)))
+    if tied != 0:
+        sketch.addConstraint([_S.Constraint("Tangent", geo, 2, last, 1)])     # as a list: solved below, once
     if sketch.solve() != 0:
         raise ValueError("Could not split this line with its existing relations.")
     return last
 
 
 def split(sketch, geo, at):
-    """Splits geo at sketch point at; returns the ids of the pieces' (the first, the second)."""
-    before = sketch.GeometryCount
+    """Splits geo at sketch point at; returns the id of the second piece."""
     if line_safe_on() and sketch.Geometry[geo].TypeId == "Part::GeomLineSegment":
         return split_line(sketch, geo, at)
     else:
-        from .. import trimmodes
-        trimmodes.split_at(sketch, geo, App.Vector(at[0], at[1], 0))
+        from .. import touchkeep, trimmodes
+        touching, number = touchkeep.read(sketch), sketch.getGeometryId(geo)
+        new = trimmodes.split_at(sketch, geo, App.Vector(at[0], at[1], 0))
     sketch.solve()
-    return before
+    if new is not None:
+        touchkeep.give_back(sketch, touching, {number: [new]})
+    return new
 
 
 def split_closed(sketch, geo, first, second):
     """A closed entity split at two points: two pieces end to end."""
     if closed_tie_on() and sketch.Geometry[geo].TypeId == "Part::GeomCircle":
         return _split_circle(sketch, geo, first, second)
-    sketch.split(geo, App.Vector(first[0], first[1], 0))      # FreeCAD: the closed curve opens there
-    sketch.solve()
-    piece = geo if geo < sketch.GeometryCount and not is_closed(sketch.Geometry[geo]) else sketch.GeometryCount - 1
-    for i in (geo, sketch.GeometryCount - 1):
-        if 0 <= i < sketch.GeometryCount and not is_closed(sketch.Geometry[i]) and \
-                sketch.Geometry[i].TypeId != "Part::GeomPoint":
-            try:
-                if T.near_curve(sketch.Geometry[i], second, 1e-6):
-                    piece = i
-                    break
-            except Exception as _fw_err:
-                _fw_log("fwsketch/split.py:78", _fw_err)
     from .. import trimmodes
-    trimmodes.split_at(sketch, piece, App.Vector(second[0], second[1], 0))
+    last = sketch.getGeometryId(geo)
+    trimmodes.split_at(sketch, geo, App.Vector(first[0], first[1], 0))      # the closed curve opens there
+    sketch.solve()
+    piece = next(i for i in range(sketch.GeometryCount) if sketch.getGeometryId(i) == last)
+    other = trimmodes.split_at(sketch, piece, App.Vector(second[0], second[1], 0))
     sketch.solve()
     if closed_tie_on():
-        tie_open_point(sketch, first)
+        piece = next(i for i in range(sketch.GeometryCount) if sketch.getGeometryId(i) == last)
+        if other is None or sketch.Geometry[piece].TypeId != "Part::GeomArcOfEllipse":
+            tie_open_point(sketch, first)
+        else:
+            _tie_ellipse(sketch, piece, other, first)
+
+
+def _tie_ellipse(sketch, a, b, at):
+    """The two pieces a, b of an ellipse, joined at the second split point, stay one ellipse and joined at the first
+    one, at, too. Equal radii and both joints are one equation too many (the sketch turned over-defined): the first
+    joint is Coincident, the second Tangent, and together with the shared center they hold the shape."""
+    equal = [i for i, c in enumerate(sketch.Constraints) if c.Type == "Equal" and {c.First, c.Second} == {a, b}]
+    joints = [i for i, c in enumerate(sketch.Constraints) if c.Type == "Coincident" and {c.First, c.Second} == {a, b}
+              and {int(c.FirstPos), int(c.SecondPos)} == {1, 2}]
+    if len(equal) != 1 or len(joints) != 1:
+        return
+    removed = [sketch.Constraints[i] for i in sorted(equal + joints)]
+    joint = sketch.Constraints[joints[0]]
+    count = sketch.ConstraintCount
+    for i in sorted(equal + joints, reverse=True):
+        sketch.delConstraint(i)
+    sketch.addConstraint(Sketcher.Constraint("Tangent", joint.First, joint.FirstPos, joint.Second, joint.SecondPos))
+    if tie_open_point(sketch, at) is not None and sketch.solve() == 0 and not sketch.RedundantConstraints:
+        return
+    # split points straight across the center: they say nothing more about the shape, Equal has to
+    for i in range(sketch.ConstraintCount - 1, count - 3, -1):
+        sketch.delConstraint(i)
+    sketch.addConstraint(removed)
+    sketch.solve()
 
 
 def _split_circle(sketch, geo, first, second):
@@ -173,10 +208,11 @@ def closed_tie_on():
 
 def tie_open_point(sketch, at):
     """Coincident between the two piece ends at point at, when nothing ties them yet."""
+    from . import unseen
     p = App.Vector(at[0], at[1], 0)
-    ends = []
+    ends, skip = [], unseen.ids(sketch)
     for h, g in enumerate(sketch.Geometry):
-        if not hasattr(g, "StartPoint") or g.TypeId == "Part::GeomPoint":
+        if h in skip or not hasattr(g, "StartPoint") or g.TypeId == "Part::GeomPoint":
             continue
         for q in (1, 2):
             if (sketch.getPoint(h, q) - p).Length < 1e-6:
@@ -223,7 +259,7 @@ class SplitTool(SketchTool):
     def on_move(self, p, px):
         d = self.snap(p, px, allow_point=False, allow_edge=False, allow_angle=False, allow_grid=False)
         sk = self.sketch
-        geo = T.hovered_edge(sk)
+        geo = T.hovered_edge(sk, d.position, px, lambda _geo, curve: curve.TypeId in SPLITTABLE)
         pending = getattr(self, "pending", None)
         if pending and (pending[0] >= sk.GeometryCount
                         or sk.getGeometryId(pending[0]) != self._pending_id):
@@ -250,6 +286,10 @@ class SplitTool(SketchTool):
 
     def on_click(self, d):
         if self.hover is None or self.at is None:
+            geo = T.hovered_edge(self.sketch, d.position, self.pixel)
+            if toolbase.preselected_subs(self.sketch) and not (geo is not None and 0 <= geo < self.sketch.GeometryCount
+                                        and self.sketch.Geometry[geo].TypeId in SPLITTABLE):
+                toolbase.tell("This entity cannot be split.")
             return
         geo, at = self.hover, self.at
         sk = self.sketch
@@ -291,6 +331,7 @@ class SplitTool(SketchTool):
                 self.last = ("open", geo, at)
         except Exception as e:
             App.Console.PrintError("FreeCAD Split: %s\n" % e)
+            toolbase.tell("This entity could not be split here.")
         self.hover = self.at = None
         self._draw_points()
 
@@ -300,7 +341,7 @@ class SplitTool(SketchTool):
 
 def delete_joins_on():
     """Delete on a split point combines the two entities it joins back into one, as SOLIDWORKS does
-    (Combining Split Entities). Off by default: Sketcher/General FwSplitPointDeleteJoins; off, Delete on
+    (Combining Split Entities). On by default: Sketcher/General FwSplitPointDeleteJoins; off, Delete on
     the point takes its relations away, as FreeCAD does."""
     try:
         return App.ParamGet(GENERAL).GetBool("FwSplitPointDeleteJoins", False)

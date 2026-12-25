@@ -22,6 +22,8 @@ def _fw_log(site, err):
         return
 
 import FreeCAD as App
+from . import keepover
+from .facemerge import tidy
 
 TYPE = "PartDesign::FeaturePython"
 ICON = "FEATURES_CHAMFER_VERTEX"
@@ -107,13 +109,19 @@ def corner_cut(solid, vertex, distances):
     return tetra
 
 
-def vertex_chamfer(solid, vertices, distances):
+def vertex_chamfer(solid, vertices, distances, keep=True):
+    import Part
     cuts = [corner_cut(solid, v, distances) for v in vertices]
     if not cuts:
         return solid
+    near = [f for v in vertices for f in solid.ancestorsOfType(v, Part.Face)] if keepover.active() else []
+    return keepover.over(solid, near, Part.makeCompound(cuts), lambda part: _cut_off(part, cuts), keep)
+
+
+def _cut_off(solid, cuts):
     out = solid.cut(cuts) if len(cuts) > 1 else solid.cut(cuts[0])
     try:
-        out = out.removeSplitter()
+        out = tidy(out)
     except Exception as _fw_err:
         _fw_log("vertexchamfer.py:89", _fw_err)
     if len(out.Solids) == 1:
@@ -139,7 +147,13 @@ class VertexChamferFeature:
         if "EqualDistance" not in props:
             obj.addProperty("App::PropertyBool", "EqualDistance", "Chamfer", "All three distances the same")
             obj.EqualDistance = True
+        if "KeepFeatures" not in props:
+            obj.addProperty("App::PropertyBool", "KeepFeatures", "Chamfer",
+                            "Off takes out the bosses and cuts the chamfer runs into")
+            obj.KeepFeatures = True
+        keepover.setup(obj, "Chamfer")
 
+    @keepover.on
     def execute(self, obj):
         base = obj.BaseFeature.Shape if obj.BaseFeature is not None else None
         if base is None or base.isNull():
@@ -161,7 +175,7 @@ class VertexChamferFeature:
             raise RuntimeError("Select vertices to chamfer.")
         d1 = obj.Distance1.Value
         ds = [d1, d1, d1] if obj.EqualDistance else [d1, obj.Distance2.Value, obj.Distance3.Value]
-        obj.Shape = vertex_chamfer(base, vertices, ds)
+        obj.Shape = vertex_chamfer(base, vertices, ds, getattr(obj, "KeepFeatures", True))
 
     def onDocumentRestored(self, obj):
         self.setup(obj)
@@ -223,6 +237,7 @@ class VertexChamferView:
 
 def setup_new(obj):
     VertexChamferFeature(obj)
+    obj.BossesReachDown = True
     if App.GuiUp:
         VertexChamferView(obj.ViewObject)
     return obj

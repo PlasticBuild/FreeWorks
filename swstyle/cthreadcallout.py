@@ -14,7 +14,11 @@ Off by default until the PC check passes: Preferences parameter "ShowCallout" (M
 True. install() (cosmeticthread calls it when it loads) wraps _Overlay._draw and _Overlay.tick.
 """
 
+import re
+
 import FreeCAD as App
+
+from . import holethreads
 
 PARAMS = "User parameter:BaseApp/Preferences/Mod/FreeWorks/CosmeticThreads"
 PARAM = "ShowCallout"
@@ -109,13 +113,13 @@ def install(CT):
         from pivy import coin
         for name, text, _place in items:
             try:
-                obj = doc.getObject(name)
-                words = getattr(obj, "Callout", "") if obj is not None else ""
-                if not words or not getattr(obj, "WithCallout", True):
+                obj = holethreads.find(doc, name)
+                words = holethreads.words(obj) if obj is not None else ""
+                if not words:
                     continue
                 place = obj.getParentGeoFeatureGroup().getGlobalPlacement()
                 node = callout_node(coin, place, json.loads(text), words)
-                node.setName(str("SWStyle_ThreadCallout_" + name))
+                node.setName(str("SWStyle_ThreadCallout_" + re.sub("[^A-Za-z0-9_]", "_", name)))
                 cls.root.addChild(node)
                 if name in cls.drawn:
                     cls.drawn[name]["callout"] = words
@@ -126,10 +130,10 @@ def install(CT):
     def tick(cls, _tick0=tick0):
         try:
             doc = App.ActiveDocument
-            state = (enabled(), annotations_shown(),
+            shown = enabled()                       # off: no need to read every thread each time
+            state = (shown, annotations_shown(), CT.part_units(doc) if doc is not None and shown else None,
                      tuple((o.Name, getattr(o, "Callout", ""), getattr(o, "WithCallout", True))
-                           for o in (doc.Objects if doc is not None else [])
-                           if getattr(o, "SWStyleKind", "") == "CosmeticThread"))
+                           for o in holethreads.every(doc.Objects if doc is not None and shown else [])))
             if state != getattr(cls, "_fw_callout_state", None):
                 cls._fw_callout_state = state
                 cls.signature = None                # drawn again with (or without) the callouts
@@ -142,6 +146,7 @@ def install(CT):
     try:
         if O.timer is not None:                     # started before this: its slot is the old tick
             O.timer.timeout.disconnect()
-            O.timer.timeout.connect(O.tick)
+            from . import safetimer
+            O.timer.timeout.connect(safetimer.calm(O.tick))
     except Exception as error:
         _fw_log("cthreadcallout timer", error)

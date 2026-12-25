@@ -171,11 +171,11 @@ def segment(sketch, geo_id, count, mode="points"):
             raise ValueError("The segments conflict with existing sketch relations.")
         return made
     # open entity: split from the far end so the earlier points keep their geometry index
-    ids = [geo_id]
     from . import trimmodes
+    lasting = sketch.getGeometryId(geo_id)         # a cut spline renumbers the sketch
     for p in reversed(points):
-        trimmodes.split_at(sketch, geo_id, p)
-    return ids
+        trimmodes.split_at(sketch, trimmodes._at(sketch, lasting), p)
+    return [trimmodes._at(sketch, lasting)]
 
 
 def segment_command():
@@ -304,6 +304,8 @@ def fit_spline_command():
 class FaceCurves:
     """Iso-parameter curves across a face, kept up to date with the face."""
 
+    FRAME_FROM = ("Face",)
+
     def __init__(self, obj):
         obj.Proxy = self
         obj.addProperty("App::PropertyLinkSub", "Face", "Face Curves", "Face the curves lie on")
@@ -329,19 +331,25 @@ class FaceCurves:
     def onDocumentRestored(self, obj):
         self.more(obj)
 
+    def mustExecute(self, obj):
+        from . import ownframe
+        return ownframe.left_behind(obj)
+
     def execute(self, obj):
         import Part
+        from . import elementrefs, ownframe
         link, subs = obj.Face
         if link is None or not subs:
             obj.Shape = Part.Shape()
             return
+        move = ownframe.carried_over(obj)
+        if move is not None and "PositionPoint" in obj.PropertiesList:
+            obj.PositionPoint = move.multVec(obj.PositionPoint)
         sub = subs[0]
-        try:
-            face = link.Shape.getElement(sub)
-        except Exception:
-            face = link.Shape.getElement(sub.split(".")[-1].lstrip("?"))
-        obj.Shape = face_curves(face, obj.Direction1, obj.Direction2, getattr(obj, "Mode", "Mesh"),
-                                getattr(obj, "PositionPoint", None), getattr(obj, "IgnoreHoles", False))
+        shape = ownframe.shape(link, obj)
+        face = elementrefs.element(shape, sub, (obj, "Face", link))
+        ownframe.put(obj, face_curves(face, obj.Direction1, obj.Direction2, getattr(obj, "Mode", "Mesh"),
+                                      getattr(obj, "PositionPoint", None), getattr(obj, "IgnoreHoles", False)))
 
     def dumps(self):
         return None
@@ -414,13 +422,20 @@ def face_curves_to_sketches(fc, constrain=True, samples=9):
     """SolidWorks' Face Curves OK: each curve becomes its own 3D sketch (a spline through points on
     the face). Constrain to model: the points are On Surface and an open curve is a Spline on Surface,
     so the sketches follow the face; off, plain 3D sketches. The preview object goes. Returns them."""
+    from . import ownframe
     from . import sketch3d as K
     from . import sketch3dsolve as S3
     doc = fc.Document
     link, subs = fc.Face
     sub = subs[0] if subs else ""
     out = []
-    for e in fc.Shape.Edges:
+    # the sketches go in the part the face is of: they stand with it, and share its coordinates
+    body = link.getParentGeoFeatureGroup() if link is not None else None
+    if body is not None and body.TypeId != "PartDesign::Body":
+        body = None
+    for k in range(len(fc.Shape.Edges)):
+        sk = K.make(doc, body)
+        e = ownframe.shape(fc, sk).Edges[k]
         closed = e.isClosed()
         ps = e.discretize(Number=samples + (1 if closed else 0))
         if closed:
@@ -435,7 +450,6 @@ def face_curves_to_sketches(fc, constrain=True, samples=9):
                 # cross the face's seam there: its points are held On Surface instead)
                 rels.append(S3.Relation("SplineOnSurface", idx[:2], [], (link.Name, sub)))
             rels += [K.model_relation(doc, "OnSurface", i, link.Name, sub) for i in idx]
-        sk = K.make(doc)
         K.store(sk, pts, ents, rels)
         out.append(sk)
     doc.removeObject(fc.Name)
@@ -1028,6 +1042,9 @@ class _ShadedContours:
         self.overlay.nodes.append((view, sep))
 
     def poll(self):
+        from . import safetimer
+        if safetimer.rebuilding():
+            return          # the regions are a shape operation: at the next poll
         sketch = sketch_in_edit()
         key = self._sketch_key(sketch) if sketch is not None else None
         if key != self.key:

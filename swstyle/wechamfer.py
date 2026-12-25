@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-"""Chamfer in a weldment: chamfers the edges of structural members, as SolidWorks does.
+"""Chamfer in a weldment: chamfers the edges of structural members, end caps, gussets and mirrored or patterned bodies
+(weplates), as SolidWorks does.
 
 The members are separate bodies, not features of a PartDesign Body, so FreeCAD's Chamfer cannot
 reach their edges. Chamfer1 here is a weldment chain feature (like Trim/Extend and Cut-Extrude):
@@ -26,13 +27,13 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
-from . import naming, wetrim
+from . import naming, wecutends, wepick, weplates, werebuild, wetrim
 
 COMMAND = "SWStyle_WEChamfer"
 TITLE = "Chamfer"
 LABEL = "Chamfer"
 GROUP = "Chamfer"
-HINT = "Select edges of structural members to chamfer."
+HINT = "Select edges of structural members, end caps or gussets to chamfer."
 TOL = 1e-6
 FIND = 0.05
 
@@ -46,6 +47,11 @@ def _load(text, default):
 
 def is_chamfer(obj):
     return type(getattr(obj, "Proxy", None)).__name__ == "WeldmentChamfer"
+
+
+def picks_of(text):
+    """The picked edges: {"ref": member, "point": a point on the edge}. Older files have [member, point]."""
+    return [p if isinstance(p, dict) else {"ref": p[0], "point": p[1]} for p in _load(text, [])]
 
 
 def find_edges(shape, points):
@@ -86,7 +92,14 @@ class WeldmentChamfer:
         obj.Proxy = self
 
     def execute(self, obj):
-        pass
+        werebuild.check(obj)
+        if werebuild.marking() and too_large(obj):
+            # only for the mark: FreeCAD leaves out what stands on a feature that fails, so the chamfered bodies would
+            # never be made again with a size that fits
+            raise RuntimeError(TOO_LARGE)
+
+    def onDocumentRestored(self, obj):
+        wepick.restored(obj)
 
     def dumps(self):
         return None
@@ -96,6 +109,12 @@ class WeldmentChamfer:
 
 
 TYPES = ("Angle Distance", "Distance Distance")
+TOO_LARGE = "The chamfer is too large for the edge."
+
+
+def too_large(obj):
+    """A chamfer that left a member as it was, because its distance doesn't fit there."""
+    return is_chamfer(obj) and not getattr(obj, "Suppressed", False) and any(getattr(o, "Failed", False) for o in obj.Created)
 
 
 def _more(obj):
@@ -133,16 +152,19 @@ class ChamferBody:
         obj.Proxy = self
 
     def execute(self, obj):
+        from . import webodies
         body, ch = obj.TrimmedBody, obj.Chamfer
         if body is None or ch is None or body.Shape.isNull():
             return
         shape = body.Shape
         if shape.ShapeType != "Solid" and len(shape.Solids) == 1:
             shape = shape.Solids[0]
-        edges = find_edges(shape, _load(obj.Points, []))
+        mine = _load(ch.Outputs, {})
+        picks = [p for p in picks_of(ch.Picks) if mine.get(p["ref"]) == obj.Name] or _load(obj.Points, [])
+        edges = find_edges(shape, [wepick.now(p, body)["point"] if isinstance(p, dict) else p for p in picks])
         obj.Failed = False
         if not edges:
-            obj.Shape = shape.copy()
+            obj.Shape = webodies._own(shape.copy())
             return
         d1, d2 = distances(ch)
         try:
@@ -150,7 +172,7 @@ class ChamferBody:
         except Exception as error:
             # SolidWorks keeps the body and flags the feature: the member stays as it was
             obj.Failed = True
-            obj.Shape = shape.copy()
+            obj.Shape = webodies._own(shape.copy())
             App.Console.PrintWarning("%s: %s\n" % (ch.Label, error))
 
     def dumps(self):
@@ -180,22 +202,24 @@ class ViewProviderChamferBody:
 def build(ch):
     doc = ch.Document
     by_ref = {}
-    for ref, p in _load(ch.Picks, []):
-        by_ref.setdefault(ref, []).append(p)
+    for p in picks_of(ch.Picks):
+        by_ref.setdefault(p["ref"], []).append(p)
     created, outputs = [], {}
     for ref, points in by_ref.items():
-        tip = wetrim.current_tip(doc, ref, ch)
-        if tip is None or tip.Shape.isNull() or not find_edges(tip.Shape, points):
+        tip = weplates.tip(doc, ref, ch)
+        if tip is None or tip.Shape.isNull() or not find_edges(
+                tip.Shape, [wepick.now(p, tip)["point"] for p in points]):
             continue
         obj = doc.addObject("Part::FeaturePython", "MemberChamfer")
         ChamferBody(obj)
         if App.GuiUp:
             ViewProviderChamferBody(obj.ViewObject)
-        obj.TrimmedBody = tip
+        obj.TrimmedBody = weplates.body(tip, created)
         obj.Chamfer = ch
         obj.Points = json.dumps(points)
         created.append(obj)
         outputs[ref] = obj.Name
+    weplates.rest(ch, created, outputs)
     ch.Created = created
     ch.Outputs = json.dumps(outputs)
     if App.GuiUp:
@@ -213,6 +237,14 @@ class ViewProviderWeldmentChamfer:
 
     def attach(self, vobj):
         self.Object = vobj.Object
+        from . import wemember
+        wemember._empty_mode(vobj)              # counts as shown: a black row, not a gray one
+
+    def getDisplayModes(self, vobj):
+        return ["Default"]
+
+    def getDefaultDisplayMode(self):
+        return "Default"
 
     def getIcon(self):
         return ":/icons/PartDesign_Chamfer.svg"
@@ -231,8 +263,7 @@ class ViewProviderWeldmentChamfer:
         return True
 
     def onDelete(self, vobj, subelements):
-        wetrim.clear(vobj.Object)
-        QtCore.QTimer.singleShot(0, lambda doc=vobj.Object.Document: wetrim._refresh_later(doc))
+        wetrim.delete(vobj.Object)
         return True
 
     def dumps(self):
@@ -252,10 +283,10 @@ def make(doc):
 
 
 def pick_of(obj, sub, point=None):
-    """[member ref, point on the edge] for an edge of a member body, else None."""
+    """The pick (picks_of) for an edge of one of the weldment's bodies, else None."""
     if not sub.startswith("Edge"):
         return None
-    ref = wetrim.ref_of(obj)
+    ref = weplates.ref_of(obj, sub)
     if ref is None:
         return None
     try:
@@ -264,7 +295,9 @@ def pick_of(obj, sub, point=None):
         _fw_log("wechamfer.py:264", _fw_err)
         return None
     p = e.valueAt(e.FirstParameter + 0.5 * (e.LastParameter - e.FirstParameter))
-    return [ref, [p.x, p.y, p.z]]
+    holder, k = weplates.holder_of(obj.Document, ref)
+    body = weplates.OneOf(holder, k) if holder is obj and len(obj.Shape.Solids) > 1 else obj
+    return wepick.keep({"ref": ref, "point": [p.x, p.y, p.z]}, body)
 
 
 # ---------------------------------------------------------------- PropertyManager
@@ -272,10 +305,11 @@ class Panel:
     def __init__(self, obj, new):
         self.obj, self.new = obj, new
         self.busy = True
-        _more(obj)
-        self.picks = _load(obj.Picks, [])
+        self.failed = False
+        self.picks = picks_of(obj.Picks)
         if not new:
             obj.Document.openTransaction(TITLE)
+        _more(obj)
         self.form = QtWidgets.QWidget()
         self.form.setWindowTitle(TITLE)
         self.form.setProperty("swstyle_pm_title", TITLE if new else obj.Label)     # SolidWorks: "Chamfer" new, its name when edited
@@ -284,7 +318,9 @@ class Panel:
         box = QtWidgets.QGroupBox("Items To Chamfer", self.form)
         bl = QtWidgets.QVBoxLayout(box)
         self.items = QtWidgets.QListWidget(box)
+        self.items.setObjectName("SWWEChamferItems")
         self.items.setMaximumHeight(110)
+        self.keys = wecutends.ListKeys(self.items, lambda: None, self._remove)
         self.items.setContextMenuPolicy(QtCore.Qt.ActionsContextMenu)
         clear = QtGui.QAction("Clear Selections", self.items)
         clear.triggered.connect(self._clear)
@@ -297,6 +333,7 @@ class Panel:
         self.types = QtWidgets.QButtonGroup(par)
         for k, t in enumerate(TYPES):
             b = QtWidgets.QRadioButton(t, par)
+            b.setObjectName("SWWEChamfer" + t.replace(" ", ""))
             b.setChecked(obj.ChamferType == t)
             self.types.addButton(b, k)
             row.addWidget(b)
@@ -304,14 +341,16 @@ class Panel:
         self.d1 = self._spin(par, obj.Distance)
         self.d1.setObjectName("SWWEChamferDistance1")     # pmlast keeps each field's last value by its name
         self.flip = QtWidgets.QCheckBox("Flip direction", par)
+        self.flip.setObjectName("SWWEChamferFlip")
         self.flip.setChecked(obj.Flip)
         self.angle = QtWidgets.QDoubleSpinBox(par)
         self.angle.setObjectName("SWWEChamferAngle")
         self.angle.setRange(0.1, 89.9)
-        self.angle.setDecimals(2)
+        self.angle.setDecimals(10)      # the value keeps its own digits (3.175 mm); the page shows the part's decimals (pmlength)
         self.angle.setSuffix(" deg")
         self.angle.setValue(float(obj.Angle))
         self.equal = QtWidgets.QCheckBox("Equal distance", par)
+        self.equal.setObjectName("SWWEChamferEqual")
         self.equal.setChecked(obj.EqualDistance)
         self.d2 = self._spin(par, obj.Distance2)
         self.d2.setObjectName("SWWEChamferDistance2")
@@ -340,7 +379,7 @@ class Panel:
     def _spin(parent, value):
         s = QtWidgets.QDoubleSpinBox(parent)
         s.setRange(0.001, 1e5)
-        s.setDecimals(2)
+        s.setDecimals(10)
         s.setSuffix(" mm")
         s.setValue(float(value))
         return s
@@ -350,14 +389,19 @@ class Panel:
         self.angle.setVisible(angle)
         self.form_rows.labelForField(self.angle).setVisible(angle)
         self.equal.setVisible(not angle)
-        self.d2.setVisible(not angle)
-        self.form_rows.labelForField(self.d2).setVisible(not angle)
-        self.d2.setEnabled(not self.equal.isChecked())
+        two = not angle and not self.equal.isChecked()
+        self.d2.setVisible(two)
+        self.form_rows.labelForField(self.d2).setVisible(two)
         self.items.clear()
         doc = self.obj.Document
-        for ref, _p in self.picks:
-            tip = wetrim.current_tip(doc, ref)
-            self.items.addItem("Edge <%s>" % (tip.Label if tip is not None else ref))
+        for p in self.picks:
+            self.items.addItem("Edge <%s>" % (weplates.name_of(doc, p["ref"]) or wetrim.label_of(doc, p["ref"])))
+
+    def _remove(self):
+        row = self.items.currentRow()
+        if row >= 0:
+            del self.picks[row]
+            self._changed()
 
     def _clear(self):
         self.picks = []
@@ -374,21 +418,30 @@ class Panel:
         obj.ChamferType = TYPES[max(0, self.types.checkedId())]
         obj.Angle = self.angle.value()
         obj.Flip = self.flip.isChecked()
+        from . import configedits
+        configedits.keep(obj)       # a number set per configuration goes into the one shown, else its old one comes back
         self._show()
+        self.failed = False
         from . import wemember
         try:
             wemember.refresh(obj.Document)
             bad = [o for o in obj.Created if getattr(o, "Failed", False) or "Invalid" in o.State]
             if bad:
-                raise RuntimeError("The chamfer is too large for the edge.")
+                raise RuntimeError(TOO_LARGE)
             self.error.setText("" if self.picks else HINT)
             self.error.setStyleSheet("")
         except Exception as error:
+            self.failed = True
             self.error.setText(str(error))
             self.error.setStyleSheet("color:#d04040")
 
     def add(self, pick):
-        if pick is not None and pick not in self.picks:
+        holder = weplates.holder_of(self.obj.Document, pick["ref"])[0] if pick is not None else None
+        if holder is not None and holder.ID > self.obj.ID:
+            self.error.setText("%s was made after this chamfer. Chamfer its edges with a new Chamfer." % holder.Label)
+            return
+        if pick is not None and not wepick.known(
+                self.picks, pick, lambda ref: weplates.tip(self.obj.Document, ref, self.obj)):
             self.picks.append(pick)
             self._changed()
 
@@ -417,6 +470,8 @@ class Panel:
             self.error.setText(HINT)
             self.error.setStyleSheet("color:#d04040")
             return False
+        if self.failed:
+            return False            # the page says why; OK used to leave the member without its chamfer
         self.obj.Document.commitTransaction()
         self._close()
         return True
@@ -424,23 +479,8 @@ class Panel:
     def reject(self):
         doc = self.obj.Document
         doc.abortTransaction()
-        # The abort put the members back as they were. Rebuilding them anyway (wemember.refresh)
-        # removed and remade the trim objects outside any step, which FreeCAD kept as a separate
-        # "Delete" Undo step after Cancel (PM undo sweep, weldments). SolidWorks: Cancel leaves no
-        # Undo step. Rebuild only when the abort left something to recompute.
-        stale = []
-        for o in doc.Objects:
-            try:
-                if o.isTouched() or "Invalid" in o.State:
-                    stale.append(o)
-            except Exception as _fw_err:
-                _fw_log("wechamfer.py:reject", _fw_err)
-        if stale:
-            from . import wemember
-            try:
-                wemember.refresh(doc)
-            except Exception:
-                doc.recompute()
+        from . import wemember
+        wemember.after_cancel(doc)
         self._close()
         return True
 

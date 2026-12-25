@@ -90,7 +90,12 @@ def copy_component(asm, comp, placement=None):
     target = _source(comp)
     if target is None:
         return None
-    return ac.insert(asm, target, App.Placement(placement or comp.Placement))
+    from . import asmcfginst, asmcomp, asminsert
+    place = App.Placement(placement or comp.Placement)
+    new = asmcfginst.another(asm, comp, place) if target is comp.LinkedObject else ac.insert(asm, target, place)
+    if asminsert.is_virtual(comp) and target.Document is asm.Document:
+        asmcomp.mark_virtual(asm, new)      # a copy of a virtual one is virtual: [Part1^Assem]<2>
+    return new
 
 
 def drop_instance(asm, comp, point):

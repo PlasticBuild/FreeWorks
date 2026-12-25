@@ -106,21 +106,23 @@ def diameter_projection(g, c, styles=None):
     return side_projection(offset, g.Radius) or (ray, 1.4 * g.Radius, 0.)
 
 
-def diameter_layout(g, c, flat=False, styles=None):
-    """The same extension lines in the sketch plane for preview and selection."""
+def diameter_layout(g, c, flat=False, styles=None, size=None):
+    """The same extension lines in the sketch plane for preview and selection. "size": the height of the
+    text, for arrowheads and a gap that go with it; without it they go with the circle."""
     axis, distance, position = diameter_projection(g, c, styles)
     r = g.Radius
     normal = App.Vector(-axis.y, axis.x, 0)
     a, b = g.Center - axis * r, g.Center + axis * r
     x, y = a + normal * distance, b + normal * distance
-    h, w = axis * (.09 * r), normal * (.021 * r)
+    tip = .09 * r if size is None else min(size, .24 * r)
+    h, w = axis * tip, normal * ((.021 * r) if size is None else .22 * tip)
     runs = [(a, x, y, b), (x+h+w, x, x+h-w), (y-h+w, y, y-h-w)]
     heading = math.degrees(math.atan2(axis.y, axis.x))
     if heading > 90 or heading <= -90:
         heading += 180
         normal = -normal
-    label = (x + y) * .5 + axis * position + normal * ((.19 if flat else .035) * r)
-    return label, heading, runs
+    gap = (.19 if flat else .035) * r if size is None else (size if flat else .25 * size)
+    return (x + y) * .5 + axis * position + normal * gap, heading, runs
 
 
 def _set_flag(sketch, index, name, on):
@@ -255,15 +257,8 @@ def icon_row(sketch, index, out, pressed, icon, tip):
 
 # --- drawing ------------------------------------------------------------------------------------------
 def _parent_and_group(view):
-    from pivy import coin
-    sa = coin.SoSearchAction()
-    sa.setName("ConstraintGroup")
-    sa.setInterest(coin.SoSearchAction.FIRST)
-    sa.apply(view.getSceneGraph())
-    path = sa.getPath()
-    if path is None or path.getLength() < 2:
-        return None, None
-    return path.getNodeFromTail(1), path.getTail()
+    from .fwsketch import glyphrows
+    return glyphrows.find(view)
 
 
 def _drop_jogs(parent):
@@ -466,6 +461,7 @@ def _angle_switch(label, group, spaces):
 def angle_label(view, sketch, c, sep, label, text):
     """Draw a tangent value. The full-size native label remains the drag and edit target."""
     from . import previewstyle
+    from .fwsketch import glyphrows
     old = sep.getChild(1) if sep.getNumChildren() == 2 else None
     if old is not None and old.getName() != ANGLE_NODE:
         return False
@@ -511,6 +507,7 @@ def angle_label(view, sketch, c, sep, label, text):
             except Exception:
                 label.string.setValue(text)
                 raise
+            glyphrows.changed(sep)
         if label.lineWidth.getValue() != stroke:
             label.lineWidth = stroke
         old = None
@@ -521,3 +518,4 @@ def angle_label(view, sketch, c, sep, label, text):
                 label.string.setValue(str(previous.getChild(previous.getNumChildren() - 1).string[0]))
             label.lineWidth = width
             sep.removeChild(1)
+            glyphrows.changed(sep)

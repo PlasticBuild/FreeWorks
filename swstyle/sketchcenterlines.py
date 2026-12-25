@@ -234,7 +234,12 @@ def sync_document(doc):
         try:
             want = shown and not editing and bool(ids)
             if c.ViewObject.Visibility != want:
+                # The companion only follows its sketch: putting it right after an open is no edit
+                gdoc = c.ViewObject.Document
+                was = gdoc.Modified
                 c.ViewObject.Visibility = want
+                if not was:
+                    gdoc.Modified = False
         except Exception as _fw_err:
             _fw_log("sketchcenterlines.py:238", _fw_err)
 

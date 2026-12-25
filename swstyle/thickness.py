@@ -2,8 +2,10 @@
 """SolidWorks' Thickness Analysis (Evaluate): how thick the part is under each face, against a
 target thickness.
 
-Each face is sampled; from each sample a ray goes into the part along the face's inward normal,
-and the wall thickness there is how far the ray stays inside. A face takes its thinnest sample.
+The wall is measured at points spread over each face (wallspread.py): the biggest ball that touches the
+face there and stays inside the part. A face has the colour of its thinnest place (for thick regions of
+its thickest); the areas in the table are those of the places, so a wall that gets thinner counts only
+as far as it is thin.
 Show thin regions colours the faces thinner than the target from red (thinnest) to yellow (at the
 target) and leaves the rest grey; Show thick regions colours the faces thicker than the target
 from yellow (at the target) to blue (thickest). The table lists the thinnest and thickest walls
@@ -25,85 +27,23 @@ def _fw_log(site, err):
 
 import FreeCAD as App
 import FreeCADGui as Gui
-import Part
 from PySide import QtWidgets
 
-from . import evaluate
+from . import calcprogress, evaluate, wallspread, wallthick
 
-V = App.Vector
-SAMPLES = 5
+SAMPLES = 36                    # points on a face
+SAME = 1e-4                     # a wall this little thinner than the target is as thick as it
 GREY = (0.75, 0.75, 0.75)
 
 
-def _samples(face, n=SAMPLES):
-    """(point, outward normal) spread over the face, off its edges; a finer grid for a face
-    the first grid misses (a narrow rim)."""
-    u0, u1, v0, v1 = face.ParameterRange
-    edges = Part.Compound(face.Edges)
-    margin = 1e-4 * max(1.0, face.BoundBox.DiagonalLength)
-    for size in (n, 2 * n + 1, 4 * n + 3):
-        out = []
-        for i in range(size):
-            for j in range(size):
-                u = u0 + (u1 - u0) * (i + 0.5) / size
-                v = v0 + (v1 - v0) * (j + 0.5) / size
-                try:
-                    p = face.valueAt(u, v)
-                    if not face.isInside(p, 1e-6, True):
-                        continue
-                    if edges.distToShape(Part.Vertex(p))[0] < margin:
-                        continue        # on an edge the ray would run along the next face
-                    out.append((p, face.normalAt(u, v)))
-                except Exception:
-                    continue
-        if out:
-            return out
-    return []
-
-
-def wall(solid, point, normal, reach):
-    """The thickness under point: how far a ray into the solid along -normal stays inside."""
-    inward = normal * -1.0
-    if solid.isInside(point + normal * 1e-3, 1e-6, False) and not solid.isInside(point + inward * 1e-3, 1e-6, False):
-        inward = normal            # the face's normal points into the solid (a reversed face)
-    start = point + inward * 1e-4
-    ray = Part.LineSegment(start, start + inward * reach).toShape()
-    try:
-        inside = ray.common(solid)
-    except Exception:
-        return None
-    best = None
-    for e in inside.Edges:
-        if min((v.Point - start).Length for v in e.Vertexes) < 1e-3:
-            best = e.Length + 1e-4
-            break
-    return best
-
-
-def face_thickness(solid, face, corners_zero=False):
-    """The wall under face, as SolidWorks measures it: the biggest ball touching the face that stays
-    inside the part (wallthick.py), so a sheet's end face reads the sheet's thickness, not its length.
-    Samples pinched by a corner are left out unless corners_zero (Treat corners as zero thickness).
-    The ray along the normal (wall) is the fallback."""
-    try:
-        from . import wallthick
-        got = wallthick.face_thickness(solid, face, SAMPLES, corners_zero)
-        if got is not None:
-            return got
-    except Exception as _fw_err:
-        _fw_log("thickness.py:93", _fw_err)
-    reach = solid.BoundBox.DiagonalLength * 2 + 1.0
-    walls = [w for w in (wall(solid, p, n, reach) for p, n in _samples(face, SAMPLES)) if w is not None]
-    return min(walls) if walls else None
-
-
-def analyse(shape, corners_zero=False):
-    """[(face index, thinnest wall or None, area)] for each face of shape."""
-    solids = shape.Solids or [shape]
+def analyse(shape, corners_zero=False, progress=None, spread=None):
+    """[(face index, thinnest wall or None, area)] for each face of shape. progress: calcprogress.Progress,
+    a step for each face. spread: a dict that takes, for a face's index, (its thickest wall, [(thickness, area) at each point])."""
     out = []
-    for i, f in enumerate(shape.Faces):
-        solid = next((s for s in solids if any(f.isSame(g) for g in s.Faces)), solids[0])
-        out.append((i, face_thickness(solid, f, corners_zero), f.Area))
+    for i, (face, got) in enumerate(zip(shape.Faces, wallspread.measure(shape, SAMPLES, corners_zero, progress))):
+        out.append((i, got.least if got else None, face.Area))
+        if spread is not None and got:
+            spread[i] = got.most, got.spots
     return out
 
 
@@ -117,10 +57,10 @@ def colour(t, target, low, high, thin=True):
     if t is None:
         return GREY
     if thin:
-        if t >= target:
+        if t >= target * (1.0 - SAME):
             return GREY
         return _blend((1.0, 0.0, 0.0), (1.0, 1.0, 0.0), (t - low) / (target - low) if target > low else 1.0)
-    if t <= target:
+    if t <= target * (1.0 + SAME):
         return GREY
     return _blend((1.0, 1.0, 0.0), (0.0, 0.3, 1.0), (t - target) / (high - target) if high > target else 1.0)
 
@@ -153,37 +93,73 @@ class ThicknessWindow(evaluate.ReportWindow):
         self.thin.toggled.connect(self._paint)
         self.results = {}
         self.walls = {}
+        self.spread = {}
 
     def compute(self):
-        self.walls = {}
-        for obj in evaluate.visible_bodies():
-            self.walls[obj.Name] = (obj, analyse(obj.Shape))
-        self._paint()
+        if self.measure(evaluate.visible_bodies()):
+            self._paint()
+
+    def measure(self, bodies, corners_zero=False):
+        """The walls of bodies, with progress. False: cancelled, the part is back in its own colours and
+        nothing is measured."""
+        self.walls, self.spread = {}, {}
+        shapes = [(obj, obj.Shape) for obj in bodies]
+        walls, spread = {}, {}
+        with calcprogress.Progress("Thickness Analysis", "Measuring the wall under face %d of %d",
+                                   sum(len(s.Faces) for _obj, s in shapes), self.summary) as progress:
+            try:
+                for obj, shape in shapes:
+                    spread[obj.Name] = {}
+                    walls[obj.Name] = (obj, analyse(shape, corners_zero, progress, spread[obj.Name]))
+            except calcprogress.Cancelled:
+                self.results = {}
+                self.colours.restore()
+                calcprogress.stopped(self, " A lower Resolution, or one body picked, takes less time.")
+                return False
+            finally:
+                wallthick.forget()
+        self.walls, self.spread = walls, spread
+        return True
+
+    def spots(self):
+        """[(thickness, area)] of every place that was measured."""
+        return [spot for faces in self.spread.values() for _most, spots in faces.values() for spot in spots]
+
+    def limits(self):
+        """(the thinnest wall, the thickest), or None when nothing was measured."""
+        thin = [t for _obj, rows in self.walls.values() for _i, t, _a in rows if t is not None]
+        return (min(thin), max([most for faces in self.spread.values() for most, _spots in faces.values()] or [max(thin)])) \
+            if thin else None
+
+    def shown(self, name, i, least, thin):
+        """The wall a face is coloured by: its thinnest place for thin regions, its thickest for thick ones."""
+        return least if thin or least is None else max(least, self.spread.get(name, {}).get(i, (least,))[0])
 
     def _paint(self, *args):
         self.colours.restore()
         target = evaluate.mm_of(self.target)
-        found = [t for _obj, rows in self.walls.values() for _i, t, _a in rows if t is not None]
-        if not found:
+        limits = self.limits()
+        if limits is None:
             self.results = {}
             self.set_rows([(("Thinnest wall", "-"), [])])
             self.summary.setText("No visible solid to analyze.")
             return
-        low, high = min(found), max(found)
+        low, high = limits
         thin = self.thin.isChecked()
-        area = under = 0.0
         thinnest = thickest = None
         for name, (obj, rows) in self.walls.items():
-            self.colours.paint(obj, [colour(t, target, low, high, thin) for _i, t, _a in rows])
-            for i, t, a in rows:
-                area += a
-                if t is not None and t < target:
-                    under += a
-                if t is not None and (thinnest is None or t < thinnest[0]):
+            self.colours.paint(obj, [colour(self.shown(name, i, t, thin), target, low, high, thin) for i, t, _a in rows])
+            for i, t, _area in rows:
+                if t is None:
+                    continue
+                if thinnest is None or t < thinnest[0]:
                     thinnest = (t, obj, i)
-                if t is not None and (thickest is None or t > thickest[0]):
-                    thickest = (t, obj, i)
-        share = 100.0 * under / area if area else 0.0
+                most = self.shown(name, i, t, False)
+                if thickest is None or most > thickest[0]:
+                    thickest = (most, obj, i)
+        spots = self.spots()
+        area = sum(a for _t, a in spots)
+        share = 100.0 * sum(a for t, a in spots if t < target * (1.0 - SAME)) / area if area else 0.0
         doc = App.ActiveDocument.Name if App.ActiveDocument else ""
         self.results = {"thinnest": thinnest[0], "thickest": thickest[0], "under": share}
         self.set_rows([

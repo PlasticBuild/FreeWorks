@@ -1118,7 +1118,16 @@ def getElementFromTNP(tnpName):
     names = tnpName.split(".")
     if len(names) > 1:
         FreeCAD.Console.PrintWarning("Warning: Tnp Name still visible: " + tnpName + "\n")
-    return names[len(names) - 1].lstrip("?")
+    if names[-1].startswith("?"):
+        # FreeWorks: the edge or face is gone from the model, and its number belongs to another one now
+        try:
+            from swstyle.smbaselink import followed
+            gone = followed()
+        except ImportError:
+            gone = False
+        if gone:
+            raise RuntimeError("An edge or face of the sheet is missing. Edit the feature and select it again.")
+    return names[-1].lstrip("?")
 
 
 def smIsParallel(v1, v2):

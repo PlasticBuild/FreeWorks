@@ -22,6 +22,7 @@ STOCK = "Sketch recompute"
 _watch = [None]
 _busy = [False]
 _known = {}         # document name -> {sketch name: state} at the last rebuild or step
+_count = {}         # document name -> how many Undos and Redos it has seen
 
 
 def _names():
@@ -59,7 +60,11 @@ def _in_edit(doc):
         return False
 
 
-def _follow(doc_name, undo, doc):
+def _steps(doc):
+    return _count.get(doc.Name, 0), list(doc.UndoNames), list(doc.RedoNames)
+
+
+def _follow(doc_name, undo, doc, steps):
     # Recheck the original instance on every retry. A replacement with
     # the same internal name must never inherit this Undo or Redo.
     if _busy[0] or App.listDocuments().get(doc_name) is not doc:
@@ -67,11 +72,13 @@ def _follow(doc_name, undo, doc):
     # A grouped Redo can dispatch this timer from inside a boolean cut.
     # Wait until the active rebuild finishes before checking sketch changes.
     if getattr(doc, "Recomputing", False):
-        QtCore.QTimer.singleShot(80, lambda: _follow(doc_name, undo, doc))
+        QtCore.QTimer.singleShot(80, lambda: _follow(doc_name, undo, doc, steps))
         return
     _busy[0] = True
     try:
-        if undo:
+        if _steps(doc) != steps:
+            pass        # another Undo or Redo came first (a slow part): its own turn follows, this one is over
+        elif undo:
             # the rebuild step was just undone: the change under it goes with it
             if doc.RedoNames and _is_rebuild(doc.RedoNames[0]) and doc.UndoNames:
                 doc.undo()
@@ -119,19 +126,22 @@ class _Watch:
     def slotDeletedDocument(self, doc):
         try:
             _known.pop(doc.Name, None)
+            _count.pop(doc.Name, None)
         except Exception:
             pass
 
     @staticmethod
     def _later(doc, undo):
-        if _busy[0]:
-            return
         try:
             name = doc.Name
+            _count[name] = _count.get(name, 0) + 1
+            steps = _steps(doc)
         except Exception:
             return
+        if _busy[0]:
+            return
         # after FreeCAD has finished its own step
-        QtCore.QTimer.singleShot(0, lambda: _follow(name, undo, doc))
+        QtCore.QTimer.singleShot(0, lambda: _follow(name, undo, doc, steps))
 
 
 def start():

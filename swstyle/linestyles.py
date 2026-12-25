@@ -338,7 +338,8 @@ def _files_busy():
                 return True
     except Exception:
         return False
-    return False
+    from . import safetimer
+    return safetimer.rebuilding()       # also while FreeCAD works on a shape without a document's flag (its progress bar)
 
 
 class _Watcher(QtCore.QObject):

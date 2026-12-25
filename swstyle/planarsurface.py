@@ -20,23 +20,29 @@ def _fw_log(site, err):
 
 import FreeCAD as App
 
+from . import ownframe
+
 TITLE = "Surface-Plane"
+BOX = "Bounding Entities"
+WHAT = "Select a closed sketch, or edges that make a closed loop."
 GAP = 1e-4          # ends closer than this count as joined, mm
 
 
-def _edges(links):
+def _edges(links, feature=None):
     out = []
     for obj, subs in links or []:
-        subs = [s for s in (subs or []) if s] or [""]
-        for sub in subs:
+        for sub in subs or [""]:
             try:
-                if not sub:
-                    out += [e.copy() for e in obj.Shape.Edges]
-                else:
-                    g = obj.Shape.getElement(sub)
-                    out += [e.copy() for e in g.Edges]
-            except Exception:
-                continue
+                if "?" in sub or (not sub and len(subs or []) > 1):
+                    raise ValueError(sub)
+                shape = ownframe.shape(obj, feature)
+                edges = (shape.getElement(sub) if sub else shape).Edges
+                if not edges:
+                    raise ValueError(sub)
+                out.extend(e.copy() for e in edges)
+            except Exception as error:
+                raise RuntimeError("Planar Surface lost a boundary. Restore the earlier feature "
+                                   "or edit Bounding Entities and select the loop again.") from error
     return out
 
 
@@ -44,7 +50,7 @@ def build(edges):
     """One flat face bounded by edges (several closed loops: the outer one with holes)."""
     import Part
     if not edges:
-        raise RuntimeError("Select a closed sketch, or edges that make a closed loop.")
+        raise RuntimeError(WHAT)
     try:
         groups = Part.sortEdges(edges, GAP)
     except TypeError:
@@ -63,6 +69,8 @@ def build(edges):
     try:
         face = Part.makeFace(wires, "Part::FaceMakerBullseye")
     except Exception:
+        if len(wires) != 1:
+            raise RuntimeError("Unable to build all boundary loops. Check the holes and their plane.")
         face = Part.Face(wires[0])
     faces = face.Faces
     if not faces or any(type(f.Surface).__name__ != "Plane" for f in faces):
@@ -72,7 +80,13 @@ def build(edges):
     return Part.makeCompound(faces)
 
 
+def missing_boundary(surface):
+    return not surface.Bounding or any("?" in sub for _, names in surface.Bounding for sub in names or [])
+
+
 class PlanarSurface:
+    FRAME_FROM = ("Bounding",)
+
     def __init__(self, obj):
         obj.Proxy = self
         self.setup(obj)
@@ -93,11 +107,26 @@ class PlanarSurface:
             if kept:
                 obj.Bounding = kept
 
+    @ownframe.worked
     def execute(self, obj):
-        obj.Shape = build(_edges(obj.Bounding))
+        try:
+            ownframe.put(obj, build(_edges(obj.Bounding)))
+        except Exception:
+            import Part
+            if not obj.Shape.isNull():
+                obj.Shape = Part.Shape()
+            raise
 
     def onDocumentRestored(self, obj):
         self.setup(obj)
+        # Older files can hold a valid-looking filled surface with a missing inner edge.
+        if missing_boundary(obj):
+            import Part
+            if not obj.Shape.isNull():
+                obj.Shape = Part.Shape()
+
+    def mustExecute(self, obj):
+        return missing_boundary(obj) and obj.isValid() or ownframe.left_behind(obj)
 
     def dumps(self):
         return None
@@ -117,53 +146,45 @@ class View:
         return ":/icons/Part_MakeFace.svg"
 
     def claimChildren(self):
-        return []
-
-    def doubleClicked(self, vobj):
-        return self.setEdit(vobj)
+        """The sketch the surface is made from stands under it in the tree (SolidWorks)."""
+        obj = getattr(self, "Object", None)
+        return _sketches(obj) if obj is not None else []
 
     def setEdit(self, vobj, mode=0):
-        """Edit Feature: the Bounding Entities box again, filled with the picks; OK rebuilds."""
+        if mode != 0:
+            return None
         import FreeCADGui as Gui
-        from PySide import QtCore
-        from . import pickfirst
         obj = vobj.Object
         Gui.Selection.clearSelection()
-
-        def then():
-            links = picked_links()
-            Gui.Selection.clearSelection()
-            if links:
-                obj.Document.openTransaction(TITLE)
-                try:
-                    obj.Bounding = [(o, subs) for o, subs in links.items()]
-                    obj.Document.recompute()
-                except BaseException:
-                    try:
-                        obj.Document.abortTransaction()
-                    except Exception:
-                        pass
-                    raise
-                obj.Document.commitTransaction()
-
-        def start():
-            pickfirst.ask("Planar Surface", "Bounding Entities", ("Sketch", "Edge"), then, box=True)
-            panel = getattr(pickfirst, "_LAST", None)
-            if panel is not None:
-                for o, subs in obj.Bounding:
-                    for sub in [s for s in subs if s] or [""]:
-                        key = (o.Document.Name, o.Name, sub)
-                        if key not in panel.picks:
-                            panel.picks.append(key)
-                try:
-                    panel._fill()
-                except Exception as _fw_err:
-                    _fw_log("planarsurface.py:153", _fw_err)
-        QtCore.QTimer.singleShot(0, start)
+        obj.Document.openTransaction("Edit " + obj.Label)
+        try:
+            Gui.Control.showDialog(Panel(obj, False))
+        except BaseException:
+            obj.Document.abortTransaction()
+            raise
+        _keys_to_view()
         return True
 
     def unsetEdit(self, vobj, mode=0):
-        return False
+        return True
+
+    def doubleClicked(self, vobj):
+        import FreeCADGui as Gui
+        Gui.ActiveDocument.setEdit(vobj.Object.Name, 0)
+        return True
+
+    def onDelete(self, vobj, subelements):
+        """The sketch the surface was made from shows again (SolidWorks)."""
+        try:
+            from . import surfacefeatures
+            if hasattr(vobj.Object, "FwTaken"):
+                surfacefeatures.give_back(vobj.Object)
+            else:                                   # made by an older version
+                for sketch in _sketches(vobj.Object):
+                    surfacefeatures.let_go(vobj.Object, sketch.Name)
+        except Exception as _fw_err:
+            _fw_log("planarsurface.onDelete", _fw_err)
+        return True
 
     def dumps(self):
         return None
@@ -172,8 +193,11 @@ class View:
         return None
 
 
-def make(doc, links):
-    """A Planar Surface from links [(object, [subs])]."""
+def _sketches(obj):
+    return [o for o, _ in obj.Bounding or [] if o.isDerivedFrom("Sketcher::SketchObject")]
+
+
+def _new(doc):
     from . import naming
     obj = doc.addObject("Part::FeaturePython", "PlanarSurface")
     PlanarSurface(obj)
@@ -183,6 +207,14 @@ def make(doc, links):
         obj.Label = naming.next_label(doc, TITLE)
     except Exception:
         obj.Label = TITLE + "1"
+    from . import surfacefeatures
+    surfacefeatures.begin(obj)
+    return obj
+
+
+def make(doc, links):
+    """A Planar Surface from links [(object, [subs])]."""
+    obj = _new(doc)
     obj.Bounding = links
     doc.recompute()
     _absorb(obj)
@@ -191,16 +223,11 @@ def make(doc, links):
 
 def _absorb(obj):
     """SolidWorks: the sketch a Planar Surface is made from is absorbed and hidden, so later picks
-    on the surface's edges land on the surface, not on the sketch under it."""
+    on the surface's edges land on the surface, not on the sketch under it. One that is taken out shows again."""
     if not App.GuiUp or obj.Shape.isNull() or not obj.Shape.Faces:
         return
-    for o, subs in obj.Bounding or []:
-        if o.isDerivedFrom("Sketcher::SketchObject"):
-            try:
-                if o.ViewObject is not None:
-                    o.ViewObject.Visibility = False
-            except Exception as _fw_err:
-                _fw_log("planarsurface._absorb", _fw_err)
+    from . import surfacefeatures
+    surfacefeatures.take(obj, _sketches(obj))
 
 
 def picked_links():
@@ -255,10 +282,9 @@ def from_selection():
     obj = make(doc, [(o, subs) for o, subs in links.items()])
     if "Invalid" in obj.State or obj.Shape.isNull():
         # SolidWorks keeps the PropertyManager open with its message: the picks go back in the box
-        text = obj.getStatusString()
         doc.abortTransaction()
         Gui.Selection.clearSelection()
-        _ask_again(links, text)
+        _open(links)
         return None
     doc.commitTransaction()
     Gui.Selection.clearSelection()
@@ -266,37 +292,188 @@ def from_selection():
 
 
 def open_page():
-    """The command with edges or a sketch picked first: SolidWorks opens the Planar Surface page with
-    them in Bounding Entities and waits for OK (PM thread, pmrp7)."""
+    """The command: the Planar Surface page, with edges or a sketch picked first in Bounding Entities (PM thread,
+    pmrp7)."""
     import FreeCADGui as Gui
+    if App.ActiveDocument is None or Gui.Control.activeDialog():
+        return None
     links = picked_links()
     Gui.Selection.clearSelection()
-    _ask_again(links, "")
+    return _open(links)
 
 
-def _ask_again(links, text):
-    from PySide import QtCore
-    from . import pickfirst
-
-    def start():
-        pickfirst.ask("Planar Surface", "Bounding Entities", ("Sketch", "Edge"), from_selection, box=True)
-        panel = getattr(pickfirst, "_LAST", None)
-        if panel is None:
-            return
+def _open(links):
+    import FreeCADGui as Gui
+    doc = App.ActiveDocument
+    doc.openTransaction(TITLE)
+    try:
+        panel = Panel(_new(doc), True)
         for o, subs in links.items():
-            for sub in [s for s in subs if s] or [""]:
-                key = (o.Document.Name, o.Name, sub)
-                if key not in panel.picks:
-                    panel.picks.append(key)
+            for sub in subs:
+                panel.add(o, sub)
+        panel.changed()
+        Gui.Control.showDialog(panel)
+    except BaseException:
+        doc.abortTransaction()
+        raise
+    _keys_to_view()
+    return panel
+
+
+class Panel:
+    """SolidWorks' Planar Surface page: Bounding Entities, and the surface shown as it will be made. The feature
+    itself only changes to a loop that can be filled, so an unfinished loop never breaks it."""
+
+    def __init__(self, obj, new):
+        import FreeCADGui as Gui
+        from PySide import QtWidgets
+        from . import pmboxes, surfacefeatures
+        self.obj, self.new, self.ok = obj, new, False
+        obj.Proxy.setup(obj)
+        surfacefeatures.begin(obj, _sketches(obj))
+        self.shown = obj.ViewObject.Visibility
+        self.picks = []
+        for o, subs in obj.Bounding or []:
+            for sub in subs or [""]:
+                if (o, sub) not in self.picks:
+                    self.picks.append((o, sub))
+        self.form = QtWidgets.QWidget()
+        self.form.setObjectName("SWPickPanel")
+        self.form.setWindowTitle(BOX)
+        self.form.setProperty("swstyle_pm_title", "Planar Surface")
+        lay = QtWidgets.QVBoxLayout(self.form)
+        lay.setContentsMargins(4, 4, 4, 4)
+        self.list = QtWidgets.QListWidget()
+        self.list.setObjectName("SWPickList")
+        self.list.setToolTip("A closed sketch, or edges that make closed loops in one plane. "
+                             "Pick one again to take it out")
+        self.list.setMaximumHeight(120)
+        pmboxes.mark(self.list, True)
+        pmboxes.bind(self.list, self._drop, self._clear)
+        lay.addWidget(self.list)
+        self.message = QtWidgets.QLabel("")
+        self.message.setObjectName("SWPickMessage")
+        self.message.setWordWrap(True)
+        lay.addWidget(self.message)
+        # the group is as tall as its rows: the list box must not stretch it into the pane's spare height
+        self.form.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Maximum)
+        if not new:
+            self.changed()
+        Gui.Selection.addObserver(self)
+
+    # ---- the box
+    def _links(self):
+        links = {}
+        for o, sub in self.picks:
+            links.setdefault(o, []).append(sub)
+        return links
+
+    def add(self, obj, sub):
+        """One pick: in, or out again when it is in the box already."""
+        if obj is self.obj or not (sub.startswith("Edge") or obj.isDerivedFrom("Sketcher::SketchObject")):
+            return False
+        if not sub.startswith("Edge"):
+            sub = ""                                # a sketch's point or axis stands for the sketch
+        if obj.isDerivedFrom("Sketcher::SketchObject") and (obj, "") in self.picks:
+            sub = ""                                # and so does each segment of a sketch taken as a whole
+        if (obj, sub) in self.picks:
+            self.picks.remove((obj, sub))
+        else:
+            self.picks.append((obj, sub))
+        return True
+
+    def _drop(self, row):
+        if 0 <= row < len(self.picks):
+            del self.picks[row]
+            self.changed()
+
+    def _clear(self):
+        self.picks = []
+        self.changed()
+
+    def changed(self):
+        obj = self.obj
+        links = whole_sketches(self._links())
+        self.picks = [(o, sub) for o, subs in links.items() for sub in subs]
+        text = "" if self.picks else WHAT
+        if self.picks:
+            try:
+                build(_edges(links.items(), obj))
+            except Exception as error:
+                text = str(error)
+            else:
+                obj.Bounding = list(links.items())
+                obj.Document.recompute()
+                if "Invalid" in obj.State:
+                    text = obj.getStatusString()
+        self.ok = not text
+        if obj.ViewObject.Visibility != (self.ok and self.shown):
+            obj.ViewObject.Visibility = self.ok and self.shown
+        self.message.setText(text)
+        self.message.setVisible(bool(text))
+        self.list.clear()
+        for o, sub in self.picks:
+            kind = sub.lstrip("?").rstrip("0123456789")
+            self.list.addItem("%s<%s>@%s" % (kind, sub.lstrip("?")[len(kind):], o.Label) if sub else o.Label)
+
+    def addSelection(self, doc, name, sub, point):
+        from . import pickguard, safe_later
+        if pickguard.stale(self, self.obj) or doc != self.obj.Document.Name:
+            return
+        safe_later.later(0, lambda: self._picked(name, sub), self, "message")
+
+    def _picked(self, name, sub):
+        import FreeCADGui as Gui
+        Gui.Selection.clearSelection()
+        doc = self.obj.Document
+        holder = doc.getObject(name)
+        parts = sub.split(".")
+        for part in parts[:-1]:
+            holder = doc.getObject(part) or holder
+        if holder is not None and self.add(holder, parts[-1]):
+            self.changed()
+
+    # ---- OK / Cancel
+    def getStandardButtons(self):
+        from PySide import QtWidgets
+        return QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
+
+    def _close(self):
+        import FreeCADGui as Gui
         try:
-            panel._fill()
-            if text:
-                panel.message.setText(text)
-                panel.message.show()
+            Gui.Selection.removeObserver(self)
         except Exception as _fw_err:
-            _fw_log("planarsurface.py:254", _fw_err)
-        QtCore.QTimer.singleShot(150, _view_keys)
-    QtCore.QTimer.singleShot(0, start)
+            _fw_log("planarsurface.close", _fw_err)
+        Gui.Control.closeDialog()
+        try:
+            if Gui.ActiveDocument.getInEdit() is not None:
+                Gui.ActiveDocument.resetEdit()
+        except Exception as _fw_err:
+            _fw_log("planarsurface.edit", _fw_err)
+
+    def accept(self):
+        if not self.ok:
+            return False
+        _absorb(self.obj)
+        self.obj.Document.commitTransaction()
+        self._close()
+        return True
+
+    def reject(self):
+        doc, name = self.obj.Document, self.obj.Name
+        if not self.new:
+            doc.abortTransaction()      # before the page closes: closing it ends the step and leaves an empty one in Undo
+        self._close()
+        doc.abortTransaction()
+        if self.new and doc.getObject(name) is not None:
+            doc.removeObject(name)
+        doc.recompute()
+        return True
+
+
+def _keys_to_view():
+    from PySide import QtCore
+    QtCore.QTimer.singleShot(150, _view_keys)
 
 
 def _view_keys():

@@ -26,6 +26,7 @@ def _fw_log(site, err):
 
 import json
 import math
+import re
 
 import FreeCAD as App
 
@@ -155,15 +156,21 @@ def _patch_gmsh():
         return False
     if getattr(GmshTools, "_fw_meshq", False):
         return True
+    from . import fcupdate
+    if not fcupdate.fits("Mesh controls of a study"):
+        return False
     write0 = GmshTools.write_geo
 
     def write_geo(self):
         r = write0(self)
         try:
             from . import simpms
-            m = self.mesh_obj
+            # FreeCAD 26.3 calls them obj and model_file, 1.1 mesh_obj and temp_file_geo
+            m = self.obj if hasattr(self, "obj") else self.mesh_obj
+            path = self.model_file if hasattr(self, "model_file") else self.temp_file_geo
             k = simpms.kept(m) or {}
-            text = open(self.temp_file_geo).read()
+            with open(path, encoding="utf-8", errors="surrogateescape") as f:
+                text = f.read()
             changed = False
             tol = k.get("tolerance")
             if tol:
@@ -183,13 +190,18 @@ def _patch_gmsh():
                 j = text.find("\nMesh  ")
                 if j < 0:
                     raise ValueError("no Mesh line in the .geo")
+                # one background field counts, so FreeCAD's own refinements (26.3) go into ours
+                own = re.findall(r"^Background Field = (\d+);", text[:j], re.M)
+                if own:
+                    lines = [x.replace("FieldsList = {", "FieldsList = {%s, " % own[-1]) for x in lines]
                 text = text[:j + 1] + "\n".join(lines) + "\n" + text[j + 1:]
                 changed = True
             if changed:
-                with open(self.temp_file_geo, "w") as f:
+                with open(path, "w", encoding="utf-8", errors="surrogateescape") as f:
                     f.write(text)
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: mesh controls not written (%s)\n" % error)
+            fcupdate.stop_if_changed("Mesh controls of a study", error)
         return r
 
     GmshTools.write_geo = write_geo

@@ -35,7 +35,7 @@ def _fw_log(site, err):
 
 import FreeCAD as App
 import FreeCADGui as Gui
-from PySide import QtCore, QtWidgets
+from PySide import QtCore, QtGui, QtWidgets
 
 from . import advancedhole, directfeatures, holelegacy, holeoptions, holeslot, holewizard, material, moveface, naming, paths, patterns, previewstyle, refrepair, rib
 from . import sketchstart, suppress, thread
@@ -130,13 +130,13 @@ def _is_empty(sketch):
 def _leave_for_feature(sketch, select, native=None):
     """Only the sketch reset observer may retire a new, empty sketch."""
     try:
+        from . import asmincontext
         doc, name = sketch.Document, sketch.Name
         gui = Gui.ActiveDocument
 
         def current():
-            return (doc is App.ActiveDocument and gui is Gui.ActiveDocument
-                    and App.listDocuments().get(doc.Name) is doc and Gui.getDocument(doc.Name) is gui
-                    and doc.getObject(name) is sketch)
+            return (asmincontext.in_front(doc) and gui is Gui.ActiveDocument
+                    and App.listDocuments().get(doc.Name) is doc and doc.getObject(name) is sketch)
 
         if not current() or editing_sketch() is not sketch:
             return False
@@ -146,14 +146,14 @@ def _leave_for_feature(sketch, select, native=None):
         from . import quickrebuild      # speed-053u: the close is part of the feature's click (no event loop inside)
         with quickrebuild.quiet(native):
             Gui.runCommand("Sketcher_LeaveSketch", 0)
-        if not current() or gui.getInEdit() is not None:
+        if not current() or not asmincontext.at_rest():
             return False
         Gui.Selection.clearSelection()
-        if not current() or gui.getInEdit() is not None:
+        if not current() or not asmincontext.at_rest():
             return False
         if select:
-            Gui.Selection.addSelection(sketch)
-        return current() and gui.getInEdit() is None
+            asmincontext.pick(sketch)
+        return current() and asmincontext.at_rest()
     except Exception as error:
         _fw_log("featureflow.py:leave-owner", error)
         return False
@@ -212,7 +212,8 @@ def _sketch_from_entities(native):
             except Exception as err:
                 _fw_log("featureflow.py:entity-axis", err)
         Gui.Selection.clearSelection()
-        Gui.Selection.addSelection(sketch)
+        from . import asmincontext
+        asmincontext.pick(sketch)
         if axis:
             QtCore.QTimer.singleShot(400, lambda: _axis_from_pick(sketch.Document.Name, sketch.Name, axis))
     except Exception as err:
@@ -252,7 +253,8 @@ def _axis_from_pick(doc_name, sketch_name, edge, tries=10):
         def pick():
             try:
                 Gui.Selection.clearSelection()
-                Gui.Selection.addSelection(doc_name, sketch_name, edge)
+                from . import asmincontext
+                asmincontext.pick(sketch, edge)
                 QtCore.QTimer.singleShot(150, check)
             except Exception as err:
                 _fw_log("featureflow.py:axis-pick", err)
@@ -336,6 +338,9 @@ def run(native):
         return True
     if _replace_picker(native):
         return True
+    if (native in SKETCH_FEATURES or sketchstart.handles(native) or sketchstart.is_draw_tool(native)) \
+            and sketchstart.take_imported(native):
+        return True             # several imported solids: the page asks which one
     if sketchstart.handles(native):
         return sketchstart.run(native)
     if native == "PartDesign_Pocket":
@@ -371,6 +376,11 @@ def run(native):
         if sweeploftpm.run_first(native):
             return True
         _body_to_tip(native)
+        from . import asmincontext, contours
+        contours.quiet_start(native, used)
+        asmincontext.begin()
+        from . import editrescue
+        editrescue.arm()
         return False
     empty = _is_empty(sketch)
     if not _leave_for_feature(sketch, not empty and native in SKETCH_FEATURES, native):
@@ -387,7 +397,8 @@ _INSERT = {}
 _NOT_FROM_SKETCH = {"Sketch", "Sketch3D", "Sketch3DOnPlane", "DerivedSketch", "cmd:SWStyle_SketchFromDrawing",
                     "cmd:SWStyle_ExplodeLineSketch"}
 # features that take the closed sketch as their input: it stays picked, as for Extrude
-_SKETCH_INPUT = {"SM_SketchedBend", "Wrap", "SketchDrivenPattern", "SplitLine", "ProjectedCurve", "WE_StructuralMember"}
+_SKETCH_INPUT = {"SM_SketchedBend", "Wrap", "SketchDrivenPattern", "SplitLine", "ProjectedCurve", "WE_StructuralMember",
+                 "CompositeCurve", "HelixSpiral"}
 
 
 def _insert_natives():
@@ -456,15 +467,39 @@ def _active_without_sketch(native):
         Gui.Control = real
 
 
+# these say that they can run, but their page does not come while a sketch is open
+_ASSEMBLY_PAGES = {"SWStyle_CopyWithMates", "SWStyle_AssemblyBOM", "SWStyle_SmartFasteners"}
+
+
+def _sketch_of_assembly(sketch):
+    """True for a sketch that is in the assembly itself, not in one of its parts."""
+    try:
+        from . import asmcore
+        asm = asmcore.assembly_of(sketch.Document)
+        return asm is not None and sketch in asm.Group
+    except Exception as error:
+        _fw_log("featureflow.py:assembly-sketch", error)
+        return False
+
+
+def _assembly_native(native):
+    """True for a command of the Assembly tab, while a sketch of the assembly is open."""
+    sketch = editing_sketch()
+    if sketch is None or not _sketch_of_assembly(sketch) or "cmd:" + native in _NOT_FROM_SKETCH:
+        return False
+    from . import asmui
+    return any(native in button[2] for button in asmui.ASSEMBLY_BUTTONS)
+
+
 def leaves_sketch(native):
-    """True for a part Insert command that only the open sketch keeps from running."""
-    if not native or native not in _insert_natives():
+    """True for a part Insert command, or one of the Assembly tab, that only the open sketch keeps from running."""
+    if not native or not (native in _insert_natives() or _assembly_native(native)):
         return False
     try:
         dialog = Gui.Control.activeDialog()
     except Exception:
         dialog = False
-    if not dialog or _active(native):
+    if not dialog or (_active(native) and native not in _ASSEMBLY_PAGES):
         return False
     return _active_without_sketch(native)
 
@@ -482,23 +517,51 @@ def _leave_sketch_then(native):
     except Exception as _fw_err:
         _fw_log("featureflow.py:leave-ask", _fw_err)
     select = not _is_empty(sketch) and _insert_natives().get(native) in _SKETCH_INPUT
+    if _sketch_of_assembly(sketch):
+        return _leave_assembly_sketch(native, sketch, select)
     if not _leave_for_feature(sketch, select, native):
         return True
     _start_when_free(native)
     return True
 
 
-def _resume_sketch(gdoc, name):
+def _leave_assembly_sketch(native, sketch, select):
+    """The same for a sketch of an assembly. The assembly is in edit again when its sketch is closed: _leave_for_feature
+    and _start_when_free take that for an open page and start nothing."""
+    global _launch_ticket
+    doc, name = sketch.Document, sketch.Name
+    Gui.runCommand("Sketcher_LeaveSketch", 0)
+    if editing_sketch() is not None:
+        return True             # it did not close: everything stays as it is
+    Gui.Selection.clearSelection()
+    if select:
+        Gui.Selection.addSelection(doc.Name, name)
+    ticket = _launch_ticket = object()
+
+    def go(tries=80):
+        if ticket is not _launch_ticket or App.ActiveDocument is not doc or editing_sketch() is not None:
+            return
+        if Gui.Control.activeDialog():
+            if tries:
+                QtCore.QTimer.singleShot(25, lambda: go(tries - 1))
+            return
+        Gui.runCommand(native, 0)
+    QtCore.QTimer.singleShot(0, go)
+    return True
+
+
+def _resume_sketch(gdoc, sketch):
     """Reopen a cancelled extrusion's sketch without a nested camera event loop."""
     # In 26.3 the animated camera turn pumps events inside setEdit. A quick
     # Leave Sketch or document close can then destroy the editor mid-entry.
     view = gdoc.activeView()
     toggle = getattr(view, "setAnimationEnabled", None)
+    from . import asmincontext
     if toggle is None or not getattr(view, "isAnimationEnabled", lambda: False)():
-        return gdoc.setEdit(name)
+        return asmincontext.open_page(sketch)
     toggle(False)
     try:
-        return gdoc.setEdit(name)
+        return asmincontext.open_page(sketch)
     finally:
         try:
             toggle(True)
@@ -538,12 +601,13 @@ class _ReturnToSketch:
 
         def resume():
             try:
-                if (App.ActiveDocument is not doc or doc.getObject(name) is not sketch or
+                from . import asmincontext
+                if (not asmincontext.in_front(doc) or doc.getObject(name) is not sketch or
                         doc.getObject(feature) is not None or Gui.Control.activeDialog() or
-                        Gui.ActiveDocument.getInEdit() is not None or
+                        not asmincontext.at_rest() or
                         QtWidgets.QApplication.activeModalWidget() is not None):
                     return
-                _resume_sketch(Gui.ActiveDocument, name)
+                _resume_sketch(Gui.ActiveDocument, sketch)
             except Exception as exc:
                 _fw_log("featureflow.cancel.resume", exc)
         QtCore.QTimer.singleShot(100, resume)
@@ -588,10 +652,12 @@ def _start_when_free(native, tries=80, profile=None, replace=False):
     if profile is not None:
         _pending_profiles[ticket] = profile
 
+    from . import asmincontext
+
     def current():
         return (ticket is _launch_ticket and doc is App.ActiveDocument and gui is Gui.ActiveDocument
                 and App.listDocuments().get(name) is doc and Gui.getDocument(name) is gui
-                and gui.getInEdit() is None and QtWidgets.QApplication.activeModalWidget() is None
+                and asmincontext.at_rest() and QtWidgets.QApplication.activeModalWidget() is None
                 and not QtCore.QCoreApplication.closingDown())
 
     def go():
@@ -611,14 +677,20 @@ def _start_when_free(native, tries=80, profile=None, replace=False):
                     s.Object is not obj or tuple(s.SubElementNames) != subs
                     for s, (obj, subs) in zip(selection, expected)):
                 return
+            asmincontext.begin()
+            from . import editrescue
+            editrescue.arm()
             if replace:
                 if not run(native) and current() and not Gui.Control.activeDialog():
                     Gui.runCommand(native, 0)
             elif profile is None:
+                from . import contours
+                contours.quiet_start(native, [s.Object for s in selection if s.Object.isDerivedFrom("Sketcher::SketchObject")])
                 Gui.runCommand(native, 0)
             elif (len(selection) == 1 and selection[0].Object is profile
-                  and doc.getObject(profile.Name) is profile and current()):
-                from . import pmkeys
+                  and profile.Document.getObject(profile.Name) is profile and current()):
+                from . import contours, pmkeys
+                contours.quiet_start(native, [profile])
                 pmkeys.run_extrusion(native, profile)
                 try:
                     _return_to_sketch.remember(profile)
@@ -639,3 +711,25 @@ def _start_when_free(native, tries=80, profile=None, replace=False):
             raise
 
     schedule(first=True)
+
+
+# --------------------------------------------------------------------------- keys
+def _on_key(action, event):
+    """A key the user gave to a feature or to Sketch does what its button does. FreeCAD puts the key on its own command,
+    which wanted a sketch or an active body first and said so in a box."""
+    if not isinstance(action, QtGui.QAction) or event.isAmbiguous() or not action.isEnabled():
+        return False
+    native = action.objectName().removeprefix("SWKey_")
+    if not (native in FEATURES or sketchstart.handles(native)) or App.ActiveDocument is None or Gui.Control.activeDialog():
+        return False
+    QtCore.QTimer.singleShot(0, lambda: run(native) or Gui.runCommand(native, 0))
+    return True
+
+
+def _watch_keys():
+    if getattr(App, "GuiUp", False):
+        from . import events
+        events.register("featureflow.keys", (QtCore.QEvent.Shortcut,), _on_key)
+
+
+_watch_keys()

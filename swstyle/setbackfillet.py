@@ -40,7 +40,12 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import math
+
 import FreeCAD as App
+
+from . import bodynames
+from .facemerge import tidy
 
 TYPE = "PartDesign::FeaturePython"
 PARTIAL_CONDITIONS = ("None", "Distance", "Percentage", "Reference")   # features-481: SW's Reference Offset
@@ -169,8 +174,10 @@ def setback_corner(solid, vertex, dirs, dists):
         raise RuntimeError("The setback corner could not be made: try other distances.")
     patch = _patch(keep, loop)
     shell = Part.Shell(keep + [patch])
-    shell.sewShape()
-    out = Part.Solid(Part.Shell(shell.Faces))
+    from . import sewtol
+    shell = sewtol.sew(shell)
+    from . import safesolid
+    out = safesolid.solid(Part.Shell(shell.Faces))
     try:
         out.fix(1e-7, 1e-7, 1e-7)
     except Exception as _fw_err:
@@ -180,6 +187,86 @@ def setback_corner(solid, vertex, dirs, dists):
     if out.isNull() or not out.isValid() or out.Volume <= 0:
         raise RuntimeError("The setback corner could not be made: try other distances.")
     return out
+
+
+def round_corner(solid, base, vertex, r):
+    """solid (base filleted by r on two edges that meet at vertex) with the mitre between the two fillets
+    rounded, or None where this construction does not apply: a flat face with a flat side along each of its
+    two straight edges, both sides at the same angle to it.
+
+    At each height the mitre's sharp corner becomes an arc that grows from nothing at the foot, where the
+    side edge stays sharp, to its largest at the top face. The blend is tangent to both fillets and to the
+    top face: an outside corner only loses material, an inside one only gains it (the filled patch used
+    before bulged out past the part)."""
+    import Part
+    edges = vertex_edges(base, vertex)
+    if len(edges) != 3 or any(e.Curve.TypeId not in ("Part::GeomLine", "Part::GeomLineSegment") for e in edges):
+        return None
+    faces = [base.ancestorsOfType(e, Part.Face) for e in edges]
+    if any(len(fs) != 2 or any(f.Surface.TypeId != "Part::GeomPlane" for f in fs) for fs in faces):
+        return None
+    v = vertex.Point
+    dirs = [_away(e, vertex) for e in edges]
+
+    def out_of(face):
+        return face.normalAt(*face.Surface.parameter(v))
+    for k in range(3):          # the third edge: the one the fillets leave sharp
+        a, b = [i for i in range(3) if i != k]
+        top = next((f for f in faces[a] if any(f.isSame(g) for g in faces[b])), None)
+        if top is None:
+            continue
+        up, d1, d2 = out_of(top), dirs[a], dirs[b]
+        n1, n2 = (out_of(next(f for f in faces[i] if not f.isSame(top))) for i in (a, b))
+        theta = math.pi - up.getAngle(n1)       # between the top and a side
+        if abs(theta - math.pi + up.getAngle(n2)) > 1e-7 or dirs[k].dot(up) > -1e-6:
+            continue
+        size = r / math.tan(theta / 2.0)        # from the edge to where the fillet starts
+        foot = dirs[k] * (size * math.sin(theta) / -dirs[k].dot(up))
+        if solid.distToShape(Part.Vertex(v + foot))[0] < 1e-6 < solid.distToShape(vertex)[0]:
+            break
+    else:
+        return None
+    inside = n1.dot(d2) > 0
+    phi = d1.getAngle(d2)
+    corner = (d1 + d2) * ((-1.0 if inside else 1.0) / math.sin(phi))
+    grow = ROUND_REACH - 1.0
+    # the fillet's section (how far in from the edge, depth, weight) times the arc seen from above
+    section = ((size, 0.0, 1.0), (0.0, 0.0, math.sin(theta / 2.0)),
+               (size * math.cos(theta), size * math.sin(theta), 1.0))
+    plan = ((d1 * grow, 1.0), (d1 * 0.0, math.sin(phi / 2.0)), (d2 * grow, 1.0))
+    patch = Part.BSplineSurface()
+    patch.buildFromPolesMultsKnots(
+        [[v + corner * o + d * (o - z / math.tan(theta)) - up * z for d, _w in plan] for o, z, _w in section],
+        [3, 3], [3, 3], [0.0, 1.0], [0.0, 1.0], False, False, 2, 2, [[w * x for _d, x in plan] for _o, _z, w in section])
+    arc = patch.uIso(0.0)
+    ends = [arc.value(0.0), arc.value(1.0)]
+    low = arc.copy()
+    low.translate(foot)
+
+    def flat(*curves):
+        return Part.Face(Part.Wire([c.toShape() for c in curves]))
+    line = Part.LineSegment
+    floor = flat(line(v + foot, ends[0] + foot), low, line(ends[1] + foot, v + foot))
+    walls = [flat(patch.vIso(t), line(v + foot, q + foot), line(q + foot, q)) for t, q in ((0.0, ends[0]), (1.0, ends[1]))]
+    shell = Part.Shell([patch.toShape(), floor, arc.toShape().extrude(foot)] + walls)
+    shell.sewShape()
+    from . import safesolid
+    fill = safesolid.solid(shell)
+    if fill.Volume < 0:
+        fill.reverse()
+    space, fills = floor.extrude(foot * -2.0), [fill]
+    if inside:
+        beyond = flat(low, line(ends[1] + foot, v + corner * size + foot), line(v + corner * size + foot, ends[0] + foot))
+        fills.append(beyond.extrude(foot * -1.0))
+    holes = Part.Compound(fills).cut(base)      # a hole through the corner stays open
+    out = solid.cut(space).fuse(fills)
+    if holes.Volume > 1e-9:
+        out = out.cut(holes)
+    out = tidy(out)
+    gone = solid.Volume - out.Volume
+    if len(out.Solids) != 1 or not out.isValid() or not 0.0 < (-gone if inside else gone) < space.Volume:
+        raise RuntimeError("Round corners could not be made at this corner. Try a smaller radius.")
+    return out.Solids[0]
 
 
 _ENGULFED = []          # [(shape, edges, radii, faces)]: the last few seed answers (FilletQuickLean)
@@ -355,15 +442,12 @@ def _engulfed_faces(shape, edges, radii, whole=True):
         fb = f.BoundBox
         if not bounds.intersect(fb):
             continue
-        against = zone
-        if boxes is not None:
-            hit = [t for t, b in zip(tubes, boxes) if b.intersect(fb)]
-            if not hit:
-                continue
-            if len(hit) < len(tubes):
-                against = hit[0] if len(hit) == 1 else Part.makeCompound(hit)
         try:
-            if f.common(against).Area > 1e-6:
+            if boxes is None:
+                hit = [zone]
+            else:       # a face further from an edge than its radius has nothing in its tube; that is quicker to ask
+                hit = [t for t, b, (e, r) in zip(tubes, boxes, pairs) if b.intersect(fb) and f.distToShape(e)[0] < 1.01 * r + 1e-3]
+            if any(f.common(t).Area > 1e-6 for t in hit):
                 out.append(f)
         except Exception:
             continue
@@ -380,28 +464,41 @@ def _reach_boxes_on():
 def _whole_features(shape, seeds, near):
     """The seeds and every face joined to them up to the faces the picked edges join: the
     whole boss or cut (its cap too), which OpenCascade's defeaturing needs to take it out."""
-    import Part
+    owners = {}             # the faces at each edge, in the part's order (asking for each edge took 1 s on 800 faces)
+    for g in shape.Faces:
+        for e in g.Edges:
+            row = owners.setdefault(e.hashCode(), [])
+            if not any(x.isSame(e) and h.isSame(g) for x, h in row):
+                row.append((e, g))
     out = list(seeds)
     todo = list(seeds)
+    seen = {}
+    for g in out + list(near):
+        seen.setdefault(g.hashCode(), []).append(g)
     while todo:
         f = todo.pop()
         for e in f.Edges:
-            for g in shape.ancestorsOfType(e, Part.Face):
-                if any(g.isSame(o) for o in out) or any(g.isSame(a) for a in near):
+            for x, g in owners.get(e.hashCode(), ()):
+                if not x.isSame(e) or any(g.isSame(o) for o in seen.get(g.hashCode(), ())):
                     continue
                 out.append(g)
                 todo.append(g)
+                seen.setdefault(g.hashCode(), []).append(g)
         if len(out) > 200:
             return list(seeds)      # it ran into the whole part: keep to what is in reach
     return out
 
 
-def _too_much(base, faces, near=()):
+MANY = 24       # more faces than this are no boss or cut
+TOO_LARGE = "The size is too large for the faces beside the edges: make it smaller."
+
+
+def _too_much(base, faces, near=(), many=MANY):
     """Not a feature under the fillet: the far side of a wall the radius is thicker than (a flat
     face facing the opposite way to a face the edge joins), or more faces or area than a boss or
     cut has (a handful of faces, a small part of the part's area)."""
     try:
-        if len(faces) > 24 or sum(f.Area for f in faces) > 0.25 * base.Area:
+        if len(faces) > many or sum(f.Area for f in faces) > 0.25 * base.Area:
             return True
         flats = [n for n in (_normal(f) for f in near) if n is not None]
         for f in faces:
@@ -451,6 +548,82 @@ def _defeat_memo_on():
         return True
 
 
+PIECE_PROP = "CleanedByPiece"
+_PIECE = [False]        # set while a feature that has PIECE_PROP builds
+
+
+def use_piece(obj):
+    """This new fillet takes features out by their outlines (switch FilletCleanPiece, on). Never a fillet that was there
+    before, not even when it is edited: the edges come out in another order, and a chamfer after it that names Edge112
+    would sit on another hole, without a message."""
+    try:
+        if "KeepFeatures" not in obj.PropertiesList or not App.ParamGet(_FW_PARAMS).GetBool("FilletCleanPiece", True):
+            return
+        if PIECE_PROP not in obj.PropertiesList:
+            obj.addProperty("App::PropertyBool", PIECE_PROP, "Fillet Options",
+                            "Features under the fillet are taken out by their outlines (quicker)")
+            obj.setEditorMode(PIECE_PROP, 2)
+        setattr(obj, PIECE_PROP, True)
+    except Exception as _fw_err:
+        _fw_log("setbackfillet.py:use_piece", _fw_err)
+
+
+def _take_out(base, faces):
+    """base.defeaturing(faces), by the features' outlines where that can be done: OpenCascade goes through the whole
+    part for every feature (20 countersinks of an 806-face plate: 22 s, and a minute with the window's own work)."""
+    if _PIECE[0]:
+        try:
+            out = _without_outlines(base, faces)
+            if out is not None:
+                return out
+        except Exception as _fw_err:
+            _fw_log("setbackfillet.py:take_out", _fw_err)
+    return base.defeaturing(faces)
+
+
+def _without_outlines(base, faces, whole=False, near=()):
+    """The part without these faces, where each feature they make stands inside the faces round it: those faces lose the
+    feature's outline, and all others stay as they are, in their order. None when a feature runs over an edge.
+    whole: the rest of each feature goes too (the bore under a countersink), up to those outlines, but none of near."""
+    import Part
+    from . import soundshape
+    if len(base.Solids) != 1:
+        return None
+    base = base.Solids[0]
+
+    def held(face, places):
+        return any(face.isSame(f) for f in places.get(face.hashCode(), ()))
+    taken, kept = {}, {}
+    for f in faces:
+        taken.setdefault(f.hashCode(), []).append(f)
+    for f in near:
+        kept.setdefault(f.hashCode(), []).append(f)
+    faces, outlines, seen = list(faces), [], set()
+    for f in faces:                             # grows on the way
+        for e in f.Edges:
+            for g in base.ancestorsOfType(e, Part.Face):
+                if held(g, taken):
+                    continue
+                wire = next(w for w in g.Wires if any(e.isSame(x) for x in w.Edges))
+                if wire.isSame(g.OuterWire):
+                    if not whole or held(g, kept) or len(faces) >= 200:
+                        return None
+                    taken.setdefault(g.hashCode(), []).append(g)
+                    faces.append(g)
+                elif (g.hashCode(), wire.hashCode()) not in seen:
+                    seen.add((g.hashCode(), wire.hashCode()))
+                    outlines.append((g, wire))
+    outlines = [(g, w) for g, w in outlines if not held(g, taken)]
+    if not outlines or whole and _too_much(base, faces, near, len(faces)) \
+            or not all(any(held(h, taken) for h in base.ancestorsOfType(x, Part.Face)) for _g, w in outlines for x in w.Edges):
+        return None
+    out = base.removeShape(faces + [w for _g, w in outlines])
+    if out.isNull() or len(out.Solids) != 1 or not out.isClosed() \
+            or len(out.Faces) != len(base.Faces) - len(faces) or not soundshape.sound(out):
+        return None
+    return out.Solids[0]
+
+
 def _defeature(base, faces):
     """base.defeaturing(faces), remembered: a Fillet rebuilds several times while its page is open
     (preview, the hair-less retries, every radius typed, OK) and OpenCascade's defeaturing of the
@@ -460,7 +633,7 @@ def _defeature(base, faces):
     if not _defeat_memo_on():
         if quick_skip("keep"):
             raise RuntimeError("Keep features is worked out on OK.")
-        return base.defeaturing(faces)
+        return _take_out(base, faces)
     try:
         all_faces = base.Faces
         nums = []
@@ -469,11 +642,12 @@ def _defeature(base, faces):
             if k is None:
                 if quick_skip("keep"):
                     raise RuntimeError("Keep features is worked out on OK.")
-                return base.defeaturing(faces)
+                return _take_out(base, faces)
             nums.append(k)
-        key = (base.hashCode(), round(base.Volume, 6), len(all_faces), tuple(sorted(nums)))
+        key = (base.hashCode(), round(base.Volume, 6), len(all_faces), tuple(sorted(nums)),
+               _PIECE[0])       # the two ways give the edges in another order: a fillet must get its own
     except Exception:
-        return base.defeaturing(faces)
+        return _take_out(base, faces)
     hit = _DEFEAT.get(key)
     if hit is not None and not hit[0].isSame(base):
         hit = None                      # another part at the same address: work it out again
@@ -486,7 +660,7 @@ def _defeature(base, faces):
     if quick_skip("keep"):
         raise RuntimeError("Keep features is worked out on OK.")
     try:
-        got = base.defeaturing(faces)
+        got = _take_out(base, faces)
     except Exception as err:
         _remember(key, (base, "err", str(err)))
         raise
@@ -500,19 +674,26 @@ def _remember(key, row):
         _DEFEAT.pop(next(iter(_DEFEAT)))
 
 
-def without_features(base, pairs):
-    """(base with the engulfed features taken out, pairs on its edges); unchanged when none."""
+def without_features(base, pairs, rounds=False):
+    """(base with the engulfed features taken out, pairs on its edges); unchanged when none. rounds: the sizes are radii."""
+    from . import keepover
+    if keepover.active():
+        return keepover.without_pairs(base, pairs, rounds)
     source_edges = base.Edges
     edges = [source_edges[i - 1] for i, r in pairs]
     seeds = engulfed_faces(base, edges, [r for i, r in pairs], whole=False)
     if not seeds:
         return base, pairs
-    if _IN_KEEP[0] and QUICK[0] and _lean_on() and not _memo_holds(base):
+    if _IN_KEEP[0] and QUICK[0] and _lean_on() and not _memo_holds(base) \
+            and not (_PIECE[0] and base.countElement("Face") <= 200):       # by their outlines: quick on a small part
         # the preview skips the defeaturing anyway (worked out on OK): finding the whole
         # features to take off (3 s a pick on an 806-face plate) was thrown away
         quick_skip("keep")
         raise RuntimeError("Keep features is worked out on OK.")
+    if len(seeds) > MANY:
+        raise RuntimeError(TOO_LARGE)       # _too_much says so of every try below; finding the whole features took 1 s
     import Part
+    from . import soundshape
     near = [f for e in edges for f in base.ancestorsOfType(e, Part.Face)]
     clean = None
     too_big = True          # pkg429: every try reached the part's own walls, not a feature
@@ -528,7 +709,13 @@ def without_features(base, pairs):
                     and ring[0].isClosed() and isinstance(ring[0].Curve, Part.Circle)
                     and any(ring[0].isSame(e) for wall in seeds for e in wall.Edges)):
                 first.append(face)
-    for faces in (first, whole) if len(first) < len(whole) else (first,):
+    if _PIECE[0] and _IN_KEEP[0]:
+        # Keep features puts back what was taken, all of it or a part: whole features go by their outlines, at once
+        try:
+            clean = _without_outlines(base, seeds, True, near)
+        except Exception as _fw_err:
+            _fw_log("setbackfillet.py:outlines", _fw_err)
+    for faces in () if clean is not None else (first, whole) if len(first) < len(whole) else (first,):
         if _too_much(base, faces, near):
             # a radius reaching the part's own walls (R10 round a shelled 8 mm flange took its
             # inside walls and bottom): OpenCascade's defeaturing of those never came back and
@@ -539,7 +726,7 @@ def without_features(base, pairs):
             got = _defeature(base, faces)
         except Exception:
             continue
-        if got is None or got.isNull() or not got.isValid() or abs(got.Volume - base.Volume) < 1e-9:
+        if got is None or got.isNull() or not soundshape.sound(got) or abs(got.Volume - base.Volume) < 1e-9:
             continue
         clean = got
         break
@@ -547,7 +734,7 @@ def without_features(base, pairs):
         if too_big:
             # pkg429: the size runs past the faces beside the edge (Chamfer 60 mm on a 40 x 30 x 20
             # block said "features under the fillet" on the Chamfer page)
-            raise RuntimeError("The size is too large for the faces beside the edges: make it smaller.")
+            raise RuntimeError(TOO_LARGE)
         raise RuntimeError("The features under the edges could not be taken out: tick Keep features.")
     if len(clean.Solids) == 1:
         clean = clean.Solids[0]
@@ -557,9 +744,19 @@ def without_features(base, pairs):
         e = source_edges[i - 1]
         m = e.valueAt((e.FirstParameter + e.LastParameter) / 2.0)
         for k, g in enumerate(clean_edges, 1):
-            if g.distToShape(Part_vertex(m))[0] < 1e-6:
+            if _goes_through(g, m):
                 out[k] = r
     return clean, sorted(out.items())
+
+
+def _goes_through(edge, point):
+    """The point is on the edge. Its box is asked first: the distance to each edge of an 806-face plate took 1 s."""
+    box = edge.BoundBox
+    if box.isValid():
+        box.enlarge(1e-3)
+        if not box.isInside(point):
+            return False
+    return edge.distToShape(Part_vertex(point))[0] < 1e-6
 
 
 def Part_vertex(p):
@@ -588,6 +785,7 @@ def mitre_corners(base, pairs, skip=()):
             if kind == "Vertex":
                 incident.setdefault(index, []).append((i, edge))
     out = []
+    used = {}
     for index, v in enumerate(base.Vertexes, 1):
         linked = incident.get(index)
         if not linked or any((v.Point - x.Point).Length < 1e-7 for x in skip):
@@ -601,7 +799,9 @@ def mitre_corners(base, pairs, skip=()):
         if all(abs(abs(a.dot(b)) - 1) < 1e-6 for a in pd for b in pd):
             continue        # tangent (one smooth run of edges): no mitre
         reach = ROUND_REACH * max(radius[i] for i in picked)
-        if any(reach >= e.Length - 1e-9 for e in edges):
+        for i in picked:
+            used[i] = used.get(i, 0.0) + reach      # a corner at each end shares the edge
+        if any(max(reach, used.get(i, 0.0)) >= e.Length - 1e-9 for i, e in linked):
             raise RuntimeError("Round corners: an edge at a corner is shorter than %s the radius."
                                % ROUND_REACH)
         out.append((v, dirs, [reach] * len(dirs)))
@@ -611,7 +811,7 @@ def mitre_corners(base, pairs, skip=()):
 def _edge_on(shape, edge):
     """The index (1-based) of shape's edge that edge lies on (by its middle), else None."""
     m = edge.valueAt((edge.FirstParameter + edge.LastParameter) / 2.0)
-    return next((k for k, g in enumerate(shape.Edges, 1) if g.distToShape(Part_vertex(m))[0] < 1e-6), None)
+    return next((k for k, g in enumerate(shape.Edges, 1) if _goes_through(g, m)), None)
 
 
 def ordered_fillet(base, pairs, first):
@@ -705,7 +905,7 @@ def _separate_corners(base, solids, pairs, setbacks, round_corners, corners):
             if len(out.Solids) != 1 or not out.isValid():
                 raise RuntimeError("The corner could not be made on the selected solid.")
             solids[k] = out.Solids[0]
-    return Part.makeCompound(solids)
+    return bodynames.compound(solids)
 
 
 def setback_fillet(base, pairs, setbacks, round_corners=False, corners=()):
@@ -723,7 +923,7 @@ def setback_fillet(base, pairs, setbacks, round_corners=False, corners=()):
     skip = [v for v, _rows in setbacks]
     if round_corners:
         for vertex, dirs, dists in mitre_corners(base, pairs, skip):
-            out = setback_corner(out, vertex, dirs, dists)
+            out = _rounded(out, base, vertex, dirs, dists)
             skip.append(vertex)
     radius = dict(pairs)
     for vertex in rounds:
@@ -735,7 +935,7 @@ def setback_fillet(base, pairs, setbacks, round_corners=False, corners=()):
         if not picked:
             continue
         reach = ROUND_REACH * max(picked)
-        out = setback_corner(out, vertex, [_away(e, vertex) for e in edges], [reach] * len(edges))
+        out = _rounded(out, base, vertex, [_away(e, vertex) for e in edges], [reach] * len(edges))
     radius = dict(pairs)
     for vertex, rows in setbacks:
         dirs, dists = [], []
@@ -753,17 +953,28 @@ def setback_fillet(base, pairs, setbacks, round_corners=False, corners=()):
     return out
 
 
+def _rounded(solid, base, vertex, dirs, dists):
+    """The corner at vertex run round: the exact blend where it applies, else the filled patch."""
+    out = round_corner(solid, base, vertex, dists[0] / ROUND_REACH)
+    if out is not None:
+        return out
+    out = setback_corner(solid, vertex, dirs, dists)
+    if solid.Volume < base.Volume and out.cut(base).Volume > 1e-6:
+        raise RuntimeError("Round corners could not be made at this corner.")
+    return out
+
+
 def _clean(base, pairs, setbacks):
     """Keep features off: the base without its engulfed features, with the picked edges and
     setback corners found again on it."""
-    clean, new_pairs = without_features(base, pairs)
+    clean, new_pairs = without_features(base, pairs, True)
     if clean is base:
         return base, pairs, setbacks
     old_to_new = {}
     for i, r in pairs:
         e = base.Edges[i - 1]
         m = e.valueAt((e.FirstParameter + e.LastParameter) / 2.0)
-        k = next((k for k, g in enumerate(clean.Edges, 1) if g.distToShape(Part_vertex(m))[0] < 1e-6), None)
+        k = next((k for k, g in enumerate(clean.Edges, 1) if _goes_through(g, m)), None)
         old_to_new[i] = k
     out = []
     for vertex, rows in setbacks:
@@ -825,24 +1036,9 @@ class SetbackFilletFeature:
         if "SetbackDistances" not in props:
             obj.addProperty("App::PropertyFloatList", "SetbackDistances", "Setback Parameters",
                             "Setback distances, in mm, in the order of SetbackEdges")
-        if "PartialStart" not in props:
-            for end in ("Start", "End"):
-                obj.addProperty("App::PropertyEnumeration", "Partial" + end, "Partial Edge Parameters",
-                                "%s condition of a partial edge fillet" % end)
-                setattr(obj, "Partial" + end, list(PARTIAL_CONDITIONS))
-                obj.addProperty("App::PropertyFloat", "Partial%sValue" % end, "Partial Edge Parameters",
-                                "%s offset: a distance in mm, or a percentage of the edge" % end)
-            obj.addProperty("App::PropertyBool", "PartialFlip", "Partial Edge Parameters",
-                            "Measure from the edge's other end")
-        if "PartialStartRef" not in props:
-            # features-481: SolidWorks' Reference Offset (SW read 040b, FE-10): the end is where a vertex, a point,
-            # a plane or a flat face meets the edge
-            for end in ("Start", "End"):
-                kept = str(getattr(obj, "Partial" + end, "None") or "None")
-                setattr(obj, "Partial" + end, list(PARTIAL_CONDITIONS))
-                setattr(obj, "Partial" + end, kept if kept in PARTIAL_CONDITIONS else "None")
-                obj.addProperty("App::PropertyLinkSub", "Partial%sRef" % end, "Partial Edge Parameters",
-                                "%s reference of a Reference Offset: a vertex, a point, a plane or a flat face" % end)
+        setup_partial(obj)
+        from . import keepover
+        keepover.setup(obj, "Fillet Options")
         if "SetbackRefs" not in props:
             # the setback and corner names as a link, so FreeCAD renames them with the part
             obj.addProperty("App::PropertyLinkSub", "SetbackRefs", "Setback Parameters",
@@ -853,8 +1049,7 @@ class SetbackFilletFeature:
             obj.setEditorMode("SetbackRefNames", 2)
 
     def execute(self, obj):
-        if "PartialStart" not in obj.PropertiesList or "SetbackRefs" not in obj.PropertiesList \
-                or "PartialStartRef" not in obj.PropertiesList:
+        if "StopAtTangent" not in obj.PropertiesList or "SetbackRefs" not in obj.PropertiesList:
             self.setup(obj)
         follow_names(obj)
         page = _page_quick_target(obj) if not QUICK[0] else None
@@ -862,9 +1057,12 @@ class SetbackFilletFeature:
             QUICK[0] = True
             skipped = set(SKIPPED)
             SKIPPED.clear()
+        _PIECE[0] = bool(getattr(obj, PIECE_PROP, False))
+        from . import keepover
         try:
-            whole = self._execute(obj)
+            whole = keepover.on(self._execute)(obj)
         finally:
+            _PIECE[0] = False
             if page:
                 QUICK[0] = False
                 # what this build left for OK must reach the page too, or OK could keep a quick
@@ -876,8 +1074,7 @@ class SetbackFilletFeature:
                 except Exception as _fw_err:
                     _fw_log("setbackfillet.py:sticky skipped", _fw_err)
                 SKIPPED.update(skipped)
-        base = obj.BaseFeature.Shape
-        obj.Shape = partial_edge(base, whole, self._pairs, *partial_span(obj))
+        obj.Shape = whole
 
     def _execute(self, obj):
         from . import multiradius
@@ -889,7 +1086,6 @@ class SetbackFilletFeature:
         if not subs and getattr(obj, "UseAllEdges", False):
             subs = [""]
         pairs = multiradius.edge_radii(base, source.Shape, subs, list(obj.ItemRadii), obj.Radius.Value)
-        self._pairs = list(pairs)
         shape = source.Shape
         rows = {}
         for key, s in zip(obj.SetbackEdges, obj.SetbackDistances):
@@ -936,18 +1132,57 @@ class SetbackFilletFeature:
             i = _corner_reference(base, g, "Edge")
             if i is not None:
                 corners.append((vertex, i))
+
+        def make(some):
+            if some is None:
+                return self._build(obj, base, pairs, setbacks, corners)
+            if setbacks:
+                raise RuntimeError("Setback corners need whole edges. Clear the partial offsets or the setback vertices.")
+            return self._build(obj, base, [(i, r) for i, r in pairs if i in some], [],
+                               [(v, c) for v, c in corners if c == "round" or c in some])
+
+        def finish(shape, spans):
+            """Round corners where a partial edge runs right up to the corner."""
+            for vertex, dirs, dists in mitre_corners(base, pairs) if obj.RoundCorners else ():
+                meet = [i for i in dict(pairs) if any((v.Point - vertex.Point).Length < 1e-7 for v in base.Edges[i - 1].Vertexes)]
+
+                def reaches(i):
+                    e, (a, b) = base.Edges[i - 1], spans.get(i, (0.0, 1.0))
+                    if (e.valueAt(e.FirstParameter) - vertex.Point).Length > 1e-7:
+                        a, b = 1.0 - b, 1.0 - a
+                    return a < 1e-9 and b * e.Length > dists[0]
+                if any(i in spans for i in meet) and all(reaches(i) for i in meet):
+                    shape = _rounded(shape, base, vertex, dirs, dists)
+            return shape
+
+        def build():
+            return with_partial(obj, base, source.Shape, subs, dict(pairs), make, finish, obj.StopAtTangent)
+        if setbacks or corners or obj.RoundCorners or not obj.KeepFeatures or is_partial(obj):
+            return build()
+        if obj.StopAtTangent:
+            from . import ownround
+            if len(ownround._run(base, [base.Edges[i - 1] for i, _r in pairs])) > len(pairs):
+                return build()
+        return multiradius.by_its_own(obj, base, pairs, build)
+
+    def _build(self, obj, base, pairs, setbacks, corners):
+        from . import keepover
         if not obj.KeepFeatures:
+            whole = base
             base, pairs, setbacks = _clean(base, pairs, setbacks)
             corners = [(next((x for x in base.Vertexes if (x.Point - v.Point).Length < 1e-7), v),
                         c if c == "round" else _edge_on(base, obj.BaseFeature.Shape.Edges[c - 1]))
                        for v, c in corners]
-            return setback_fillet(base, pairs, setbacks, obj.RoundCorners, corners)
+            out = setback_fillet(base, pairs, setbacks, obj.RoundCorners, corners)
+            return keepover.put_back(whole, base, out, False) if keepover.active() and base is not whole else out
         try:
             kept = keep_features(base, pairs, setbacks, obj.RoundCorners, corners, obj)
+        except keepover.Refused:
+            raise
         except Exception:
             kept = None
-        # no feature in reach (or it could not be taken off and put back): FreeCAD's own fillet
-        return kept if kept is not None else setback_fillet(base, pairs, setbacks, obj.RoundCorners, corners)
+        # no feature in reach, or it could not be taken off and put back
+        return kept if kept is not None else _round_now(base, pairs, setbacks, obj.RoundCorners, corners)
 
     # (these three sat after keep_features' return, inside that function, so the feature never had
     # them: an opened file did not get the newer properties until its first rebuild)
@@ -1023,6 +1258,55 @@ def follow_names(obj):
             _fw_log("setbackfillet.py:follow_names", _fw_err)
 
 
+def setup_partial(obj):
+    """The Partial Edge Parameters of a fillet or an Offset Face chamfer."""
+    props = obj.PropertiesList
+    if "PartialStart" not in props:
+        for end in ("Start", "End"):
+            obj.addProperty("App::PropertyEnumeration", "Partial" + end, "Partial Edge Parameters",
+                            "%s condition of a partial edge fillet" % end)
+            setattr(obj, "Partial" + end, list(PARTIAL_CONDITIONS))
+            obj.addProperty("App::PropertyFloat", "Partial%sValue" % end, "Partial Edge Parameters",
+                            "%s offset: a distance in mm, or a percentage of the edge" % end)
+        obj.addProperty("App::PropertyBool", "PartialFlip", "Partial Edge Parameters",
+                        "Measure from the edge's other end")
+    if "PartialStartRef" not in props:
+        # features-481: SolidWorks' Reference Offset (SW read 040b, FE-10): the end is where a vertex, a point,
+        # a plane or a flat face meets the edge
+        for end in ("Start", "End"):
+            kept = str(getattr(obj, "Partial" + end, "None") or "None")
+            setattr(obj, "Partial" + end, list(PARTIAL_CONDITIONS))
+            setattr(obj, "Partial" + end, kept if kept in PARTIAL_CONDITIONS else "None")
+            obj.addProperty("App::PropertyLinkSub", "Partial%sRef" % end, "Partial Edge Parameters",
+                            "%s reference of a Reference Offset: a vertex, a point, a plane or a flat face" % end)
+    if "PartialItems" not in props:
+        obj.addProperty("App::PropertyStringList", "PartialItems", "Partial Edge Parameters",
+                        "The offsets of each item that has its own, in the order of Base")
+        obj.setEditorMode("PartialItems", 2)
+    if "StopAtTangent" not in props:
+        obj.addProperty("App::PropertyBool", "StopAtTangent", "Partial Edge Parameters",
+                        "Tangent propagation off: only the picked edges, not the tangent edges they run into")
+        obj.setEditorMode("StopAtTangent", 2)
+
+
+def partial_row(start, end, flip):
+    """One item's own offsets as PartialItems keeps them: start and end are (condition, value)."""
+    return "%s;%.10g;%s;%.10g;%d" % (start[0], start[1], end[0], end[1], bool(flip))
+
+
+def partial_of_row(text):
+    """((condition, value), (condition, value), flip) of a PartialItems row, or None for the common offsets."""
+    try:
+        a, x, b, y, flip = text.split(";")
+        return ((a, float(x)), (b, float(y)), flip == "1") if a in PARTIAL_CONDITIONS and b in PARTIAL_CONDITIONS else None
+    except ValueError:
+        return None
+
+
+def is_partial(obj):
+    return any(str(getattr(obj, "Partial" + end, "None") or "None") != "None" for end in ("Start", "End"))
+
+
 def partial_span(obj):
     """(start, end) of a partial edge fillet as fractions of the edge (0 and 1: the whole edge)."""
     out = []
@@ -1044,9 +1328,11 @@ def _reference_shape(obj, link):
         target, subs = link[0], [s for s in (link[1] or []) if s]
         shape = Part.getShape(target, subs[0] if subs else "", needSubElement=bool(subs), noElementMap=True)
         body = obj.getParentGeoFeatureGroup()
-        if body is not None and not body.getGlobalPlacement().isIdentity():
+        if body is not None and target.getParentGeoFeatureGroup() is not body:
+            # the shape comes in the coordinates of what holds the reference
+            holder = target.getGlobalPlacement().multiply(target.Placement.inverse())
             shape = shape.copy()
-            shape.Placement = body.getGlobalPlacement().inverse().multiply(shape.Placement)
+            shape.Placement = body.getGlobalPlacement().inverse().multiply(holder).multiply(shape.Placement)
         return None if shape.isNull() else shape
     except Exception as _fw_err:
         _fw_log("setbackfillet.py:reference", _fw_err)
@@ -1088,51 +1374,139 @@ def _fraction(edge, kind, value):
     return 0.0
 
 
-def partial_edge(base, whole, pairs, start, end, flip):
-    """SolidWorks' Partial Edge Parameters: the fillet of the one picked edge runs only between
-    the start and end offsets along it (from the edge's start vertex, or its other end with flip),
-    the rest of the edge left sharp. The whole fillet is made, and the part's material it took off
-    outside that stretch is put back. Several edges, or no condition: the fillet as it is."""
-    if (start[0] == "None" and end[0] == "None") or len(pairs) != 1:
-        return whole
+def _spans(obj, base, source, subs):
+    """{edge index in base: (from, to)}, the stretch (0 to 1) of every picked edge that has offsets."""
+    from . import multiradius
+    common = partial_span(obj)
+    rows = list(getattr(obj, "PartialItems", []))
+    out = {}
+    for k, sub in enumerate(subs):
+        if not sub.split(".")[-1].startswith("Edge"):
+            continue            # a face's edges are done whole
+        start, end, flip = common
+        own = partial_of_row(rows[k]) if k < len(rows) else None
+        if own is not None:
+            start, end = ((c[0], _reference_shape(obj, getattr(obj, "Partial%sRef" % which, None)))
+                          if c[0] == "Reference" else c for which, c in (("Start", own[0]), ("End", own[1])))
+            flip = own[2]
+        if start[0] == "None" and end[0] == "None":
+            continue
+        index = multiradius.edge_radii(base, source, [sub], [], 1.0)[0][0]
+        edge = base.Edges[index - 1]
+        if edge.isClosed():
+            raise RuntimeError("Partial Edge Parameters need an edge with two ends. Take the closed edge out of the list.")
+        a = _end_fraction(edge, start, "start", flip)
+        b = 1.0 - _end_fraction(edge, end, "end", flip)
+        if flip:
+            a, b = 1.0 - b, 1.0 - a
+        if b - a < 1e-6:
+            raise RuntimeError("The start and end offsets overlap: the partial fillet has no length.")
+        if a > 1e-9 or b < 1.0 - 1e-9:
+            out[index] = (a, b)
+    return out
+
+
+def _across(edge, at, reach):
+    """A disc square to the edge at a fraction of it."""
     import Part
-    edge = base.Edges[pairs[0][0] - 1]
-    radius = float(pairs[0][1])
-    a = _end_fraction(edge, start, "start", flip)
-    b = 1.0 - _end_fraction(edge, end, "end", flip)
-    if flip:
-        a, b = 1.0 - b, 1.0 - a
-    if b - a < 1e-6:
-        raise RuntimeError("The start and end offsets overlap: the partial fillet has no length.")
-    if a <= 1e-9 and b >= 1.0 - 1e-9:
-        return whole
+    u = edge.FirstParameter + (edge.LastParameter - edge.FirstParameter) * at
+    return Part.Face(Part.Wire(Part.makeCircle(reach, edge.valueAt(u), edge.tangentAt(u))))
+
+
+def _stretch(edge, a, b):
+    """The edge between two fractions of it, a hair short of them."""
+    hair = min(1e-3 / edge.Length, 0.01 * (b - a))
     u0, u1 = edge.FirstParameter, edge.LastParameter
-    reach = 3.0 * radius + 1.0
+    return edge.Curve.toShape(u0 + (u1 - u0) * (a + hair), u0 + (u1 - u0) * (b - hair))
 
-    def tube(t0, t1):
-        piece = edge.Curve.toShape(u0 + (u1 - u0) * t0, u0 + (u1 - u0) * t1)
-        p = piece.valueAt(piece.FirstParameter)
-        d = piece.tangentAt(piece.FirstParameter)
-        ring = Part.Wire(Part.makeCircle(reach, p, d))
-        pipe = Part.Wire(piece).makePipeShell([ring], True, True)
-        return pipe
 
-    taken = base.cut(whole)
-    keep = []
-    for t0, t1 in ((0.0, a), (b, 1.0)):
-        if t1 - t0 > 1e-9:
-            keep.append(taken.common(tube(t0, t1)))
-    out = whole
-    for k in keep:
-        if k.Volume > 1e-9:
-            out = out.fuse(k)
+def _contact(base, edge, size):
+    """How far from the edge a fillet of radius size (or a chamfer) reaches, with room to spare."""
+    import Part
     try:
-        out = out.removeSplitter()
+        m = edge.valueAt((edge.FirstParameter + edge.LastParameter) / 2.0)
+        n1, n2 = (f.normalAt(*f.Surface.parameter(m)) for f in base.ancestorsOfType(edge, Part.Face))
+        return max(3.0 * size, 1.5 * size * math.tan(n1.getAngle(n2) / 2.0)) + 1.0
+    except Exception:
+        return 3.0 * size + 1.0
+
+
+def _run_on(shape, picks):
+    """{edge index: {0.0 or 1.0: [index, ...]}}, the sharp edges that run on tangent from the ends of the picks."""
+    from . import conicfillet
+    out = {}
+    for i in picks:
+        edge = shape.Edges[i - 1]
+        neighbours = conicfillet._tangent_neighbours(shape, [edge])
+        for v in edge.Vertexes:
+            away = conicfillet._direction_at(edge, v) * -1
+            on = [shape.findSubShape(g)[1] for g in neighbours(v)
+                  if conicfillet._direction_at(g, v).getAngle(away) < 1e-3 and conicfillet._sharp(shape, g)]
+            if on:
+                first = (edge.valueAt(edge.FirstParameter) - v.Point).Length < (edge.valueAt(edge.LastParameter) - v.Point).Length
+                out.setdefault(i, {})[0.0 if first else 1.0] = on
+    return out
+
+
+def with_partial(obj, base, source, subs, sizes, make, finish=None, stop=False):
+    """SolidWorks' Partial Edge Parameters: make(None) is base with every item filleted (or chamfered),
+    make([edge index, ...]) with only those edges. Each picked edge keeps its work only between its own start
+    and end offsets, the rest of it left sharp. sizes: {edge index in base: size} of all the items' edges.
+    finish(shape, {edge index: (from, to)}) has the last word on a partial result.
+    stop: Tangent propagation is off, so nothing runs on along the edges tangent to the picked ones."""
+    import Part
+    from BOPTools import SplitAPI
+    spans = _spans(obj, base, source, subs) if is_partial(obj) or any(getattr(obj, "PartialItems", [])) else {}
+    ends = _run_on(base, sizes) if stop or spans else {}
+
+    def joints(i, others):
+        """The ends of edge i where its work must not run on: into one of others, or out of the picks."""
+        return [(i, t) for t, on in ends.get(i, {}).items() if any(j in others or stop and j not in sizes for j in on)]
+    if not spans and not any(joints(i, ()) for i in ends):
+        return make(None)
+
+    def keep(out, done, ats, kept):
+        """out with the work that done has along kept, cut off square at the fractions ats of the edges."""
+        discs = [_across(base.Edges[i - 1], t, _contact(base, base.Edges[i - 1], sizes[i])) for i, t in ats]
+        for work, join in ((base.cut(done), "cut"), (done.cut(base), "fuse")):
+            if work.Volume < 1e-9:
+                continue
+            pieces = SplitAPI.slice(work, discs, "Split") if discs else work
+            parts = [x for x in pieces.Solids if x.distToShape(kept)[0] < 1e-6]
+            if parts:
+                out = getattr(out, join)(parts)
+        return out
+    rest = [i for i in sizes if i not in spans]
+    out = base
+    if rest:
+        done = make(rest if spans else None)
+        ats = [at for i in rest for at in joints(i, spans)]
+        out = keep(base, done, ats, Part.makeCompound([_stretch(base.Edges[i - 1], 0.0, 1.0) for i in rest])) if ats else done
+    for i, (a, b) in spans.items():
+        ats = [(i, a)] * (a > 0.0) + [(i, b)] * (b < 1.0) + joints(i, sizes)
+        out = keep(out, make([i]), ats, _stretch(base.Edges[i - 1], a, b))
+    if finish is not None:
+        out = finish(out, spans)
+    try:
+        out = tidy(out)
     except Exception as _fw_err:
         _fw_log("setbackfillet.py:partial", _fw_err)
     if len(out.Solids) == 1:
         out = out.Solids[0]
+    if out.isNull() or not out.isValid() or len(out.Solids) != len(base.Solids):
+        raise RuntimeError("The partial edges could not be made at these sizes and offsets.")
     return out
+
+
+def _round_now(base, pairs, setbacks, round_corners, corners):
+    """setback_fillet, but past a cut that could not be taken off: FreeCAD's own fillet closes a bit of one now and then, and
+    looks sound. Older parts keep theirs, and the live preview of a big part leaves it for OK."""
+    from . import filletrescue, keepover
+    if keepover.active() and not setbacks and not corners and not (QUICK[0] and base.countElement("Face") > 200):
+        out = filletrescue.over_cuts(base, pairs)
+        if out is not None:
+            return out
+    return setback_fillet(base, pairs, setbacks, round_corners, corners)
 
 
 def keep_features(base, pairs, setbacks, round_corners, corners, obj):
@@ -1149,7 +1523,11 @@ def keep_features(base, pairs, setbacks, round_corners, corners, obj):
     new_corners = [(next((x for x in clean.Vertexes if (x.Point - v.Point).Length < 1e-7), v),
                     c if c == "round" else _edge_on(clean, obj.BaseFeature.Shape.Edges[c - 1]))
                    for v, c in corners]
-    rounded = setback_fillet(clean, new_pairs, new_setbacks, round_corners, new_corners)
+    rounded = _round_now(clean, new_pairs, new_setbacks, round_corners, new_corners)
+    from . import keepover
+    if keepover.active():
+        out = keepover.put_back(base, clean, rounded)
+        return out if abs(out.Volume - base.Volume) > 1e-9 * base.Volume else None      # the round went with what was taken off
     added = base.cut(clean)
     taken = clean.cut(base)
     out = rounded
@@ -1158,12 +1536,13 @@ def keep_features(base, pairs, setbacks, round_corners, corners, obj):
     if taken.Volume > 1e-9:
         out = out.cut(taken)
     try:
-        out = out.removeSplitter()
+        out = tidy(out)
     except Exception as _fw_err:
         _fw_log("setbackfillet.py:540", _fw_err)
     if len(out.Solids) == 1:
         out = out.Solids[0]
-    if out.isNull() or not out.isValid():
+    from . import soundshape
+    if out.isNull() or not soundshape.sound(out):
         return None
     return out
 
@@ -1216,6 +1595,7 @@ class SetbackFilletView:
 
 def setup_new(obj):
     SetbackFilletFeature(obj)
+    obj.BossesReachDown = True
     if App.GuiUp:
         SetbackFilletView(obj.ViewObject)
     return obj
@@ -1230,6 +1610,7 @@ def new(body, name="Fillet"):
         _fw_log("setbackfillet.py:617", _fw_err)
     obj = body.newObject(TYPE, name)
     setup_new(obj)
+    use_piece(obj)
     if label:
         obj.Label = label
     return obj

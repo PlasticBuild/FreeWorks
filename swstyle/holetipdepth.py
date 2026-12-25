@@ -87,7 +87,8 @@ def post(hole, spec):
         cut = 0.0
         if str(getattr(hole, "HoleCutType", "None")) not in ("None", ""):
             try:
-                cut = float(hole.HoleCutDepth.Value)
+                from . import holespec
+                cut = holespec.head_floor(hole, spec)
             except Exception:
                 cut = 0.0
         if shoulder <= cut + 1e-3:

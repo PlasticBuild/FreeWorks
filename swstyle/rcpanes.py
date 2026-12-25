@@ -193,7 +193,8 @@ def _edit(dlg, obj):
             _fw_log("rcpanes.py:192", _fw_err)
         Gui.Selection.clearSelection()
         Gui.Selection.addSelection(obj.Document.Name, obj.Name)
-        Gui.getDocument(obj.Document.Name).setEdit(obj.Name, 0)
+        from . import contextbar
+        contextbar.edit_in_place(obj)
     return run
 
 
@@ -249,7 +250,8 @@ def visualization_menu(tree, pos):
     menu.setObjectName("SWToolMenu_Visualization")
     for key, label, run, enabled in asmmenu.component_items(comps[0]):
         if key == "HideComponents":
-            run = (lambda: [asmmenu.hide_show(c) for c in comps])
+            def run(on=not asmmenu.shown(comps[0])):
+                asmmenu.one_step(comps[0].Document, on, lambda: [asmmenu.hide_show(c) for c in comps])
         _add(menu, label, run, enabled)
     return menu
 

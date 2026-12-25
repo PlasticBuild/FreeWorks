@@ -40,6 +40,8 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import collections
+import hashlib
 import itertools
 import json
 import math
@@ -50,7 +52,7 @@ import FreeCADGui as Gui
 import Part
 from PySide import QtCore, QtWidgets
 
-from . import naming, wemember, wetrim
+from . import naming, wemember, wepick, weplace, weplates, werebuild, wetrim
 from . import pmboxes
 
 DEFINE_COMMAND = "SWStyle_WEDefineConnection"
@@ -79,6 +81,7 @@ NOT_PLANAR = "The primary reference must be a flat face or a plane."
 NO_SIMILAR = "No similar corners found."
 NOT_AT_CORNER = "Select a connection element inserted at a corner."
 OPEN_ELSEWHERE = "The connection element is open in another window. Close it before you insert it."
+GONE = "The part of the connection element %s is gone. The element can still be moved, but keeps its size."
 NONE_FOUND = "No connection elements found. Define one first."
 
 
@@ -145,7 +148,7 @@ def geom_of(obj, sub=""):
             return {"kind": "axis", "point": _l(pl.Base), "dir": _l(z), "center": _l(pl.Base)}
         return None
     try:
-        s = Part.getShape(obj, sub, needSubElement=True)
+        s = weplace.placed(Part.getShape(obj, sub, needSubElement=True), weplace.source_place(obj))
     except Exception as _fw_err:
         _fw_log("weconnection.py:150", _fw_err)
         return None
@@ -189,11 +192,11 @@ def target_item(obj, sub):
     g = geom_of(obj, sub)
     if g is None:
         return None
-    ref = wetrim.ref_of(obj) if sub.startswith("Face") else None
+    ref = weplates.tip_ref(obj) if sub.startswith("Face") else None
     if ref is not None:
         item = dict(g)
         item.update({"kind": "body", "ref": ref, "geom": g["kind"]})
-        return item
+        return wepick.keep(item, obj)
     return {"kind": "face", "obj": obj.Name, "sub": sub}
 
 
@@ -208,19 +211,21 @@ def resolve(doc, item, source=None):
     if body is None or body.Shape.isNull():
         return None
     best, best_d = None, None
+    item = wepick.now(item, body)
     p = _v(item["point"])
-    for f in body.Shape.Faces:
-        g = geom_of_shape(f)
-        if g is None or g["kind"] != item.get("geom"):
-            continue
-        if g["kind"] == "plane":
+    flat = item.get("geom") == "plane"
+    faces = wepick.facing(body.Shape.Faces, _v(item["normal"])) if flat else body.Shape.Faces
+    found = [g for g in map(geom_of_shape, faces) if g is not None and g["kind"] == item.get("geom")]
+    if not flat:
+        sizes = [abs(g.get("radius", 0) - item.get("radius", 0)) for g in found]
+        found = [g for g, off in zip(found, sizes) if off < min(sizes) + 1e-6]     # another size of pipe: the nearest
+    for g in found:
+        if flat:
             n = _v(item["normal"])
-            if _v(g["normal"]).dot(n) < 1 - 1e-6:
-                continue
             d = abs((_v(g["point"]) - p).dot(n)) * 1000 + (_v(g["center"]) - p).Length
         else:
             a = _v(item["dir"])
-            if abs(abs(_v(g["dir"]).dot(a)) - 1) > 1e-6 or abs(g.get("radius", 0) - item.get("radius", 0)) > 1e-6:
+            if abs(abs(_v(g["dir"]).dot(a)) - 1) > 1e-6:
                 continue
             w = _v(g["point"]) - p
             d = (w - a * w.dot(a)).Length * 1000 + abs(w.dot(a))
@@ -273,6 +278,18 @@ def _want(r, t, mate, flip, current):
     return d * -1.0 if flip else d
 
 
+def turning(refs):
+    """Which reference, 1 or 2, turns the element about the primary one's direction (None: neither). The other one's
+    Flip alignment has nothing left to flip."""
+    if not refs or refs[0] is None or refs[0]["kind"] != "plane":
+        return None
+    n = _v(refs[0]["normal"])
+    for k, r in enumerate(refs[1:3], 1):
+        if r is not None and abs(_v(r["normal"] if r["kind"] == "plane" else r["dir"]).dot(n)) < 1 - 1e-6:
+            return k
+    return None
+
+
 def solve(refs, targets, mates, flips, offsets):
     """The Placement taking an element (its references refs, in its own coordinates) onto targets.
     mates: Coincident for the primary reference, then the secondary and tertiary ones' mates."""
@@ -284,7 +301,8 @@ def solve(refs, targets, mates, flips, offsets):
     if r0["kind"] != "plane" or t0["kind"] != "plane":
         raise ValueError(NOT_PLANAR)
     w0 = _want(r0, t0, "Coincident", f0, None)
-    rot = App.Rotation(_v(r0["normal"]), w0)
+    from . import leastturn
+    rot = leastturn.onto(_v(r0["normal"]), w0)
     for r, t, m, f, _o in pairs[1:]:
         if r["kind"] != t["kind"]:
             raise ValueError("%s: a %s can't be %s to a %s" % (m, r["kind"], m.lower(), t["kind"]))
@@ -329,20 +347,22 @@ def solve(refs, targets, mates, flips, offsets):
     return App.Placement(V(*[float(x) for x in t]), rot)
 
 
-def end_solve(ref, end_face, base, end, flip, offset):
+def end_solve(ref, end_face, body, end, flip, offset):
     """End Connection: the element's primary face on the member's end face, its origin on the member's path
     and its X axis along the profile's."""
     t = geom_of_shape(end_face)
     if t is None or t["kind"] != "plane" or ref is None or ref["kind"] != "plane":
         raise ValueError(NOT_PLANAR)
+    base = wetrim.base_of(body)
     nt = _v(t["normal"])
     want = nt * (1.0 if flip else -1.0)
-    rot = App.Rotation(_v(ref["normal"]), want)
-    px = base.Placement.Rotation.multVec(V(1, 0, 0))
+    from . import leastturn
+    rot = leastturn.onto(_v(ref["normal"]), want)
+    px = wetrim.moved(body).Rotation.multVec(base.Placement.Rotation.multVec(V(1, 0, 0)))
     ang = _rot_about(want, rot.multVec(V(1, 0, 0)), px)
     if ang is not None:
         rot = App.Rotation(want, ang).multiply(rot)
-    p0, p1 = wetrim.line_of(base)
+    p0, p1 = wetrim.line_at(body)
     tip = p1 if end == 1 else p0
     tip = tip + nt * (_v(t["point"]) - tip).dot(nt)
     ne, pe = _v(ref["normal"]), _v(ref["point"])
@@ -375,11 +395,11 @@ def _solids(doc):
             continue
         try:
             s = o.Shape
+            if s.isNull() or not s.Solids:
+                continue
+            out.extend(weplace.solid_of(o).Solids)
         except Exception:
             continue
-        if s.isNull() or not s.Solids:
-            continue
-        out.extend(s.Solids)
     return out
 
 
@@ -432,14 +452,21 @@ def dimensions(doc):
 
 
 def set_dimension(doc, key, value):
+    """Gives a dimension of the element's part, opened to be read, a value. One that its size table drives lets go of
+    the table: the value typed on the page wins (the part itself is never saved from here)."""
     if ":" in key:
         name, _sep, k = key.rpartition(":")
         sk = doc.getObject(name)
         c = sk.Constraints[int(k)]
+        for path in ("Constraints[%s]" % k,) + (("Constraints." + c.Name,) if c.Name else ()):
+            if any(e[0].lstrip(".") == path for e in sk.ExpressionEngine):
+                sk.setExpression(path, None)
         unit = "deg" if c.Type == "Angle" else "mm"
         sk.setDatum(int(k), App.Units.Quantity("%r %s" % (float(value), unit)))
     else:
         name, _sep, prop = key.partition(".")
+        if any(e[0].lstrip(".") == prop for e in doc.getObject(name).ExpressionEngine):
+            doc.getObject(name).setExpression(prop, None)
         setattr(doc.getObject(name), prop, float(value))
 
 
@@ -528,7 +555,7 @@ class ConnectionDefinition:
         add("App::PropertyLinkSub", "Tertiary", GROUP, "Tertiary Reference")
         add("App::PropertyEnumeration", "TertiaryMate", GROUP, "Tertiary Reference mate")
         obj.TertiaryMate = list(MATES)
-        add("App::PropertyLinkList", "Propagate", GROUP, "Feature Propagation: features that cut the members")
+        add("App::PropertyLinkListGlobal", "Propagate", GROUP, "Feature Propagation: features that cut the members")
         add("App::PropertyString", "DimensionGroups", GROUP, "Dimension Groups (JSON)")
         obj.setEditorMode("DimensionGroups", 2)
         obj.DimensionGroups = "[]"
@@ -554,6 +581,7 @@ def _ff_icon(name, key=None):
 class _View:
     ICON = "link.svg"
     PANEL = None
+    TITLE = DEFINE_TITLE
 
     def __init__(self, vobj):
         vobj.Proxy = self
@@ -571,12 +599,11 @@ class _View:
         if mode != 0:
             return None
         obj = vobj.Object
-        panel = self.panel(obj)
-        if panel is None:
-            return False
-        obj.Document.openTransaction("Edit " + panel.TITLE)
+        # the step first: opening the page reads the element again and rebuilds the members, and Cancel could not
+        # take back what happened before the step began
+        obj.Document.openTransaction("Edit " + self.TITLE)
         try:
-            Gui.Control.showDialog(panel)
+            Gui.Control.showDialog(self.panel(obj))
         except BaseException:
             try:
                 obj.Document.abortTransaction()
@@ -670,7 +697,7 @@ class ConnectionElement:
         add("App::PropertyString", "CutMembers", GROUP, "Cut Scope: the members the features cut (JSON)")
         add("App::PropertyString", "CornerKey", GROUP, "The corner the element is at")
         add("App::PropertyBool", "TrimMembers", GROUP, "The element also trims the Cut Scope members")
-        add("App::PropertyLinkList", "Sources", GROUP, "The member shapes the targets are on")
+        add("App::PropertyLinkListGlobal", "Sources", GROUP, "The member shapes the targets are on")
         add("App::PropertyLinkListHidden", "Created", GROUP, "Objects made by this feature")
         add("App::PropertyString", "Outputs", GROUP, "Newest shape of each cut body (JSON)")
         for name in ("ElementShape", "ToolShape", "CutShape", "References", "Mates", "Targets", "Flips", "Offsets",
@@ -686,11 +713,15 @@ class ConnectionElement:
         obj.Proxy = self
 
     def execute(self, obj):
+        from . import wesuppress
+        if wesuppress.without(obj):
+            return
         pl = placement_of(obj)
         shape = obj.ElementShape
         if pl is None or shape.isNull():
             obj.Shape = Part.Shape()
             obj.CutShape = Part.Shape()
+            werebuild.check(obj)
             return
         s = shape.copy()
         s.transformShape(pl.toMatrix())
@@ -704,6 +735,10 @@ class ConnectionElement:
         if getattr(obj, "TrimMembers", False) and s.Solids:
             cut.append(s)                         # the element's own body trims the members too
         obj.CutShape = Part.makeCompound([Part.makeCompound(cut)]) if cut else Part.Shape()
+        werebuild.check(obj)
+
+    def onDocumentRestored(self, obj):
+        wepick.restored(obj)
 
     def dumps(self):
         return None
@@ -722,7 +757,7 @@ def _targets_geom(obj):
             continue
         src = None
         if item.get("kind") == "body":
-            src = next((s for s in sources if wetrim.ref_of(s) == item["ref"]), None)
+            src = next((s for s in sources if weplates.tip_ref(s) == item["ref"]), None)
         out.append(resolve(doc, item, src))
     return out
 
@@ -740,22 +775,21 @@ def placement_of(obj):
         doc = obj.Document
         body = None
         if item.get("kind") == "body":
-            body = next((s for s in obj.Sources if wetrim.ref_of(s) == item["ref"]), None) or \
+            body = next((s for s in obj.Sources if weplates.tip_ref(s) == item["ref"]), None) or \
                 wetrim.current_tip(doc, item["ref"])
-        base = wetrim.base_of(body)
-        if base is None:
+        if wetrim.base_of(body) is None:
             raise ValueError("End Connection: pick a member's end face.")
-        face, end = _end_face_of(body, base, targets[0])
-        return end_solve(refs[0], face, base, end, flips[0], offsets[0])
+        face, end = _end_face_of(body, targets[0])
+        return end_solve(refs[0], face, body, end, flips[0], offsets[0])
     mates = _load(obj.Mates, ["Coincident"] * 3)
     refs = (refs + [None] * 3)[:3]
     targets = (targets + [None] * 3)[:3]
     return solve(refs, targets, mates, flips, offsets)
 
 
-def _end_face_of(body, base, g):
+def _end_face_of(body, g):
     """The member's end face the target stands for, and which end it is."""
-    p0, p1 = wetrim.line_of(base)
+    p0, p1 = wetrim.line_at(body)
     c = _v(g["center"])
     end = 1 if (c - p1).Length < (c - p0).Length else 0
     face = None
@@ -857,7 +891,7 @@ def build(obj):
                 sources.append(tip)
     obj.Sources = sources
     obj.touch()
-    doc.recompute([obj])
+    werebuild.recompute(doc, [obj])
     obj.CornerKey = corner_key(obj)
     created, outputs = [], {}
     if not obj.CutShape.isNull():
@@ -876,6 +910,11 @@ def build(obj):
 
 class ViewProviderElement(_View):
     ICON = "box.svg"
+    TITLE = INSERT_TITLE
+
+    def onChanged(self, vobj, prop):
+        if prop == "Visibility":
+            weplates.on_visibility(vobj)
 
     def panel(self, obj):
         return InsertPanel(obj, False)
@@ -942,8 +981,7 @@ def corner_key(obj):
 
 def _away(doc, ref, corner):
     """The member's direction away from the corner (None for a member passing through)."""
-    base = wetrim.base_of(wetrim.current_tip(doc, ref))
-    a, b = wetrim.line_of(base)
+    a, b = wetrim.line_at(wetrim.current_tip(doc, ref, deleted=True))
     if ref in corner["ends"]:
         far = a if corner["ends"][ref] == 1 else b
         return (far - corner["point"]).normalize()
@@ -951,7 +989,7 @@ def _away(doc, ref, corner):
 
 
 def _line_dir(doc, ref):
-    a, b = wetrim.line_of(wetrim.base_of(wetrim.current_tip(doc, ref)))
+    a, b = wetrim.line_at(wetrim.current_tip(doc, ref, deleted=True))
     return (b - a).normalize()
 
 
@@ -971,19 +1009,68 @@ def _frame(d1, d2):
     return App.Rotation(m)
 
 
+_MEMO = collections.OrderedDict()       # what the similar-corner search found for shapes it has seen
+_MEMO_SIZE = 1000
+
+
+def _remember(key, make):
+    """make(), or what it gave the last time for the same key: the pattern page looks for the similar corners
+    after every click, and cutting and comparing the members takes seconds on a small frame already."""
+    if key in _MEMO:
+        _MEMO.move_to_end(key)
+        return _MEMO[key]
+    found = _MEMO[key] = make()
+    while len(_MEMO) > _MEMO_SIZE:
+        _MEMO.popitem(last=False)
+    return found
+
+
+def _print(shape):
+    """A key for a shape: the same for the same geometry, also after a rebuild made it again."""
+    return hashlib.sha1(shape.exportBrepToString().encode("utf-8", "replace")).hexdigest()
+
+
 def _near(doc, ref, point, radius, before):
-    tip = wetrim.current_tip(doc, ref, before)
-    return tip.Shape.common(Part.makeSphere(radius, point))
+    """(key, shape) of the member within radius of the point."""
+    tip = wetrim.current_tip(doc, ref, before).Shape
+    key = ("near", _print(tip), tuple(point), radius)
+    return key, _remember(key, lambda: tip.common(Part.makeSphere(radius, point)))
 
 
-def _alike(a, b, pl):
-    """True when shape a, moved by pl, is shape b."""
+def _marks(shape):
+    """Points that tell a shape from another: its corners, the middles of its edges and of its faces."""
+    return ([v.Point for v in shape.Vertexes],
+            [e.valueAt((e.FirstParameter + e.LastParameter) / 2.0) for e in shape.Edges],
+            [f.CenterOfMass for f in shape.Faces])
+
+
+def _same_marks(a, b, tol=1e-4):
+    for pa, pb in zip(_marks(a), _marks(b)):
+        if len(pa) != len(pb):
+            return False
+        left = list(pb)
+        for p in pa:
+            k = next((i for i, q in enumerate(left) if (p - q).Length < tol), None)
+            if k is None:
+                return False
+            del left[k]
+    return True
+
+
+def _compare(a, b, pl):
     a = a.copy()
     a.transformShape(pl.toMatrix())
     va, vb = a.Volume, b.Volume
     if abs(va - vb) > 1e-3 * max(vb, 1.0):
         return False
+    if abs(va - vb) <= 1e-6 * max(vb, 1.0) and abs(a.Area - b.Area) <= 1e-6 * max(b.Area, 1.0) and _same_marks(a, b):
+        return True
     return a.common(b).Volume > vb * (1 - 1e-4) - 1e-6
+
+
+def _alike(a, b, pl):
+    """True when shape a, moved by pl, is shape b (both as _near gives them)."""
+    return _remember(("alike", a[0], b[0], tuple(pl.toMatrix().A)), lambda: _compare(a[1], b[1], pl))
 
 
 def corner_map(doc, seed, other, radius, before=None):
@@ -1065,6 +1152,9 @@ class ConnectionPattern:
         obj.Proxy = self
 
     def execute(self, obj):
+        from . import wesuppress
+        if wesuppress.without(obj):
+            return
         seed = obj.Seed
         if seed is None or seed.Shape.isNull():
             obj.Shape = Part.Shape()
@@ -1135,9 +1225,12 @@ def build_pattern(obj):
             m = pl.toMatrix()
             instances.append({"key": c["key"], "matrix": list(m.A),
                               "cuts": [mapping[r] for r in cut0 if r in mapping]})
+    before = _load(obj.Instances, [])
     obj.Instances = json.dumps(instances)
+    each = range(len(seed.Shape.Solids)) if seed is not None and not seed.Shape.isNull() else []
+    weplates.renumber(obj, *([[inst["key"], k] for inst in found for k in each] for found in (before, instances)))
     obj.touch()
-    doc.recompute([obj])
+    werebuild.recompute(doc, [obj])
     created, outputs, pieces = [], {}, {}
     for k, inst in enumerate(instances):
         for ref in inst["cuts"]:
@@ -1158,6 +1251,11 @@ def build_pattern(obj):
 
 class ViewProviderPattern(_View):
     ICON = "list-add.svg"
+    TITLE = PATTERN_TITLE
+
+    def onChanged(self, vobj, prop):
+        if prop == "Visibility":
+            weplates.on_visibility(vobj)
 
     def panel(self, obj):
         return PatternPanel(obj, False)
@@ -1206,7 +1304,7 @@ def _spin(name, value, lo=-100000.0, hi=100000.0, suffix=" mm"):
     w = QtWidgets.QDoubleSpinBox()
     w.setObjectName(name)
     w.setRange(lo, hi)
-    w.setDecimals(2)
+    w.setDecimals(10)       # the value keeps its own digits (3.175 mm); the page shows the part's decimals (pmlength)
     w.setSuffix(suffix)
     w.setValue(value)
     return w
@@ -1395,6 +1493,9 @@ class DefinePanel(_Closing):
         self.dims = QtWidgets.QListWidget()
         self.dims.setObjectName("SWCEDimensions")
         lay.addWidget(self.dims)
+        self.dims_none = QtWidgets.QWidget()        # keeps the rows at the top while there is no group to tick in
+        self.dims_none.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Expanding)
+        lay.addWidget(self.dims_none)
         self.group_box.currentIndexChanged.connect(self._show_group)
         self.group_box.lineEdit().editingFinished.connect(self._rename_group)
         self.dims.itemChanged.connect(self._dim_ticked)
@@ -1434,7 +1535,8 @@ class DefinePanel(_Closing):
         self.dims.clear()
         row = self.group_box.currentIndex()
         g = self.groups[row] if 0 <= row < len(self.groups) else None
-        self.dims.setEnabled(g is not None)
+        self.dims.setVisible(g is not None)
+        self.dims_none.setVisible(g is None)
         for key, label, value, unit in dimensions(self.obj.Document):
             it = QtWidgets.QListWidgetItem("%s  (%g %s)" % (label, round(value, 4), unit))
             it.setData(QtCore.Qt.UserRole, key)
@@ -1599,6 +1701,7 @@ class InsertPanel(_Closing):
         self.targets = (_load(obj.Targets, []) + [None] * 3)[:3]
         self.cut_members = _load(obj.CutMembers, [])
         self.values = {}
+        self.blank = not obj.Source         # no element picked yet
         for g in _load(obj.Groups, []):
             for key, _label, value, _unit in g.get("dims", []):
                 self.values[key] = value
@@ -1628,6 +1731,11 @@ class InsertPanel(_Closing):
         if obj.Source and os.path.exists(obj.Source):
             self._load_element(keep=True)
             self.tabs.setCurrentIndex(1)
+        elif obj.Source:
+            self.size.addItem(obj.Size)
+            self.tabs.setCurrentIndex(1)
+            self.show_error(GONE % obj.ElementType)
+            self.error.setToolTip(obj.Source)
         elif not standards() or not any(types(s) for s in standards()):
             # look audit WE-1: SolidWorks says it in one short line; the folder goes in the tooltip, not the message
             self.show_error(NONE_FOUND)
@@ -1654,6 +1762,8 @@ class InsertPanel(_Closing):
         f.addRow(self.size)
         self.standard.addItems(standards())
         if self.obj.Standard:
+            if self.standard.findText(self.obj.Standard) < 0:
+                self.standard.addItem(self.obj.Standard)
             self.standard.setCurrentText(self.obj.Standard)
         self._fill_types()
         self.standard.currentIndexChanged.connect(self._standard_changed)
@@ -1720,13 +1830,26 @@ class InsertPanel(_Closing):
         busy, self.busy = self.busy, True
         self.kind.clear()
         self.kind.addItems(types(self.standard.currentText()))
-        if self.obj.ElementType:
-            self.kind.setCurrentText(self.obj.ElementType)
+        if self.obj.ElementType and self.kind.findText(self.obj.ElementType) < 0 and \
+                self.standard.currentText() == self.obj.Standard:
+            self.kind.addItem(self.obj.ElementType)
+        # blank until one is picked: the first of the list looked picked while nothing was loaded
+        self.kind.setCurrentIndex(self.kind.findText(self.obj.ElementType) if self.obj.ElementType else -1)
         self.busy = busy
 
     def _standard_changed(self, *_a):
-        if not self.busy:
-            self._fill_types()
+        """The other standard's element of the same name, else Type is blank and waits for a pick."""
+        if self.busy:
+            return
+        self._fill_types()
+        if self.kind.currentIndex() >= 0:
+            self.values = {}
+            self.obj.Size = DEFAULT_SIZE
+            self._load_element()
+        else:
+            self.blank = True
+            self.size.clear()
+            self.dim_box.setVisible(False)
 
     def _type_picked(self, *_a):
         if self.busy:
@@ -1740,6 +1863,7 @@ class InsertPanel(_Closing):
         if self.busy:
             return
         self.obj.Size = self.size.currentText()
+        self.values = {}        # the size's own dimensions: the ones of the size before kept it from changing
         self._load_element(keep=True)
 
     def _load_element(self, keep=False):
@@ -1756,6 +1880,7 @@ class InsertPanel(_Closing):
             self.show_error(str(error))
             return False
         self.info = info
+        self.blank = False
         load_into(o, info)
         self._fill_sizes(info["sizes"])
         self._fill_dims(info["groups"])
@@ -1772,9 +1897,26 @@ class InsertPanel(_Closing):
         self.busy = busy
 
     def _fill_dims(self, groups):
+        rows = [(g["name"], [(d[0], d[1], d[3]) for d in g["dims"]]) for g in groups]
+        if rows == getattr(self, "dim_rows", None):
+            # the same rows: this runs from the box being typed in, which must not go while Qt still handles its key
+            for g in groups:
+                for key, _label, value, _unit in g["dims"]:
+                    s = self.dim_spins[key]
+                    blocked = s.blockSignals(True)
+                    s.setValue(float(value))
+                    s.blockSignals(blocked)
+            self.dim_box.setVisible(bool(groups))
+            self.obj.Groups = json.dumps(groups)
+            return
+        self.dim_rows = rows
         f = self.dim_box.layout()
         while f.rowCount():
-            f.removeRow(0)
+            row = f.takeRow(0)
+            for item in (row.labelItem, row.fieldItem):
+                if item is not None and item.widget() is not None:
+                    item.widget().hide()
+                    item.widget().deleteLater()
         self.dim_spins = {}
         for g in groups:
             f.addRow(_bold(g["name"]))
@@ -1800,8 +1942,7 @@ class InsertPanel(_Closing):
         if item is None:
             return None
         if item.get("kind") == "body":
-            tip = wetrim.current_tip(doc, item["ref"])
-            return "Face@%s" % (tip.Label if tip is not None else item["ref"])
+            return "Face@%s" % wetrim.label_of(doc, item["ref"])
         o = doc.getObject(item.get("obj", ""))
         label = o.Label if o is not None else item.get("obj", "")
         return "%s@%s" % (item["sub"], label) if item.get("sub") else label
@@ -1822,11 +1963,11 @@ class InsertPanel(_Closing):
             self.ref_widgets[k].setVisible(has and (k == 0 or not end))
             mate = "Coincident" if k == 0 else mates[k]
             self.mate_labels[k].setText("%s (%s)" % (REFERENCES[k], mate))
-            self.offsets[k].setEnabled(mate != "Concentric")
+            self.offsets[k].setVisible(mate != "Concentric")
+            self.flips[k].setVisible(k in (0, turning(refs)))
         self.members.clear()
         for ref in self.cut_members:
-            tip = wetrim.current_tip(doc, ref)
-            self.members.addItem(tip.Label if tip is not None else ref)
+            self.members.addItem(wetrim.label_of(doc, ref))
         for b in self.boxes:
             b.setStyleSheet(b.styleSheet().replace("border: 2px solid #3874d8;", ""))
         self.active.setStyleSheet(self.active.styleSheet() + "border: 2px solid #3874d8;")
@@ -1880,7 +2021,7 @@ class InsertPanel(_Closing):
         if target is None or target is o or _kind(target) in ("ConnectionElement", "ConnectionPattern"):
             return
         if self.active is self.members:
-            ref = wetrim.ref_of(target)
+            ref = weplates.tip_ref(target)
             if ref is None:
                 self.show_error("Pick a member.")
                 return
@@ -1901,7 +2042,8 @@ class InsertPanel(_Closing):
 
     def accept(self):
         o = self.obj
-        if not o.Source:
+        if not o.Source or self.blank:
+            self.tabs.setCurrentIndex(0)
             self.show_error("Select a connection element (Standard, Type, Size).")
             return False
         if self.targets[0] is None:
@@ -2016,17 +2158,17 @@ class PatternPanel(_Closing):
         o = self.obj
         o.IgnoreExisting = self.ignore.isChecked()
         o.Skipped = json.dumps(self.skipped)
-        self.found = similar(o) if o.Seed is not None else []
         problem = None
-        if o.Seed is not None and not o.Seed.CornerKey:
-            problem = NOT_AT_CORNER
-        elif o.Seed is not None and not self.found:
-            problem = NO_SIMILAR
         try:
             _refresh(o.Document)
         except Exception as error:
             problem = str(error)
         self.found = similar(o) if o.Seed is not None else []
+        if problem is None and o.Seed is not None:
+            if not o.Seed.CornerKey:
+                problem = NOT_AT_CORNER
+            elif not self.found:
+                problem = NO_SIMILAR
         self.show_error(problem)
         self._show()
 

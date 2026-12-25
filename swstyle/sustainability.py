@@ -200,12 +200,13 @@ def body(doc):
 
 
 def mass_kg(doc, s, obj=None):
+    from . import exactmass
     obj = obj or body(doc)
     if obj is None:
         return 0.0
     hit = find(s["material"])
     dens = hit[2][0] if hit else 7800
-    return obj.Shape.Volume * 1e-9 * dens
+    return exactmass.volume(obj.Shape) * 1e-9 * dens
 
 
 def _add(a, b, k=1.0):
@@ -350,7 +351,8 @@ def similar(doc, s=None, klass=None):
     vol = 0.0
     obj = body(doc)
     if obj is not None:
-        vol = obj.Shape.Volume * 1e-9
+        from . import exactmass
+        vol = exactmass.volume(obj.Shape) * 1e-9
     out = []
     for n, d in MATERIALS[klass].items():
         t = dict(s, material=n, klass=klass)

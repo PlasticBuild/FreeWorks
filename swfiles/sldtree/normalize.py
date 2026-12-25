@@ -156,6 +156,8 @@ def _kind(feature: dict, operation: dict[str, Any]) -> str | None:
         return "extrude"
     if tag in {"revolve", "revolution", "cutrevolve", "revcut"} or kind in {"revolve", "revolution", "revcut", "cutrevolve"}:
         return "revolve"
+    if operation.get("thin_revolve"):
+        return "revolve"
     if tag == "fillet" or kind in {"fillet", "varfillet"}:
         return "fillet"
     if tag == "chamfer" or kind == "chamfer":
@@ -185,6 +187,101 @@ def _kind(feature: dict, operation: dict[str, Any]) -> str | None:
     if kind in {"basebody", "importedbody"}:
         return "body"
     return None
+
+
+def _tree_order_on() -> bool:
+    """Switch: Mod/FreeWorks/SolidWorksFiles TreeOrderAsSaved (default on); env FW_TREE_ORDER=0/1 wins.
+    Off = features in the order they were first made."""
+    import os
+    env = os.environ.get("FW_TREE_ORDER")
+    if env is not None:
+        return env != "0"
+    try:
+        import FreeCAD
+        return FreeCAD.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks/SolidWorksFiles").GetBool(
+            "TreeOrderAsSaved", True)
+    except Exception:
+        return True
+
+
+def _linked_ids(feature: dict) -> list[int]:
+    """Ids of the sketches a feature names as its own (Profile / DissectableChildren)."""
+    out = []
+    for key in ("Profile", "DissectableChildren"):
+        for part in str((feature.get("properties") or {}).get(key) or "").split(","):
+            if part.strip().isdigit():
+                out.append(int(part))
+    return out
+
+
+def _tree_order(raw: list[dict], matches: dict[int, NameRecord], operations: dict[int, dict[str, Any]]) -> list[dict]:
+    """The history rows, each with its place in the FeatureManager tree (see _place).
+
+    The Keywords stream groups the features by kind and numbers them in the order they were first made. A
+    feature that was dragged, or added above the rollback bar, keeps its late number, so number order rebuilt
+    it at the end (ValveBluePart1: a cut through all, made last but placed early, removed what later bosses
+    add; 5.6 % off). The ResolvedFeatures stream stores the features in tree order. "tree_place" deals the
+    same numbers out again in that order; the rows of a part in number order come back as they are.
+
+    A hole's sketches are stored after the hole: a sketch that a feature names as its own goes before it."""
+    rows = []
+    for index, feature in enumerate(raw):
+        match = matches.get(index)
+        if feature.get("source_id") is None or feature.get("name", "").casefold() in _METADATA:
+            continue
+        if _token(feature["kind"]) == "origin":
+            continue
+        if _kind(feature, operations.get(match.offset, {}) if match is not None else {}) is None:
+            continue
+        rows.append((index, feature["source_id"], match.place if match is not None and (match.listed or not match.held) else None))
+    ids = [number for _, number, _ in rows]
+    if len(set(ids)) != len(ids):
+        return raw
+    rows.sort(key=lambda row: row[1])
+    # a row without a stored place stays behind the row that was made just before it
+    placed, last = [], ((-1, 0), 0)
+    for index, number, place in rows:
+        last = (place, 0) if place is not None else (last[0], last[1] + 1)
+        placed.append((last, number, index))
+    placed.sort()
+    order = [index for _, _, index in placed]
+    where = {raw[index]["source_id"]: index for index in order}
+    for user in list(order):
+        for number in _linked_ids(raw[user]):
+            sketch = where.get(number)
+            if sketch is not None and _token(raw[sketch].get("xml_tag", "")) == "sketch" \
+                    and order.index(sketch) > order.index(user):
+                order.remove(sketch)
+                order.insert(order.index(user), sketch)
+    numbers = sorted(ids)
+    if [raw[index]["source_id"] for index in order] == numbers:
+        return raw
+    out = [dict(feature) for feature in raw]
+    for index, number in zip(order, numbers):
+        out[index]["tree_place"] = number
+    return out
+
+
+def _place(feature: dict) -> int | None:
+    """Where a history row stands in the tree: its number, unless _tree_order gave it another place."""
+    return feature.get("tree_place", feature.get("source_id"))
+
+
+def row_position(features: list[dict], raw: list[dict], names: list[NameRecord], operation: dict) -> int:
+    """Where in the tree a history row goes that build_tree left out (Body-Move/Copy, Combine)."""
+    if _tree_order_on():
+        stored = {raw[index]["name"]: record.place for index, record in _match_names(raw, names).items()
+                  if record.listed or not record.held}
+        if operation["name"] in stored:
+            for index, item in enumerate(features):
+                if stored.get(item.get("name"), (-1, 0)) > stored[operation["name"]]:
+                    return index
+            return len(features)
+    order = {row["name"]: row["source_id"] for row in raw}
+    for index, item in enumerate(features):
+        if (order.get(item.get("name")) or -1) > operation["source_id"]:
+            return index
+    return len(features)
 
 
 def _sheet_metal_order(features: list[dict]) -> None:
@@ -233,7 +330,7 @@ def _quantity(feature: dict, kind: str | None, name: str, text: str) -> str:
             return "angle"
     if "thin" in native_kind and upper in {"D5", "D6", "D7"}:
         return "length"
-    if kind == "revolve" and upper in {"D1", "ANGLE"}:
+    if kind == "revolve" and (upper in {"D1", "ANGLE"} or (upper == "D2" and "°" in text)):
         return "angle"
     if any(word in upper.casefold() for word in _ANGLE_WORDS):
         return "angle"
@@ -306,15 +403,15 @@ def _profile_parents(feature: dict, raw: list[dict], by_source: dict[int, dict],
             parents.append(parent["name"])
     if parents or not infer:
         return parents
-    source = feature.get("source_id")
+    source = _place(feature)
     candidates = [
         candidate for candidate in raw
         if _token(candidate["xml_tag"]) == "sketch"
         and _token(candidate["kind"]) != "origin"
         and candidate["name"]
-        and (source is None or candidate.get("source_id") is not None and candidate["source_id"] < source)
+        and (source is None or _place(candidate) is not None and _place(candidate) < source)
     ]
-    candidates.sort(key=lambda candidate: (candidate.get("source_id") is None, candidate.get("source_id") or candidate["ordinal"]))
+    candidates.sort(key=lambda candidate: (_place(candidate) is None, _place(candidate) or candidate["ordinal"]))
     if candidates and _claimed_skip_on():
         # sgprofile r1: no Profile link stored (shaft gear "tooth profile", a 2025 Boss-Extrude). The latest
         # earlier sketch was Sketch2, which "gear body" names as its own (DissectableChildren 17), so both
@@ -330,7 +427,7 @@ def _profile_parents(feature: dict, raw: list[dict], by_source: dict[int, dict],
             if free:
                 candidates = free
     if candidates:
-        candidates.sort(key=lambda candidate: (candidate.get("source_id") is None, candidate.get("source_id") or candidate["ordinal"]))
+        candidates.sort(key=lambda candidate: (_place(candidate) is None, _place(candidate) or candidate["ordinal"]))
         return [candidates[-1]["name"]]
     return []
 
@@ -358,10 +455,10 @@ def _guessed_by_others(raw: list[dict], feature: dict) -> set:
     guess: the latest sketch saved before it."""
     sketches = sorted((row for row in raw if _token(row.get("xml_tag", "")) == "sketch"
                        and _token(row.get("kind", "")) != "origin" and row.get("name")
-                       and row.get("source_id") is not None), key=lambda row: row["source_id"])
+                       and _place(row) is not None), key=lambda row: _place(row))
     out = set()
     for other in raw:
-        if other is feature or other.get("source_id") is None or _token(other.get("xml_tag", "")) == "sketch":
+        if other is feature or _place(other) is None or _token(other.get("xml_tag", "")) == "sketch":
             continue
         properties = other.get("properties") or {}
         if properties.get("Profile") or properties.get("DissectableChildren"):
@@ -369,7 +466,7 @@ def _guessed_by_others(raw: list[dict], feature: dict) -> set:
         tag, kind = _token(other.get("xml_tag", "")), _token(other.get("kind", ""))
         if not (tag in ("extrusion", "cut") or any(kind.startswith(k) for k in _GUESS_KINDS)):
             continue
-        before = [row for row in sketches if row["source_id"] < other["source_id"]]
+        before = [row for row in sketches if _place(row) < _place(other)]
         if before:
             out.add(before[-1]["name"])
     return out
@@ -404,19 +501,19 @@ def _plane(feature: dict) -> dict:
 
 
 def _previous_model_parent(feature: dict, raw: list[dict]) -> list[str]:
-    source = feature.get("source_id")
+    source = _place(feature)
     if source is None:
         return []
     candidates = []
     for candidate in raw:
-        other = candidate.get("source_id")
+        other = _place(candidate)
         if other is None or other >= source or not candidate["name"]:
             continue
         if _kind(candidate, {}) in {"extrude", "cut", "revolve", "sweep", "loft", "fillet", "chamfer", "shell", "hole", "pattern", "draft", "rib", "dome", "body"}:
             candidates.append(candidate)
     if not candidates:
         return []
-    candidates.sort(key=lambda candidate: candidate["source_id"])
+    candidates.sort(key=lambda candidate: _place(candidate))
     return [candidates[-1]["name"]]
 
 
@@ -434,8 +531,9 @@ def _dressup_parents(value: dict | None, names: list[NameRecord]) -> list[str]:
 
 
 def _edge_paths(value: dict | None) -> list:
-    """filletedges r1: each edge reference's components as (source, stamp, local id).
-    r3: only when the FilletDecodedEdges switch is on (review N1: keeps tree comparisons unchanged)."""
+    """filletedges r1: each edge reference's components as (source, stamp, local id, class of the name), and from a
+    file with full names (face_names.py) also their hops, numbers and whether these numbers run on.
+    r3: only when the FilletDecodedEdges switch is on."""
     try:
         from ..fwedges import enabled
         if not enabled():
@@ -444,12 +542,16 @@ def _edge_paths(value: dict | None) -> list:
         return []
     out = []
     for reference in (value or {}).get("references", []):
+        if "names" in reference:
+            out.append([(*name["hops"][-1], name["numbers"][0], name["classes"][-1], name["hops"], name["numbers"], name["open"])
+                        for name in reference["names"]])
+            continue
         try:
             paths = reference["paths"]
             # filletedges r4: some references keep each component as its own one-component path
             # (PhoneStand Fillet1: 22 of 24); join them, else the first path holds all components
             use = paths if paths and all(len(path) == 1 for path in paths) else paths[:1]
-            comps = [(c["source"], c["identity"], c["local_id"]) for path in use for c in path]
+            comps = [(c["source"], c["identity"], c["local_id"], c.get("instance")) for path in use for c in path]
         except (KeyError, TypeError):
             return []
         out.append(comps)
@@ -472,6 +574,8 @@ def build_tree(
     dressups = dressups or {}
     matches = _match_names(raw, names)
     owned = _owned_scalars(raw, matches, names, scalars)
+    if _tree_order_on():
+        raw = _tree_order(raw, matches, operations)
     sketches_by_owner = {sketch.owner_offset: sketch for sketch in sketches}
     by_source = {
         feature["source_id"]: feature for feature in raw
@@ -480,8 +584,8 @@ def build_tree(
     features = []
     ordered = [feature for feature in raw if feature.get("name", "").casefold() not in _METADATA]
     ordered.sort(key=lambda feature: (
-        feature.get("source_id") is None,
-        feature.get("source_id") if feature.get("source_id") is not None else feature["ordinal"],
+        _place(feature) is None,
+        _place(feature) if _place(feature) is not None else feature["ordinal"],
         feature["ordinal"],
     ))
     raw_indices = {id(feature): index for index, feature in enumerate(raw)}
@@ -582,10 +686,12 @@ def build_tree(
                 item["parents"] = _profile_parents(feature, raw, by_source, infer=False)
             if kind in {"extrude", "cut"}:
                 native_kind = _token(feature["kind"])
-                thin = native_kind in {"extrudethin", "extruthin", "extrusionthin", "cutthin", "cutextrudethin"}
+                wall = operation.get("thin")        # from the record; the feature list may just say "Extrusion"
+                thin = wall is not None or native_kind in {"extrudethin", "extruthin", "extrusionthin", "cutthin",
+                                                           "cutextrudethin"}
                 feature_type = (
                     "SMBaseFlange" if native_kind == "baseflange"
-                    else "CutThin" if native_kind in {"cutthin", "cutextrudethin"}
+                    else "CutThin" if native_kind in {"cutthin", "cutextrudethin"} or wall and wall.get("cut", kind == "cut")
                     else "ExtruThin" if thin
                     else "Cut" if kind == "cut"
                     else "Extrusion"
@@ -602,6 +708,8 @@ def build_tree(
                     thickness = _length(feature, owned.get(index, {}), "D5", "Thickness")
                     if thickness is not None:
                         item["thin"] = {"thickness": thickness}
+                        if wall and "points" in wall and abs(wall["thickness"] - thickness) < 1e-6:
+                            item["thin"]["points"] = wall["points"]
                 if item["end"] is None:
                     del item["end"]
                 depth = operation.get("depth")
@@ -609,14 +717,14 @@ def build_tree(
                     # the profile is the last ordinary sketch before it (never the Flat-Pattern's Bend-Lines)
                     item["parents"] = [p for p in item["parents"] if not p.casefold().startswith("bend-lines")]
                     if not any(_token(f.get("xml_tag", "")) == "sketch" and f.get("name") == p for p in item["parents"] for f in raw):
-                        own = feature.get("source_id")
+                        own = _place(feature)
                         sketches_before = [f for f in raw if _token(f.get("xml_tag", "")) == "sketch"
                                            and _token(f.get("kind", "")) != "origin"
                                            and not f.get("name", "").casefold().startswith("bend-lines")
-                                           and f.get("source_id") is not None and own is not None
-                                           and f["source_id"] < own]
+                                           and _place(f) is not None and own is not None
+                                           and _place(f) < own]
                         if sketches_before:
-                            item["parents"].insert(0, max(sketches_before, key=lambda f: f["source_id"])["name"])
+                            item["parents"].insert(0, max(sketches_before, key=lambda f: _place(f))["name"])
                     sheet = _sheet_metal_settings(raw)
                     item["end"] = "blind"
                     if sheet.get("thickness") is not None:
@@ -636,6 +744,9 @@ def build_tree(
                     item["depth2"] = operation["depth2"]
                 if "end2" in operation:
                     item["end2"] = operation["end2"]
+                for key in ("end_offset", "end_length", "end_on_face", "translate_surface", "reverse_offset", "end_face"):
+                    if key in operation:
+                        item[key] = operation[key]
                 if kind == "cut" and "flip_side_to_cut" in operation:
                     item["flip_side_to_cut"] = operation["flip_side_to_cut"]
                 if operation.get("start") == 0:
@@ -648,6 +759,11 @@ def build_tree(
                 elif "start" in operation:
                     item["native_start"] = operation["start"]
                     errors.append(diagnostic(item["name"], f"extrusion start type {operation['start']} requires an offset/reference projection"))
+                elif "from_offset" in operation:
+                    item["start"] = 3
+                    item["start_offset"], turned = operation["from_offset"]
+                    if turned is not None:
+                        item["start_reverse"] = turned
                 if "vertex" in operation:
                     item["vertex_ref"] = operation["vertex"]
                 if "operation" in operation:
@@ -659,8 +775,12 @@ def build_tree(
                              "reverse": operation.get("reverse", False)})
                 if boolean is not None:
                     item["operation"] = boolean
+                if operation.get("thin_revolve"):
+                    item.update(type="RevolutionThin", thin_revolve=operation["thin_revolve"])
                 if operation.get("revolution_axis_error"):
                     item["revolution_axis_error"] = operation["revolution_axis_error"]
+                if operation.get("turn_axis"):
+                    item["turn_axis"] = operation["turn_axis"]
                 axis = operation.get("revolution_axis")
                 axis_profile = by_source.get(axis["profile_id"]) if axis else None
                 if axis_profile is not None and _kind(axis_profile, {}) == "sketch" and axis_profile["name"] == axis["profile"]:
@@ -670,6 +790,9 @@ def build_tree(
                     issue = "The selected native Revolution axis disagrees with the indexed sketch owner"
                     item["revolution_axis_error"] = issue
                     errors.append(diagnostic(item["name"], issue))
+                if operation.get("angle2") is not None:
+                    item["both_directions"], item["angle2"] = True, operation["angle2"]
+                    item["turn_points"] = operation.get("turn_points")
                 angle = _one_scalar(owned.get(index, {}).get("D1"))
                 if angle is not None:
                     item["angle"] = angle.value
@@ -689,6 +812,9 @@ def build_tree(
                 item["parents"] = _dressup_parents(dressup, names) or _previous_model_parent(feature, raw)
             elif kind == "chamfer":
                 item.update({"type": "Chamfer", "kind": "chamfer", "edges": dressup.get("edges", [])})
+                paths = _edge_paths(dressup)
+                if paths:
+                    item["edge_paths"] = paths
                 distance = _length(feature, owned.get(index, {}), "D1", "Distance")
                 if distance is not None:
                     item["distance"] = distance
@@ -706,6 +832,8 @@ def build_tree(
                 if thickness is not None:
                     item["thickness"] = thickness
                 item["parents"] = _previous_model_parent(feature, raw)
+            elif kind == "draft" and operation.get("native_draft"):
+                item.update({"type": "Draft", "kind": "draft", "native_draft": operation["native_draft"]})
             elif kind == "hole":
                 item.update({"type": "HoleWzd", "kind": "hole"})
             elif kind == "sweep":
@@ -728,19 +856,19 @@ def build_tree(
                 # Keywords stores linear count/spacing pairs as D1/D3 and D2/D4.
                 # The history order supplies candidate seeds until native selection
                 # references are decoded; newest first matches the API parent order.
-                pattern_source = feature.get("source_id")
+                pattern_source = _place(feature)
                 candidates = [
                     candidate for candidate in raw
                     if candidate["name"]
-                    and (pattern_source is None or candidate.get("source_id") is not None and candidate["source_id"] < pattern_source)
+                    and (pattern_source is None or _place(candidate) is not None and _place(candidate) < pattern_source)
                     and _kind(candidate, {}) in {
                         "extrude", "cut", "revolve", "sweep", "loft", "fillet",
                         "chamfer", "shell", "hole", "pattern", "draft", "rib", "dome",
                     }
                 ]
                 candidates.sort(key=lambda candidate: (
-                    candidate.get("source_id") is None,
-                    -(candidate.get("source_id") or 0),
+                    _place(candidate) is None,
+                    -(_place(candidate) or 0),
                     -candidate["ordinal"],
                 ))
                 item["parents"] = [candidate["name"] for candidate in candidates]
@@ -774,13 +902,13 @@ def build_tree(
                     count = _display_number(parameters.get("D1", ""))
                     if count is not None and count >= 1 and count.is_integer():
                         item["TotalInstances"] = int(count)
-                    spacing = _one_scalar(owned_scalars.get("D3"))
-                    if spacing is not None:
-                        item["Spacing"] = spacing.value
-                    else:
-                        spacing = _angle_text(parameters.get("D3", ""))
-                        if spacing is not None:
-                            item["Spacing"] = spacing
+                    # D3 is the total angle of equally spaced instances; D2, the angle between two, is taken
+                    # by the rebuild. Spacing is in thousandths, as SOLIDWORKS' own export gives it.
+                    total = _one_scalar(owned_scalars.get("D3"))
+                    total = total.value if total is not None else _angle_text(parameters.get("D3", ""))
+                    if total:
+                        item["Spacing"] = total * 1000.0
+                        item["EqualSpacing"] = True
             elif kind == "sheet_metal":
                 item.update({"type": "SheetMetal", "kind": "sheet_metal", **_sheet_metal_settings([feature])})
             elif kind == "flat_pattern":
@@ -805,15 +933,36 @@ def build_tree(
             else:
                 item.update({"type": feature["xml_tag"], "kind": kind})
         features.append(item)
-    features, errors = _shared_sketch_copies(features, errors)
+    features, errors = _shared_sketch_copies(features, errors, _guessed_profiles(raw, by_source))
+    _turned_sketches(features, by_source)
     _sheet_metal_order(features)
     return {"source": source, "units": "mm", "errors": errors, "features": features}
+
+
+def _turned_sketches(features: list[dict], by_source: dict[int, dict]) -> None:
+    """A Revolve whose own sketch has no curves in the file (cad-000032/2, Szkic10) turns the sketch its axis is drawn in."""
+    curves = {item["name"]: bool((item.get("sketch") or {}).get("segments")) for item in features
+              if item.get("type") == "ProfileFeature"}
+    for item in features:
+        drawn = by_source.get((item.get("turn_axis") or {}).get("sketch_id"))
+        own = [parent for parent in item.get("parents", ()) if parent in curves]
+        if drawn and own and not any(curves[name] for name in own) and curves.get(drawn["name"]):
+            item["parents"] = [drawn["name"], *(parent for parent in item["parents"] if parent not in own)]
 
 
 _COPY_NAME = re.compile(r"^(?P<base>.+)<\d+>$")
 
 
-def _shared_sketch_copies(features: list[dict], errors: list[dict]) -> tuple[list[dict], list[dict]]:
+def _guessed_profiles(raw: list[dict], by_source: dict[int, dict]) -> dict[str, str]:
+    """{feature: the object numbered right after it}, for features whose sketch the file does not name. Their
+    sketch parent is then only the latest sketch before them (_profile_parents)."""
+    following = {item["name"]: by_source.get((item.get("source_id") or 0) + 1) for item in raw if item.get("name")}
+    return {item["name"]: following[item["name"]]["name"] for item in raw
+            if following.get(item.get("name")) and not _profile_parents(item, raw, by_source, infer=False)}
+
+
+def _shared_sketch_copies(features: list[dict], errors: list[dict], guessed: dict[str, str] | None = None,
+                          ) -> tuple[list[dict], list[dict]]:
     """SOLIDWORKS stores a hidden copy, named "Sketch2<3>", when a second feature uses an
     already consumed sketch. The copy is not in SOLIDWORKS' own tree and has no support frame of
     its own. It directly follows the feature that uses it; that feature is given the original
@@ -823,18 +972,24 @@ def _shared_sketch_copies(features: list[dict], errors: list[dict]) -> tuple[lis
     dropped = set()
     for index, item in enumerate(features):
         match = _COPY_NAME.match(item.get("name", ""))
-        if (match is None or item.get("type") != "ProfileFeature" or item.get("sketch")
+        if (match is None or item.get("type") != "ProfileFeature" or (item.get("sketch") or {}).get("segments")
                 or match["base"] not in sketches or index == 0):
             continue
         user = features[index - 1]
-        if user.get("kind") not in ("extrude", "cut") or user.get("type") == "ProfileFeature":
+        own = (guessed or {}).get(user.get("name")) == item["name"]     # created with this feature, for its sketch
+        if (user.get("kind") not in (("extrude", "cut", "revolve") if own else ("extrude", "cut"))
+                or user.get("type") == "ProfileFeature"):
             continue
         base = match["base"]
         if not user.get("parents"):
             user["parents"] = [base]
         elif base not in user["parents"]:
-            continue
+            if not own:
+                continue
+            drawn = {row["name"] for row in features if row.get("type") == "ProfileFeature"}
+            user["parents"] = [base, *(parent for parent in user["parents"] if parent not in drawn)]
         user["native_shared_sketch"] = base
+        user["native_sketch_copy"] = item["name"]       # taken out again by picked_areas
         dropped.add(item["name"])
     if not dropped:
         return features, errors
@@ -843,4 +998,4 @@ def _shared_sketch_copies(features: list[dict], errors: list[dict]) -> tuple[lis
                                                and error.get("error") == "sketch support plane is unresolved")])
 
 
-__all__ = ["build_tree"]
+__all__ = ["build_tree", "row_position"]

@@ -330,10 +330,35 @@ def _move_readout(bar):
     return False
 
 
+class _OneText(QtCore.QObject):
+    """Keeps FreeCAD 26.3's own line (its label has a name there: actionLabel) from being drawn over a message.
+    Qt hides the label while a message is up, but the sketcher's mouse hints show it again, with its old text.
+    "Preselected: Part1.Body.Sketch001..." is never drawn: its coordinates already stand at the right."""
+
+    def eventFilter(self, label, event):
+        try:
+            if event.type() == QtCore.QEvent.Paint:
+                bar = label.parentWidget()
+                return (label.text().lstrip().startswith("Preselected:")
+                        or isinstance(bar, QtWidgets.QStatusBar) and bool(bar.currentMessage()))
+        except Exception as _fw_err:
+            _fw_log("statustips.py:one_text", _fw_err)
+        return False
+
+
+def _one_text(bar):
+    label = bar.findChild(QtWidgets.QLabel, "actionLabel", QtCore.Qt.FindDirectChildrenOnly)
+    if label is None:
+        return False
+    _STATE["one_text"] = _OneText(label)
+    label.installEventFilter(_STATE["one_text"])
+    return True
+
+
 def _hook_bar():
     try:
         bar = _bar()
-        if bar is not None and _STATE.get("hooked") is not bar and _move_readout(bar):
+        if bar is not None and _STATE.get("hooked") is not bar and (_move_readout(bar) or _one_text(bar)):
             _STATE["hooked"] = bar
     except Exception as _fw_err:
         _fw_log("statustips.py:readout", _fw_err)

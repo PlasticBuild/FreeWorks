@@ -39,7 +39,7 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
 from . import naming, paths, sketchstart
-from . import holeends, holelegacy, holeoptions, holeslot
+from . import configedits, contextpick, holeends, holelegacy, holeoptions, holeslot, openedhole
 from . import holedata
 
 
@@ -117,16 +117,32 @@ DEFAULT = {"kind": "Hole", "standard": "ISO", "type": "Drill sizes", "size": "Ø
            "thread_option": "cosmetic", "thread_callout": True, "thread_class": "2B"}
 
 THREAD_OPTIONS = ("cosmetic", "remove", "tapdrill")     # SolidWorks' tap Options radios
+TAPS = ("Straight Tap", "Tapered Tap")
 THREAD_CLASSES = ("1B", "2B", "3B")                      # ANSI Inch internal thread classes
 
 
 def thread_option(spec):
-    """"cosmetic" (hole at the tap drill, a Cosmetic Thread drawn), "remove" (the thread modelled) or
-    "tapdrill" (the hole at the tap drill size, nothing drawn); older specs carry only "cosmetic"."""
+    """"cosmetic" (hole at the tap drill, a Cosmetic Thread drawn), "remove" (hole at the thread's own diameter, see
+    thread_modelled) or "tapdrill" (the hole at the tap drill size, nothing drawn); older specs carry only "cosmetic"."""
     option = spec.get("thread_option")
     if option in THREAD_OPTIONS:
         return option
     return "cosmetic" if spec.get("cosmetic", True) else "remove"
+
+
+def thread_removed(spec):
+    """Remove thread, as SOLIDWORKS makes it: a plain hole of the thread's diameter."""
+    return spec.get("kind") in TAPS and thread_option(spec) == "remove" and bool(spec.get("thread_removed"))
+
+
+def thread_modelled(spec):
+    """Remove thread as it was up to 0.5.5: the thread's form cut into the wall. A hole made that way stays so."""
+    return thread_option(spec) == "remove" and not thread_removed(spec)
+
+
+def removes_thread():
+    """Off switch: Mod/FreeWorks/HoleWizard RemoveThreadDiameter false = new holes get the thread's form, as up to 0.5.5."""
+    return params().GetBool("RemoveThreadDiameter", True)
 
 
 def thread_class(spec):
@@ -525,7 +541,21 @@ def custom_fields(spec):
         return ("bore_dia", "cdia", "cangle") if _custom_bore(spec) else ("cdia", "cangle")
     if kind == "Hole":
         return ("cdia",)          # the through hole diameter
+    if kind == "Straight Tap" and thread_option(spec) != "remove":
+        # the tap drill, and the angle of its point; a hole of the thread's diameter has no tap drill
+        flat = spec.get("type") == "Bottoming Tapped Hole" and not tap_point(spec)
+        return ("cdia",) if flat or spec.get("end") == "Through All" else ("cdia", "cangle")
     return ()
+
+
+def tap_drill(spec):
+    """The diameter of a tap's hole where it is not the table's tap drill: the one typed for a straight tap, or the thread's
+    own for Remove thread. 0 for the table's."""
+    if thread_removed(spec):
+        return holedata.thread(spec["kind"], spec["standard"], spec["type"], spec["size"])[0]
+    if spec.get("kind") != "Straight Tap" or thread_option(spec) == "remove":
+        return 0.0
+    return float(spec.get("tap_diameter") or 0.0)
 
 
 def _catalog_cut(spec):
@@ -563,6 +593,9 @@ def _catalog_cut(spec):
 def hole_sizes(spec):
     """Bore and head diameters, head depth and countersink angle, before options."""
     try:
+        drill = tap_drill(spec)
+        if drill:
+            return drill, drill, 0.0, 90.0
         dims = _catalog_cut(spec)
         if dims is not None:
             return dims
@@ -596,7 +629,7 @@ def hole_sizes(spec):
 
 
 def is_tap(spec):
-    return spec["kind"] in ("Straight Tap", "Tapered Tap")
+    return spec["kind"] in TAPS
 
 
 # ------------------------------------------------------------------ the feature
@@ -614,15 +647,17 @@ def tap_point(spec):
 def apply(hole, spec, sizes_only=False):
     """Set a PartDesign Hole from the spec (property order matters: thread
     type, then size, then cut type, then custom values)."""
+    if not sizes_only:
+        holeends.begin_edit(hole)
     # Reapplying the drill settings when only the thread changes can
     # reset ThreadDepth during native Undo. Leave an unchanged drill alone.
     if not sizes_only and spec["kind"] == "Straight Tap" and spec.get("end") == "Through All":
         previous = stored(hole)
-        drill = ("kind", "standard", "type", "size", "fit", "end", "depth", "reverse")
-        if (previous and all(previous.get(k) == spec.get(k) for k in drill)
+        drill = ("kind", "standard", "type", "size", "fit", "end", "depth", "reverse", "tap_diameter")
+        if (previous and all(previous.get(k) == spec.get(k) for k in drill) and tap_drill(previous) == tap_drill(spec)
                 and hole.Threaded and hole.DepthType == "ThroughAll"):
             _thread_length(hole, spec, True)
-            hole.ModelThread = thread_option(spec) == "remove"
+            hole.ModelThread = thread_modelled(spec)
             _native_texture(hole, spec)
             store(hole, spec)
             return
@@ -661,6 +696,23 @@ def apply(hole, spec, sizes_only=False):
         cut = kind          # FreeCAD's plain Counterbore / Countersink, sized from our table
     if cut in hole.getEnumerationsOfProperty("HoleCutType"):
         hole.HoleCutType = cut
+        if cut not in ("None", kind) and hole.HoleCutDiameter.Value <= hole.Diameter.Value:
+            # FreeCAD kept the head of a small size before. Without one it takes the head from its table
+            hole.HoleCutType = "None"
+            hole.HoleCutCustomValues = True
+            hole.HoleCutDiameter, hole.HoleCutDepth = 0.0, 0.0
+            hole.HoleCutCustomValues = False
+            hole.HoleCutType = cut
+        if kind == "Countersink" and cut != kind and abs(hole.HoleCutCountersinkAngle.Value - 90.0) > 1e-6:
+            hole.HoleCutCountersinkAngle = 90.0     # nor does it leave 82 degrees where its table lacks the size
+        if cut not in ("None", kind) and hole.HoleCutCustomValues and (custom or spec.get("clearance")) and not spec.get(AS_BEFORE):
+            # A size that FreeCAD's table lacks: FreeCAD makes up a head, and puts it back over other values each time
+            # that the depth changes. Its plain Counterbore and Countersink keep them.
+            made_up = hole.HoleCutDiameter.Value, hole.HoleCutDepth.Value
+            hole.HoleCutType = kind
+            hole.HoleCutDiameter = made_up[0]
+            if kind == "Counterbore":
+                hole.HoleCutDepth = made_up[1]
     if data and kind in ("Counterbore", "Countersink"):
         hole.HoleCutDiameter = data["head_d"]
         if kind == "Counterbore":
@@ -693,19 +745,17 @@ def apply(hole, spec, sizes_only=False):
         hole.Reversed = bool(spec.get("reverse"))      # SolidWorks' Reverse Direction (pkg166)
     through = spec.get("end") == "Through All"
     hole.DepthType = "ThroughAll" if through else "Dimension"
-    depth = max(float(spec.get("depth") or 10.0), 0.01)
-    if kind in ("Counterbore", "Countersink") and depth <= hole.HoleCutDepth.Value:
-        depth = hole.HoleCutDepth.Value + nominal(spec)[0]   # a blind hole below its head
-    hole.Depth = depth
+    hole.Depth = _blind_depth(hole, spec)
     # A bottoming tap does not imply a flat drill. Preserve old flat
     # features on re-edit unless they carry the new point choice.
     pointed = tap_point(spec)
-    hole.DrillPoint = "Flat" if spec["type"] == "Bottoming Tapped Hole" and not pointed else "Angled"
-    if pointed:
+    hole.DrillPoint = "Flat" if (spec["type"] == "Bottoming Tapped Hole" and not pointed) or openedhole.flat(spec) else "Angled"
+    if pointed or (kind == "Straight Tap" and hole.DrillPoint == "Angled"
+                   and (spec.get("tap_angle") or (stored(hole) or {}).get("tap_angle"))):
         hole.DrillPointAngle = float(spec.get("tap_angle") or 118.)
     if is_tap(spec):
         hole.Threaded = True
-        hole.ModelThread = thread_option(spec) == "remove"
+        hole.ModelThread = thread_modelled(spec)
         _native_texture(hole, spec)
         if kind == "Tapered Tap":
             hole.Tapered = True
@@ -720,10 +770,17 @@ def apply(hole, spec, sizes_only=False):
                 hole.DepthType = "Dimension"
                 hole.Depth = min(reach, point)
         _thread_length(hole, spec, through)
-        if (kind == "Straight Tap" and spec.get("end") == "Blind"
-                and spec.get("tap_diameter") and not hole.ModelThread):
-            hole.Diameter = float(spec["tap_diameter"])
+        if tap_drill(spec):
+            hole.Diameter = tap_drill(spec)
     store(hole, spec)
+
+
+def _blind_depth(hole, spec):
+    depth = max(float(spec.get("depth") or 10.0), 0.01)
+    if _base(spec["kind"]) in ("Counterbore", "Countersink") and depth <= (
+            hole.HoleCutDepth.Value if spec.get(AS_BEFORE) else head_floor(hole, spec) + 1e-6):
+        depth = hole.HoleCutDepth.Value + nominal(spec)[0]   # a blind hole below its head: see _check_depth
+    return depth
 
 
 def _thread_length(hole, spec, through):
@@ -852,6 +909,8 @@ def _slot_values(spec, *, validate=True):
 
 def _live_dimensions(hole, spec):
     """A property edit can be newer than the saved Wizard choices."""
+    if getattr(hole, "HoleEnd", ""):
+        spec["end_target"] = hole.HoleEndTarget         # it followed the edits before the hole (holeends)
     if hole is None or not hasattr(hole, "Positions"):
         return
     if hasattr(hole, "HoleType"):
@@ -872,6 +931,41 @@ def _live_dimensions(hole, spec):
         spec["end_target"] = holeends.target_text(ref[0], ref[1][0] if ref[1] else "") if ref and ref[0] else ""
     elif spec.get("end") == "Through All":
         spec["end"] = "Blind"
+
+
+def _live_hole_sizes(hole, spec):
+    """The sizes a Hole has now, where they are newer than its stored choices: another configuration is shown (each has its
+    own depth), or an equation or the design table gave the number."""
+    if hole is None or hole.TypeId != "PartDesign::Hole" or spec.get("kind") not in KINDS:
+        return
+    end = spec.get("end")
+    if end == "Blind" and str(hole.DepthType) == "Dimension" and abs(hole.Depth.Value - _blind_depth(hole, spec)) > 1e-6:
+        spec["depth"] = hole.Depth.Value
+    elif end != "Blind":
+        from . import configs, configmanager        # the depth Blind had here, should it be chosen again
+        table = configmanager.table(hole.Document)
+        cell = configs._number(configs.cell_value(table, configs.alias_of(hole, prop="Depth", t=table)) or "") if table else None
+        if isinstance(cell, float) and cell > 0:
+            spec["depth"] = cell
+    if is_tap(spec) and end in ("Blind", "Through All") and str(hole.ThreadDepthType) == "Dimension":
+        length = float(spec.get("tdepth") or hole.Depth.Value)
+        if abs(hole.ThreadDepth.Value - (length if end == "Through All" else min(length, hole.Depth.Value))) > 1e-6:
+            spec["tdepth"] = hole.ThreadDepth.Value
+    driven = {prop for prop, _formula in hole.ExpressionEngine}
+    kind, custom, (bore, head, deep, angle) = spec["kind"], spec.get("custom"), hole_sizes(spec)
+    if kind == "Straight Tap":
+        if "Diameter" in driven and abs(hole.Diameter.Value - (tap_drill(spec) or bore)) > 1e-6:
+            spec["tap_diameter"] = hole.Diameter.Value
+        return
+    fields = {"Hole": (("Diameter", "cdia", bore),),
+              "Counterbore": (("Diameter", "bore_dia", bore), ("HoleCutDiameter", "cdia", head), ("HoleCutDepth", "cdepth", deep)),
+              "Countersink": (("Diameter", "bore_dia", bore), ("HoleCutDiameter", "cdia", head),
+                              ("HoleCutCountersinkAngle", "cangle", angle))}.get(kind, ())
+    more = float(spec.get("clearance_value") or 0) if spec.get("clearance") else 0.0      # Head clearance deepens the head
+    fields = [row for row in fields if row[1] in custom_fields(spec)]
+    live = {key: getattr(hole, prop).Value - (more if key == "cdepth" else 0.0) for prop, key, _size in fields}
+    if any(prop in driven and abs(live[key] - float(custom and spec.get(key) or size or 0)) > 1e-6 for prop, key, size in fields):
+        spec.update(live, custom=True)
 
 
 def _live_slot_sizes(hole, spec):
@@ -998,6 +1092,10 @@ def make(sketch, spec, in_transaction=False):
                 options.ViewObject.Visibility = True
             if hole is not None and spec["kind"] not in (LEGACY,) + tuple(BASE):
                 apply_scope(hole, spec)
+            elif hole is not None:
+                from . import webodycut
+                webodycut.set_scope(hole, bool(spec.get("scope_all", True)), bool(spec.get("scope_auto", True)),
+                                    list(spec.get("scope_members") or []))
             for i, each in enumerate(threads):
                 if each.ViewObject is None:
                     continue
@@ -1036,12 +1134,13 @@ def apply_scope(hole, spec):
     """SolidWorks' Feature Scope on the Type tab (multibody parts): All bodies, or Selected bodies
     (Auto-select, or the bodies ticked). The hole cuts the chosen bodies only."""
     try:
-        from . import multibody
+        from . import multibody, webodycut
         everything = bool(spec.get("scope_all", True))
+        webodycut.set_scope(hole, everything, bool(spec.get("scope_auto", True)), list(spec.get("scope_members") or []))
         if everything and multibody.helper_of(hole) is None:
             return
         solids = multibody._base_solids(hole)
-        if len(solids) < 2 and multibody.helper_of(hole) is None:
+        if len(solids) < 2 and multibody.helper_of(hole) is None and not webodycut.choices(hole):
             return
         picks = [int(x) for x in str(spec.get("scope_pick") or "").split(",") if x.strip().isdigit()]
         multibody.set_scope(hole, everything, bool(spec.get("scope_auto", True)),
@@ -1063,31 +1162,54 @@ def thread_name(spec):
     return name, "ISO", "M%gx%s" % (major, p)
 
 
+def pipe_thread(thread):
+    """The name ("1/8-27 NPT") of a Cosmetic Thread that stands on a Tapered Tap and has its diameter, else ""."""
+    for owner, _edges in thread.Edge:
+        hole = getattr(owner, "Hole", None) or owner        # on the hole, or on its Hole Options
+        spec = stored(hole)
+        if spec and _base(spec["kind"]) == "Tapered Tap":
+            major, _pitch, name = holedata.thread("Tapered Tap", spec["standard"], spec["type"], spec["size"])
+            if abs(major - thread.Diameter.Value) < 1e-4:
+                return name
+    return ""
+
+
 def _points(sketch):
     place = sketch.getGlobalPlacement()
     out = []
-    for geo in sketch.Geometry:
+    for i, geo in enumerate(sketch.Geometry):
         if type(geo).__name__ == "Point":
             out.append(place.multVec(App.Vector(geo.X, geo.Y, geo.Z)))
+        elif type(geo).__name__ == "Circle" and not sketch.getConstruction(i):     # a hole of an opened part (openedhole)
+            out.append(place.multVec(App.Vector(geo.Center)))
     return out
 
 
 def entry_edges(feature, sketch, radius):
-    """For each point of the hole's sketch, the circular edge (name) nearest it with about this radius."""
+    """For each point of the hole's sketch, the edge (name) its hole begins at: the circle of about this radius nearest
+    it, or on a round or uneven face the edge that runs round the hole there."""
+    from . import cosmeticthread
     names = []
-    edges = list(enumerate(feature.Shape.Edges, 1))
+    # a ball-shaped corner has an edge of no length: it has no curve, and asking for it is an error
+    edges = [(i, e) for i, e in enumerate(feature.Shape.Edges, 1) if not e.Degenerated]
     # Sketch points are global. Feature shape edges are in the body's frame.
     body = _body_of(feature)
-    inverse = body.getGlobalPlacement().inverse() if body is not None else None
+    inverse = body.getGlobalPlacement().inverse() if body is not None else App.Placement()
+    axis = inverse.Rotation.multVec(sketch.getGlobalPlacement().Rotation.multVec(App.Vector(0, 0, 1)))
     for point in _points(sketch):
-        if inverse is not None:
-            point = inverse.multVec(point)
+        point = inverse.multVec(point)
         best = None
         for i, edge in edges:
             curve = getattr(edge, "Curve", None)
-            if type(curve).__name__ != "Circle" or abs(curve.Radius - radius) > max(0.25 * radius, 0.05):
+            if type(curve).__name__ != "Circle":
+                if not cosmeticthread.on_wall(edge, point, axis, radius):
+                    continue
+                low, high = cosmeticthread.levels(edge, point, axis)
+                score = max(low, -high, 0.0)
+            elif abs(curve.Radius - radius) > max(0.25 * radius, 0.05):
                 continue
-            score = (App.Vector(curve.Center) - point).Length + abs(curve.Radius - radius)
+            else:
+                score = (App.Vector(curve.Center) - point).Length + abs(curve.Radius - radius)
             if best is None or score < best[0]:
                 best = (score, "Edge%d" % i)
         if best is not None and best[1] not in names:
@@ -1112,6 +1234,19 @@ def _native_texture(hole, spec):
         _fw_log("holespec.py:native thread texture", _fw_err)
 
 
+def _thread_depth(hole, spec):
+    """How deep the hole's thread goes: less than asked for where the drill ends before it."""
+    asked = float(spec.get("tdepth") or 0) or tap_depths(spec)[1]
+    if hole is None or str(hole.ThreadDepthType) != "Dimension":
+        return asked
+    return min(asked, hole.ThreadDepth.Value)
+
+
+def _thread_wording(spec):
+    """What the page says about the Cosmetic Thread's callout: with one or without, and the thread class."""
+    return {"ThreadClass": thread_class(spec) or "", "WithCallout": bool(spec.get("thread_callout", True))}
+
+
 def add_cosmetic_threads(feature, sketch, spec):
     """SolidWorks' "Cosmetic thread" option of a tapped hole: a Cosmetic Thread on each hole's top edge,
     the tap's size and thread depth (THRU for Through All)."""
@@ -1121,14 +1256,12 @@ def add_cosmetic_threads(feature, sketch, spec):
         return []
     doc = feature.Document
     _name, standard, size = thread_name(spec)
-    radius = feature.Diameter.Value / 2.0 if hasattr(feature, "Diameter") else nominal(spec)[0] / 2.0
-    if getattr(feature, "TypeId", "") != "PartDesign::Hole":
-        for each in feature.OutListRecursive:
-            if each.TypeId == "PartDesign::Hole":
-                radius = each.Diameter.Value / 2.0
-                break
+    hole = getattr(feature, "Hole", feature)        # the Hole itself, or its Hole Options: never one made before it
+    if getattr(hole, "TypeId", "") != "PartDesign::Hole":
+        hole = None
+    radius = hole.Diameter.Value / 2.0 if hole is not None else nominal(spec)[0] / 2.0
     through = thread_through(spec)
-    depth = float(spec.get("tdepth") or 0) or tap_depths(spec)[1]
+    depth = _thread_depth(hole, spec)
     made, picked = [], feature
     known = {f.name for f in getattr(cosmeticthread.SPEC, "fields", [])}
     for edge in entry_edges(picked, sketch, radius)[:24]:
@@ -1169,9 +1302,11 @@ def _rename(hole, was, spec):
     except Exception as _fw_err:
         _fw_log("holespec.py:741", _fw_err)
         return
-    if not before or before == after or not hole.Label.startswith(before):
+    if not before or before == after:
         return
-    number = hole.Label[len(before):]
+    number = hole.Label[len(before):] if hole.Label.startswith(before) else ""
+    if not number.isdigit():
+        number = openedhole.number(hole.Label, before)
     if number.isdigit():
         hole.Label = after + number
 
@@ -1197,29 +1332,33 @@ def threads_of(hole):
 
 
 def _drop(obj, show):
+    from . import handover
     doc = obj.Document
     body = _body_of(obj)
     if body is not None:
         was_tip = body.Tip is obj
         before = obj.BaseFeature if hasattr(obj, "BaseFeature") else None
+        picks = handover.Picks(obj)
         for after in obj.InList:
             if getattr(after, "BaseFeature", None) is obj:
                 after.BaseFeature = before
         body.removeObject(obj)
+        picks.give(before or show)
         if was_tip:
             body.Tip = before or show
     doc.removeObject(obj.Name)
 
 
-def sync_threads(hole, spec):
+def sync_threads(hole, spec, threads=None):
     """Edit Feature: the hole's Cosmetic Threads follow the new size and end (SolidWorks keeps them
     under the hole); they go when the hole is no longer a tap or Cosmetic thread is off, and come
-    when it becomes one."""
+    when it becomes one. threads: those it had before the edit. A thread that stood on Hole Options the edit took
+    away stands on nothing now, and threads_of no longer finds it."""
     try:
         from . import cosmeticthread, simplefeature as sf
     except Exception:
         return
-    threads = threads_of(hole)
+    threads = threads_of(hole) if threads is None else threads
     options = holeoptions.existing(hole)
     picked = options or hole
     try:
@@ -1231,16 +1370,16 @@ def sync_threads(hole, spec):
         for obj in reversed(threads):
             _drop(obj, picked)
         if threads and App.GuiUp and picked.ViewObject is not None:
-            picked.ViewObject.Visibility = True
+            body = _body_of(hole)
+            if body is None or body.Tip is picked:          # else a later feature is the one on the screen
+                picked.ViewObject.Visibility = True
         return
     body = _body_of(hole)
     tip = body.Tip if body is not None else None
     if not threads:
-        if body is not None and tip is not picked:
-            body.Tip = picked          # the threads go right after the hole, as under it in SolidWorks
+        # the threads go right after the hole, as under it in SolidWorks (insert_after)
         made = add_cosmetic_threads(picked, sketch, spec)
         if body is not None and tip is not picked and tip is not None:
-            body.Tip = tip
             for each in made:
                 if each.ViewObject is not None:
                     each.ViewObject.Visibility = False
@@ -1253,8 +1392,9 @@ def sync_threads(hole, spec):
         return
     _name, standard, size = thread_name(spec)
     through = thread_through(spec)
-    depth = float(spec.get("tdepth") or 0) or tap_depths(spec)[1]
+    depth = _thread_depth(hole, spec)
     edges = entry_edges(picked, sketch, hole.Diameter.Value / 2.0)
+    wording = _thread_wording(spec)
     for obj, edge in zip(threads, edges):
         obj.Edge = [(picked, [edge])]
         obj.Standard = standard
@@ -1268,19 +1408,28 @@ def sync_threads(hole, spec):
         obj.EndCondition = "Through" if through else "Blind"
         obj.Depth = depth
         obj.SizeFor = hole.Diameter.Value
+        for name, value in wording.items():
+            if name in obj.PropertiesList and getattr(obj, name) != value:
+                setattr(obj, name, value)
     for obj in reversed(threads[len(edges):]):
         _drop(obj, picked)
     last = threads[min(len(threads), len(edges)) - 1] if edges else picked
     extra = edges[len(threads):]
-    if extra and body is not None:
-        body.Tip = last
     for edge in extra:
         values = {"Standard": standard, "EndCondition": "Through" if through else "Blind", "Depth": depth}
         if standard != "None":
             values["Size"] = size
+        values.update(wording)
         last = _new_simple(cosmeticthread.SPEC, sf, last, {"Edge": [(picked, [edge])]}, values) or last
-    if extra and body is not None and tip is not None and tip not in threads:
-        body.Tip = tip
+        if App.GuiUp and last.ViewObject is not None and body is not None:
+            last.ViewObject.Visibility = body.Tip is last
+    if App.GuiUp and body is not None and last is body.Tip and last is not picked:
+        # Hole Options that went with this edit put the hole on the screen; the last thread is what stands for the part
+        for obj in [hole, picked] + threads[:len(edges)]:        # the others are deleted
+            if obj is not last and obj.ViewObject is not None and obj.ViewObject.Visibility:
+                obj.ViewObject.Visibility = False
+        if not last.ViewObject.Visibility:      # the one on the screen went with its position
+            last.ViewObject.Visibility = True
 
 
 def _new_simple(spec, sf, after, picks, values):
@@ -1288,7 +1437,7 @@ def _new_simple(spec, sf, after, picks, values):
     body = _body_of(after)
     if body is None:
         return None
-    obj = body.newObject(spec.type, spec.internal)
+    obj = holeoptions.insert_after(body, after, spec.type, spec.internal)
     sf.Feature(obj, spec)
     if App.GuiUp and Gui.ActiveDocument is not None:
         sf.View(obj.ViewObject)
@@ -1402,20 +1551,81 @@ def _possible_tangency(base, hole):
     return False
 
 
+def _cut_part(hole):
+    """The part with the hole in it. On a round face Hole Options makes the hole anew, also where FreeCAD's own cut left
+    it out."""
+    options = holeoptions.existing(hole)
+    if options is not None and getattr(options, "Mouth", False) and options.isValid() and not options.Shape.isNull():
+        return options.Shape
+    return hole.Shape
+
+
+def cuts(hole):
+    """True when the hole took material away. FreeCAD's volume of a part can be some percent off where a hole opens on a
+    round face, more than the hole itself: when it does not get smaller, the material in the drill's way decides."""
+    base = hole.BaseFeature
+    if base is None or hole.Shape.isNull():
+        return False
+    part = _cut_part(hole)
+    if part.Volume < base.Shape.Volume:
+        return True
+    drill = hole.AddSubShape.copy(False, False)
+    drill.Placement = hole.Placement.multiply(drill.Placement)
+    way = base.Shape.common(drill)
+    return way.Volume > 1e-9 and way.common(part).Volume < way.Volume / 2.0
+
+
+def _faults(shape):
+    """The kinds of fault FreeCAD's full check finds in a shape."""
+    try:
+        shape.check(True)
+    except Exception as error:
+        return {line.strip() for line in str(error).splitlines() if line.strip()} or {"fault"}
+    return set()
+
+
+AS_BEFORE = "as_before"         # an assembly's hole of 0.6.0 or before keeps its head and depth (asmfeature._measure_hole)
+
+
+def head_floor(hole, spec):
+    """How deep the head goes: a counterbore's floor, or where a countersink's cone meets the hole."""
+    if str(hole.HoleCutType) in ("None", ""):
+        return 0.0
+    import math
+    depth, angle = hole.HoleCutDepth.Value, hole.HoleCutCountersinkAngle.Value
+    if spec["kind"] == "Countersink" and 0 < angle < 180:     # HoleCutDepth goes to the tip of the whole cone
+        depth -= hole.Diameter.Value / 2 / math.tan(math.radians(angle / 2))
+    return max(depth, 0.0)
+
+
+def _check_depth(hole, spec):
+    """A blind depth that ends inside the head, or is all drill point, was made deeper without a word."""
+    from . import holetipdepth
+    if spec.get("end") != "Blind" or spec["kind"] not in KINDS:
+        return
+    to_tip = holetipdepth.wants_tip(spec) and str(hole.DrillPoint) == "Angled"
+    least = head_floor(hole, spec) + (holetipdepth.tip_length(hole) if to_tip else 0.0)
+    if least > 0 and float(spec.get("depth") or 10.0) <= least + 1e-6:
+        head = str(hole.HoleCutType) not in ("None", "")
+        raise ValueError("The hole ends inside its %s. Enter a depth of more than %s." % (
+            "head" if head else "drill point", App.Units.Quantity(least, App.Units.Length).UserString))
+
+
 def _check_material(hole):
     base = hole.BaseFeature
     volume = base.Shape.Volume if base is not None else 0.
-    removed = volume - hole.Shape.Volume
-    if removed <= 0:
+    part = _cut_part(hole)
+    removed = volume - part.Volume
+    if removed <= 0 and not cuts(hole):
         raise ValueError("The hole missed the part. Check the position, direction and depth.")
     # A transformed uncut plate can lose a few floating-point units of
     # volume. Check the actual overlap before accepting such a small cut.
     _check_cutters(base, hole, verify_single=removed <= volume * 1e-12)
     if _possible_tangency(base, hole):
-        try:
-            hole.Shape.check(True)
-        except Exception as error:
-            raise ValueError("Check for zero wall thickness. Move the hole or change its diameter.") from error
+        faults = _faults(part)
+        # an imported part can have faults of its own: those are not from the hole
+        if faults and faults - _faults(base.Shape):
+            raise ValueError("Check for zero wall thickness. Move the hole or change its diameter.")
 
 
 def _checked_cut(sketch, spec):
@@ -1425,6 +1635,7 @@ def _checked_cut(sketch, spec):
     if spec["kind"] in SLOT_KINDS:
         _require_solid(hole)
     if spec["kind"] in KINDS + SLOT_KINDS:
+        _check_depth(hole, spec)
         _check_material(hole)
     return hole
 
@@ -1441,12 +1652,106 @@ def _plane(obj):
         owner = parent
 
 
+def _rough(shape):
+    """The worst edge tolerance of shape, 0 when it is as fine as it should be. FreeCAD now and then cuts an uneven edge
+    where a hole opens on a round face, about one countersink in ten on a shaft: the part's volume then reads some
+    percent wrong, and an export carries the edge along."""
+    import Part
+    worst = shape.getTolerance(1, Part.Edge)
+    return worst if worst > 1e-4 else 0.0
+
+
+def _even_edges(body, plane, normal, before):
+    """Move the plane of the hole just made a hundred-thousandth of a millimetre when its edge came out uneven."""
+    limit, home, offset = before * 1.01, plane.Placement, plane.AttachmentOffset
+
+    def rough():
+        return _rough(body.Tip.Shape) if body.Tip.isValid() and not body.Tip.Shape.isNull() else float("inf")
+    tried = [(rough(), 0.0)]
+
+    def move(lift):
+        if plane.MapMode == "Deactivated":
+            plane.Placement = App.Placement(home.Base + normal * lift, home.Rotation)
+        else:
+            plane.AttachmentOffset = offset.multiply(App.Placement(App.Vector(0, 0, lift), App.Rotation()))
+        body.Document.recompute()
+
+    for lift in (1e-5, -1e-5, 1e-4):
+        if tried[-1][0] <= limit:
+            return
+        move(lift)
+        tried.append((rough(), lift))
+    if tried[-1][0] > limit:
+        move(min(tried)[1])
+
+
+ANCHOR = "HoleAnchor"
+
+
+def _first_with_face(body, obj, point, normal):
+    """(feature, "FaceN") for the face at point: of the earliest feature that has it. The face of a later feature is
+    known to FreeCAD by its number only, and the number goes to another face when the part changes."""
+    import Part
+    found, at = None, Part.Vertex(point)
+    feature = body.Tip if obj is body else obj
+    while feature is not None and feature in body.Group and not feature.Shape.isNull():
+        name = None
+        for i, face in enumerate(feature.Shape.Faces, 1):
+            box = face.BoundBox
+            box.enlarge(box.DiagonalLength * 0.1 + 1e-3)        # it is that of the drawn triangles
+            if box.isInside(point) and face.distToShape(at)[0] < 1e-6 \
+                    and abs(face.normalAt(*face.Surface.parameter(point)).dot(normal)) > 1.0 - 1e-9:
+                name = "Face%d" % i
+                break
+        if name is None:
+            break
+        found = (feature, name)
+        feature = getattr(feature, "BaseFeature", None)
+    return found
+
+
+def _hole_plane(body, obj, place):
+    """The plane of a hole at a clicked point. It stands on the clicked face, at the point of it nearest to a hidden
+    anchor point, so the hole goes along when the part gets thicker, as a point of SolidWorks' 3D Sketch on a face
+    does. A plane left where it was had the hole closed in under the new face."""
+    doc = body.Document
+    on = None
+    try:
+        on = _first_with_face(body, obj, place.Base, place.Rotation.multVec(App.Vector(0, 0, 1)))
+    except Exception as _fw_err:
+        _fw_log("holespec.py:hole plane face", _fw_err)
+    if on is not None:
+        anchor = body.newObject("PartDesign::Point", ANCHOR)
+        anchor.Label = naming.next_label(doc, "Hole Anchor")
+        anchor.MapMode = "Deactivated"
+        anchor.Placement = App.Placement(place.Base, App.Rotation())
+        if App.GuiUp and anchor.ViewObject is not None:
+            anchor.ViewObject.Visibility = False
+            anchor.ViewObject.ShowInTree = False
+    plane = body.newObject("PartDesign::Plane", "HolePlane")
+    plane.Label = naming.next_label(doc, "Hole Plane")
+    if on is not None:
+        plane.AttachmentSupport = [on, (anchor, "")]
+        plane.MapMode = "TangentPlane"
+        doc.recompute()
+        if plane.isValid():
+            plane.AttachmentOffset = plane.Placement.inverse().multiply(place)
+            doc.recompute()
+            if plane.isValid() and plane.Placement.isSame(place, 1e-7):
+                return plane
+        plane.AttachmentSupport = None
+        doc.removeObject(anchor.Name)
+    plane.MapMode = "Deactivated"
+    plane.Placement = place
+    return plane
+
+
 def _create_batch(body, points, spec):
     import Part
     doc = body.Document
     if not points:
         return []
-    if doc != App.ActiveDocument or doc.HasPendingTransaction:
+    if not contextpick.in_front(doc) or doc.HasPendingTransaction:
         raise ValueError("Finish the current edit before creating the holes.")
     holes = []
     # Selection points are in world coordinates, datum planes in body coordinates.
@@ -1467,17 +1772,15 @@ def _create_batch(body, points, spec):
             u, v = face.Surface.parameter(to_face.multVec(point))
             rotation = to_body.Rotation.multiply(to_face.Rotation.inverted())
             normal = rotation.multVec(face.normalAt(u, v)).normalize()
-            point = to_body.multVec(point)
+            # A click is on the display mesh, a hair off a round face: start on the face itself.
+            point = to_body.multVec(to_face.inverse().multVec(face.Surface.value(u, v)))
             probe = body.Placement.multVec(point + normal * 0.05)
             if body.Shape.isInside(probe, 1e-6, True):
                 normal = normal * -1           # the normal points out of the material
-            axes.append((point, normal))
+            axes.append((obj, point, normal))
 
-        for point, normal in axes:
-            plane = body.newObject("PartDesign::Plane", "HolePlane")
-            plane.Label = naming.next_label(doc, "Hole Plane")
-            plane.MapMode = "Deactivated"
-            plane.Placement = App.Placement(point, App.Rotation(App.Vector(0, 0, 1), normal))
+        for start, point, normal in axes:
+            plane = _hole_plane(body, start, App.Placement(point, App.Rotation(App.Vector(0, 0, 1), normal)))
             sketch = body.newObject("Sketcher::SketchObject", "HoleSketch")
             sketch.Label = naming.next_label(doc, "Hole Sketch")
             sketch.AttachmentSupport = [(plane, "")]
@@ -1486,7 +1789,9 @@ def _create_batch(body, points, spec):
             doc.recompute()
             if App.GuiUp and plane.ViewObject is not None:
                 plane.ViewObject.Visibility = False
+            rough = _rough(body.Tip.Shape)
             holes.append(_checked_cut(sketch, spec))
+            _even_edges(body, plane, normal, rough)
         if len(holes) > 1:
             from . import holegroup
             members = [o for o in body.Group if o.Name not in before]
@@ -1597,12 +1902,17 @@ def _copy_positions(source, points):
     return sketch
 
 
-def instances(hole):
-    try:
-        sketch = hole.Profile[0] if hasattr(hole, "Profile") else hole.Positions    # slots: their Positions sketch
-        return max(1, len(_points(sketch)))
+def instances(hole, depth=None, depths=()):
+    """How many holes the part has from a hole feature: one at each of its positions (depths: only at those of this depth),
+    with the copies by patterns and mirrors."""
+    from . import drawannot
+    try:        # slots and Legacy Holes: their Positions sketch
+        spots = (holeslot.sketch_points(hole.Positions, hole) if hasattr(hole, "Positions") else holeends._points(hole))[0]
     except Exception:
-        return 1
+        spots = []
+    if depths:
+        spots = [p for p, d in zip(spots, depths) if abs(d - depth) < 1e-4]
+    return drawannot.hole_count(hole, spots)
 
 
 def _length_text(value, factor, digits):
@@ -1610,14 +1920,60 @@ def _length_text(value, factor, digits):
     return pmlength._shown(float(value) / factor, digits, converted=factor != 1.)
 
 
-def callout_lines(hole, *, factor=1., digits=2):
+def own_depths(hole):
+    """The depth of the hole at each position when the end condition gives them different ones, else []."""
+    try:
+        end = getattr(hole, "HoleEnd", "")
+        if end:
+            options = holeoptions.existing(hole)
+            if options is None or not getattr(options, "OwnEnds", False):
+                return []
+            rows, _way = holeends.position_depths(hole, end, hole.HoleEndTarget, float(hole.HoleEndOffset),
+                                                  bool(hole.HoleEndReverse))
+        elif getattr(hole, "WizardEnd", "") and not hole.ThroughAll:
+            points, normal = holeends._points(hole)
+            rows, _way = holeends.custom_depths(hole, points, normal, hole.Depth.Value)
+        else:
+            return []
+        depths = [hole.Depth.Value if d is None else d for _p, d in rows]
+        return depths if len({round(d, 4) for d in depths}) > 1 or (depths and not end) else []
+    except Exception as _fw_err:
+        _fw_log("holespec.py:own-depths", _fw_err)
+        return []
+
+
+def position_at(hole, at, way):
+    """The number of the position on the line through at along way, in the hole's body's coordinates."""
+    try:
+        points = holeends._points(hole)[0]
+        aside = []
+        for i, p in enumerate(points):
+            gap = p - at
+            aside.append(((gap - way * gap.dot(way)).Length, i))
+        return min(aside)[1] if aside else 0
+    except Exception as _fw_err:
+        _fw_log("holespec.py:position-at", _fw_err)
+        return 0
+
+
+def _depth_and_count(hole, at):
+    """(depth or None for the hole's own, number of holes as deep) for the callout of position number at."""
+    depths = own_depths(hole)
+    if not depths:
+        return None, instances(hole)
+    depth = depths[at if 0 <= at < len(depths) else 0]
+    return depth, instances(hole, depth, depths)
+
+
+def callout_lines(hole, *, factor=1., digits=2, at=0):
     """The Hole Callout of a Hole Wizard hole, from its HoleWizardSpec: "4X ⌀6.60 THRU ALL" and
-    "⌴ ⌀11.00 ↧ 6.40" for a counterbore, the tap drill and thread for a tap. None for other holes."""
+    "⌴ ⌀11.00 ↧ 6.40" for a counterbore, the tap drill and thread for a tap. None for other holes.
+    at: the number of the position called out; where each position has its own depth, "nX" counts those as deep."""
     spec = stored(hole)
     if not spec:
         return None
     if spec.get("kind") == LEGACY:
-        return legacy_callout(hole, factor=factor, digits=digits)         # hwfix-01: SolidWorks calls a Legacy Hole out too
+        return legacy_callout(hole, factor=factor, digits=digits, at=at)  # hwfix-01: SolidWorks calls a Legacy Hole out too
     kind = _base(spec["kind"])
     try:
         d = data_dims(spec) if is_data(spec) or is_tap(spec) else {}
@@ -1635,7 +1991,7 @@ def callout_lines(hole, *, factor=1., digits=2):
             d["head_d"] = value("HoleCutDiameter", value("HeadDiameter", d.get("head_d", 0.0)))
             d["head_depth"] = value("HoleCutDepth", value("HeadDepth", d.get("head_depth", 0.0)))
             d["head_angle"] = value("HoleCutCountersinkAngle", value("HeadAngle", d.get("head_angle", 90.0)))
-        if is_tap(spec) and not (spec["kind"] == "Tapered Tap" and d.get("tap_drill")):
+        if is_tap(spec) and not (d.get("tap_drill") and (spec["kind"] == "Tapered Tap" or thread_removed(spec))):
             d["tap_drill"] = d["hole"]      # hwfix-01: a tapered pipe tap keeps the table's drill (1/4 NPT: 7/16 in)
     d.setdefault("head_d", 0.0)
     d.setdefault("head_depth", 0.0)
@@ -1643,7 +1999,8 @@ def callout_lines(hole, *, factor=1., digits=2):
     if is_tap(spec):
         d["name"] = thread_name(spec)[0]
     through = spec.get("end") == "Through All"
-    depth = value("Depth", float(spec.get("depth") or 0))
+    own, count = _depth_and_count(hole, at)
+    depth = value("Depth", float(spec.get("depth") or 0)) if own is None else own
     tdepth = value("ThreadDepth", float(spec.get("tdepth") or 0)) if is_tap(spec) else 0.0
     lines = holedata.callout(kind, spec["standard"],
                              spec["type"], spec["size"], d, through, depth, tdepth,
@@ -1656,7 +2013,6 @@ def callout_lines(hole, *, factor=1., digits=2):
     if tols:
         lines = _apply_tolerances(lines, spec, d, depth, tols, factor, digits)
     lines += option_lines(hole, spec, factor, digits)       # hwfix-01: the near / under head / far side countersinks
-    count = instances(hole)
     if count > 1:
         lines[0] = "%dX %s" % (count, lines[0])
     return lines
@@ -1681,7 +2037,7 @@ def option_lines(hole, spec, factor=1., digits=2):
     return out
 
 
-def legacy_callout(hole, *, factor=1., digits=2):
+def legacy_callout(hole, *, factor=1., digits=2, at=0):
     """A Legacy Hole's callout from its own sizes (they follow its edits)."""
     def value(prop, fallback=0.0):
         try:
@@ -1696,7 +2052,10 @@ def legacy_callout(hole, *, factor=1., digits=2):
     def length(prop, name=""):
         return tolerance_text(value(prop), tols.get(name), factor=factor, places=digits)
 
-    tail = " THRU ALL" if through else " ↧ " + length("Depth", "Hole Depth")
+    own, count = _depth_and_count(hole, at)
+    deep = length("Depth", "Hole Depth") if own is None else \
+        tolerance_text(own, tols.get("Hole Depth"), factor=factor, places=digits)
+    tail = " THRU ALL" if through else " ↧ " + deep
     lines = ["⌀" + length("Diameter", "Thru Hole Diameter" if through else "Hole Diameter") + tail]
     if kind == "Tapered":
         lines[0] += ", %g° TAPER" % value("TaperAngle", 5.0)
@@ -1706,7 +2065,6 @@ def legacy_callout(hole, *, factor=1., digits=2):
         lines.append("⌵ ⌀%s X %g°" % (length("HeadDiameter"), value("HeadAngle", 90.0)))
     if kind == "Counterdrilled":
         lines.append("⌵ X %g°" % value("HeadAngle", 90.0))
-    count = instances(hole)
     if count > 1:
         lines[0] = "%dX %s" % (count, lines[0])
     return lines
@@ -1785,8 +2143,8 @@ def _apply_tolerances(lines, spec, d, depth, tols, factor=1., digits=2):
     return lines
 
 
-def callout_text(hole, *, factor=1., digits=2):
-    lines = callout_lines(hole, factor=factor, digits=digits)
+def callout_text(hole, *, factor=1., digits=2, at=0):
+    lines = callout_lines(hole, factor=factor, digits=digits, at=at)
     return "\n".join(lines) if lines else None
 
 
@@ -2261,6 +2619,21 @@ class _HoleLengthGuard(QtCore.QObject):
         return False
 
 
+def _new_page(*args, **choices):
+    """A HoleSpecPanel. PySide now and then takes a new widget for an old one that stood at the same address (a table's
+    header came back as a QWidgetItem), and Edit Feature then opened nothing: the page is built again. The half-made
+    pages are kept until then, so the new one's widgets get other addresses."""
+    failed = []
+    while True:
+        try:
+            return HoleSpecPanel(*args, **choices)
+        except AttributeError as error:
+            failed.append(error)
+            _fw_log("holespec.py:page built again", error)
+            if len(failed) == 3:
+                raise
+
+
 class HoleSpecPanel:
     """The Hole Wizard's Type tab and Positions tab (a FreeCAD task panel)."""
 
@@ -2270,10 +2643,14 @@ class HoleSpecPanel:
         self.on_positions = on_positions    # callable(obj, sub, spec): starts the points sketch
         self.sketch = sketch                # a sketch picked first: its points are the positions
         self.position_options = None         # set only when returning from a new Hole Position sketch
+        self.start = None                   # and this, the holesession.New, also from a sketch picked first
         self.hole = hole                    # Edit Feature: the hole whose choices are shown and changed
         self.spec = dict(DEFAULT)
-        self.spec.update((stored(hole) if hole is not None else None) or last())
+        opened = openedhole.read(hole) if hole is not None and stored(hole) is None else None
+        self.spec.update((stored(hole) if hole is not None else None) or opened or last())
+        self._modelled = hole is not None and thread_modelled(self.spec)
         _live_dimensions(hole, self.spec)
+        _live_hole_sizes(hole, self.spec)
         if self.spec.get("kind") == "Hole" and not self.spec.get("custom"):
             # Older panels kept a rounded, hidden diameter even when the
             # cut itself still used the exact table size.
@@ -2284,9 +2661,17 @@ class HoleSpecPanel:
             self.spec["reverse"] = False        # Reverse Direction is the hole's own, not remembered
             self.spec["tolerances"] = {}        # so are its tolerances
             self.spec["scope_all"], self.spec["scope_auto"], self.spec["scope_pick"] = True, True, ""   # and its Feature Scope
+            self.spec["scope_members"] = []
+            self.spec["custom"] = bool(self.spec.get("custom")) and self.spec.get("kind") != "Straight Tap"
+        elif holeends.needs(self.spec.get("end")) and holeends.target_state(hole, self.spec.get("end_target")) == "gone":
+            self.spec["end_target"] = ""        # the picked face or vertex is gone: the box waits for a new one
         self.opened = False
         self._edit_id = None
         self._initial_id = self._transaction_id(hole.Document) if hole is not None else None
+        if hole is not None:
+            from . import holesession, holewizard
+            self.session = holesession.going_on(hole)               # back from its Positions tab
+            self._before = holewizard.Mark(hole.Document)           # else where the Undo list was when this page opened
         self.done = False
         self._preview_pending = False
         self._busy = False
@@ -2320,7 +2705,7 @@ class HoleSpecPanel:
             from . import holegroup
             # Opening a pre-correction section and clicking OK unchanged
             # must not silently migrate its geometry or create an undo.
-            if holegroup.group_of(hole) is not None or self.spec["kind"] == LEGACY:
+            if holegroup.group_of(hole) is not None or self.spec["kind"] in SLOT_KINDS:
                 self._initial_group = self._group_choices()
                 self._member_choices = {}
                 for member in holegroup.holes_with(hole):
@@ -2330,6 +2715,8 @@ class HoleSpecPanel:
                     _live_dimensions(member, local)
                     _live_slot_sizes(member, local)
                     self._member_choices[member.Name] = local
+        if opened is not None:
+            self._initial_group = self._group_choices()         # OK without a change leaves an opened hole as it is
         self.tabs.currentChanged.connect(self._tab)
         self._length_guard = _HoleLengthGuard(self)
         self.observer = _Observer(self)
@@ -2578,7 +2965,7 @@ class HoleSpecPanel:
         self.with_callout.setStyleSheet("margin-left: 18px;")
         self.remove = QtWidgets.QRadioButton("Remove thread", self.options)
         self.remove.setObjectName(PANEL + "RemoveThread")
-        self.remove.setToolTip("The thread modeled in the hole")
+        self.remove.setToolTip("The hole at the thread's own diameter, no thread shown")
         self.tapdrill = QtWidgets.QRadioButton("Tap drill diameter", self.options)
         self.tapdrill.setObjectName(PANEL + "TapDrill")
         self.tapdrill.setToolTip("The hole at the tap drill size, no thread shown")
@@ -2696,11 +3083,14 @@ class HoleSpecPanel:
         self._section_state = None
         self._refresh_legacy_units()
 
+    def _document(self):
+        return self.body.Document if self.body is not None else App.ActiveDocument      # None: a hole in an assembly
+
     def _refresh_legacy_units(self, active=None, display=None, precision=None):
         if self.spec["kind"] != LEGACY or not self._legacy_rows or self.done:
             return
         from . import pmlength as pl
-        doc = self.body.Document
+        doc = self._document()
         sym, factor = display if display and doc is active else pl.unit(doc)
         places = pl._places(doc, "length", precision)
         angles = pl._places(doc, "angle", precision)
@@ -2805,7 +3195,7 @@ class HoleSpecPanel:
             value = unitbox.parse(text, unit="deg")
             error = "Enter an angle between 0.5° and 179°."
         else:
-            value = unitbox.parse_length(text, *(unit or pmlength.unit(self.body.Document)))
+            value = unitbox.parse_length(text, *(unit or pmlength.unit(self._document())))
             error = "Enter a positive length for %s." % label
         minimum = 0.01 if key == "depth" else field.minimum()
         if (value is None or not math.isfinite(value) or value < minimum
@@ -2905,6 +3295,10 @@ class HoleSpecPanel:
         except Exception as _fw_err:
             _fw_log("holespec.py:1650", _fw_err)
         lay.addWidget(self.points_list)
+        if self.body is None:       # an assembly's hole: its positions are clicks on faces, there is no sketch of them
+            self.positions_note.setText("Select a face of a component for the hole position.")
+            for w in [self.sketch3d, self.existing2d] + page.findChildren(QtWidgets.QLabel, PANEL + "PositionsNote3D"):
+                w.hide()
         self.error = QtWidgets.QLabel("", page)
         self.error.setWordWrap(True)
         self.error.setStyleSheet(_error_css())
@@ -2942,8 +3336,19 @@ class HoleSpecPanel:
         finally:
             self.size.blockSignals(blocked)
 
+    def _mark_removed(self):
+        """Remove thread chosen now is a hole of the thread's diameter; a hole that has its thread cut in keeps it."""
+        spec = self.spec
+        tap = spec.get("kind") in TAPS and thread_option(spec) == "remove"
+        self._modelled = self._modelled and tap
+        if tap and not self._modelled and (removes_thread() or self.hole is not None and spec.get("thread_removed")):
+            spec["thread_removed"] = True
+        else:
+            spec.pop("thread_removed", None)
+
     def _load(self):
         """Show self.spec, fixing any part that no longer fits the lists."""
+        self._mark_removed()
         self._busy = True
         try:
             if self._section_source is not self.spec:
@@ -3054,16 +3459,21 @@ class HoleSpecPanel:
                     data = data_dims(spec)
                     spec.update(bore_dia=data["hole"], cdia=data["head_d"], cdepth=data["head_depth"])
             fields = custom_fields(spec)
+            if fields and self._own_drill():
+                spec["custom"] = True           # typed on the hole's dimension: the page shows it
             self.custom.setVisible(bool(fields))
             self.custom.setChecked(bool(spec.get("custom")) and bool(fields))
             self.custom_box.setVisible(self.custom.isChecked())
             head, mark = {"Counterbore": ("C-Bore Diameter", "seat"),
                           "Countersink": ("C-Sink Diameter", "cone")}.get(
                               _base(spec["kind"]), ("Through Hole Diameter", "through"))
+            tap_sizes = spec["kind"] == "Straight Tap"
+            if tap_sizes:
+                head, mark = "Tap Drill Diameter", "through"
             _sizing_label(self.bore_label, self.bore, "Hole Diameter", "through")
             _sizing_label(self.cdia_label, self.cdia, head, mark)
             _sizing_label(self.cdepth_label, self.cdepth, "C-Bore Depth", "depth")
-            _sizing_label(self.cangle_label, self.cangle, "C-Sink Angle", "angle")
+            _sizing_label(self.cangle_label, self.cangle, "Drill Point Angle" if tap_sizes else "C-Sink Angle", "angle")
             slot = spec["kind"] in BASE
             if slot and not spec.get("slot_length"):
                 spec["slot_length"] = round(hole_sizes(spec)[0] * 2, 2)
@@ -3075,7 +3485,10 @@ class HoleSpecPanel:
                                        (self.cangle, self.cangle_label, "cangle")):
                 widget.setVisible(key in fields)
                 label.setVisible(key in fields)
-            if fields and not spec.get("cdia"):
+            if tap_sizes:
+                if self.custom.isChecked() and not spec.get("tap_diameter"):
+                    self._custom_defaults()
+            elif fields and not spec.get("cdia"):
                 self._custom_defaults()
             elif "bore_dia" in fields and not spec.get("bore_dia"):
                 # Old custom features stored the head only. Keep it when editing.
@@ -3083,9 +3496,9 @@ class HoleSpecPanel:
                 if not spec.get("custom") and not slot:
                     spec["cdia"] = data_dims(spec)["head_d"]
             self.bore.setValue(float(spec.get("bore_dia") or 0.0))
-            self.cdia.setValue(float(spec.get("cdia") or 0.0))
+            self.cdia.setValue(float(spec.get("tap_diameter" if tap_sizes else "cdia") or 0.0))
             self.cdepth.setValue(float(spec.get("cdepth") or 0.0))
-            self.cangle.setValue(float(spec.get("cangle") or 90.0))
+            self.cangle.setValue(float(spec.get("tap_angle") or 118.0) if tap_sizes else float(spec.get("cangle") or 90.0))
             self.end.setCurrentText(spec.get("end", "Blind"))
             self.end_flip.blockSignals(True)
             self.end_flip.setChecked(bool(spec.get("reverse")))
@@ -3225,14 +3638,29 @@ class HoleSpecPanel:
         base = self.hole.BaseFeature if self.hole is not None else getattr(self.body, "Tip", None)
         solids = scope_solids(base)
         picks = [int(x) for x in str(self.spec.get("scope_pick") or "").split(",") if x.strip().isdigit()]
+        from . import multibody, webodycut
+        if self.hole is not None and multibody.helper_of(self.hole) is not None:
+            # the bodies as an earlier feature left them: their places in the list can have changed
+            found = multibody.scope_of(self.hole)[2]
+            picks = [i for i, solid in enumerate(solids) if any(solid.isSame(b) for b in found)]
+            self.spec["scope_pick"] = ",".join(map(str, picks))
         for i, solid in enumerate(solids):
             item = QtWidgets.QListWidgetItem("Body %d (%.0f mm\u00b3)" % (i + 1, solid.Volume))
             item.setFlags(item.flags() | QtCore.Qt.ItemIsUserCheckable)
             item.setCheckState(QtCore.Qt.Checked if i in picks else QtCore.Qt.Unchecked)
             self.scope_list.addItem(item)
+        members = webodycut.rows(self.body.Document, self.hole) if solids and self.body is not None else []
+        self._scope_solids, self._scope_refs = len(solids), [ref for ref, _name, _ticked in members]
+        self.spec["scope_members"] = [ref for ref, _name, ticked in members if ticked]
+        for _ref, name, ticked in members:          # the weldment's bodies stand below the solids
+            item = QtWidgets.QListWidgetItem(name)
+            item.setFlags(item.flags() | QtCore.Qt.ItemIsUserCheckable)
+            item.setCheckState(QtCore.Qt.Checked if ticked else QtCore.Qt.Unchecked)
+            self.scope_list.addItem(item)
         (self.scope_all if self.spec.get("scope_all", True) else self.scope_some).setChecked(True)
         self.scope_auto.setChecked(bool(self.spec.get("scope_auto", True)))
-        self.scope.setVisible(len(solids) > 1)         # SolidWorks shows it in a multibody part only
+        # SolidWorks shows it in a multibody part only; also where a body picked is gone and one is left to pick
+        self.scope.setVisible(len(solids) > 1 or bool(members) or multibody.scope_gone(self.hole))
         self._scope_shown()
         self.scope_all.toggled.connect(lambda on: self._scope_changed())
         self.scope_auto.toggled.connect(lambda on: self._scope_changed())
@@ -3246,8 +3674,9 @@ class HoleSpecPanel:
         self._scope_shown()
         self.spec["scope_all"] = self.scope_all.isChecked()
         self.spec["scope_auto"] = self.scope_auto.isChecked()
-        self.spec["scope_pick"] = ",".join(str(i) for i in range(self.scope_list.count())
-                                           if self.scope_list.item(i).checkState() == QtCore.Qt.Checked)
+        ticked = [i for i in range(self.scope_list.count()) if self.scope_list.item(i).checkState() == QtCore.Qt.Checked]
+        self.spec["scope_pick"] = ",".join(str(i) for i in ticked if i < self._scope_solids)
+        self.spec["scope_members"] = [self._scope_refs[i - self._scope_solids] for i in ticked if i >= self._scope_solids]
         if self.hole is not None and not self._busy:
             self._changed("value")
 
@@ -3289,9 +3718,18 @@ class HoleSpecPanel:
         self._tol_rows_shown()
         self._changed("value")
 
+    def _own_drill(self):
+        """True when a straight tap has a drill that is not its table's."""
+        drill = tap_drill(self.spec)
+        return bool(drill) and abs(drill - hole_sizes(dict(self.spec, tap_diameter=0.0))[0]) > 1e-6
+
     def _custom_defaults(self):
         """Start the custom fields from what FreeCAD would make."""
         try:
+            if self.spec["kind"] == "Straight Tap":
+                self.spec["tap_diameter"] = hole_sizes(dict(self.spec, tap_diameter=0.0))[0]
+                self.spec["tap_angle"] = 118.0
+                return
             dims = _catalog_cut(dict(self.spec, custom=False))
             if dims is not None and self.spec["kind"] == "Hole":
                 self.spec["cdia"] = dims[0]
@@ -3452,7 +3890,9 @@ class HoleSpecPanel:
         """Highlight only overrides where the finished dimensions are known."""
         active = self.custom.isChecked()
         defaults = None
-        if active and (_custom_bore(self.spec) or self.spec["kind"] == "Hole"):
+        if active and self.spec["kind"] == "Straight Tap":
+            defaults = (0.0, hole_sizes(dict(self.spec, tap_diameter=0.0))[0], 0.0, 118.0)
+        elif active and (_custom_bore(self.spec) or self.spec["kind"] == "Hole"):
             defaults = _catalog_cut(dict(self.spec, custom=False))
         changed = False
         for i, widget in enumerate((self.bore, self.cdia, self.cdepth, self.cangle)):
@@ -3570,11 +4010,14 @@ class HoleSpecPanel:
                                     else data_dims(spec)["hole"])
         elif what == "custom":
             spec["custom"] = self.custom.isChecked()
+            if not spec["custom"]:
+                spec.pop("tap_diameter", None)
+                spec.pop("tap_angle", None)
         elif what == "thread_end":
             spec["thread_end"] = self.thread_end.currentText()
         elif what == "end":
-            if spec.get("end") != self.end.currentText():
-                spec["end_target"] = ""
+            if holeends.needs(spec.get("end")) != holeends.needs(self.end.currentText()):
+                spec["end_target"] = ""         # Up To Surface <-> Offset From Surface keep the face
             spec["end"] = self.end.currentText()
         elif what == "reverse":
             spec["reverse"] = self.end_flip.isChecked()
@@ -3586,9 +4029,13 @@ class HoleSpecPanel:
                 spec[key] = field.value()
             if _custom_bore(spec):
                 spec["bore_dia"] = self.bore.value()
-            spec["cdia"] = self.cdia.value()
+            if spec["kind"] == "Straight Tap":
+                if self.custom.isChecked() and custom_fields(spec):
+                    spec["tap_diameter"], spec["tap_angle"] = self.cdia.value(), self.cangle.value()
+            else:
+                spec["cdia"] = self.cdia.value()
+                spec["cangle"] = self.cangle.value()
             spec["cdepth"] = self.cdepth.value()
-            spec["cangle"] = self.cangle.value()
             spec["depth"] = self.depth.value()
             spec["tdepth"] = self.tdepth.value()
             spec["cosmetic"] = self.cosmetic.isChecked()
@@ -3603,6 +4050,7 @@ class HoleSpecPanel:
             for key in ("near", "under", "far"):
                 spec[key + "_dia"] = self.option_fields[key][0].value()
                 spec[key + "_angle"] = self.option_fields[key][1].value()
+        self._mark_removed()
         if what in ("standard", "type", "size"):
             spec.pop("tap_diameter", None)
             spec.pop("tap_angle", None)
@@ -3686,6 +4134,8 @@ class HoleSpecPanel:
                     message = "Enter a diameter, depth or slot length greater than zero."
             if message:
                 return reject(x, message)
+            if x is self.cdia and self.spec["kind"] == "Straight Tap" and value >= nominal(self.spec)[0]:
+                return reject(x, "The tap drill must be smaller than the thread.")
             if x is self.depth:
                 drill = value
             elif x is self.tdepth:
@@ -3764,6 +4214,10 @@ class HoleSpecPanel:
             policy.setVerticalPolicy(QtWidgets.QSizePolicy.Preferred if i == index
                                      else QtWidgets.QSizePolicy.Ignored)
             page.setSizePolicy(policy)
+        # The field with the keyboard is hidden now, and Qt would hand the keyboard to the next widget in its list. That can
+        # be another open file's window: it came to the front, and this page closed.
+        if self.pages.isAncestorOf(QtWidgets.QApplication.focusWidget() or self.tabs):
+            self.tabs.setFocus()
         self.pages.setCurrentIndex(index)
         self.pages.layout().invalidate()
         self.pages.updateGeometry()
@@ -3774,7 +4228,10 @@ class HoleSpecPanel:
             # on Type still places one hole at the original picked point.
             from . import holewizard
             holewizard.take_click(*self.face)
-            self._go(*self.face)
+            if sketchstart._is_flat(*self.face) and contextpick.part() is None:
+                self._go(*self.face)
+            else:
+                self.sketch3d.setChecked(True)      # as a click on a round face here does: a hole at each click
 
     # ----------------------------------------------------------- Existing 2D Sketch positions
     def _existing2d(self, on):
@@ -3888,12 +4345,14 @@ class HoleSpecPanel:
 
         def run():
             try:
-                if (_active is not None or App.ActiveDocument != doc
+                if (_active is not None or not contextpick.in_front(doc)
                         or (require_idle and doc.HasPendingTransaction)
                         or doc.getObject(name) is not target
                         or HoleSpecPanel._transaction_id(doc) not in (None, previous)):
                     return
-                if hasattr(Gui, "getDocument") and Gui.getDocument(doc.Name).getInEdit() is not None:
+                edited = Gui.getDocument(doc.Name).getInEdit() if hasattr(Gui, "getDocument") else None
+                # an assembly in front is always in FreeCAD's edit mode: Positions opens there too
+                if edited is not None and getattr(edited, "TypeId", "") != "AssemblyGui::ViewProviderAssembly":
                     return
             except (ReferenceError, RuntimeError, AttributeError):
                 return
@@ -3921,8 +4380,13 @@ class HoleSpecPanel:
         self._cleanup()
         Gui.Control.closeDialog()
         self._leave_edit()
-        doc = hole.Document
-        self._defer(sketch, lambda: Gui.getDocument(doc.Name).setEdit(sketch.Name, 0))
+        from . import contextbar, holesession
+        if (sketch.TypeId != holesession.SKETCH or contextpick.part() is not None
+                or not paths.params().GetBool("HoleWizardEditPositions", True)):
+            self._defer(sketch, lambda: contextbar.edit_in_place(sketch))
+            return
+        session = self.session or holesession.Edit(hole, self._before, edit, _turn_slot)
+        self._defer(sketch, lambda: session.open(sketch, dict(self.spec)))
 
     def _edit_sketch(self, sketch):
         """Positions with a sketch picked first: the sketch opens with the Point tool; its points
@@ -3934,12 +4398,13 @@ class HoleSpecPanel:
         Gui.Control.closeDialog()
         if self.position_options is not None:
             options = self.position_options
-            self._defer(sketch, lambda: self._target_ready() and self.on_positions(sketch, "", spec, options=options))
+            self._defer(sketch, lambda: self._target_ready() and self.on_positions(sketch, "", spec, options=options, start=self.start))
         elif self.on_positions is not None:
-            self._defer(sketch, lambda: self._target_ready() and self.on_positions(sketch, "", spec))
+            self._defer(sketch, lambda: self._target_ready() and self.on_positions(sketch, "", spec, start=self.start))
         else:
             doc = sketch.Document
-            self._defer(sketch, lambda: Gui.getDocument(doc.Name).setEdit(sketch.Name, 0))
+            from . import contextbar
+            self._defer(sketch, lambda: contextbar.edit_in_place(sketch))
 
     def _leave_edit(self):
         try:
@@ -3968,7 +4433,7 @@ class HoleSpecPanel:
         if self.done or self is not _active:
             return False
         doc = self.hole.Document
-        if doc != App.ActiveDocument:
+        if not contextpick.in_front(doc):
             return False
         if self.opened:
             ready = self._owns_edit()
@@ -4063,6 +4528,7 @@ class HoleSpecPanel:
                         each.Angle = float(member.get("slot_angle") or 0.) % 360.
                     holeends.configure_custom(each, member)
                     store(each, member)
+                    configedits.keep(each)      # a size set per configuration goes into the shown configuration
                     if group is None:
                         _rename(each, was, spec)
                     doc.recompute()
@@ -4071,20 +4537,24 @@ class HoleSpecPanel:
                     _require_solid(each)
                     _check_material(each)
                 else:
-                    was = stored(each)
+                    was, threads = stored(each) or openedhole.read(each), threads_of(each)
                     apply(each, spec)
+                    _check_depth(each, spec)
                     apply_scope(each, spec)
                     holeends.attach(each, spec)
                     holeoptions.sync(each, spec)
                     if group is None:
                         _rename(each, was, spec)
-                    doc.recompute()
+                    from . import cosmeticthread
+                    with cosmeticthread.waiting(threads):
+                        configedits.keep(each)
+                        doc.recompute()
                     if not self._edit_ready():
                         return False
                     _require_solid(each)
                     if spec["kind"] in KINDS:
                         _check_material(each)
-                    sync_threads(each, spec)
+                    sync_threads(each, spec, threads)
             if group is not None:
                 was = json.loads(getattr(group, SPEC_PROPERTY, "") or "null") if SPEC_PROPERTY in group.PropertiesList else None
                 for i, each in enumerate(group.Holes, 1):
@@ -4130,7 +4600,7 @@ class HoleSpecPanel:
                 doc = self.body.Document
                 obj = doc.getObject(text.partition(":")[0])
                 picked = self._picked_target
-                if (doc == App.ActiveDocument and obj is not None and
+                if (contextpick.in_front(doc) and obj is not None and
                         (not picked or picked[0] != text or picked[1] is obj)):
                     return True
             except (RuntimeError, ReferenceError, AttributeError):
@@ -4151,7 +4621,7 @@ class HoleSpecPanel:
         if self.done or self is not _active:
             return
         try:
-            selection = Gui.Selection.getSelectionEx()
+            selection = contextpick.picks()
         except Exception:
             return
         if not selection:
@@ -4160,7 +4630,7 @@ class HoleSpecPanel:
         try:
             doc = self.body.Document
             obj = entry.Object
-            if doc != App.ActiveDocument or obj.Document != doc or doc.getObject(obj.Name) is not obj:
+            if not contextpick.in_front(doc) or obj.Document != doc or doc.getObject(obj.Name) is not obj:
                 return
         except (RuntimeError, ReferenceError, AttributeError):
             return
@@ -4175,8 +4645,19 @@ class HoleSpecPanel:
         if tab == 0 and pick and not self.spec.get("end_target") and (
                 sub.startswith(pick) or (pick == "Face" and not sub and entry.Object.TypeId in holeends.PLANES)):
             # the End Condition's vertex or face, not the face the holes go on
-            self.spec["end_target"] = holeends.target_text(entry.Object, sub)
-            self._picked_target = (self.spec["end_target"], entry.Object)
+            target = (entry.Object, sub)
+            if self.hole is not None:
+                # the part on screen is the hole's own result: the same face of the part before the hole
+                from . import advends
+                at = list(getattr(entry, "PickedPoints", []) or [])
+                kind = advends.VERTEX if pick == "Vertex" else advends.SURFACE
+                target = advends.picked(self.hole, kind, entry.Object.Name, sub, at[-1] if at else None)
+                if target is None:
+                    Gui.Selection.clearSelection()
+                    self._creation_error("Pick a %s the part has before this hole." % ("vertex" if pick == "Vertex" else "face or plane"))
+                    return
+            self.spec["end_target"] = holeends.target_text(*target)
+            self._picked_target = (self.spec["end_target"], target[0])
             self.cut_error.hide()
             remember(self.spec)
             Gui.Selection.clearSelection()
@@ -4188,8 +4669,10 @@ class HoleSpecPanel:
             self._existing_pick(entry, sub, points)
             return
         if tab == 1 and not self.sketch3d.isChecked() and sub.startswith("Face") and points and \
-                not sketchstart._is_flat(entry.Object, sub) and _placeable(entry.Object, sub):
-            # SolidWorks: a click on a round face starts a 3D sketch, each hole square to the face where clicked
+                _placeable(entry.Object, sub) and \
+                (not sketchstart._is_flat(entry.Object, sub) or contextpick.part() is not None):
+            # SolidWorks: a click on a round face starts a 3D sketch, each hole square to the face where clicked.
+            # So do flat faces of a part that is edited inside an assembly.
             self.sketch3d.setChecked(True)
         if tab == 1 and self.sketch3d.isChecked() and sub.startswith("Face"):
             if points:
@@ -4226,11 +4709,16 @@ class HoleSpecPanel:
                 or self.sketch3d.isChecked() or self.existing2d.isChecked()
                 or not self.face or self.face[0] is not obj or self.face[1] != sub):
             return
+        lacks = self._assembly_lacks()
+        if lacks:
+            self._creation_error("%s: not available for a hole in an assembly yet. Make this hole in the part, "
+                                 "or choose another one on the Type tab." % lacks)
+            return
         try:
             if not self._target_ready():
                 return
             doc = obj.Document
-            if doc != App.ActiveDocument or doc.getObject(obj.Name) is not obj:
+            if not contextpick.in_front(doc) or doc.getObject(obj.Name) is not obj:
                 return
             if doc.HasPendingTransaction:
                 self._creation_error("Finish the current edit before choosing hole positions.")
@@ -4246,6 +4734,19 @@ class HoleSpecPanel:
         Gui.Control.closeDialog()
         if self.on_positions is not None:
             self._defer(obj, lambda: self._target_ready() and self.on_positions(obj, sub, spec), require_idle=True)
+
+    def _assembly_lacks(self):
+        """The choice an assembly's own hole (asmfeature.wizard_tool) would leave out or make otherwise than a part's, or ""."""
+        spec = self.spec
+        if self.body is not None:
+            return ""
+        if spec.get("kind") in SLOT_KINDS or spec.get("kind") == "Tapered Tap":
+            return spec["kind"]
+        if spec.get("kind") == "Straight Tap" and thread_option(spec) == "remove":
+            return "Remove thread"
+        if spec.get("reverse"):
+            return "Reverse direction"
+        return spec["end"] if holeends.needs(spec.get("end")) else ""       # (its end would be flat, without the drill point)
 
     def _cleanup(self):
         global _active
@@ -4285,17 +4786,19 @@ class HoleSpecPanel:
         # Keep the task panel available until the selected sketch has
         # produced a real cut. A valid Hole can still miss the stock.
         doc = sketch.Document
-        if doc != App.ActiveDocument or doc.HasPendingTransaction:
+        if not contextpick.in_front(doc) or doc.HasPendingTransaction:
             self._creation_error("Finish the current edit before creating the hole.")
             return False
         if not sketch.GeometryCount:
             self._creation_error("Use Positions to add a hole center to this sketch.")
             return False
         try:
-            _create_cut(sketch, spec, points)
+            hole = _create_cut(sketch, spec, points)
         except Exception as error:
             self._creation_error(str(error))
             return False
+        if self.start is not None:
+            self.start.made(hole)
         return True
 
     def accept(self):
@@ -4321,6 +4824,8 @@ class HoleSpecPanel:
             self._cleanup()
             Gui.Control.closeDialog()
             self._leave_edit()
+            if self.session is not None:    # Positions was open on the way: one step with this page
+                self.session.done()
             return True
         if self.existing2d.isChecked():
             source, spec, skip = self.existing, dict(self.spec), set(self.skipped())
@@ -4353,20 +4858,7 @@ class HoleSpecPanel:
             if not self.points3d:
                 self._creation_error("Pick at least one point on a face for the 3D sketch.")
                 return False
-            body, points, spec = self.body, list(self.points3d), dict(self.spec)
-            self._creating = True
-            try:
-                _create_batch(body, points, spec)
-            except Exception as error:
-                self._creation_error(str(error))
-                return False
-            finally:
-                self._creating = False
-            remember(spec)
-            self.done = True
-            self._cleanup()
-            Gui.Control.closeDialog()
-            return True
+            return self._make_at_points(list(self.points3d))
         if self.sketch is not None:
             # SolidWorks: with a sketch selected first, OK makes the holes on its points.
             sketch, spec = self.sketch, dict(self.spec)
@@ -4393,6 +4885,17 @@ class HoleSpecPanel:
         elif self.face is not None:
             from . import holewizard
             face = self.face
+            if not sketchstart._is_flat(*face) or contextpick.part() is not None:
+                # A round face: the hole goes in square to the face where it was clicked, else ask where
+                point = holewizard.take_click(*face)
+                if point is None or _body_of(face[0]) is not self.body:
+                    self.tabs.setCurrentIndex(1)
+                    return False
+                if self._make_at_points([(*face, point)]):
+                    Gui.Selection.clearSelection()
+                    return True
+                holewizard.note_click(*face, point)
+                return False
             if (self.on_positions is holewizard.start_on_face and self.tabs.currentIndex() == 0
                     and self.spec["kind"] in KINDS):
                 point = holewizard.type_pick(self.body, *face)
@@ -4418,6 +4921,23 @@ class HoleSpecPanel:
             self.tabs.setCurrentIndex(1)
         return False
 
+    def _make_at_points(self, points):
+        """One hole square to the face at each (object, face, point); True when made."""
+        spec = dict(self.spec)
+        self._creating = True
+        try:
+            _create_batch(self.body, points, spec)
+        except Exception as error:
+            self._creation_error(str(error))
+            return False
+        finally:
+            self._creating = False
+        remember(spec)
+        self.done = True
+        self._cleanup()
+        Gui.Control.closeDialog()
+        return True
+
     def reject(self):
         if getattr(self, "_creating", False):
             return False
@@ -4437,16 +4957,20 @@ class HoleSpecPanel:
                 Gui.Control.closeDialog()
                 if not stale:
                     self._leave_edit()
+                    if self.session is not None:
+                        self.session.cancel()
             return True
         Gui.Control.closeDialog()
-        if self.position_options is not None:
+        if self.position_options is None and self.start is None:
+            sketchstart.given_up(self.body)
+        else:
             from . import holeposition
             sketch = self.sketch
             try:
                 doc, name = sketch.Document, sketch.Name
             except (ReferenceError, RuntimeError, AttributeError):
                 return True
-            QtCore.QTimer.singleShot(0, lambda: holeposition._cancel(doc, name, sketch))
+            QtCore.QTimer.singleShot(0, lambda: holeposition.give_up(doc, name, sketch))
         return True
 
 
@@ -4455,7 +4979,7 @@ def active():
 
 
 def show(body, face=None, on_positions=None, sketch=None):
-    panel = HoleSpecPanel(body, face, on_positions, sketch=sketch)
+    panel = _new_page(body, face, on_positions, sketch=sketch)
     Gui.Control.showDialog(panel)
     _no_header(panel.form)
     return panel
@@ -4483,9 +5007,36 @@ def _no_header(form, tries=10):
 def edits(hole):
     """True when Edit Feature on hole reopens the Hole Wizard (a hole it made)."""
     try:
-        return hole.TypeId == "PartDesign::Hole" and stored(hole) is not None and enabled()
+        return hole.TypeId == "PartDesign::Hole" and enabled() and (stored(hole) is not None or openedhole.read(hole) is not None)
     except Exception:
         return False
+
+
+def open_edit(hole):
+    """Edit Feature on a slot or Legacy Hole (features of our own): True when the Hole Wizard made it, and then
+    its page opens as soon as FreeCAD is done with the click. Another open page stays."""
+    if stored(hole) is None or not enabled() or _body_of(hole) is None or Gui.Control.activeDialog():
+        return False
+    doc, name = hole.Document.Name, hole.Name
+
+    def start():
+        there = App.listDocuments().get(doc)
+        feature = there.getObject(name) if there is not None else None
+        if feature is not None and contextpick.in_front(there) and not Gui.Control.activeDialog():
+            edit(feature)
+    QtCore.QTimer.singleShot(0, start)
+    return True
+
+
+def _turn_slot(hole, spec, write):
+    """The Positions tab turned the slot (Tab). Returns whether it did; write: the hole gets its new angle."""
+    if spec.get("kind") not in holeslot.KINDS:
+        return False
+    angle = float(spec.get("slot_angle") or 0.0) % 360.0
+    if write:
+        hole.Angle = angle
+        store(hole, dict(stored(hole) or spec, slot_angle=angle))
+    return abs(float(hole.Angle) - angle) > 1e-9
 
 
 def edit(hole):
@@ -4495,7 +5046,7 @@ def edit(hole):
         return None
     if Gui.Control.activeDialog():
         Gui.Control.closeDialog()
-    panel = HoleSpecPanel(body, None, None, hole=hole)
+    panel = _new_page(body, None, None, hole=hole)
     Gui.Control.showDialog(panel)
     _no_header(panel.form)
     return panel

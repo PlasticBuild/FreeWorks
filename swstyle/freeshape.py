@@ -27,6 +27,7 @@ import math
 import FreeCAD as App
 import Part
 
+from . import ownframe
 from . import simplefeature as sf
 from .simplefeature import Field
 
@@ -41,10 +42,11 @@ def _smooth(shape, level, size):
     """Rounds every edge as `level` subdivision steps would (0 = the sharp cage)."""
     if level <= 0 or shape.isNull() or not shape.Edges:
         return shape
+    from . import arcfillet         # its guard: some fillets close FreeCAD
     r = size * min(0.45, 0.12 * level)
     for factor in (1.0, 0.6, 0.35, 0.2):
         try:
-            out = shape.makeFillet(r * factor, shape.Edges)
+            out = arcfillet.make(shape, r * factor, shape.Edges)
             if out.isValid():
                 return out
         except Exception:
@@ -141,7 +143,7 @@ def _profile(obj, name="Profile"):
     src = getattr(obj, name, None)
     if src is None:
         raise RuntimeError("Pick a sketch")
-    shape = Part.getShape(src)
+    shape = ownframe.shape(src, obj)
     wires = [w for w in shape.Wires if w.isClosed()]
     if not wires:
         raise RuntimeError("The sketch needs a closed contour")
@@ -163,7 +165,7 @@ def _revolve(obj, base):
     face = _profile(obj)
     axis = {"Sketch X axis": V(1, 0, 0), "Sketch Y axis": V(0, 1, 0)}[obj.Axis]
     src = obj.Profile
-    place = src.getGlobalPlacement() if hasattr(src, "getGlobalPlacement") else src.Placement
+    place = ownframe.placement(src, obj)
     axis = place.Rotation.multVec(axis)
     tool = face.revolve(place.Base, axis, obj.Angle.Value)
     return _add(base, _smooth(tool, obj.Smoothing, max(face.BoundBox.XLength, face.BoundBox.YLength) * 0.2))
@@ -173,13 +175,13 @@ def _sweep(obj, base):
     face = _profile(obj)
     if obj.Path is None:
         raise RuntimeError("Pick the path sketch")
-    path = Part.Wire(Part.__sortEdges__(Part.getShape(obj.Path).Edges))
+    path = Part.Wire(Part.__sortEdges__(ownframe.shape(obj.Path, obj).Edges))
     tool = path.makePipeShell([face.OuterWire], True, True)
     return _add(base, _smooth(tool, obj.Smoothing, face.BoundBox.DiagonalLength * 0.2))
 
 
 def _merge(obj, base):
-    tools = [Part.getShape(o) for o in (obj.Bodies or [])]
+    tools = [ownframe.shape(o, obj) for o in (obj.Bodies or [])]
     tools = [t for t in tools if not t.isNull() and t.Solids]
     if not tools:
         raise RuntimeError("Pick the bodies to merge")
@@ -236,10 +238,11 @@ def _subdivide(obj, base, keep=()):
     if not edges:
         return base, None
     size = min(base.BoundBox.XLength, base.BoundBox.YLength, base.BoundBox.ZLength) or 10.0
+    from . import arcfillet         # its guard: some fillets close FreeCAD
     r = size * min(0.45, 0.08 * obj.Levels)
     for factor in (1.0, 0.6, 0.35, 0.2, 0.1):
         try:
-            out = base.makeFillet(r * factor, edges)
+            out = arcfillet.make(base, r * factor, edges)
             if out.isValid():
                 return out, None
         except Exception:
@@ -435,10 +438,7 @@ if Gui is not None:
                 bodies = [o for o in doc.Objects if o.TypeId == "PartDesign::Body"]
                 if bodies:
                     Gui.ActiveDocument.ActiveView.setActiveObject("pdbody", bodies[-1])
-                else:
-                    body = doc.addObject("PartDesign::Body", "Body")
-                    Gui.ActiveDocument.ActiveView.setActiveObject("pdbody", body)
-            super().Activated()
+            super().Activated()         # a part without one gets it in the feature's own Undo step
 
 
 def register():
@@ -448,5 +448,7 @@ def register():
     for spec in SPECS:
         if spec.command not in Gui.listCommands():
             Gui.addCommand(spec.command, _Command(spec))
+        if not spec.needs_body:
+            sf.STARTS_OWN.add(spec.command)
     if "SWStyle_FreeshapeEditMerge" not in Gui.listCommands():
         Gui.addCommand("SWStyle_FreeshapeEditMerge", _EditMerge())

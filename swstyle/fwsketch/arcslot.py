@@ -131,8 +131,9 @@ def add_arc_slot(sketch, method, pieces, reversed_, construction=False, add_geom
             cs.append(C("Coincident", first, I.MID, first + 1, I.END))
             cs.append(C("Coincident", first, I.MID, first + 2, I.END))
     since = len(sketch.Constraints)
-    sketch.addConstraint(cs)
     from . import helpers
+    helpers.name_slot_own(sketch, cs)
+    sketch.addConstraint(cs)
     helpers.hide_tool_relations(sketch, since)
     return first
 
@@ -190,6 +191,7 @@ def add_centre_arc(sketch, pieces, first, add_geometry=None, since=None, dimensi
         # centre arc batch rather than solving the whole sketch twice more.
         cs.append(C("Radius", g, rc))
         cs.append(C("Distance", first + 1, I.START, first + 1, I.END, 2 * r))
+    helpers.name_slot_own(sketch, cs)
     sketch.addConstraint(cs)
     if dimensions and len(pieces) == 3:
         # Both cap ends meet at the centre. Width is then determined by

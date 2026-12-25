@@ -635,6 +635,12 @@ def remember_value(kind, raw):
     return True
 
 
+def _app_left(event):
+    """The person went to another program: a tool-tip window, as the lists are, stays on top of it."""
+    return (event.type() == QtCore.QEvent.ApplicationStateChange
+            and QtWidgets.QApplication.applicationState() != Qt.ApplicationActive)
+
+
 class _OutsideClick(QtCore.QObject):
     """A press anywhere but on the list takes the list down without picking from it; the press goes on to where it
     was made (the field below, the graphics area, OK)."""
@@ -645,10 +651,12 @@ class _OutsideClick(QtCore.QObject):
 
     def eventFilter(self, watched, event):
         try:
-            if isinstance(event, QtCore.QEvent) and event.type() == QtCore.QEvent.MouseButtonPress \
+            if isinstance(event, QtCore.QEvent) and _app_left(event):
+                QtCore.QTimer.singleShot(0, self.choices.field.hide_list)
+            elif isinstance(event, QtCore.QEvent) and event.type() == QtCore.QEvent.MouseButtonPress \
                     and self.choices.isVisible() and isinstance(watched, QtWidgets.QWidget) \
                     and watched is not self.choices and not self.choices.isAncestorOf(watched) \
-                    and watched.window() is not self.choices:
+                    and watched.window() is not self.choices and not isinstance(watched.window(), SideMenu):
                 field = self.choices.field
                 if not (watched is field.box or field.box.isAncestorOf(watched)):
                     QtCore.QTimer.singleShot(0, field.hide_list)
@@ -657,6 +665,110 @@ class _OutsideClick(QtCore.QObject):
         except Exception as _fw_err:
             _fw_log("pmvalues.py:outside_click", _fw_err)
         return False
+
+
+class _SideWatch(QtCore.QObject):
+    """While a SideMenu is open: a press outside it and its list closes it, and goes on to where it was
+    made. Its keys (see SideMenu.take_key) are taken here, before the page's Enter = OK and Esc = Cancel."""
+
+    def __init__(self, menu):
+        super().__init__(menu)
+        self.menu = menu
+
+    def eventFilter(self, watched, event):
+        try:
+            if not isinstance(event, QtCore.QEvent) or not self.menu.isVisible():
+                return False
+            kind = event.type()
+            if kind == QtCore.QEvent.MouseButtonPress:
+                if isinstance(watched, QtWidgets.QWidget) and watched.window() is not self.menu \
+                        and watched.window() is not self.menu.rows:
+                    QtCore.QTimer.singleShot(0, self.menu, self.menu.close)
+            elif _app_left(event):
+                QtCore.QTimer.singleShot(0, self.menu, self.menu.close)
+            elif kind == QtCore.QEvent.KeyPress and watched is not self.menu:
+                return self.menu.take_key(event)
+        except RuntimeError:
+            pass
+        except Exception as _fw_err:
+            _fw_log("pmvalues.py:side-watch", _fw_err)
+        return False
+
+
+class SideMenu(QtWidgets.QMenu):
+    """The sub-list beside a value list (Units, Functions, File Properties) when the mouse opens it.
+    A popup menu takes every click and key until it closes: the click on the next field was lost, and
+    the number typed for that field went into this one. This is a tool-tip window, as the value list
+    is: it takes only the clicks made on it, and typing goes on in the field."""
+
+    def __init__(self, parent, rows):
+        super().__init__(parent)
+        self.rows = rows            # the list it belongs to
+        self._outside = None
+        self.setWindowFlags(Qt.ToolTip | Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setFocusPolicy(Qt.NoFocus)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._outside is None:
+            self._outside = _SideWatch(self)
+            QtWidgets.QApplication.instance().installEventFilter(self._outside)
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        outside, self._outside = self._outside, None
+        if outside is not None:
+            try:
+                QtWidgets.QApplication.instance().removeEventFilter(outside)
+            except RuntimeError:
+                pass
+
+    def take_key(self, event):
+        """A key pressed in the field while this list is open. Up and Down move in it, Enter takes the
+        row they (or the pointer) are on, Esc closes it. True when the key was for this list."""
+        key = event.key()
+        if key == Qt.Key_Escape:
+            self.close()
+            return True
+        if key in (Qt.Key_Up, Qt.Key_Down) or (key in (Qt.Key_Return, Qt.Key_Enter) and self.activeAction() is not None):
+            self.keyPressEvent(event)
+            return True
+        return False
+
+
+class RowRest(QtCore.QObject):
+    """Opens a row's sub-list when the pointer rests on the row, as menus do. It opened the moment the
+    pointer crossed the row, so it opened on the way to every field below the one just typed in."""
+
+    def __init__(self, rows, has_side, opened, other):
+        super().__init__(rows)
+        self.rows, self.has_side, self.opened, self.other = rows, has_side, opened, other
+        self.timer = QtCore.QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.setInterval(max(120, rows.style().styleHint(QtWidgets.QStyle.SH_Menu_SubMenuPopupDelay, None, rows)))
+        self.timer.timeout.connect(self._rested)
+        rows.setMouseTracking(True)
+        rows.itemEntered.connect(self._entered)
+
+    def _entered(self, item):
+        self.timer.stop()
+        if self.has_side(item):
+            self.timer.start()
+        else:
+            self.other()            # on a plain row: the sub-list of the row left behind goes
+
+    def _rested(self):
+        try:
+            if not self.rows.isVisible():
+                return
+            item = self.rows.itemAt(self.rows.viewport().mapFromGlobal(QtGui.QCursor.pos()))
+            if item is not None and self.has_side(item):
+                self.opened(item)
+        except RuntimeError:
+            pass
+        except Exception as _fw_err:
+            _fw_log("pmvalues.py:row-rest", _fw_err)
 
 
 class _Choices(QtWidgets.QListWidget):
@@ -685,11 +797,14 @@ class _Choices(QtWidgets.QListWidget):
         self.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.itemClicked.connect(lambda item: field.pick(item))
-        self.setMouseTracking(True)         # hovering the Units row opens its sub-list (SolidWorks)
-        self.itemEntered.connect(lambda item: field.pick(item) if item.data(Qt.UserRole) in ("\x01", "\x02", "\x03") else None)
+        # resting on the Units row opens its sub-list (SolidWorks)
+        self._rest = RowRest(self, lambda item: item.data(Qt.UserRole) in SIDE_ROWS, field.pick, field.close_side)
         # the list lives on the main window: it goes with its field, or it stayed up over the next
         # page after OK closed this one with a number still being typed (and ate the next click)
         field.box.destroyed.connect(self.deleteLater)
+
+
+SIDE_ROWS = ("\x01", "\x02", "\x03")       # Units, Functions, File Properties: rows with a sub-list
 
 
 def hide_lists():
@@ -718,11 +833,15 @@ class Field(QtCore.QObject):
         self.equation = False
         self.suggesting = False     # the unit suggestions list under a number being typed
         self.tick = None            # the grey check mark at the right end while typing
+        self.double = False         # between a double-click and its release
+        self.prefix = ""            # the words before the value ("Padding: "), while it is being typed
         if self.edit is not None:
             self.edit.installEventFilter(self)
             if not self.quantity:
                 self.edit.setValidator(None)        # "10in" and "10+5" may be typed
+                self.edit.textEdited.connect(self._no_prefix)       # first: the others read the box without it
                 self.edit.textEdited.connect(self._typed)
+                box.editingFinished.connect(self._prefix_back)
             self.edit.textEdited.connect(self._check_text)
             self._typed_raw = None
             try:
@@ -743,6 +862,45 @@ class Field(QtCore.QObject):
             self.box.editingFinished.emit()
 
     # ---- typed text
+    def _no_prefix(self, text):
+        """The words in front of a value ("Padding: 1.50mm") go while it is typed. Qt takes a text without them
+        for one whose text cursor stands in them and holds the cursor back: the next characters went in before
+        the last ones, and 1.65 typed over the value read 16.00."""
+        prefix = self.box.prefix() if hasattr(self.box, "prefix") else ""
+        if not prefix:
+            return
+        at = self.edit.cursorPosition()
+        if text.startswith(prefix):
+            text, at = text[len(prefix):], max(0, at - len(prefix))
+        quiet = self.box.blockSignals(True), self.edit.blockSignals(True)
+        try:
+            self.prefix = prefix
+            self.box.setPrefix("")          # writes the value over the typed text
+            self.edit.setText(text)
+            self.edit.setCursorPosition(at)
+            self.edit.setModified(True)
+        finally:
+            self.box.blockSignals(quiet[0])
+            self.edit.blockSignals(quiet[1])
+
+    def _prefix_back(self):
+        if self.prefix:
+            QtCore.QTimer.singleShot(0, self, self._put_prefix)
+
+    def _put_prefix(self):
+        """After the value was taken. A text that was refused stays as it was typed."""
+        if not self.prefix or not (_whole(self.box) and _whole(self.edit)):
+            return
+        box = self.box
+        if self.edit.isModified() and self.edit.text() != box.textFromValue(box.value()) + box.suffix():
+            return
+        prefix, self.prefix = self.prefix, ""
+        quiet = box.blockSignals(True)
+        try:
+            box.setPrefix(prefix)
+        finally:
+            box.blockSignals(quiet)
+
     def _typed(self, text):
         self.box.setProperty("swTyped", text)
 
@@ -797,7 +955,7 @@ class Field(QtCore.QObject):
             suffix = self.box.suffix()
             if suffix and raw.endswith(suffix):
                 raw = raw[:-len(suffix)]
-            prefix = self.box.prefix()
+            prefix = self.prefix or self.box.prefix()
             if prefix and raw.startswith(prefix):
                 raw = raw[len(prefix):]
         if _plain_number(raw):
@@ -838,6 +996,7 @@ class Field(QtCore.QObject):
         return [match.group(1) + u for u in units if u.lower().startswith(match.group(2).lower())]
 
     def _typing(self, text):
+        self.close_side()           # the list is made again for the new text
         if self.edit is None or self.equation or text.lstrip().startswith("="):
             return
         if self.box.property("fw_inline_sizing"):
@@ -965,20 +1124,36 @@ class Field(QtCore.QObject):
                     return popup.viewport().mapToGlobal(QtCore.QPoint(rect.right() + 2, rect.top()))
         return self.box.mapToGlobal(QtCore.QPoint(self.box.width(), self.box.height()))
 
-    def _side_menu(self, name):
+    def _side_menu(self, name, keys=False):
         old = getattr(self, "_menu", None)
         if old is not None and _alive(old) and old.isVisible():
             if old.objectName() == name:
                 return None
             old.close()
-        menu = QtWidgets.QMenu(self.box)
+        menu = self._new_menu(keys)
         menu.setObjectName(name)
         self._menu = menu
         return menu
 
-    def _functions_menu(self):
+    def _new_menu(self, keys):
+        """Opened with Enter it is a menu that takes the keys; opened with the mouse, a SideMenu."""
+        if keys or self.popup is None or not _alive(self.popup) or not self.popup.isVisible():
+            return QtWidgets.QMenu(self.box)
+        return SideMenu(self.box, self.popup)
+
+    def side(self):
+        """The open SideMenu, or None."""
+        menu = getattr(self, "_menu", None)
+        return menu if isinstance(menu, SideMenu) and _alive(menu) and menu.isVisible() else None
+
+    def close_side(self):
+        menu = self.side()
+        if menu is not None:
+            menu.close()
+
+    def _functions_menu(self, keys=False):
         """Functions >: picking one starts an equation with it ("=sin()", the cursor between the brackets)."""
-        menu = self._side_menu("SWValueFunctions")
+        menu = self._side_menu("SWValueFunctions", keys)
         if menu is None:
             return getattr(self, "_menu", None)
         for f in FUNCTIONS:
@@ -1024,10 +1199,10 @@ class Field(QtCore.QObject):
             _fw_log("pmvalues.py:file-props", _fw_err)
         return out
 
-    def _file_props_menu(self):
+    def _file_props_menu(self, keys=False):
         """File Properties >: the file's number properties (picking one puts its value in), and the File
         Properties dialog to add one."""
-        menu = self._side_menu("SWValueFileProps")
+        menu = self._side_menu("SWValueFileProps", keys)
         if menu is None:
             return getattr(self, "_menu", None)
         # r2 (SOLIDWORKS 2024 read): the part's mass properties by their SW- names; a pick links one ("SW-Mass")
@@ -1115,14 +1290,14 @@ class Field(QtCore.QObject):
                 self.tick.setIcon(_green_tick() if on else self._grey_icon)
         return on
 
-    def _units_menu(self):
+    def _units_menu(self, keys=False):
         from . import pmunits
         old = getattr(self, "_menu", None)
         if old is not None and _alive(old) and old.isVisible():
             if old.objectName() == "SWValueUnits":
                 return old
             old.close()
-        menu = QtWidgets.QMenu(self.box)
+        menu = self._new_menu(keys)
         menu.setObjectName("SWValueUnits")
         units = [u for u, _f in pmunits.UNITS] if self._kind() == "length" else ["deg", "rad"]
         for unit in units:
@@ -1281,24 +1456,38 @@ class Field(QtCore.QObject):
 
     def hide_list(self):
         self.suggesting = False
+        self.close_side()
         if self.popup is not None:
             self.popup.hide()
+
+    def _focus_left(self):
+        """The focus went to another window or field with the list still up: the list goes. Not after a press
+        on the list itself, which can make it the active window (Windows): the pick is still to come."""
+        if not (_whole(self.box) and _whole(self.edit)) or self.edit.hasFocus():
+            return
+        lists = [w for w in (self.popup, self.side()) if w is not None and w.isVisible()]
+        if QtWidgets.QApplication.activeWindow() in lists or (
+                QtWidgets.QApplication.mouseButtons() != Qt.NoButton
+                and any(w.geometry().contains(QtGui.QCursor.pos()) for w in lists)):
+            return
+        self.hide_list()
+        self._show_tick(False)
 
     def shown(self):
         return self.popup is not None and self.popup.isVisible()
 
-    def pick(self, item):
+    def pick(self, item, keys=False):
         insert = item.data(Qt.UserRole)
         if not insert or self.edit is None:
             return
         if insert == "\x01":
-            self._units_menu()
+            self._units_menu(keys)
             return
         if insert == "\x02":
-            self._functions_menu()
+            self._functions_menu(keys)
             return
         if insert == "\x03":
-            self._file_props_menu()
+            self._file_props_menu(keys)
             return
         if insert.startswith("\x00"):
             self._replace(insert[1:])
@@ -1400,6 +1589,15 @@ class Field(QtCore.QObject):
         if not isinstance(event, QtCore.QEvent):
             return False        # a stale PySide wrapper (QLayoutItem etc.) can arrive here
         kind = event.type()
+        if (watched is self.edit and kind in (QtCore.QEvent.MouseButtonDblClick, QtCore.QEvent.MouseButtonRelease)
+                and event.button() == Qt.LeftButton and not self.equation):
+            # A double-click picks the whole value, as SolidWorks' boxes do. Qt stops at the decimal
+            # point, and 5 typed over 10.00 made 10.5. Again on the release: a shaky hand moves in between.
+            double = kind == QtCore.QEvent.MouseButtonDblClick
+            if double or self.double:
+                self.edit.selectAll()
+            self.double = double
+            return double
         if kind in (QtCore.QEvent.FocusOut, QtCore.QEvent.Hide, QtCore.QEvent.KeyPress) and not (_whole(self.box) and _whole(self.edit)):
             return False        # the panel is closing: nothing to take
         if (kind == QtCore.QEvent.FocusOut and isinstance(event, QtGui.QFocusEvent)
@@ -1422,6 +1620,8 @@ class Field(QtCore.QObject):
                 self._alt_step(1 if key == Qt.Key_Up else -1)
                 return True
             if self.edit is not None and (watched is self.edit or watched is self.box):
+                if key in (Qt.Key_Return, Qt.Key_Enter) and self.side() is not None:
+                    self.hide_list()        # Enter takes the number, not the row the pointer rests on
                 text = self.edit.text()
                 all_selected = self.edit.hasSelectedText() and self.edit.selectedText() == text
                 if event.text() == "=" and (all_selected or not text or self.edit.cursorPosition() == 0
@@ -1450,7 +1650,7 @@ class Field(QtCore.QObject):
                         self._move(key == Qt.Key_Down)
                         return True
                     if key in (Qt.Key_Return, Qt.Key_Enter) and self.popup.currentItem() is not None:
-                        self.pick(self.popup.currentItem())
+                        self.pick(self.popup.currentItem(), keys=True)
                         return True
                     if key == Qt.Key_Escape:
                         self.hide_list()
@@ -1475,13 +1675,15 @@ class Field(QtCore.QObject):
             self.hide_list()                    # the page closed (OK) with the list still up
         if kind == QtCore.QEvent.FocusOut and self.quantity and self.box.property(EQ) and not self.equation:
             QtCore.QTimer.singleShot(0, self._show_linked)  # FreeCAD's box re-reads "Σ 20.00 mm" as 0.00
-        if kind == QtCore.QEvent.FocusOut and watched is self.edit and not self.shown():
-            self._show_tick(False)
-        if kind == QtCore.QEvent.FocusOut and watched is self.edit:
+        # The box gets the focus-out: its line edit is a proxy and hears of it only in boxes of our own.
+        if kind == QtCore.QEvent.FocusOut and (watched is self.edit or watched is self.box) \
+                and not (isinstance(event, QtGui.QFocusEvent) and event.reason() == Qt.PopupFocusReason):
             if self.shown():
-                QtCore.QTimer.singleShot(150, lambda: (not _alive(self.edit) or not self.edit.hasFocus()) and self.hide_list())
-            elif not self.quantity:
-                self._take_text()
+                QtCore.QTimer.singleShot(150, self, self._focus_left)
+            else:
+                self._show_tick(False)
+                if watched is self.edit and not self.quantity:
+                    self._take_text()
         if kind == QtCore.QEvent.ShortcutOverride and watched is self.edit and self.equation:
             event.accept()      # the letters are ours, not the window's shortcuts
             return True

@@ -20,8 +20,10 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import re
+
 import FreeCAD as App
-from . import scratchdoc
+from . import arcfillet, scratchdoc
 
 TYPE = "PartDesign::FeaturePython"
 ICON = "FEATURES_FILLET"
@@ -225,7 +227,8 @@ def restored_rims(obj):
         try:
             # (while the file is read the feature itself always shows Touched; its parent shows
             # the state it was saved in)
-            if ("Touched" in obj.Base[0].State or "Invalid" in obj.Base[0].State) \
+            from . import persistrefs
+            if persistrefs._saved_stale(obj, [obj.Base]) \
                     and any(s.rsplit(".", 1)[-1].lstrip("?").startswith("Edge") for s in obj.Base[1]):
                 # Saved before it was rebuilt on a changed parent: the parent's edges now are
                 # not the ones picked. Do not learn the picks from it; ask for them again.
@@ -367,6 +370,16 @@ def _named(shape, subs):
                                    for n in edges)
     except Exception:
         return False
+
+
+def by_its_own(obj, base, pairs, make):
+    """make()'s fillet of these (edge number, radius) pairs; or, where all have one radius and make() refuses them or is off, the
+    one made on the boss or cut of these edges alone."""
+    from . import ownround
+    radii = [r for _i, r in pairs]
+    if not radii or max(radii) - min(radii) > 1e-6:
+        return make()
+    return ownround.checked(ownround.Round(radii[0]), obj.BaseFeature, base, [base.Edges[i - 1] for i, _r in pairs], make)
 
 
 def feature_subs(obj):
@@ -591,6 +604,10 @@ def _edge_preview(scratch, shape, kind, edges):
         raise RuntimeError("The preview feature no longer uses its original base.")
     plain = _plain(shape)
     rows = [(i, float(r1), float(r2)) for i, r1, r2 in edges]
+    if kind == "Fillet":
+        rows = arcfillet.safe_rows(plain, rows)
+    elif arcfillet.endless(plain, [plain.Edges[i - 1] for i, *_sizes in rows], (), rows):
+        raise RuntimeError(arcfillet.REFUSED_CHAMFER)
     _hide_scratch(b, f)
     _require_preview(scratch)
     try:
@@ -604,7 +621,11 @@ def _edge_preview(scratch, shape, kind, edges):
             _require_preview(scratch)
             scratch.recompute()
         _require_preview(scratch)
-        out = f.Shape.copy()
+        out = f.Shape
+        if kind == "Fillet" and f.isValid():
+            from . import filletrescue
+            out = filletrescue.repaired(out, plain)
+        out = out.copy()
         ok = f.isValid() and not out.isNull() and out.isValid()
         if ok:
             _checked_valid(out)
@@ -625,6 +646,77 @@ def _edge_preview(scratch, shape, kind, edges):
         raise RuntimeError("The %s could not be made at these sizes: try smaller ones." % kind.lower())
     if len(out.Solids) == 1:
         out = out.Solids[0]
+    return _own_names(out, shape, b.ID, f.ID)
+
+
+_NAME = re.compile(r"(?<!\w)(Edge|Face|Vertex)([0-9]+)(?!\w)|;:H(-?[0-9a-f]+)(?::([0-9a-f]+))?(,[FEVW])?")
+
+
+def _written_out(hasher, name, depth=0):
+    """name with every id of hasher's table written out ("#1a:2" is the table's text for 1a with a 2 behind its first
+    word)."""
+    if hasher is None or "#" not in name or depth > 60:
+        return name
+
+    def one(m):
+        text, number = hasher.getID(int(m.group(1), 16)).Data, m.group(2)
+        if number:
+            head, mark, rest = text.partition(";")
+            text = head + (number if head.endswith(":") else str(int(number, 16))) + mark + rest
+        return _written_out(hasher, text, depth + 1)
+    return re.sub(r"#([0-9a-f]+)(?::([0-9a-f]+))?", one, name)
+
+
+def _own_names(out, shape, given, made):
+    """out with the names of shape's faces and edges, as FreeCAD's own fillet has them. It was made from a copy without
+    names (_plain) in another document, so its names say "the 4th edge of" that copy, and after a cut before the fillet
+    the 4th edge is another one: a later fillet or chamfer went there. given: the id of the copy there, made: that of the
+    result."""
+    try:
+        try:
+            from .picktrail import expand
+        except ImportError:
+            expand = _written_out       # a build without the pick guard
+        base, hasher, names = {}, out.Hasher, {}
+        tag = "%x" % shape.Tag if shape.Tag else ""
+
+        def own(name):
+            new, end, moved = "", 0, [(0, 0)]       # moved: (place in name, place in new) after each change
+            for m in _NAME.finditer(name):
+                new += name[end:m.start()]
+                end = m.end()
+                if m.group(1):
+                    sub = m.group(1) + m.group(2)
+                    if sub not in base:
+                        got = shape.getElementMappedName(sub) if shape.ElementMapSize else sub
+                        base[sub] = (got[0] if isinstance(got, (tuple, list)) else got) or sub
+                    new += base[sub]
+                elif int(m.group(3), 16) == made:
+                    continue                        # (the feature's own id: FreeCAD writes it when it is used further)
+                elif int(m.group(3), 16) != given:
+                    new += m.group(0)
+                else:
+                    if m.group(4):                  # how much text in front of it the last step wrote
+                        at = m.start() - int(m.group(4), 16)
+                        was, now = next(x for x in reversed(moved) if x[0] <= at)
+                        new += ";:H%s:%x%s" % (tag, len(new) - (now + at - was), m.group(5) or "")
+                    elif tag:
+                        new += ";:H%s%s" % (tag, m.group(5) or "")
+                moved.append((end, len(new)))
+            return new + name[end:]
+
+        for name, element in out.ElementMap.items():
+            names[own(expand(hasher, name))] = element
+        if names:
+            named = out.copy()
+            named.ElementMap = {}
+            if shape.Hasher is not None:
+                named.Hasher = shape.Hasher
+            named.Tag = 0
+            named.ElementMap = names
+            return named
+    except Exception as err:
+        _fw_log("multiradius.py:own_names", err)
     return out
 
 
@@ -672,7 +764,8 @@ def known_valid(shape):
                 return True
         except Exception as _fw_err:
             _fw_log("multiradius.py:known valid", _fw_err)
-    return shape.isValid()
+    from . import soundshape
+    return soundshape.sound(shape)
 
 
 def _plain(shape):
@@ -693,13 +786,14 @@ def _single_fillet(shape, index, radius):
     A failed temporary Part::Fillet reports a document error to the user
     even when the following overflow construction succeeds.
     """
-    from . import filletrescue
+    from . import filletrescue, soundshape
     plain = _plain(shape)
+    plain.Tag = 1
     try:
-        out = plain.makeFillet(radius, [plain.Edges[index - 1]])
-        if (not out.isNull() and out.isValid() and len(out.Solids) == 1
+        out = filletrescue.repaired(arcfillet.make(plain, radius, [plain.Edges[index - 1]]), plain)
+        if (not out.isNull() and soundshape.sound(out) and len(out.Solids) == 1
                 and filletrescue.plausible(shape, out, [shape.Edges[index - 1]])):
-            return out.Solids[0]
+            return _own_names(out.Solids[0], shape, 1, 0)
     except Exception as err:
         _fw_log("multiradius.single", err)
     from . import setbackfillet as _sb
@@ -785,10 +879,10 @@ def _pass(shape, found):
         return multi_fillet(shape, found)
     available = shape.Edges
     edges = [available[j - 1] for j, r in found]
-    out = shape.makeFillet(radii.pop(), edges)
+    from . import filletrescue
+    out = filletrescue.repaired(arcfillet.make(shape, radii.pop(), edges), shape)
     if out.isNull() or not out.isValid() or not out.Solids:
         raise RuntimeError("refused")
-    from . import filletrescue
     if not filletrescue.plausible(shape, out, edges):
         raise RuntimeError("refused")
     return out.Solids[0] if len(out.Solids) == 1 else out
@@ -917,12 +1011,16 @@ class MultiRadiusFeature:
             subs = [""]
         pairs = edge_radii(base, source.Shape, subs, list(obj.ItemRadii), obj.Radius.Value)
         self.passes = 1
-        try:
-            shape = multi_fillet(base, pairs)
-        except RuntimeError:
-            if len(pairs) < 2:
-                raise
-            shape, self.passes = in_passes(base, pairs)
+
+        def make():
+            try:
+                return multi_fillet(base, pairs)
+            except RuntimeError:
+                if len(pairs) < 2:
+                    raise
+                out, self.passes = in_passes(base, pairs)
+                return out
+        shape = by_its_own(obj, base, pairs, make)
         # A failed rebuild shows the base (rebuildretry), which also gives this feature the base's placement:
         # take the result's own placement, or the result would be moved by it (Undo of a hole delete).
         if hasattr(shape, "Placement"):

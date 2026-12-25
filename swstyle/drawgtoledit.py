@@ -11,7 +11,7 @@ Frame group, as SolidWorks' Geometric Tolerance Properties' second row).
 Editing a placed frame is drawannotedit's (symbolpick050, "SymbolPickPM"): its PM keeps and restores these fields
 too (they are named SWGtol* controls), and its redraw goes through place(), so a stacked frame redraws stacked.
 
-Off by default until the PC check passes: Preferences parameter "GeometricToleranceSecondRow"
+On by default. Switch: Preferences parameter "GeometricToleranceSecondRow"
 (Mod/FreeWorks/Drawings) = True, read each time the PM opens. install() (drawannot calls it when it loads) wraps
 GeometricTolerancePanel's build and second_row, and drawannot.gtol_svg (the stacked frame).
 """
@@ -35,7 +35,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 

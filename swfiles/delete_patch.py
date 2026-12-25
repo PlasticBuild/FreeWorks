@@ -104,9 +104,9 @@ def delete_face(shape, face, mode):
     selected = cylinder_data(face)
     if mode == 3 and stock_cap(shape, face) and len(face.Wires) == 3:
         keep = [other for other in shape.Faces if not other.isSame(face)]
-        keep.append(Part.makeFace(face.Wires, "Part::FaceMakerBullseye"))
-        joined = Part.Compound(keep)
-        joined.sewShape()
+        cap = Part.makeFace(face.Wires, "Part::FaceMakerBullseye")
+        from swstyle import sewtol
+        joined = sewtol.joined(keep, fresh=[cap])
         shell, = joined.Shells
         if shell.isClosed():
             filled = Part.Solid(shell)
@@ -125,14 +125,14 @@ def delete_face(shape, face, mode):
             raise ValueError("Patching the selected bore did not recover a valid single body")
         return result
 
-    keep = [other for other in shape.Faces if not other.isSame(face)]
+    keep, fresh = [other for other in shape.Faces if not other.isSame(face)], []
     if mode in (2, 3):
         # Here both contact rims are coaxial circles in parallel planes.
         # The native Fill surface spans these rims and retains the through bore.
         wall, = (item for item in cylinder(shape, selected).Faces if cylinder_data(item) is not None)
-        keep.append(wall)
-    joined = Part.Compound(keep)
-    joined.sewShape()
+        fresh.append(wall)
+    from swstyle import sewtol
+    joined = sewtol.joined(keep, fresh=fresh)
     shell, = joined.Shells
     if mode == 0 and not shell.isClosed() and shell.isValid() and len(shell.Faces) == len(shape.Faces) - 1:
         return shell

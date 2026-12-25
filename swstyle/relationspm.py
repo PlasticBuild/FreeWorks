@@ -345,8 +345,11 @@ def _sketch_frame(sketch):
 
 
 def _model_shape(obj, element):
+    """The shape of obj's element ("" = the whole object) in the document's coordinates, as _sketch_frame."""
     import Part
-    return Part.getShape(obj, element, needSubElement=True, retType=0)
+    from .fwsketch import frames
+    shape = Part.getShape(obj, element, needSubElement=True, retType=0) if element else Part.getShape(obj)
+    return frames.in_document(obj, shape)
 
 
 def _model_item(sketch, sub, count):
@@ -476,13 +479,14 @@ def _references_of(sketch, name, element):
 
 def _reference_name(sketch, g):
     """SolidWorks' name of the element behind external geometry (Edge<5>@Box, Line1@Sketch2)."""
+    from . import weattach
     name, element, _automatic = _external_ref(sketch, g)
     obj = sketch.Document.getObject(name) if name else None
     if obj is not None and not element and _reference_geometry(obj):
         return obj.Label        # SolidWorks: Front Plane, Axis1, Point1
     if obj is None or not element:
         return None
-    obj = getattr(obj, "FWExtRefOf", None) or obj      # a solid outside the Body: named, not its hidden binder
+    obj = weattach.source(getattr(obj, "FWExtRefOf", None) or obj)     # a solid outside the Body: named, not its hidden binder
     if obj.isDerivedFrom("Sketcher::SketchObject") and element.startswith("Edge"):
         try:
             return "%s@%s" % (_entity_names(obj.Geometry)[int(element[4:]) - 1], obj.Label)
@@ -516,7 +520,7 @@ def _pierce_point(sketch, obj, element):
     if not element and _reference_geometry(obj) == "line":
         # a whole axis (origin or reference): its line, unbounded, meets the plane once (refpierce-fix01)
         try:
-            e = Part.getShape(obj).Edges[0]
+            e = _model_shape(obj, "").Edges[0]
             p, d = App.Vector(e.Curve.Location), App.Vector(e.Curve.Direction)
             den = d.dot(normal)
             if abs(den) < 1e-12:
@@ -528,7 +532,10 @@ def _pierce_point(sketch, obj, element):
             return None
     edge = _model_shape(obj, element)
     size = max(edge.BoundBox.DiagonalLength, 1.0) * 4 + origin.distanceToPoint(edge.BoundBox.Center) * 2
-    plane = Part.makePlane(size, size, origin - _in_plane(normal, size / 2), normal)
+    # centred on the sketch: makePlane(..., position, normal) turns its sides its own way, so a corner worked out
+    # here could leave the edge outside the square ("No intersection" for an edge that does cross)
+    plane = Part.makePlane(size, size, App.Vector(-size / 2, -size / 2, 0))
+    plane.Placement = App.Placement(origin, App.Rotation(App.Vector(0, 0, 1), normal))
     try:
         points = [v.Point for v in edge.section(plane).Vertexes]
     except Exception:
@@ -538,12 +545,6 @@ def _pierce_point(sketch, obj, element):
     inverse = sketch.getGlobalPlacement().inverse()
     local = [inverse.multVec(p) for p in points]
     return min(local, key=lambda v: v.Length)
-
-
-def _in_plane(normal, half):
-    """A corner offset that centres a makePlane() square on its origin."""
-    rotation = App.Rotation(App.Vector(0, 0, 1), normal)
-    return rotation.multVec(App.Vector(half, half, 0))
 
 
 def items_of(sketch, subs, *, geometry=None, edge_names=True):
@@ -992,6 +993,22 @@ def _midline_keys(sketch, indices):
     return keys
 
 
+def _mirrored_curve_keys(indices, constraints, helpers):
+    """An ellipse or a spline and its mirrored copy are held by their own construction (dimcommands._ellipse_ties): the
+    axis lines, the control circles. The row relates the two curves and the mirror line. [] for other groups."""
+    owner = {c.First: c.Second for c in constraints if c.Type == "InternalAlignment"}
+    if constraints[indices[0]].First not in owner:
+        return []
+    keys = []
+    for j in indices:
+        c = constraints[j]
+        for g in (c.First, c.Second, c.Third):
+            k = ("e", owner.get(g, g))
+            if g != UNDEF and k not in keys and k[1] not in (helpers or ()):
+                keys.append(k)
+    return keys
+
+
 def _converted_line_name(sketch, c):
     """SolidWorks (read 99, Convert Entities on a model face): a converted level or plumb line is listed as
     Horizontal / Vertical, not On Edge. Mod/Sketcher/General FwConvertListsHV (default on); other
@@ -1050,6 +1067,10 @@ def existing_relations(sketch, items, everything=False, any_of=False, where=None
     origin_points = set()
     out = []
     groups = {i: _pattern_of(c) for i, c in enumerate(constraints) if c.Name}
+    polygons = _polygon_rows(sketch, constraints, helpers)
+    unlisted, fillets = _tool_rows(constraints, merged)
+    # the Equals of a spline's control points hold their weights: no relation in SolidWorks
+    poles = set() if merged else {c.First for c in constraints if c.Type == "InternalAlignment" and int(c.FirstPos) == 3}
     patterns = {}
     for i, group in groups.items():
         if group is not None:
@@ -1057,11 +1078,19 @@ def existing_relations(sketch, items, everything=False, any_of=False, where=None
     for i, c in enumerate(constraints):
         if i in in_locks and i not in locks:
             continue        # the second distance of a Lock: listed with the first, as Fix
+        if unlisted and c.Name.startswith(unlisted):
+            continue        # a slot's own relations, a fillet's kept corner
+        if c.Type == "Equal" and c.First in poles and c.Second in poles:
+            continue
         group = groups.get(i)
-        if group is not None and group in patterns and c.Type != "Tangent":
+        if polygons and i in polygons:
+            if polygons[i] is None:
+                continue        # listed with its polygon's first Tangent or Patterned
+            indices, base, keys = polygons[i]
+        elif group is not None and group in patterns and c.Type != "Tangent":
             # fix275: each side's Tangent to the circle is also its own row, Tangent0.. beside
             # Patterned0 (SolidWorks 2025 Line Properties, 16-min guide 5:20)
-            if i != patterns[group][0]:
+            if i != next(j for j in patterns[group] if constraints[j].Type != "Tangent"):
                 continue        # one Patterned relation for the polygon, at its first member
             indices = tuple(patterns[group])
             base, keys = "Patterned", _pattern_keys(sketch, indices, constraints, helpers)
@@ -1091,6 +1120,8 @@ def existing_relations(sketch, items, everything=False, any_of=False, where=None
             if not keys and prefix.startswith(("FWMidLnC_", "FWMidLnM_")):
                 keys = _midline_keys(sketch, indices)
             if prefix.startswith(GROUP_PREFIX + "S"):
+                keys = _mirrored_curve_keys(indices, constraints, helpers) or keys
+            if prefix.startswith(GROUP_PREFIX + "S"):
                 # symcl-01: two arcs' mirrored ends are the arcs themselves (SolidWorks relates the arcs)
                 ends = []
                 for k in keys:
@@ -1101,7 +1132,7 @@ def existing_relations(sketch, items, everything=False, any_of=False, where=None
             if not keys:
                 continue
         elif c.Type in DIMENSIONS:
-            if not dimensions or c.Type == "Weight":
+            if not (dimensions or c.Type == "Radius" and c.First in fillets) or c.Type == "Weight":
                 continue
             keys = constraint_keys(sketch, c, helpers)
             if keys is None:
@@ -1181,6 +1212,61 @@ def _pattern_of(c):
     return pattern_group(c.Name)
 
 
+def _polygon_rows(sketch, constraints, helpers):
+    """FwPolygonSwRows, FwPatternSwRows: {constraint index: (indices, name, entity keys) at the first member of one of a
+    polygon's two rows or of a sketch pattern's Patterned, None at the others}."""
+    out = _sketch_pattern_rows(sketch, constraints, helpers)
+    try:
+        from .fwsketch import polygon
+        if not polygon.sw_rows():
+            return out
+        for row in polygon.pattern_rows(constraints, helpers or ()):
+            for indices in (row.touches, row.held):
+                out.update({i: None for i in indices})
+            if row.touches:
+                c = constraints[row.touches[0]]
+                out[row.touches[0]] = (row.touches, relation_name(sketch, c), constraint_keys(sketch, c, helpers) or [])
+            if row.held:
+                out[row.held[0]] = (row.held, "Patterned", [("e", g) for g in row.sides])
+    except Exception as _fw_err:
+        _fw_log("relationspm.py:polygon rows", _fw_err)
+    return out
+
+
+def _sketch_pattern_rows(sketch, constraints, helpers):
+    """FwPatternSwRows: the same for the linear and circular sketch patterns, one Patterned each. It relates all of the
+    original and of the copies, also an entity that needed no relation of its own to follow."""
+    out = {}
+    try:
+        from . import patternedit
+        from .fwsketch import patternties
+        if patternties.sw_rows():
+            for row in patternties.rows(constraints, helpers or ()):
+                rec = patternedit.recorded(sketch, set(row.entities) - row.lines)
+                entities = set(row.entities).union(*((rec["seed"], rec["made"]) if rec else ())) - row.lines - set(helpers or ())
+                out.update({i: None for i in row.indices})
+                out[row.indices[0]] = (row.indices, "Patterned", [("e", g) for g in sorted(entities) + sorted(row.lines)])
+    except Exception as _fw_err:
+        _fw_log("relationspm.py:pattern rows", _fw_err)
+    return out
+
+
+def _tool_rows(constraints, merged):
+    """(name prefixes that are not listed, arcs whose Radius is listed): a slot's own relations (FwSlotSwRows), a
+    fillet's kept corner and its radius (FwFilletSwRows). merged: everything that can over-define is listed."""
+    prefixes, arcs = [], set()
+    try:
+        from . import sketchfillet
+        if _fw_helpers is not None and _fw_helpers.slot_rows_on():
+            prefixes.append(_fw_helpers.SLOT_OWN)
+        if sketchfillet.sw_rows():
+            prefixes.append(sketchfillet.SHARP)
+            arcs = sketchfillet.fillet_arcs(constraints)
+    except Exception as _fw_err:
+        _fw_log("relationspm.py:tool rows", _fw_err)
+    return () if merged else tuple(prefixes), arcs
+
+
 def _patterns(sketch):
     """{k: (constraint indices)} of the polygons' Patterned relations (fwsketch/polygon.py)."""
     out = {}
@@ -1204,6 +1290,10 @@ def _pattern_keys(sketch, indices, constraints=None, helpers=None):
 
 def relation_keys(sketch, indices):
     """The entity keys of a listed relation (a Fix from FreeCAD's Lock: its point)."""
+    polygon = _polygon_rows(sketch, sketch.Constraints,
+                            _fw_helpers.helper_ids(sketch) if _fw_helpers is not None else None).get(indices[0])
+    if polygon is not None and set(indices) == set(polygon[0]):
+        return polygon[2]
     if len(indices) > 1 and _pattern_of(sketch.Constraints[indices[0]]) is not None:
         return _pattern_keys(sketch, indices)
     first = indices[0]
@@ -1281,13 +1371,17 @@ def replace_entity(sketch, index, old, new):
     c = sketch.Constraints[index]
     refs = [(c.First, int(c.FirstPos)), (c.Second, int(c.SecondPos)), (c.Third, int(c.ThirdPos))]
     refs = [r for r in refs if r[0] != UNDEF]
+    via = via_point(c.Type, refs)
     done = False
     out = []
     for g, p in refs:
-        hit = not done and g == old[1] and (old[0] == "e" or p == old[2] or (p == NONE and len(old) > 2))
+        if via:         # a relation at a point names the entity a second time, with the point
+            hit = g == old[1] and (old[0] == "e" or p == old[2])
+        else:
+            hit = not done and g == old[1] and (old[0] == "e" or p == old[2] or (p == NONE and len(old) > 2))
         if hit:
             if new[0] == "e":
-                out.append((new[1], NONE if old[0] == "e" else p))
+                out.append((new[1], NONE if old[0] == "e" and not via else p))
             else:
                 out.append((new[1], new[2]))
             done = True
@@ -1295,10 +1389,11 @@ def replace_entity(sketch, index, old, new):
             out.append((g, p))
     if not done:
         return None
-    args = [c.Type] + _args(out)
+    args = via_point(c.Type, out) or [c.Type] + _args(out)
     if c.Type in DATUM_TYPES:
         args.append(c.Value)
     doc = sketch.Document
+    before = _state(sketch)
     doc.openTransaction("Replace")
     try:
         new_c = _constraint(*args)
@@ -1311,11 +1406,12 @@ def replace_entity(sketch, index, old, new):
             sketch.setDriving(i, False)
         if not active:
             sketch.setActive(i, False)
-        if sketch.solve() != 0:
+        if _worse(_state(sketch), before):          # also a line that shrinks to a point
             raise ValueError("the sketch cannot take it")
         doc.commitTransaction()
     except Exception as error:
         doc.abortTransaction()
+        sketch.solve()          # what the solver said of the refused relation goes too: the sketch stayed Over Defined
         App.Console.PrintWarning("FreeCAD: Replace: %s\n" % error)
         return None
     doc.recompute()
@@ -1334,36 +1430,36 @@ def external_references(sketch):
     """{external geo id (-3, -4 ...): (object, element, found, other document)} for the sketch's
     external geometry: found is False when the object or its element is gone (a dangling
     reference); other document when it comes from another file (SolidWorks' in context)."""
-    out = {}
-    k = 0
+    from .fwsketch import references
     try:
-        refs = list(sketch.ExternalGeometry)
-    except Exception:
-        refs = []
-    for obj, subs in refs:
-        for sub in (subs if isinstance(subs, (list, tuple)) else [subs]):
-            found = True
+        owners = references.owners(sketch)
+    except Exception as _fw_err:
+        _fw_log("relationspm.py:external_owners", _fw_err)
+        return {}
+    gone = set()
+    try:
+        from . import persistrefs       # (post-release) its pattern copy is gone: FreeCAD's name is another copy's
+        if persistrefs.ext_guard_on():
+            gone = {-3 - i for i in persistrefs.lost_externals(sketch)}         # the numbers of the links
+    except Exception as _fw_err:
+        _fw_log("relationspm.py:lost_ext", _fw_err)
+    out, seen = {}, {}
+    for k, (obj, sub, link) in enumerate(owners):
+        if link not in seen:
+            found, other = link is not None and link not in gone, False
             try:
                 if obj is None or not getattr(obj, "isValid", lambda: True)():
                     found = False
-                elif sub:
+                elif found and sub:
                     obj.Shape.getElement(sub)
             except Exception:
                 found = False
             try:
                 other = obj is not None and obj.Document is not sketch.Document
-            except Exception:
-                other = False
-            out[-3 - k] = (obj, sub, found, other)
-            k += 1
-    try:
-        from . import persistrefs       # (post-release) its pattern copy is gone: FreeCAD's name is another copy's
-        if persistrefs.ext_guard_on():
-            for i in persistrefs.lost_externals(sketch):
-                if i in out:
-                    out[i] = (out[i][0], out[i][1], False, out[i][3])
-    except Exception as _fw_err:
-        _fw_log("relationspm.py:lost_ext", _fw_err)
+            except Exception as _fw_err:
+                _fw_log("relationspm.py:other_document", _fw_err)
+            seen[link] = found, other
+        out[-3 - k] = (obj, sub) + seen[link]
     return out
 
 
@@ -1425,7 +1521,7 @@ def _remap_external(sketch, old, new):
         c = sketch.Constraints[i]
         refs = [(c.First, int(c.FirstPos)), (c.Second, int(c.SecondPos)), (c.Third, int(c.ThirdPos))]
         refs = [((new if g == old else g), p) for g, p in refs if g != UNDEF]
-        args = [c.Type] + _args(refs)
+        args = via_point(c.Type, refs) or [c.Type] + _args(refs)
         if c.Type in DATUM_TYPES:
             args.append(c.Value)
         saved.append((args, c.Name, c.Driving))
@@ -1457,7 +1553,9 @@ def find_replacement(sketch, k, entry=None):
     shape = getattr(obj, "Shape", None) if obj is not None else None
     if shape is None or shape.isNull():
         return None
-    inverse = sketch.getGlobalPlacement().inverse()
+    # from the coordinates of the object's shape to the sketch's
+    from .fwsketch import frames
+    inverse = sketch.getGlobalPlacement().inverse().multiply(frames.container_placement(obj))
     best = None
     for i, edge in enumerate(shape.Edges):
         try:
@@ -1558,7 +1656,7 @@ MALFORMED_OPTION = "FwMalformedNotSolved"
 
 
 def malformed(sketch):
-    """Option Sketcher/General FwMalformedNotSolved (off by default): FreeCAD's malformed relations
+    """Option Sketcher/General FwMalformedNotSolved (on by default): FreeCAD's malformed relations
     (ones the solver cannot apply, e.g. On a model edge seen end-on) count as SolidWorks' Not
     Solved; 1-based like FreeCAD's other lists. Off: empty, as before."""
     try:
@@ -1679,6 +1777,15 @@ def _same(c, t, refs):
     mine = [(c.First, int(c.FirstPos)), (c.Second, int(c.SecondPos)), (c.Third, int(c.ThirdPos))]
     mine = sorted(r for r in mine if r[0] != UNDEF)
     return mine == sorted(refs)
+
+
+def via_point(kind, refs):
+    """Sketcher.Constraint arguments of a Tangent, Perpendicular or angle held at a point of a third entity (an arc to a
+    spline, a converted arc to its model edge): FreeCAD lists it under its plain kind, and takes it back only by its own
+    name. None for every other relation."""
+    if kind in ("Tangent", "Perpendicular", "Angle") and len(refs) == 3 and refs[0][1] == refs[1][1] == NONE != refs[2][1]:
+        return [kind + "ViaPoint", refs[0][0], refs[1][0], refs[2][0], refs[2][1]]
+    return None
 
 
 def _args(refs):
@@ -2105,7 +2212,7 @@ def _is_pierce(sketch, g):
     return bool(element) and element.startswith("Edge")
 
 
-ARC_MIDPOINT_OPTION = "FwArcMidpointRelation"      # Sketcher/General, off by default
+ARC_MIDPOINT_OPTION = "FwArcMidpointRelation"      # Sketcher/General, on by default
 
 
 def arc_midpoint_on():
@@ -2266,7 +2373,7 @@ def add_relation(sketch, key, items):
         doc.openTransaction("Add %s Relation" % key)
         if points is None:
             break
-        # FwSolveMoveLeast (off by default): the entity drawn first is held still while the relation solves, as
+        # FwSolveMoveLeast (on by default): the entity drawn first is held still while the relation solves, as
         # SolidWorks moves only the other one (fwsketch/holdstill.py); the holds are taken out again at once
         try:
             from .fwsketch import holdstill
@@ -2475,6 +2582,9 @@ def delete_relations(sketch, indices):
         # (and the joint of one that made its own Tangent keeps its Coincident: eqcurv.joints)
         own = _fw_eqcurv.own_tangents(sketch, indices) if _fw_eqcurv is not None else []
         joints = _fw_eqcurv.joints(sketch, indices) if _fw_eqcurv is not None else []
+        from .fwsketch import patternties as _patternties, polygon as _polygon
+        freed = _polygon.loosened(sketch, indices)
+        patterns = _patternties.deleted_with(sketch, indices)
         indices = [i for i in indices if i not in own]
         if indices:
             sketch.delConstraints(indices, True, False)
@@ -2482,6 +2592,10 @@ def delete_relations(sketch, indices):
             _fw_eqcurv.restore(sketch, [o - sum(1 for i in indices if i < o) for o in own])
         if joints:
             sketch.addConstraint(joints)
+        if freed:
+            _polygon.hold_regular(sketch, freed)
+        if patterns:
+            _patternties.after_delete(sketch, patterns)
         if _fw_references is not None and not hasattr(sketch, "addAutomaticReference"):
             _fw_references.prune(sketch)
     except Exception as error:
@@ -3327,12 +3441,18 @@ def _outline(sketch, key):
         return None
 
 
+def _window(sketch):
+    """The (Gui) document in whose window the sketch is shown: its own, or the assembly's while its part is edited there."""
+    from . import sketchtoolpm
+    return sketchtoolpm.window_of(sketch) or Gui.getDocument(sketch.Document.Name)
+
+
 def _drawn_at(sketch):
     """What takes the sketch's own coordinates to where FreeCAD draws them: while the sketch is
     in edit, the edit's transform (it holds the Body or Part the sketch was opened through, and
     only those); otherwise the sketch's global placement."""
     try:
-        gdoc = Gui.getDocument(sketch.Document.Name)
+        gdoc = _window(sketch)
         vp = gdoc.getInEdit()
         if vp is not None and getattr(editobj.of(vp), "Name", None) == sketch.Name:
             return gdoc.EditingTransform
@@ -3364,7 +3484,7 @@ class _Highlight:
                            for kind, points in shapes))
         try:
             from pivy import coin
-            graph = Gui.getDocument(sketch.Document.Name).ActiveView.getSceneGraph()
+            graph = _window(sketch).ActiveView.getSceneGraph()
         except Exception:
             self.clear()
             return
@@ -3417,7 +3537,7 @@ def _constraint_group(sketch):
     """FreeCAD's node holding one child per constraint of the sketch in edit, or None."""
     try:
         from pivy import coin
-        graph = Gui.getDocument(sketch.Document.Name).ActiveView.getSceneGraph()
+        graph = _window(sketch).ActiveView.getSceneGraph()
         search = coin.SoSearchAction()
         search.setName("ConstraintGroup")
         search.setInterest(coin.SoSearchAction.FIRST)
@@ -4347,6 +4467,11 @@ class Panel(QtWidgets.QWidget):
         self.dd_replace.setObjectName("SWRelationsReplace")
         self.dd_replace.setToolTip("The picked entity takes the place of the one picked in the table")
         self.dd_replace.clicked.connect(self.replace_current)
+        # Neither button keeps the keyboard, like Delete and Delete All. A clicked one is greyed or hidden while the
+        # table is filled again; Qt then handed the keyboard to the relations list, the list picked a row, and that
+        # filled the table again while it was still being emptied: FreeCAD closed (damaged heap)
+        for button in (self.dd_find, self.dd_replace):
+            button.setFocusPolicy(Qt.NoFocus)
         rr.addWidget(self.dd_replace_with, 1)
         rr.addWidget(self.dd_replace)
         self.entities_group.content.addWidget(self.dd_find)
@@ -5085,13 +5210,19 @@ class Panel(QtWidgets.QWidget):
                for i in range(self.dd_table.topLevelItemCount())]
         if now != rows or getattr(self, "_table_keys", None) != keys:
             keep = self.dd_table.currentIndex().row() if self.dd_table.currentItem() is not None else -1
-            self.dd_table.clear()
-            for key, row in zip(keys, rows):
-                it = QtWidgets.QTreeWidgetItem(list(row))
-                self.dd_table.addTopLevelItem(it)
-            self._table_keys = keys
-            if 0 <= keep < len(rows):
-                self.dd_table.setCurrentItem(self.dd_table.topLevelItem(keep))
+            # no signals while the table is emptied and filled: nothing may come back in here half way through
+            # (_replace_state below tells the Replace box once, at the end)
+            held = self.dd_table.blockSignals(True)
+            try:
+                self.dd_table.clear()
+                for key, row in zip(keys, rows):
+                    it = QtWidgets.QTreeWidgetItem(list(row))
+                    self.dd_table.addTopLevelItem(it)
+                self._table_keys = keys
+                if 0 <= keep < len(rows):
+                    self.dd_table.setCurrentItem(self.dd_table.topLevelItem(keep))
+            finally:
+                self.dd_table.blockSignals(held)
         self._replace_state()
 
     def _dangling_row(self):
@@ -5224,6 +5355,11 @@ class Panel(QtWidgets.QWidget):
             delete.triggered.connect(lambda checked=False: remove(data))
         all_indices = [i for indices, _ in self._listed for i in indices]
         delete_all.triggered.connect(lambda checked=False: remove(all_indices))
+        edit = _edit_of(self.sketch, entry.data(Qt.UserRole)) if entry is not None else None
+        if edit is not None:
+            menu.addSeparator()
+            menu.addAction(edit[0]).triggered.connect(
+                lambda checked=False: opened == context() and QtCore.QTimer.singleShot(0, edit[1]))
         _popup(menu, self.relations.viewport().mapToGlobal(pos))
 
     def _entities_menu(self, pos):
@@ -5245,6 +5381,27 @@ class Panel(QtWidgets.QWidget):
         on = self.construction.checkState() != Qt.Unchecked
         self.construction.setTristate(False)
         self.owner.construction(on)
+
+
+def _edit_of(sketch, indices):
+    """(menu text, what it does) for a listed Patterned: Edit Pattern, or Edit Polygon for a polygon's. None for any other
+    relation."""
+    try:
+        from . import patternedit, polygonpm, sketchtoolpm
+        from .fwsketch import patternties
+        constraints = sketch.Constraints
+        for row in patternties.rows(constraints, _fw_helpers.helper_ids(sketch)) if patternties.sw_rows() else ():
+            if set(row.indices) == set(indices):
+                rec = patternedit.recorded(sketch, set(row.entities) - row.lines)
+                return rec and ("Edit Pattern", lambda: patternedit.open_edit(sketch, rec["kind"], rec))
+        if _pattern_of(constraints[indices[0]]) is not None:
+            for g in (constraints[indices[0]].First, constraints[indices[0]].Second):
+                polygon = polygonpm.find_polygon(sketch, g) if g >= 0 else None
+                if polygon:
+                    return "Edit Polygon", lambda: sketchtoolpm.open_page(polygonpm.EditPolygonPage(sketch, *polygon))
+    except Exception as _fw_err:
+        _fw_log("relationspm.py:edit_of", _fw_err)
+    return None
 
 
 def _popup(menu, pos):
@@ -5664,7 +5821,7 @@ class SketchShading(QtCore.QObject):
         tint = self._tint()
         signature = (self._signature(sketch), tint)
         try:
-            graph = Gui.getDocument(sketch.Document.Name).ActiveView.getSceneGraph()
+            graph = _window(sketch).ActiveView.getSceneGraph()
         except Exception:
             self.clear()
             return
@@ -5713,7 +5870,8 @@ class SketchShading(QtCore.QObject):
             part.addChild(coords)
             part.addChild(faceset)
             root.addChild(part)
-        graph.insertChild(root, 0)
+        from . import scenebg
+        graph.insertChild(root, scenebg.place_after(graph))     # before it, the background would paint over the fill
         self.node, self.graph, self._material = root, graph, material
 
     def clear(self):
@@ -6007,7 +6165,8 @@ class RelationsPM(QtCore.QObject):
     def update(self):
         """The page for what is picked now. One at a time: an update asked for while one runs (from a
         signal or an event loop inside it, fw-snap-01d) comes after it, never inside it."""
-        if getattr(self, "_updating", False):
+        from . import safetimer
+        if getattr(self, "_updating", False) or safetimer.rebuilding():     # a pierce point is a shape operation
             self.soon()
             return
         self._updating = True
@@ -6309,6 +6468,8 @@ class DisplayDeleteRelationsCommand:
         if owner is None:
             App.Console.PrintWarning("FreeCAD: Display/Delete Relations needs the look switched on\n")
             return
+        from . import sketchtoolpm
+        sketchtoolpm.make_way()
         owner.display_delete()
 
 
@@ -6336,6 +6497,8 @@ class AddRelationsCommand:
         if owner is None:
             Gui.runCommand("Sketcher_ConstrainCoincidentUnified", 0)
             return
+        from . import sketchtoolpm
+        sketchtoolpm.make_way()
         owner.add_relations()
 
 

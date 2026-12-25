@@ -5,7 +5,7 @@ from dataclasses import replace
 from pathlib import Path, PureWindowsPath
 from struct import unpack_from
 
-from .. import native_front_drawing, native_patterned_drawing as drawing
+from .. import fcsheets, native_front_drawing, native_patterned_drawing as drawing
 from ..native_drawing_radius_records import formatted_diameter
 from ..native_patterned_cut_attribution import _face_roles
 from ..native_patterned_cut_count_records import inspect_count
@@ -240,7 +240,7 @@ def write(doc, target):
     from ..native_export import _author_combined_fillet, _combined_fillet_dimensions, _model_operations
 
     page, view, dimension, body, top_view, group = _view_parts(doc)
-    blank = Path(App.getResourceDir()) / "Mod/TechDraw/Templates/ISO/A4_Landscape_blank.svg"
+    blank = Path(fcsheets.stock("ISO/A4_Landscape_blank.svg"))
     drawing.require(page.Template is not None and Path(page.Template.Template).resolve() == blank.resolve()
                     and drawing.near(page.Scale, .5)
                     and (group is not None or str(view.ScaleType) == "Custom") and view.Direction == App.Vector(0, 0, 1)

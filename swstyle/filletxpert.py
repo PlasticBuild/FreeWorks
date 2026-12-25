@@ -487,8 +487,8 @@ def _repoint(child, old, new):
         return
     subs = []
     for sub in base[1]:
-        name = sub.split(".")[-1].lstrip("?")
-        got = _carried(old.Shape, name, new.Shape) if name else None
+        name = sub.split(".")[-1]
+        got = _carried(old.Shape, name, new.Shape) if name and not name.startswith("?") else None     # lost stays lost
         subs.append(got or sub)
     try:
         child.Base = (new, subs)

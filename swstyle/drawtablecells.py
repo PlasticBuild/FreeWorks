@@ -291,7 +291,7 @@ class Selection(QtCore.QObject):
         self.letters.cuts = cuts
         self.letters.current = (c0, c1)
         self.letters.setGeometry(whole.left(), whole.top() - band - 2, whole.width() + 1, band)
-        rows, acc = [], top
+        rows, acc = [], top - DTE.title_height(t) * k
         nr = DTE.size(t)[0]
         hs = DTE.heights(t)
         ys = []
@@ -300,7 +300,8 @@ class Selection(QtCore.QObject):
             acc -= hs[pr] * k
             b = gv.mapFromScene(D.to_scene(left, acc)).y()
             ys.append((a - whole.top(), b - whole.top()))
-        rows = [ys[DTE._physical(t, r)] for r in range(nr)]        # numbered in logical order (header 1)
+        above = DTE.DT.title_rows(t)
+        rows = [ys[DTE._physical(t, r) - above] for r in range(nr)]        # numbered in logical order (header 1)
         self.numbers.cuts = rows
         self.numbers.current = (r0, r1)
         self.numbers.setGeometry(whole.left() - band - 2, whole.top(), band, whole.height() + 1)

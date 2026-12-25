@@ -30,7 +30,7 @@ try:
 except ImportError:
     Gui = None
 
-from . import paths
+from . import flipside, paths
 
 COLOR_KEY = "DanglingColor"           # Options > Colors > Dimensions, Dangling
 BROWN = (0.55, 0.33, 0.10)            # the default: brown, as SolidWorks draws dangling items
@@ -72,33 +72,19 @@ def _dangling_ids(sketch):
     try:
         if sketch is None or sketch.TypeId != SKETCH:
             return []
+        if flipside.PROP in sketch.PropertiesList:
+            return []       # the hidden outline of Flip side to cut is made again from its sketch, edge by edge
         geos = list(sketch.ExternalGeo)[2:]       # [0], [1] are the H and V axes (-1, -2)
-        linked = sum(len(subs) if isinstance(subs, (list, tuple)) else 1
-                     for _obj, subs in sketch.ExternalGeometry)
     except Exception:
         return []
-    out = []
-    for k, geo in enumerate(geos):
-        if _ext_flag(geo, "Missing"):
-            out.append(-3 - k)
-    if not out and len(geos) > linked:
-        # no flag to tell which: FreeCAD keeps the lost ones after the linked ones
-        out = [-3 - k for k in range(linked, len(geos))]
-    # (post-release) an external edge whose pattern copy is gone, held lost by persistrefs (FreeCAD renamed it to
-    # another copy; ExternalGeometry cannot carry a lost mark)
-    try:
-        from . import persistrefs
-        if persistrefs.ext_guard_on():
-            out += [i for i in persistrefs.lost_externals(sketch) if i not in out]
-    except Exception as _fw_err:
-        _fw_log("rebuilderrors.py:lost_ext", _fw_err)
-    # a broken link (object or element gone) is dangling too
+    out = {-3 - k for k, geo in enumerate(geos) if _ext_flag(geo, "Missing")}
+    # a link whose object or element is gone, or held lost by persistrefs, is dangling too
     try:
         from .relationspm import external_references
-        out += [i for i, ref in external_references(sketch).items() if not ref[2] and i not in out]
+        out |= {i for i, ref in external_references(sketch).items() if not ref[2]}
     except Exception as _fw_err:
         _fw_log("rebuilderrors.py:91", _fw_err)
-    return sorted(set(out), reverse=True)
+    return sorted(out, reverse=True)
 
 
 def _constraint_geos(c):
@@ -122,11 +108,23 @@ def dangling_relations(sketch):
     return out
 
 
+def not_followed(sketch):
+    """An opened part's copy of some areas of a sketch that could not follow a change of that sketch: why, else ''."""
+    try:
+        from swfiles import sketch_follow
+        return sketch_follow.not_followed(sketch)
+    except Exception:
+        return ""
+
+
 def dangling(sketch):
-    return bool(dangling_ids(sketch))
+    return bool(dangling_ids(sketch) or not_followed(sketch))
 
 
 def dangling_text(sketch):
+    text = not_followed(sketch)
+    if text:
+        return text
     try:
         from . import persistrefs
         held = persistrefs.lost_externals(sketch) if persistrefs.ext_guard_on() else {}
@@ -185,6 +183,12 @@ KINDS = (
      "The sketch's contours are not in one plane.",
      "Edit the sketch: every contour of the profile must lie in the sketch plane (use a 2D sketch, "
      "or one 3D sketch contour per feature)."),
+    (("Revolve axis intersects",), None,
+     "The sketch crosses the axis of revolution.",
+     "Pick another axis, or edit the sketch: the whole profile must lie on one side of the axis."),
+    (("Must not intersect sketch",), None,
+     "The sketch goes through the face the feature should go up to.",
+     "Move the sketch off that face, or pick another face or End Condition."),
     (("intersect", "Self-intersecting", "self intersecting"), None,
      "The sketch contour crosses itself.",
      "Edit the sketch: a contour may not cross itself or another contour."),
@@ -234,11 +238,44 @@ def missing_support(obj):
     return False
 
 
+DRAFT_FAILED = ("end face of tapered extrusion is empty", "type of along extrusion", "command not done")
+ROUND_START = ("A draft cannot start from a round face. Set From to Offset, so that it starts inside the round part, or "
+               "turn Draft off.",
+               "An extrude with Draft needs a flat start.")
+DRAFT_CLOSES = ("The draft could not be made: its walls meet before the end of the extrude, or FreeCAD cannot lean walls of this "
+                "shape. Make the angle or the depth smaller, or turn Draft off.",
+                "Walls that lean towards each other can meet before the extrude ends. Some free-form and oval outlines "
+                "cannot be drafted at all.")
+
+
+def _extrude_draft(obj, low):
+    """The words for an extrude that failed because of its draft, or None."""
+    if getattr(obj, "TypeId", "") not in ("PartDesign::Pad", "PartDesign::Pocket") or not any(w in low for w in DRAFT_FAILED):
+        return None
+    try:
+        tapers = [float(obj.TaperAngle)] + ([float(obj.TaperAngle2)] if obj.SideType == "Two sides" else [])
+        if not any(abs(t) > 1e-9 for t in tapers):
+            return None
+        from . import upbody
+        outline = upbody.profile_shape(obj)
+        if any(face.Surface.TypeId != "Part::GeomPlane" for face in outline.Faces):
+            return ROUND_START
+        # outward, only a hole of the outline can close
+        holes = not outline.Faces or any(len(face.Wires) > 1 for face in outline.Faces)
+        return DRAFT_CLOSES if holes or min(tapers) < 0.0 else None
+    except Exception as err:
+        _fw_log("rebuilderrors.py:_extrude_draft", err)
+        return None
+
+
 def _kind(obj, text):
     low = (text or "").lower()
     type_id = getattr(obj, "TypeId", "")
     if type_id == SKETCH and missing_support(obj):
         return SKETCH_PLANE
+    draft = _extrude_draft(obj, low)
+    if draft is not None:
+        return draft
     for words, types, plain, helptext in KINDS:
         if types is not None and type_id not in types:
             continue
@@ -250,6 +287,9 @@ def _kind(obj, text):
 def describe(obj, text):
     """The What's Wrong / tooltip wording: plain words, FreeCAD's own reason after them."""
     plain, _help = _kind(obj, text)
+    from . import draftwait
+    if draftwait.refused(obj):
+        return draftwait.REFUSED
     if plain is None and text and any(w in text for w in RAW):
         # no plain words for this feature: SolidWorks' general ones, never the kernel's
         if any(w in text for w in LOST):
@@ -260,7 +300,8 @@ def describe(obj, text):
     relations = _sketch_relations(obj, text)
     if relations:
         return plain + " " + relations      # error check 417: FreeCAD's sentence said again in brackets read twice
-    if text and any(w in text for w in RAW):
+    from . import arcfillet
+    if text and (any(w in text for w in RAW + DRAFT_FAILED) or arcfillet.refused(obj, text)):
         return plain        # SolidWorks gives the plain words only, not the kernel's
     return "%s (%s)" % (plain, text) if text and text != "The feature could not be rebuilt." else plain
 
@@ -284,7 +325,7 @@ def _sketch_relations(obj, text):
 # the geometry kernel's own words: they say nothing to a person
 RAW = ("BRep_API", "command not done", "Standard_", "StdFail", "TopoDS", "Fillet not possible",
        "Invalid edge link", "Invalid face link", "Invalid shape name", ";#", "TopoShape is invalid",
-       "Linked shape object is empty")
+       "Linked shape object is empty", "ccess violation")
 LOST = ("Invalid edge link", "Invalid face link", "Invalid vertex link", "Invalid shape name", ";#")
 
 
@@ -295,8 +336,25 @@ def help_text(obj, text):
 def reason(obj):
     """FreeCAD's reason the feature failed, on one line, or ''."""
     try:
+        from . import importloss
+        if importloss.incomplete(obj):
+            return importloss.MESSAGE
+        if obj.TypeId in ("PartDesign::Body", "PartDesign::Fillet", "App::FeaturePython"):
+            from . import capguard
+            failure = capguard.dependent_rim_error(obj)
+            if failure:
+                return failure
+        if obj.TypeId in (SKETCH, "PartDesign::Pad"):
+            from . import capguard
+            failure = capguard.reason(obj)
+            if failure:
+                return failure
         if "Invalid" not in obj.State:
-            return ""
+            if obj.TypeId not in ("PartDesign::Draft", "PartDesign::Thickness"):
+                return ""
+            from .whatswrong import lost_draft
+            if not lost_draft(obj):
+                return ""
         text = obj.getStatusString() or ""
     except Exception:
         return ""
@@ -475,20 +533,89 @@ def install():
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: persistent references not installed (%s)\n" % error)
     try:
+        from . import keepnumbers        # (0.5.5) a deleted hole's number, and with it its names, never goes to another
+        keepnumbers.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: numbers not kept (%s)\n" % error)
+    try:
         from . import lostbind           # lostbind-r1: a binder whose face or edge is gone is an error, not the whole part
         lostbind.install()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: lost binder picks not installed (%s)\n" % error)
     try:
+        from . import lostpicks          # (0.5.5) a pattern or mirror whose direction, axis or plane was deleted
+        lostpicks.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: lost pattern picks not installed (%s)\n" % error)
+    try:
         from . import dressheld          # (0.5.5 follow-up) a dress-up built without picks on a gone pattern copy
         dressheld.install()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: held dress-up picks not installed (%s)\n" % error)
+    try:
+        from . import importcheck        # (0.5.5) cuts and other features on an imported body: no harm to it, no lost material
+        importcheck.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: check on imported bodies not installed (%s)\n" % error)
+    try:
+        from . import autoslack          # (0.5.5) a boss or cut on an outline that nearly meets another came out wrong
+        autoslack.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: tolerance of new features not installed (%s)\n" % error)
+    try:
+        from . import secondtry          # (0.5.5) a boss or cut that cannot be right is calculated a second time
+        secondtry.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: second try of new features not installed (%s)\n" % error)
+    try:
+        from . import wildface           # (0.5.5) a fillet with a face that goes around for ever froze the program. After secondtry, which clears the mark
+        wildface.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: check on overlapping faces not installed (%s)\n" % error)
+    try:
+        from . import sketchcorners      # (0.6.0) an outline whose arcs nearly touch kept a corner beside its edges
+        sketchcorners.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: check of sketch corners not installed (%s)\n" % error)
+    try:
+        from . import splitkeep          # (0.5.5) a Split Line stays in its face through later features
+        splitkeep.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: kept Split Lines not installed (%s)\n" % error)
+    try:
+        from . import equationmass       # (0.6.0) volume and mass in an equation: right on spline faces too
+        equationmass.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: measures in equations not installed (%s)\n" % error)
+    try:
+        from . import datumdone          # (0.6.0) the page of a reference plane left the next feature's Cancel without its step
+        datumdone.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: end of editing a reference plane not installed (%s)\n" % error)
+    try:
+        from . import editclean          # (0.6.0) Edit Feature and Cancel in a file with nothing to save: it still has nothing to save
+        editclean.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: files kept clean after Cancel not installed (%s)\n" % error)
+    try:
+        from . import threadfit          # (0.6.0) a thread that doesn't fit its hole any more: it vanished without a word
+        threadfit.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: check on threads that don't fit not installed (%s)\n" % error)
+
+
+_shells = []        # the red mark knows FreeCAD's own Shell that was left wrong
 
 
 def _patch():
     """The yellow mark, the What's Wrong warning row and Stop and Repair know dangling sketches."""
     from . import fmtree, stoprepair, whatswrong
+    if not _shells:
+        _shells.append(fmtree._failed)
+
+        def failed(obj, _old=fmtree._failed):
+            return _old(obj) or (obj is not None and obj.TypeId == "PartDesign::Thickness" and whatswrong.lost_draft(obj))
+        fmtree._failed = failed
     if not getattr(fmtree._warned, "_fw_dangling", False):
         old_warned = fmtree._warned
 
@@ -523,7 +650,7 @@ def _patch():
 
         def problem(sketch, _old=old_problem):
             kind = _old(sketch)
-            if kind is None and dangling(sketch):
+            if kind is None and _dangling_ids(sketch):      # as it is now: the kept answer can be from the middle of the rebuild
                 return "a warning"
             return kind
         problem._fw_dangling = True

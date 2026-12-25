@@ -25,6 +25,7 @@ import FreeCADGui as Gui
 from PySide import QtWidgets
 
 from . import asmcore as ac
+from . import asmfeature
 from . import compare as cmp
 
 TABS = ("Documents", "Features", "Geometry", "BOM")
@@ -33,7 +34,7 @@ TABS = ("Documents", "Features", "Geometry", "BOM")
 def _name(comp):
     if comp.TypeId == "App::Link" or ac.is_subassembly(comp):
         try:
-            target = comp.getLinkedObject(True) if comp.TypeId == "App::Link" else comp.LinkedObject
+            target = asmfeature.linked(comp) if comp.TypeId == "App::Link" else comp.LinkedObject
         except Exception:
             target = None
         if target is not None:

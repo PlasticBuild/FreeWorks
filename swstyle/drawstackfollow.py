@@ -14,7 +14,7 @@ sorted, updated, an item number typed, a balloon placed), each linked stack work
 and quantities again and, when one changed, is drawn again the same way at its place (its leader end moved with it
 when the stack was moved). Item numbers typed into the PM by hand (no component) stay as typed.
 
-Off by default until the PC check passes: Preferences parameter "StackedBalloonFollow" (Mod/FreeWorks/Drawings) =
+On by default. Switch: Preferences parameter "StackedBalloonFollow" (Mod/FreeWorks/Drawings) =
 True, read live. install() (drawannot calls it when it loads) wraps StackedBalloonPanel's _number and rebuild, and
 drawannot.refresh_balloons.
 """
@@ -43,7 +43,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -110,22 +110,43 @@ def keep(panel, s):
     s.SWStackOptions = json.dumps(dict(options_of(panel), tip=list(tip), at=list(at)))
 
 
-def stack_tip(s, opts):
-    """The leader end now: as made, moved with the stack."""
-    t, a = opts.get("tip"), opts.get("at")
-    if not t or not a:
-        return None
-    return t[0] + float(s.X) - a[0], t[1] + float(s.Y) - a[1]
+def stack_tip(opts):
+    """The leader end (sheet mm): it stays where it points when the stack is dragged, and goes with the view when
+    that moves (drawattach.follow)."""
+    t = opts.get("tip")
+    return (float(t[0]), float(t[1])) if t else None
+
+
+def _options(s):
+    try:
+        return json.loads(getattr(s, OPTIONS, "") or "{}")
+    except ValueError:
+        return {}
+
+
+def _draw(DA, s, opts, items, qtys, tip):
+    body, reach = stack_body(DA, items, qtys, opts, (float(s.X), float(s.Y)), tip)
+    font = DA.doc_font(s.Document)
+    if font:
+        body = DA.with_font(body, font)
+    s.Symbol = DA.symbol_svg(body, reach)
+
+
+def redraw(DA, s):
+    """The stack as it is, drawn again at its place to its leader end. True when it was."""
+    opts = _options(s)
+    tip = stack_tip(opts)
+    if tip is None:
+        return False
+    _draw(DA, s, opts, list(s.SWItems or []), list(opts.get("qtys") or []), tip)
+    return True
 
 
 def refresh_stack(DA, s):
     """The stack drawn again when its components' item numbers or quantities changed. True when it was."""
     doc = s.Document
     view = doc.getObject(getattr(s, "SWView", "") or "")
-    try:
-        opts = json.loads(getattr(s, OPTIONS, "") or "{}")
-    except ValueError:
-        return False
+    opts = _options(s)
     if view is None or not opts:
         return False
     items = list(s.SWItems or [])
@@ -150,17 +171,12 @@ def refresh_stack(DA, s):
     old_q = opts.get("qtys")
     if new == items and (not opts.get("qty") or qtys == old_q):
         return False
-    tip = stack_tip(s, opts)
+    tip = stack_tip(opts)
     if tip is None:
         return False
-    at = (float(s.X), float(s.Y))
-    body, reach = stack_body(DA, new, qtys, opts, at, tip)
-    font = DA.doc_font(doc)
-    if font:
-        body = DA.with_font(body, font)
-    s.Symbol = DA.symbol_svg(body, reach)
+    _draw(DA, s, opts, new, qtys, tip)
     s.SWItems = new
-    opts.update(tip=list(tip), at=list(at), qtys=qtys)
+    opts.update(at=[float(s.X), float(s.Y)], qtys=qtys)
     s.SWStackOptions = json.dumps(opts)
     return True
 

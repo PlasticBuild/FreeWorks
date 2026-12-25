@@ -984,6 +984,7 @@ class Shell(QtCore.QObject):
             __import__("FreeCAD").Console.PrintLog("FreeCAD ticks: %s\n" % _fw_err)
         self._signals = []
         self._was_dialog = False
+        self._sketch_box = None     # FreeCAD's own sketch page, see _sketch_page
         self._sketch_tool_box = None
         self._tool_hidden = []
         self._was_sketch = None
@@ -1465,6 +1466,10 @@ class Shell(QtCore.QObject):
         doc = App.ActiveDocument
         names = list(getattr(doc, "UndoNames" if which == "Undo" else "RedoNames", []) or []) if doc else []
         command = "Std_" + which
+        from . import pmundo
+        on_page = pmundo.names(which)       # pageopen-055: a page is open: its own steps, as the button itself
+        if on_page is not None:
+            names = on_page
         if not names:
             act = menu.addAction("Nothing to %s" % which.lower())
             act.setEnabled(False)
@@ -1476,7 +1481,8 @@ class Shell(QtCore.QObject):
                 return str(name)
         for i, name in enumerate(names[:20]):
             # features-480: the list's step that made the body's first solid says "Base Extrude", as Edit > Undo
-            act = menu.addAction("%d  %s" % (i + 1, _shown(name, doc, names if which == "Undo" else None, i)))
+            shown = name if on_page is not None else _shown(name, doc, names if which == "Undo" else None, i)
+            act = menu.addAction("%d  %s" % (i + 1, shown))
             act.triggered.connect(lambda checked=False, n=i + 1: [Gui.runCommand(command, 0) for _ in range(n)])
         return menu
 
@@ -1835,14 +1841,20 @@ class Shell(QtCore.QObject):
         self._qss = mw.styleSheet()
         self._first_toolbar = None
         self.enabled = True
+        from .cleanfiles import _keep_modified, _modified
+        opened = [(d, _modified(d)) for d in App.listDocuments().values()]
         try:
             self._install()
+            for d, was in opened:       # the settings mark a file FreeCAD was started with as changed
+                _keep_modified(d, was)
         except Exception:
             import traceback
             App.Console.PrintError("FreeCAD: could not install:\n%s\n" % traceback.format_exc())
             self.disable()
             return
         self._build_pages()
+        from . import asmui
+        asmui._showing = "part"     # these are the part's tabs: a drawing or assembly FreeCAD was started with gets its own
         self.timer.start()
         self.watch.start()
         self.refresh()
@@ -2065,6 +2077,7 @@ class Shell(QtCore.QObject):
         try:
             watcher = sketchexit.Watcher()
             Gui.addDocumentObserver(watcher)
+            App.addDocumentObserver(sketchexit.BeforeRebuild(watcher))
             self.sketch_exit = watcher
         except Exception as error:
             self.sketch_exit = None
@@ -2645,9 +2658,37 @@ class Shell(QtCore.QObject):
         except Exception as _fw_err:
             _fw_log("shell.py:winpanes", _fw_err)
         if not self.in_sketch():
-            return True
+            return not self._sketch_page()
         box = self._sketch_tool()
         return box is not None and not box.isHidden()
+
+    def _sketch_page(self):
+        """The dialog that is open outside a sketch is FreeCAD's own sketch page: it stays for the whole rebuild
+        after Exit Sketch, and the pane showed it all that time. Searched for when a dialog comes or a sketch ends,
+        then held until it goes. Param SketchPageStaysHidden."""
+        try:
+            from . import paths
+            if not paths.params().GetBool("SketchPageStaysHidden", True):
+                return False
+            box = self._sketch_box
+            if box is not None and alive(box):
+                return True
+            self._sketch_box = None
+            page = self.left_pane.pages.get("Tasks")
+            if page is None or not alive(page) or (self._was_dialog and not self._was_sketch):
+                return False
+            found = page.findChildren(QtWidgets.QWidget)
+            hit = next((w for w in found if _class(w) in SKETCH_EXTRAS), None)
+            self._sketch_box = hit
+            try:
+                from . import letgo
+                letgo.let_go([w for w in found if w is not hit])
+            except Exception as _fw_err:
+                _fw_log("shell.py:_sketch_page let go", _fw_err)
+            return hit is not None
+        except Exception as _fw_err:
+            _fw_log("shell.py:_sketch_page", _fw_err)
+            return False
 
     @staticmethod
     def _auto_show_pm():
@@ -2694,6 +2735,7 @@ class Shell(QtCore.QObject):
         if want and not self._was_dialog:
             if self.in_sketch():
                 self._tool_only(True)
+            self._no_assembly_solver()
             if self._auto_show_pm() and not self.show_tool_page():
                 self.left_pane.select_name("Tasks")
             QtCore.QTimer.singleShot(50, self._style_task_buttons)
@@ -2701,6 +2743,15 @@ class Shell(QtCore.QObject):
             self.left_pane.dialog_closed()
             self._tool_only(False)
         self._was_dialog = want
+
+    def _no_assembly_solver(self):
+        """FreeCAD adds its assembly solver's box to every page: "Over-constrained: (Concentric1, Coincident1)" for two
+        mates that agree, as both hold the same turn. SolidWorks says how the assembly is defined in the status bar."""
+        page = self.left_pane.pages.get("Tasks") if self.left_pane is not None else None
+        if page is not None and alive(page):
+            for w in page.findChildren(QtWidgets.QWidget):
+                if _class(w) == "AssemblyGui::TaskAssemblyMessages":
+                    w.hide()
 
     def _tool_only(self, on):
         """While a sketch tool runs SolidWorks shows that tool's PropertyManager
@@ -2757,11 +2808,13 @@ class Shell(QtCore.QObject):
                 sketch_button.update()
                 self.topbar._layout_pages()
         if not first:
+            shown = self.topbar.current_page()
             if in_sketch:
                 self.topbar.select("Sketch")
-            else:
+            elif shown is None or shown.title in ("Sketch", "Sketch Ink"):
                 # sketchexit-1126: out of the sketch the row goes back to Features in a part, and to the
-                # document's first tab (Assembly, Drawing) where there is no Features tab
+                # document's first tab (Assembly, Drawing) where there is no Features tab. Another tab stays: the
+                # user went there from the sketch, to start Sketched Bend or Base Flange with it
                 titles = [p.title for p in self.topbar.pages]
                 self.topbar.select("Features" if "Features" in titles else (titles[0] if titles else "Features"))
 

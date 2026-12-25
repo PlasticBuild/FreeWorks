@@ -128,6 +128,14 @@ def _colour_writes(on):
         _fw_log("hlv.py:colormask", _fw_err)
 
 
+def _unseen(action):
+    """The model draws nothing for the rest of its separator: a depth test that never passes. Kept in the scene's
+    own state, so the separator around the model puts it back, whichever way the scene is walked."""
+    from pivy import coin
+    coin.SoDepthBufferElement.set(action.getState(), True, False, coin.SoDepthBufferElement.NEVER,
+                                  coin.SbVec2f(0.0, 1.0))
+
+
 def _mask_callback(on):
     """A scene node that turns the colour writes off (or back on) as the scene draws."""
     from pivy import coin
@@ -136,6 +144,12 @@ def _mask_callback(on):
     def call(data, action, on=on):
         try:
             if action.isOfType(coin.SoGLRenderAction.getClassTypeId()):
+                if not on and action.getCurPathCode() != coin.SoAction.NO_PATH:
+                    # A see-through shape is drawn again after the scene, along the path to it: the nodes behind
+                    # the model are not met then, the one that turns the colour back on among them. The colour
+                    # writes stayed off and the whole view stood still, in every style chosen after.
+                    _unseen(action)
+                    return
                 _colour_writes(on)
         except Exception as _fw_err:
             _fw_log("hlv.py:maskcb", _fw_err)
@@ -443,7 +457,8 @@ class _HiddenEdges:
         self.timer = QtCore.QTimer()
         self.timer.setSingleShot(True)
         self.timer.setInterval(150)
-        self.timer.timeout.connect(self.draw)
+        from . import safetimer
+        self.timer.timeout.connect(safetimer.calm(self.draw))
         self.hooked = []
         self.keyed = {}         # (object, "EdgeN") -> points, for the highlight
         self.hl = None          # the selected / hovered edges, drawn over the black ones
@@ -777,10 +792,15 @@ class _HiddenEdges:
                 self._edge_set(root, ghost, _edge_rgb(), PHANTOM, coin.SoDepthBuffer.LEQUAL, 1)
         self.hl = coin.SoSeparator()
         root.addChild(self.hl)
-        at = scene.findChild(sec.root) if sec is not None else -1
+        from . import sectionmore
+        at = scene.findChild(sec.root) if sec is not None and sectionmore.solid_mode(sec.settings) else -1
         if at >= 0:
             scene.insertChild(root, at + 1)     # ahead of the section's clip plane, which clips everything after it
         else:
+            if sec is not None:                 # a hair towards the kept side, or the clip plane takes the cut's own edges
+                shift = coin.SoTranslation()
+                shift.translation.setValue(*(sec._frame[1] * (-max(sec._size, 1.0) / 40000.0)))
+                root.insertChild(shift, 0)
             scene.addChild(root)
         self.node, self.prefix, self.view, self.scene = root, prefix, view, scene
         self.doc_name = gdoc.Document.Name
@@ -1000,12 +1020,12 @@ def _white_prefix(mode):
 
 
 def _section():
-    """The live Section View on the active view when it draws the model cut itself (solid mode), else None."""
+    """The live Section View on the active view, else None."""
     try:
-        from . import sectionview, sectionmore
+        from . import sectionview
         c = sectionview._controller
         sec = c.section if c is not None and c.active() else None
-        if sec is None or not sectionmore.solid_mode(sec.settings):
+        if sec is None:
             return None
         gdoc = Gui.ActiveDocument
         if gdoc is None or sec.view is not gdoc.ActiveView and \

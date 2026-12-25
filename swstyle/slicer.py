@@ -904,18 +904,9 @@ def printable(doc=None, selection=None, whole=False):
         body = None
     if body is not None and _solid(body) and not whole:
         return [body]
-    out = []
-    for obj in doc.Objects:
-        if not _solid(obj) or not getattr(obj, "Visibility", False):
-            continue
-        if obj.TypeId != "PartDesign::Body" and _body_of(obj) is not None:
-            continue
-        # used up by a later feature (a Part Cut's tool, a fused shape): print the result only
-        # (this document's own users only: an assembly elsewhere linking the body is not one)
-        if any(p.Document is obj.Document and _solid(p) and p.TypeId != "PartDesign::Body" for p in obj.InList):
-            continue
-        out.append(obj)
-    return out
+    # the same bodies as an export: a Cut's tool, a CAM stock or what a container holds is no part of its own
+    from . import saveas
+    return [o for o in saveas._top_assemblies(doc) or saveas._solids(doc, "stl") if o.Visibility and _solid(o)]
 
 
 def _body_of(obj):
@@ -955,11 +946,10 @@ def mesh_object(obj):
 
 def object_mesh(obj, linear=0.003, angular=0.5):
     """The triangles of a body or solid (meshed as the slicer meshes STEP), or a mesh object's own."""
-    import MeshPart
+    from . import meshsafe
     if is_mesh(obj):
         return mesh_object(obj)
-    return MeshPart.meshFromShape(Shape=obj.Shape, LinearDeflection=linear, AngularDeflection=angular,
-                                  Relative=False)
+    return meshsafe.mesh(obj.Shape, linear, angular, name=getattr(obj, "Label", ""))
 
 
 def object_box(obj):
@@ -986,15 +976,22 @@ def safe_name(text):
     return re.sub(r"[^\w\-. ]+", "_", text).strip() or "Part"
 
 
+NOTHING = "Nothing to print: open or select a body or solid."
+
+
 def export_step(objects, path):
     """One STEP file with the objects' solids, in place (global placement).
     Not Import.export: FreeCAD 1.1.4 writes a moved object's Placement as a STEP assembly
     transform that reading the file back drops (a bracket at (100,100,50) turned 180 degrees came
     back at the origin, unturned)."""
     import Part
+    from . import exportguard, stepdomes
+    exportguard.require(objects)
+    if not objects:
+        raise RuntimeError(NOTHING)
     shapes = [object_shape(obj).copy() for obj in objects]
     shape = shapes[0] if len(shapes) == 1 else Part.makeCompound(shapes)
-    shape.exportStep(str(path))
+    stepdomes.write(shape, str(path))
     return Path(path)
 
 
@@ -1009,13 +1006,12 @@ def mesh_step(step, path, linear=0.003, angular=0.5, matrix=None, tick=None):
         # every face belongs to one of the bodies: each body is meshed on its own (the same triangles), with the window
         # drawn and Cancel heard in between
         import Mesh
-        import MeshPart
+        from . import meshsafe
         mesh = Mesh.Mesh()
         for j, solid in enumerate(solids):
             if tick(j, len(solids)) is False:
                 raise Cancelled()
-            mesh.addMesh(MeshPart.meshFromShape(Shape=solid, LinearDeflection=linear, AngularDeflection=angular,
-                                                Relative=False))
+            mesh.addMesh(meshsafe.mesh(solid, linear, angular))
         if matrix is not None:
             mesh.transform(App.Matrix(*matrix) if not isinstance(matrix, App.Matrix) else matrix)
         mesh.write(str(path))
@@ -1027,12 +1023,13 @@ def export_mesh(objects, path, linear=0.003, angular=0.5, matrix=None):
     """The mesh the slicer would make of the STEP file: OCCT BRepMesh, absolute linear deflection
     (mm) and angular deflection (radians), as the slicer's own STEP import."""
     import Mesh
-    import MeshPart
+    from . import exportguard
+    exportguard.require(objects)
+    if not objects:
+        raise RuntimeError(NOTHING)
     mesh = Mesh.Mesh()
     for obj in objects:
-        mesh.addMesh(object_mesh(obj, linear, angular) if is_mesh(obj) else
-                     MeshPart.meshFromShape(Shape=obj.Shape, LinearDeflection=linear,
-                                            AngularDeflection=angular, Relative=False))
+        mesh.addMesh(object_mesh(obj, linear, angular))
     if matrix is not None:
         # placed on the plate (rotated, on the bed, at its spot): the slicer keeps it there
         mesh.transform(App.Matrix(*matrix) if not isinstance(matrix, App.Matrix) else matrix)

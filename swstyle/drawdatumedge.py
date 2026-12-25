@@ -14,7 +14,7 @@ stay on their edge when the model changes.
 The datum label sequence already matches SolidWorks (next free letter, I, O and Q left out, after Z comes AA:
 drawannot.next_datum), so it is not changed.
 
-Off by default until the PC check passes: Preferences parameter "DatumEdgeAttach" (Mod/FreeWorks/Drawings) = True,
+On by default. Switch: Preferences parameter "DatumEdgeAttach" (Mod/FreeWorks/Drawings) = True,
 read live. install() (drawannot calls it when it loads, after drawedgefollow) wraps DatumFeaturePanel.sheet_click
 and DatumTargetPanel.place, and adds the two kinds to drawedgefollow.KINDS.
 """
@@ -41,7 +41,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -60,7 +60,7 @@ def square_tip(DA, page, tip, p):
     """The datum triangle's place: on the straight view edge under tip, square below the label at p (sheet mm).
     tip unchanged when tip is not on a straight edge."""
     from . import drawviews as DV, drawings as D
-    view = DV.view_at(page, tip, 3.0)
+    view = DV.any_view_at(page, tip, 3.0)
     if view is None:
         return tip
     k = DV.view_scale(view) or 1.0

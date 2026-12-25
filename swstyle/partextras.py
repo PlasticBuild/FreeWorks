@@ -143,6 +143,8 @@ def has_tangent(item):
 
 def _edge_dir(e, v):
     """The edge's unit tangent at vertex v, pointing along the edge away from v."""
+    if e.Degenerated:       # the pole of a ball-shaped corner: no length and no direction
+        return None
     u0, u1 = e.FirstParameter, e.LastParameter
     at_start = e.valueAt(u0).distanceToPoint(v.Point) <= e.valueAt(u1).distanceToPoint(v.Point)
     d = e.tangentAt(u0 if at_start else u1)
@@ -712,6 +714,8 @@ def recognize_features(feature):
         new = doc.addObject("PartDesign::Body", "Body")
         new.BaseFeature = obj
         doc.recompute()
+        from . import solidbody
+        solidbody.hand_over(new, obj)
     finally:
         doc.commitTransaction()
     return new

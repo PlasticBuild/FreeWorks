@@ -33,8 +33,10 @@ TITLE = "Close Sketch to Model"
 _TOL = 1e-5
 
 
-def _local(sketch):
-    return sketch.getGlobalPlacement().inverse()
+def _place(sketch, obj):
+    """Where the sketch is, in the coordinates of obj's Shape: those of its body, which may be moved or turned."""
+    from .fwsketch import frames
+    return frames.container_placement(obj).inverse().multiply(sketch.getGlobalPlacement())
 
 
 def open_ends(sketch):
@@ -81,12 +83,11 @@ def _sources(sketch):
     return [o for o in out if getattr(o, "Shape", None) is not None and not o.Shape.isNull()]
 
 
-def _in_plane(face, sketch):
-    """A flat face lying in the sketch's plane."""
+def _in_plane(face, pl):
+    """A flat face lying in the sketch's plane; pl: the sketch's place."""
     try:
         if face.Surface.__class__.__name__ != "Plane":
             return False
-        pl = sketch.getGlobalPlacement()
         n = pl.Rotation.multVec(V(0, 0, 1))
         if abs(abs(face.normalAt(0, 0).dot(n)) - 1.0) > 1e-6:
             return False
@@ -185,11 +186,11 @@ def plan(sketch, reverse=False):
     if len(ends) != 2:
         raise ValueError("Close Sketch to Model closes one open profile; this sketch has %d open ends."
                          % len(ends))
-    place = sketch.getGlobalPlacement()
-    world = [place.multVec(p) for _g, _pos, p in ends]
     for obj in _sources(sketch):
+        place = _place(sketch, obj)
+        world = [place.multVec(p) for _g, _pos, p in ends]
         for face in obj.Shape.Faces:
-            if not _in_plane(face, sketch):
+            if not _in_plane(face, place):
                 continue
             for wire in face.Wires:
                 walk = _walk(wire)
@@ -231,12 +232,10 @@ def _add_checked(sketch, constraint):
 
 def _external(sketch, obj, name):
     """The external geometry index of obj's element name, added when the sketch has none."""
-    k = 2                   # ExternalGeo starts with the sketch's own H and V axes
-    for o, subs in sketch.ExternalGeometry:
-        for sub in subs:
-            if o == obj and sub == name:
-                return -(k + 1)
-            k += 1
+    from .fwsketch import references
+    for k, owner in enumerate(references.owners(sketch)):
+        if owner.link is not None and owner.obj == obj and owner.sub == name:
+            return -3 - k
     before = len(sketch.ExternalGeo)
     sketch.addExternal(obj.Name, name)
     sketch.solve()
@@ -251,7 +250,7 @@ def close(sketch, reverse=False):
     import Sketcher
     C = Sketcher.Constraint
     obj, ends, pieces = plan(sketch, reverse)
-    inv = _local(sketch)
+    inv = _place(sketch, obj).inverse()
     z = V(0, 0, 1)
     new = []
     joins = []              # (new geo, pos, point) to tie to the profile's ends
@@ -293,15 +292,13 @@ def close(sketch, reverse=False):
             points = {1: lo_p, 2: hi_p}
         else:
             raise ValueError("Only straight and round model edges can be cut to close the profile.")
-        for pos, p in points.items():
-            at_vertex = False
-            ext_ends = ((1, ext.StartPoint), (2, ext.EndPoint)) if hasattr(ext, "StartPoint") else ()
-            for epos, ep in ext_ends:
-                if (V(ep.x, ep.y, 0) - p).Length < 1e-6:
-                    sketch.addConstraint(C("Coincident", g, pos, gid, epos))
-                    at_vertex = True
-                    break
-            if not at_vertex:
+        # as the sketch numbers them: an arc seen from below runs clockwise, and its ends count the other way round
+        ext_ends = [(epos, sketch.getPoint(gid, epos)) for epos in (1, 2)] if hasattr(ext, "StartPoint") else ()
+        corner = {pos: epos for pos, p in points.items() for epos, ep in ext_ends if (V(ep.x, ep.y, 0) - p).Length < 1e-6}
+        for pos, epos in corner.items():
+            sketch.addConstraint(C("Coincident", g, pos, gid, epos))
+        for pos, p in points.items():       # after the corners: one of an arc's says its radius already
+            if pos not in corner:
                 _add_checked(sketch, C("PointOnObject", g, pos, gid))
             joins.append((g, pos, p))
         new.append(g)

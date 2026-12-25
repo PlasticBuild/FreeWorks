@@ -37,6 +37,7 @@ from PySide import QtCore, QtWidgets
 from .vec import sub, add, mul, length, dot
 from .toolbase import SketchTool, GENERAL_GROUP, param_bool, edited_sketch, other_buttons
 from . import toolbase as TB
+from . import holdstill
 
 EPS = 1e-7
 TWO_PI = 2.0 * math.pi
@@ -51,7 +52,7 @@ def keep_as_construction():
 
 def shift_extends():
     """Power trim with Shift held extends the entities the stroke crosses (SOLIDWORKS "Extending with
-    Power Trim"). Off by default: User parameter .../Sketcher/General, FwPowerTrimShiftExtend."""
+    Power Trim"). On by default: User parameter .../Sketcher/General, FwPowerTrimShiftExtend."""
     return param_bool(GENERAL_GROUP, "FwPowerTrimShiftExtend", False)
 
 
@@ -227,16 +228,68 @@ def removed_pieces(original, remaining):
 
 
 # --- the pick and the cut points --------------------------------------------------------------
-def hovered_edge(sketch):
-    """The sketch's own edge under the pointer (FreeCAD's preselection) as a geo index, or None."""
+REACH = 6.0         # pixels: a curve this near is meant where FreeCAD finds an end point first
+
+
+def hovered_edge(sketch, pointer=None, pixel=0.0, usable=None):
+    """The sketch's own edge under the pointer (FreeCAD's preselection) as a geo index, or None.
+
+    FreeCAD finds an end point from about 11 pixels away, before the curve it belongs to. A tool that works on curves
+    gives the pointer (sketch x, y), the size of a pixel there and usable(geo, curve): near an end point it then
+    gets the curve beside the pointer."""
     subs = TB.preselected_subs(sketch)
     sub = subs[0] if subs else ""
+    if pointer is not None and sub.startswith("Vertex"):
+        return curve_beside(sketch, pointer, REACH * pixel, usable)
     if not sub.startswith("Edge"):
         return None
     try:
         return int(sub[4:]) - 1
     except ValueError:
         return None
+
+
+def curve_beside(sketch, p, reach, usable=None):
+    """The curve nearest to p, no further than reach, among those usable(geo, curve) takes; or None."""
+    best = None
+    for geo, curve in enumerate(sketch.Geometry):
+        gap = distance(curve, p)
+        if gap is not None and gap <= reach and (best is None or gap < best[0]) and (usable is None or usable(geo, curve)):
+            best = gap, geo
+    return best[1] if best is not None else None
+
+
+def distance(geo, p):
+    """How far p is from the curve geo, None for a point."""
+    if geo.TypeId == "Part::GeomPoint":
+        return None
+    span = param_range(geo)
+    try:
+        if span is None:
+            return geo.toShape().distToShape(Part.Vertex(V(p)))[0]
+        u, end = param_of(geo, p), span[1]
+        if geo.TypeId == "Part::GeomLineSegment":
+            return length(sub(point_at(geo, min(max(u, 0.0), 1.0)), p))
+        if u <= end:
+            return length(sub(point_at(geo, u), p))
+        return min(length(sub(point_at(geo, at), p)) for at in (0.0, end))
+    except Exception as err:
+        _fw_log("fwsketch/trim.py:distance", err)
+        return None
+
+
+def inside(geo, p, step):
+    """p, moved onto the curve and at least step away from its ends when it is at an end or past it: a point there
+    belongs to no piece, and nothing would be trimmed. Lines and arcs of circles."""
+    if geo.TypeId not in KEEPABLE[:2]:
+        return p
+    u, end = param_of(geo, p), param_range(geo)[1]
+    if u > end and length(sub(p, point_at(geo, 0.0))) < length(sub(p, point_at(geo, end))):
+        u = 0.0                             # an arc's angle goes round: this is just before its start
+    size = end * geo.Radius if geo.TypeId == KEEPABLE[1] else length(sub(pt(geo.EndPoint), pt(geo.StartPoint)))
+    margin = end * min(step / size, 0.5) if size > EPS else 0.5 * end
+    kept = min(max(u, margin), end - margin)
+    return p if kept == u else point_at(geo, kept)
 
 
 def near_curve(geo, p, tolerance):
@@ -281,7 +334,9 @@ def cut_params(sketch, geo, geometry=None):
     if geometry is None:
         geometry = sketch.Geometry
     g = geometry[geo]
-    others = [h for i, h in enumerate(geometry) if i != geo]
+    from . import unseen
+    skip = unseen.ids(sketch)               # an ellipse's axes, a spline's circles, hidden helpers: nobody drew them
+    others = [h for i, h in enumerate(geometry) if i != geo and i not in skip]
     try:
         # The first two external entries are the coordinate axes.
         # SketchObject.trim ignores both, but uses real external references.
@@ -417,6 +472,7 @@ class TrimTool(SketchTool):
     def reset(self):
         super().reset()
         self.hover = None
+        self.at = None           # where the hovered curve is taken
         self.last_trim = None
         self.trail = []          # Power trim: the path of the held pointer (SolidWorks draws it grey)
         self.power_trims = []    # (geo, point) trimmed along the path, for tests
@@ -482,12 +538,13 @@ class TrimTool(SketchTool):
             return []
         if self.trail and self._press is None:
             self.trail = []
-        geo = hovered_edge(self.sketch)
+        geo = hovered_edge(self.sketch, d.position, px, lambda at, curve: trimmable(self.sketch, at))
         # Use a single snapshot for hit validation and marker calculation.
         geometry = self.sketch.Geometry if geo is not None and 0 <= geo < self.sketch.GeometryCount else None
         self.hover = geo if trimmable(self.sketch, geo, geometry) else None
         if self.hover is not None and not near_curve(geometry[geo], d.position, 8.0 * px):
             self.hover = None   # a stale preselection (the pointer is not on that curve)
+        self.at = inside(geometry[geo], d.position, px) if self.hover is not None else None
         marks = trim_points(self.sketch, self.hover, d.position, geometry) if self.hover is not None else None
         self.preview([], points=marks or [])
         return []
@@ -574,6 +631,7 @@ class TrimTool(SketchTool):
             done = self.transaction("Extend edge", lambda: E.extend_end(sk, geo, pos))
         except Exception as e:
             App.Console.PrintError("FreeCAD Extend: %s\n" % e)
+            TB.tell(str(e))
             return
         if done is not None:
             self.power_extends.append((geo, done[0], done[1]))
@@ -593,6 +651,7 @@ class TrimTool(SketchTool):
             done = self.transaction("Extend edge", lambda: E.extend_end(sk, geo, q))
         except Exception as e:
             App.Console.PrintError("FreeCAD Extend: %s\n" % e)
+            TB.tell(str(e))
             return
         if done is not None:
             self.power_extends.append((geo, done[0], done[1]))
@@ -606,7 +665,7 @@ class TrimTool(SketchTool):
         self._dragged = False
         self._move()
         d = self.decision
-        self._press_pick = (self.hover, d.position if d is not None else None)
+        self._press_pick = (self.hover, self.at if d is not None and self.hover is not None else None)
         self._press_id = self.sketch.getGeometryId(self.hover) if self.hover is not None else None
         self.trail = [d.position] if d is not None else []
         self.extended = set()
@@ -642,7 +701,7 @@ class TrimTool(SketchTool):
     def on_click(self, d):
         if self.hover is None or _page_mode() is not None:
             return
-        self._trim(self.hover, d.position)
+        self._trim(self.hover, self.at)
 
     def _trim(self, geo, pointer, ask=True):
         sk = self.sketch
@@ -658,7 +717,8 @@ class TrimTool(SketchTool):
             # other geometry already on the same curve stays out of the reckoning
             others = {curve_key(g) for i, g in enumerate(sk.Geometry) if i != geo and same_curve(before, g)}
             touching = _tangent_ends(sk, geo)
-            from .. import trimmodes as TM
+            from .. import onedge, trimmodes as TM
+            converted = onedge.read(sk)
             on_line = TM.others_on_line(sk, geo)
             TM.trim_native(sk, geo, V(pointer), before)
             # a midpoint or other relation the trim could not carry over can be left malformed
@@ -677,6 +737,7 @@ class TrimTool(SketchTool):
             _keep_tangent(sk, touching, before)
             coradial(sk, before, geo, others)
             TM.keep_collinear(sk, before, on_line)     # line pieces stay Collinear (FwTrimKeepCollinear)
+            onedge.give_back(sk, converted)
             drop_redundant(sk)
             added = []
             if keep and before.TypeId in KEEPABLE:
@@ -693,6 +754,7 @@ class TrimTool(SketchTool):
             added = self.transaction("Trim edge", body)
         except Exception as e:
             App.Console.PrintError("FreeCAD Trim: %s\n" % e)
+            TB.tell("This entity could not be trimmed here.")
             added = []
         self.last_trim = (geo, pointer, added)
         self.hover = None
@@ -783,10 +845,10 @@ def coradial(sk, before, geo, others):
         for i in pieces:
             if i == base or sized(i):
                 continue
+            before = set(holdstill._spare(sk))
             k = sk.addConstraint(Sketcher.Constraint("Equal", base, i))
             sk.solve()
-            if k + 1 in set(sk.RedundantConstraints) | set(sk.ConflictingConstraints) \
-                    | set(getattr(sk, "PartiallyRedundantConstraints", []) or []):
+            if set(holdstill._spare(sk)) - before:      # FreeCAD can name an older relation of the group
                 sk.delConstraint(k)         # already held the same size: nothing to add
                 continue
             out.append(k)

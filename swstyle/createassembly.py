@@ -8,6 +8,7 @@ name each, and the assembly's file, as SolidWorks' Save Bodies PropertyManager d
 Create Assembly mode.
 """
 
+from . import viewpixel
 _FW_SEEN = set()
 
 
@@ -20,7 +21,9 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import collections
 import os
+import re
 
 import FreeCAD as App
 
@@ -161,6 +164,115 @@ def save_bodies(chosen, folder, sources=None, *, review=lambda: None):
     return [p for p, _ in parttools._save_set(rows, review=review)]
 
 
+def _still_it(was, now):
+    """A changed body is still the one that was saved: its faces have names in common, or its box takes the same place."""
+    from . import bodyrefs
+    names = [set((state.split("|") + ["", ""])[2].split(",")) - {""} for state in (was, now)]
+    if names[0] & names[1]:
+        return True
+    (_print, a), (_other, b) = bodyrefs._read(was), bodyrefs._read(now)
+    if not a or not b:
+        return False
+    shared = size = other = 1.0
+    for k in range(3):
+        shared *= max(0.0, min(a[k + 3], b[k + 3]) - max(a[k], b[k]))
+        size *= a[k + 3] - a[k]
+        other *= b[k + 3] - b[k]
+    return shared > 0.5 * max(size + other - shared, 1e-12)
+
+
+def _makers(piece):
+    """The features (FreeCAD's tags, the same as long as the feature is there) that made the faces of the body, short text."""
+    from . import picktrail
+    try:
+        names = [name if isinstance(name, str) else name[0] for face, name in piece.ElementReverseMap.items()
+                 if face.startswith("Face")]
+        first = [re.search(r";:H-?([0-9a-f]+)", picktrail.expand(piece.Hasher, name)) for name in names]
+        found = {tag.group(1) for tag in first if tag}
+    except Exception as _fw_err:
+        _fw_log("createassembly.py:makers", _fw_err)
+        return ""
+    return ",".join(sorted(found))
+
+
+def _known(pieces):
+    """What the stock keeps of the bodies: bodyrefs' text, and the features that made each one."""
+    from . import bodyrefs
+    return ["%s|%s" % (state, _makers(piece)) for state, piece in zip(bodyrefs.states(pieces), pieces)]
+
+
+def _relatives(known, index, pieces):
+    """(places in known, places in pieces) of the bodies that the same features made as the one with this index: only this one
+    and its piece as a rule, more for the halves of a cut, the copies of a pattern and bodies joined into one. ([index], [])
+    when it is gone, None when the names do not tell (an imported body)."""
+    was = [set((state.split("|") + [""] * 3)[3].split(",")) - {""} for state in known]
+    now = [set(_makers(piece).split(",")) - {""} for piece in pieces]
+    if not was[index] or not all(now):
+        return None
+    on = collections.Counter(tag for one in was + now for tag in one)       # a cut through several leaves its faces on all
+
+    def nearest(one):
+        alike = [sum(1.0 / on[tag] for tag in one & other) for other in now]
+        return [i for i, much in enumerate(alike) if much > 0.0 and much > max(alike) - 1e-9]
+    mine = nearest(was[index])
+    return [k for k, one in enumerate(was) if k == index or set(nearest(one)) & set(mine)], mine
+
+
+def find_solid(stock, body, solids):
+    """The place in solids of the body this part was made from, or None when it is gone.
+
+    A solid is named after the last feature that changed it, so the name alone lost it with the first fillet put on it.
+    The stock keeps what all bodies were like (Known) when it last followed, and bodyrefs knows them again."""
+    from . import bodyrefs
+    pieces = [solid for _name, solid in solids]
+    known = list(getattr(stock, "Known", None) or [])
+    index = stock.Index
+    if not known:                               # a file from before: the name as it was then, else the shape it has
+        try:
+            only = _one_solid(solids, stock.SolidName)
+            return next(i for i, solid in enumerate(pieces) if solid is only)
+        except ValueError:
+            if stock.Shape.isNull():
+                return None
+            shape = stock.Shape.copy()
+            shape.Placement = body.Placement.inverse().multiply(shape.Placement)
+            known, index = bodyrefs.states([shape]), 0
+    if not 0 <= index < len(known):
+        return None
+    own = _relatives(known, index, pieces)
+    if own is not None:
+        some, there = own
+        if not there:
+            return None
+        if len(some) == len(there) == 1:
+            return there[0]
+        now = bodyrefs.match([known[i] for i in some], [pieces[i] for i in there])[0][some.index(index)]
+        if now is None:
+            return None
+        # fewer than there were: this one can be the half or the copy that is gone
+        return there[now] if len(some) <= len(there) or _still_it(known[index], bodyrefs.states([pieces[there[now]]])[0]) else None
+    now = bodyrefs.match(known, pieces)[0][index]
+    return now if now is not None and _still_it(known[index], bodyrefs.states([pieces[now]])[0]) else None
+
+
+def out_of_date(stock):
+    """The original part is not what it was when the stock last read it."""
+    from . import bodyrefs, multibody
+    body = source_of(stock)
+    if body is None or stock.BreakLink:
+        return False
+    solids = list(multibody.solids(body))
+    known = list(getattr(stock, "Known", None) or [])
+    if known:
+        return bodyrefs.short(known) != bodyrefs.texts([solid for _name, solid in solids])
+    index = find_solid(stock, body, solids)
+    if index is None or stock.Shape.isNull():
+        return True
+    shape = stock.Shape.copy()
+    shape.Placement = body.Placement.inverse().multiply(shape.Placement)
+    return not multibody._same_print(multibody._print(shape), multibody._print(solids[index][1]))
+
+
 class LinkedStock:
     """FeaturePython proxy that keeps Stock linked to one solid in a source body."""
 
@@ -177,10 +289,12 @@ class LinkedStock:
             ("App::PropertyBool", "BreakLink", "Break link: keep the shape as last read"),
             ("App::PropertyString", "SourceDocument", "The source part (while it is not saved, for Source)"),
             ("App::PropertyString", "SourceBody", "The source body's name in that part"),
+            ("App::PropertyStringList", "Known", "All bodies of the source part when this one was last read"),
         )
         for type_id, name, tip in properties:
             if name not in obj.PropertiesList:
                 obj.addProperty(type_id, name, "Linked Stock", tip)
+        obj.setEditorMode("Known", 2)
 
     def execute(self, obj):
         body = source_of(obj)
@@ -192,13 +306,18 @@ class LinkedStock:
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: linked stock could not read %s (%s)\n" % (body.Label, error))
             return
-
-        try:
-            found = _one_solid(solids, obj.SolidName)
-        except ValueError:
-            App.Console.PrintWarning("FreeCAD: check the linked solid %r. Its last shape was kept.\n" %
-                                     obj.SolidName)
-            return
+        index = find_solid(obj, body, solids)
+        if index is None:
+            raise RuntimeError("The body this part was made from is gone in %s. The part keeps the shape it had. Bring the "
+                               "body back there, or save it as a part again." % body.Document.Label)
+        name, found = solids[index]
+        known = _known([solid for _name, solid in solids])
+        if obj.Index != index:
+            obj.Index = index
+        if obj.SolidName and obj.SolidName != name:
+            obj.SolidName = name
+        if list(obj.Known) != known:
+            obj.Known = known
         shape = found.copy()
         shape.Placement = body.Placement.multiply(found.Placement)
         obj.Shape = shape
@@ -213,6 +332,11 @@ class LinkedStock:
     def onDocumentRestored(self, obj):
         self._add_properties(obj)
         watch_sources()
+        try:
+            from . import asmgen
+            asmgen.after_load(obj.Document.Name, _opened)       # once the original is read too
+        except Exception as _fw_err:
+            _fw_log("createassembly.py:opened", _fw_err)
 
 
 def _bind_stock(stock, body, required=False):
@@ -291,6 +415,16 @@ def linked_stocks():
         for o in d.Objects:
             if isinstance(getattr(o, "Proxy", None), LinkedStock):
                 yield o
+
+
+def _opened(doc):
+    """The original was changed while this part was closed: the part is marked for a rebuild, as when both are open."""
+    for stock in doc.Objects:
+        try:
+            if isinstance(getattr(stock, "Proxy", None), LinkedStock) and out_of_date(stock):
+                stock.touch()
+        except Exception as _fw_err:
+            _fw_log("createassembly.py:out of date", _fw_err)
 
 
 class _SourceWatch:
@@ -373,7 +507,7 @@ def insert_into_new_part(solid, label, source=None):
         try:
             stock.ViewObject.Visibility = False
             Gui.getDocument(doc.Name).ActiveView.viewIsometric()
-            Gui.SendMsgToActiveView("ViewFit")
+            viewpixel.fit_active()
         except Exception as _fw_err:
             _fw_log("createassembly.py:278", _fw_err)
     return doc
@@ -398,6 +532,8 @@ def create_assembly(doc, chosen, folder, assembly_path, sources=None, *, review=
     outputs = parttools._save_set(rows, review=current)
     current()
     parts = [_open_part(output) for output in outputs]
+    if any(App.ActiveDocument is part for part, _ in parts):
+        App.setActiveDocument(doc.Name)         # opening a part hidden makes it the active document
     parttools._verify_outputs(outputs)
     current()
     if App.ActiveDocument is not None and App.ActiveDocument is not doc:
@@ -426,7 +562,7 @@ def create_assembly(doc, chosen, folder, assembly_path, sources=None, *, review=
     live("")
     asm = asmcore.make_assembly(result)
     live("")
-    if os.path.lexists(pending) or result.saveAs(pending) is False:
+    if os.path.lexists(pending) or not parttools._save_private(result, pending):
         raise OSError("Could not initialize the working assembly file.")
     live(pending)
     initial = parttools._output_stamp(pending)
@@ -458,7 +594,7 @@ def create_assembly(doc, chosen, folder, assembly_path, sources=None, *, review=
             raise ValueError("The assembly is missing a component or has an invalid feature.")
 
     check()
-    if parttools._output_stamp(pending) != initial or result.save() is False:
+    if parttools._output_stamp(pending) != initial or not parttools._save_private(result):
         raise OSError("Could not complete the assembly file.")
     check()
     stamp = parttools._output_stamp(pending)
@@ -642,7 +778,7 @@ if Gui is not None:
             if with_asm and App.ActiveDocument is self.result:
                 try:
                     Gui.getDocument(self.result).ActiveView.viewIsometric()
-                    Gui.SendMsgToActiveView("ViewFit")
+                    viewpixel.fit_active()
                 except Exception as error:
                     _fw_log("createassembly.py:fit", error)
             return True

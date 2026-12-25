@@ -26,6 +26,7 @@ def _fw_log(site, err):
         return
 
 
+from . import viewpixel
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
@@ -95,7 +96,7 @@ class HiddenPick:
                 out = []
                 break
             try:
-                scr = [tuple(view.getPointOnScreen(p)) for p in pts]
+                scr = [tuple(viewpixel.on_screen(view, p)) for p in pts]
             except Exception as _fw_err:
                 _fw_log("hiddenpick.py:project", _fw_err)
                 continue

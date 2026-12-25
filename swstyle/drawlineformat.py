@@ -27,11 +27,13 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import re
+
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
-from . import drawings as D
+from . import drawedgelooks, drawings as D
 
 Qt = QtCore.Qt
 # SolidWorks' Line Style list -> Qt pen style TechDraw draws (1 solid, 2 dash, 3 dot, 4 dash-dot, 5 dash-dot-dot)
@@ -111,10 +113,47 @@ def color_display(doc=None):
 
 
 def _hidden(v):
-    return set(getattr(v, "SWHiddenEdges", []) or [])
+    return set(getattr(v, "SWHiddenEdges", []) or []) | set(getattr(v, "SWJogEdges", []) or [])
+
+
+MANY = 20
+ROW = ('<GeomFormat type="TechDraw::GeomFormat"><GeomIndex value="%d"/><Style value="%d"/><Weight value="%.16g"/>'
+       '<Color value="#%02x%02x%02x"/><Visible value="%d"/><LineNumber value="%d"/></GeomFormat>')
+KEPT = re.compile(r'<Style value="(\d+)"/>.*?<LineNumber value="(\d+)"/>', re.S)
+
+
+def _at_once(v, rows):
+    """The formats of many edges set in one step, as FreeCAD reads them from a file: formatGeometricEdge goes through the whole
+    view for each one (1200 hatch lines took 56 s). True when they are all there."""
+    import io
+    import zipfile
+    try:
+        # FreeCAD 26.3 draws by the line's number in the chosen line standard, not by its style: ask it once for each style
+        for i, st, w, rgb, shown in {r[1]: r for r in rows}.values():
+            v.formatGeometricEdge(i, st, w, (*rgb, 1.0), shown)
+        with zipfile.ZipFile(io.BytesIO(bytes(v.dumpPropertyContent("GeomFormats")))) as z:
+            number = {int(st): int(n) for st, n in KEPT.findall(z.read("Persistence.xml").decode())}
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w") as z:
+            z.writestr("Persistence.xml", "<?xml version='1.0' encoding='utf-8'?>\n<Content>\n<GeomFormatList count=\"%d\">%s"
+                       "</GeomFormatList>\n</Content>\n" % (len(rows), "".join(
+                           ROW % (i, st, w, *(round(c * 255) for c in rgb), shown, number[st]) for i, st, w, rgb, shown in rows)))
+        v.restorePropertyContent("GeomFormats", out.getvalue())
+        if len(v.GeomFormats) == len(rows):
+            return True
+    except Exception as _fw_err:
+        _fw_log("drawlineformat.py:at_once", _fw_err)
+    v.clearGeomFormats()
+    return False
 
 
 def apply_view(v):
+    """v's edges drawn with the looks the user just gave them, which stay on them when the part changes."""
+    drawedgelooks.note(v)
+    draw_looks(v)
+
+
+def draw_looks(v):
     """Draw v's edges with their kept formats (Color Display Mode and Hide/Show Edges honoured). TechDraw 1.1's
     formatGeometricEdge on an edge that already has a format leaves the view's format list broken (the next
     change crashes FreeCAD, bench 11-11), so the list is cleared and made again, every edge new."""
@@ -129,10 +168,16 @@ def apply_view(v):
     black = not color_display(v.Document)
     try:
         v.clearGeomFormats()
+        rows = []
         for i in sorted(set(table) | hidden):
             st, w, c = table.get(i, DEFAULT)
-            v.formatGeometricEdge(int(i), int(st), float(w), (0.0, 0.0, 0.0) if black else tuple(float(x) for x in c),
-                                  i not in hidden)
+            rgb = (0.0, 0.0, 0.0) if black else tuple(float(x) for x in c[:3])
+            rows.append((int(i), int(st), float(w), rgb, i not in hidden))
+        if len(rows) > MANY and _at_once(v, rows[:-1]):
+            rows = rows[-1:]                                        # the last one the usual way: it draws the view again
+        for i, st, w, rgb, shown in rows:
+            v.formatGeometricEdge(i, st, w, (*rgb, 1.0), shown)     # (no 1.0: 26.3 draws nothing)
+        drawedgelooks.drawn(v)
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Line Format: %s\n" % error)
 
@@ -154,7 +199,7 @@ def _later(doc_name, name):
     except Exception:
         v = None
     if v is not None:
-        apply_view(v)
+        draw_looks(v)
 
 
 def apply_edge(v, index, fmt=None):
@@ -243,7 +288,7 @@ def set_color_display(doc, on):
     doc.Meta = meta
     for v in doc.Objects:
         if v.isDerivedFrom("TechDraw::DrawViewPart") and getattr(v, "SWEdgeFormats", None):
-            apply_view(v)
+            draw_looks(v)
     doc.recompute()
 
 

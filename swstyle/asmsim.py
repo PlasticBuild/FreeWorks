@@ -1120,6 +1120,9 @@ def _patch_ccx():
     cls = ccxtools.FemToolsCcx
     if getattr(cls, "_fw_connectors", False):
         return True
+    from . import fcupdate
+    if not fcupdate.fits("Connectors, supports and drop tests of a study"):
+        return False
     write0 = cls.write_inp_file
 
     def write_inp_file(self, *args, **kw):
@@ -1300,6 +1303,9 @@ def _patch_sets():
     cls = msg.MeshSetsGetter
     if getattr(cls, "_fw_own_nodes", False):
         return True
+    from . import fcupdate
+    if not fcupdate.fits("Fixtures of a study on several bodies"):
+        return False
     for name in ("get_constraints_fixed_nodes", "get_constraints_displacement_nodes"):
         orig = getattr(cls, name, None)
         if orig is None:
@@ -1323,6 +1329,7 @@ def _patch_sets():
                             femobj[k] = set(n for n in femobj[k] if n in keep)
                 except Exception as _fw_err:
                     _fw_log("asmsim.py:ownnodes", _fw_err)
+                    fcupdate.stop_if_changed("Fixtures of a study on several bodies", _fw_err)
         setattr(cls, name, wrapped)
     cls._fw_own_nodes = True
     return True
@@ -1634,7 +1641,7 @@ if Gui is not None:
             self.current = self.comps
             self.comps.active(True)
             Gui.Selection.clearSelection()
-            Gui.Selection.addObserver(self)
+            Gui.Selection.addObserver(self, 0)      # 0: the pick as the assembly sees it, not as the part's own file does
 
         def _size(self):
             try:

@@ -16,6 +16,8 @@ picked. The relations lists leave out its relations, entity names do not count i
 see it, and once its owner is deleted (fewer than n relations left) it is deleted too.
 """
 
+import re
+
 import FreeCAD as App
 import Part
 import Sketcher
@@ -81,7 +83,7 @@ def is_helper(g):
     return tag_of(g) is not None
 
 
-_IDS = {}       # sketch full name: ((geometry count, constraint count), helper ids)
+_IDS = {}       # sketch full name: ((what tells that nothing changed), helper ids)
 
 
 def helper_ids(sketch, geometry=None):
@@ -90,7 +92,8 @@ def helper_ids(sketch, geometry=None):
     if geometry is not None:
         return {i for i, g in enumerate(geometry) if is_helper(g)}
     try:
-        key, counts = sketch.FullName, (sketch.GeometryCount, sketch.ConstraintCount)
+        n = sketch.GeometryCount        # the last curve's lasting id tells one taken out and one added from no change
+        key, counts = sketch.FullName, (sketch.ID, n, sketch.ConstraintCount, sketch.getGeometryId(n - 1) if n else 0)
     except Exception:
         key, counts = None, None
     hit = _IDS.get(key)
@@ -149,6 +152,69 @@ def hide_tool_relations(sketch, since, keep=None):
             sketch.setVirtualSpace(ids, True)
     except Exception as err:
         _log("hide tool relations", err)
+
+
+SLOT_ROWS = "FwSlotSwRows"          # Mod/Sketcher/General bool
+SLOT_OWN = "FwSlotOwn_"
+
+
+def slot_rows_on():
+    """FwSlotSwRows: a slot's own Tangent, Equal, Concentric and Midpoint relations are not listed, as SolidWorks
+    (GUI read 02 G8, G9, G25: only the centerline's Horizontal, or the center on the origin)."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General").GetBool(SLOT_ROWS, False)
+    except Exception:
+        return False
+
+
+def name_slot_own(sketch, constraints):
+    """Name a slot's own relations SLOT_OWN<k>_<n>, before they are added; k is new for each call. Merged points have
+    no row anyway, and a dimension's name is the user's to see: neither is named."""
+    if not slot_rows_on():
+        return
+    used = {c.Name[len(SLOT_OWN):].partition("_")[0] for c in sketch.Constraints if c.Name.startswith(SLOT_OWN)}
+    k = n = 0
+    while str(k) in used:
+        k += 1
+    for c in constraints:
+        if c.Type in ("Distance", "DistanceX", "DistanceY", "Radius", "Diameter", "Angle"):
+            continue
+        if c.Type == "Coincident" and not int(c.FirstPos) == int(c.SecondPos) == I.MID:
+            continue
+        c.Name = "%s%d_%d" % (SLOT_OWN, k, n)
+        n += 1
+
+
+_TOOL_NAMES = re.compile(r"(Patterned|FwFilletArc_|FwFilletSharp_|FwSlotOwn_)(\d+)(_\d+)$")
+_TOOL_SWITCHES = {"Patterned": "FwPolygonSwRows", "FwSlotOwn_": SLOT_ROWS}
+
+
+def carry_tool_names(sketch, pairs):
+    """pairs: [(constraint, its copy)], before the copies are added: the relations a polygon, slot or fillet made for
+    its own shape are the copy's own too, under numbers of their own. Not when only a part of the shape is copied.
+    Returns the copies to hide (virtual space) because their original is: these and a polygon's angle."""
+    group = App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General")
+    found = [_TOOL_NAMES.match(c.Name) for c in sketch.Constraints if c.Name]
+    size, last = {}, {}
+    for m in found:
+        if m:
+            size[m.group(1, 2)] = size.get(m.group(1, 2), 0) + 1
+            last[m.group(1)] = max(last.get(m.group(1), -1), int(m.group(2)))
+    mine = {}
+    for c, new in pairs:
+        m = _TOOL_NAMES.match(c.Name or "")
+        if m and group.GetBool(_TOOL_SWITCHES.get(m.group(1), "FwFilletSwRows"), False):
+            mine.setdefault(m.group(1, 2), []).append((m, c, new))
+    hidden = [new for c, new in pairs if c.Type == "Angle" and c.InVirtualSpace and not c.Name]
+    for (kind, k), members in sorted(mine.items()):
+        if len(members) < size[kind, k]:
+            continue
+        last[kind] += 1
+        for m, c, new in members:
+            new.Name = "%s%d%s" % (kind, last[kind], m.group(3))
+            if c.InVirtualSpace:
+                hidden.append(new)
+    return hidden
 
 
 def _hide_relations(sketch, indices):
@@ -295,6 +361,8 @@ def with_helpers(sketch, entities):
     reach only entities (the arc slot's centre line) moves and is copied with them, or Move dropped it
     and loosened the slot, and a copy came without one. A helper that also reaches the rest of the
     sketch (a Midpoint Line's middle on a curve) stays: that relation is to an entity not picked."""
+    from .. import textwhole
+    entities = with_slots(sketch, textwhole.members(sketch, entities))      # a letter's curve brings its whole text
     ents = set(int(g) for g in entities)
     out = list(entities)
     try:
@@ -317,6 +385,100 @@ def with_helpers(sketch, entities):
     return out
 
 
+def with_inner(sketch, entities):
+    """entities plus the curves' own points and construction: a spline's points and control circles, an ellipse's axes
+    and foci. A spline that was picked alone left them behind when it was moved, and with Keep relations they pulled it
+    out of shape."""
+    out = dict.fromkeys(entities)
+    out.update(dict.fromkeys(c.First for c in sketch.Constraints if c.Type == "InternalAlignment" and c.Second in out))
+    return list(out)
+
+
+def with_all(sketch, entities):
+    """entities with everything that moves and is copied with them."""
+    return with_corners(sketch, with_helpers(sketch, with_inner(sketch, entities)))
+
+
+def with_slots(sketch, entities):
+    """entities plus the construction of every slot whose outline is all among them: its centre line or centre arc, the
+    centre point and the line of its overall length. The slot's sizes hang on these. With only the four curves of
+    the outline clicked, Copy made a slot without its length, and Move left the centre line behind and let the slot go."""
+    ents = set(int(g) for g in entities)
+    joined, middle, on, mid_of, sym = {}, {}, {}, {}, []
+    try:
+        cons = sketch.Constraints
+        for c in cons:
+            a, b, p, q = c.First, c.Second, int(c.FirstPos), int(c.SecondPos)
+            if c.Type in ("Tangent", "Perpendicular") and a in ents and b in ents and p and q:
+                joined.setdefault(a, set()).add(b)
+                joined.setdefault(b, set()).add(a)
+        # a cap: an arc joined to two sides that both also meet the other cap
+        geos = sketch.Geometry
+        caps = {g: sides for g, sides in joined.items() if len(sides) == 2 and "ArcOfCircle" in geos[g].TypeId}
+        pairs = {frozenset((a, b)) for a in caps for b in caps if a < b and caps[a] == caps[b]}
+        if not pairs:
+            return list(entities)
+        for c in cons:
+            a, b, p, q = c.First, c.Second, int(c.FirstPos), int(c.SecondPos)
+            if c.Type == "Coincident" and a >= 0 and b >= 0:
+                for line, end, cap, at in ((a, p, b, q), (b, q, a, p)):
+                    if line not in ents and cap in ents and at == I.MID and sketch.getConstruction(line):
+                        if end in (I.START, I.END):
+                            middle.setdefault(line, {}).setdefault(end, set()).add(cap)
+                        elif end == I.MID:
+                            mid_of.setdefault(line, set()).add(cap)
+            elif c.Type == "PointOnObject" and a >= 0 and b >= 0:
+                if a not in ents and b in ents and sketch.getConstruction(a):
+                    on.setdefault(a, set()).add(b)          # an end of the overall length on a cap
+            elif c.Type == "Symmetric" and c.Third >= 0 and a == b:
+                sym.append((a, c.Third))
+        more = set()
+        for pair in pairs:
+            sides = caps[next(iter(pair))]
+            for g, ends in middle.items():      # an end at each cap: a line from the common centre of two arcs is of no slot
+                a, b = ends.get(I.START, set()) & pair, ends.get(I.END, set()) & pair
+                if a and b and a != b or (a or b) and mid_of.get(g, set()) & sides:
+                    more.add(g)
+            more.update(g for g, caps_on in on.items() if caps_on >= pair)
+        more.update(third for line, third in sym if line in more and third not in ents and sketch.getConstruction(third)
+                    and "GeomPoint" in geos[third].TypeId)
+    except Exception as err:
+        _log("slots", err)
+        return list(entities)
+    return list(entities) + sorted(more)
+
+
+def with_corners(sketch, entities):
+    """entities plus the sharp corners kept between them, which hold the sides' sizes: a rounded corner's two short
+    construction lines, a chamfered corner's construction point on both sides. Without them a rounded
+    rectangle whose curves were clicked one by one lost its length when it was moved, and the corner stayed behind.
+    Only when both sides are among entities."""
+    ents, out = set(int(g) for g in entities), list(entities)
+    side, meets = {}, {}            # a construction line: the side in line with it, the construction line it meets
+    on = {}                         # a construction point: the sides it is on
+    try:
+        for c in sketch.Constraints:
+            a, b = c.First, c.Second
+            if c.Type == "PointOnObject" and b in ents and 0 <= a not in ents and sketch.getConstruction(a):
+                on.setdefault(a, set()).add(b)
+            if c.Type not in ("Tangent", "Coincident") or a < 0 or b < 0 or not int(c.FirstPos) or not int(c.SecondPos):
+                continue
+            if c.Type == "Coincident":
+                if sketch.getConstruction(a) and sketch.getConstruction(b):
+                    meets[a], meets[b] = b, a
+            else:
+                for stub, other in ((a, b), (b, a)):
+                    if stub not in ents and other in ents and sketch.getConstruction(stub):
+                        side[stub] = other
+        geos = sketch.Geometry if side or on else ()
+        lines = {g for g in side if "LineSegment" in geos[g].TypeId}
+        points = [g for g, sides in on.items() if len(sides) > 1 and "GeomPoint" in geos[g].TypeId]
+    except Exception as err:
+        _log("corners", err)
+        return out
+    return out + sorted(points) + [g for g in sorted(lines) if meets.get(g) in lines and side[g] != side[meets[g]]]
+
+
 def hide_new(sketch, first_geo):
     """Hides the relations of the helpers from first_geo on (copies), as their originals' are."""
     try:
@@ -334,6 +496,15 @@ def refers_to_helper(sketch, c, helpers=None):
 
 
 # --- deleted with their owner ------------------------------------------------------------------
+DIMENSION_TYPES = ("Distance", "DistanceX", "DistanceY", "Angle", "Radius", "Diameter")
+
+
+def _holds(kind, constraint):
+    """FreeCAD hands a deleted offset's dimension on to the hidden end line's coincident end, so for that kind
+    only relations count as holding it (offsetentities FwOffsetEndsHidden): the dimension goes with it."""
+    return kind != "offsetend" or constraint.Type not in DIMENSION_TYPES
+
+
 def orphans(sketch):
     """Helpers held by fewer relations than they need (their owner was deleted)."""
     helpers = {}
@@ -350,7 +521,7 @@ def orphans(sketch):
         i, (kind, needs) = next(iter(helpers.items()))
         if kind != "ellsize":
             for c in sketch.Constraints:
-                if i in (c.First, c.Second, c.Third):
+                if i in (c.First, c.Second, c.Third) and _holds(kind, c):
                     needs -= 1
                     if needs <= 0:
                         return []
@@ -361,7 +532,7 @@ def orphans(sketch):
         if c.Type == "InternalAlignment":
             aligned.add(c.First)
         for i in {c.First, c.Second, c.Third}:
-            if i in helpers:
+            if i in helpers and _holds(helpers[i][0], c):
                 held[i] = held.get(i, 0) + 1
     facades = None
     out = []

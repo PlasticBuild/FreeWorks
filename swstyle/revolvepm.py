@@ -37,13 +37,14 @@ def _fw_log(site, err):
     except Exception:
         return
 
+from . import viewpixel
 from weakref import WeakSet
 
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
-from . import extrudepm, pmboxes
+from . import axisside, cleansketch, extrudepm, otherbody, pmboxes, turnends
 from . import pmfields
 
 DONE = "freeworks_revolvepm"
@@ -119,11 +120,33 @@ def waiting_for_axis(feature):
                for box in tuple(_AXIS_BOXES))
 
 
+def _sketch_axis_name(obj, sub):
+    """The sketch's name of the axis obj's sub is. With Thin Feature, From, Selected Contours or Flip side to cut on,
+    the profile is a helper object made from the sketch, and its own axis stands for the sketch's centreline."""
+    from . import contours, flipside
+    if contours.is_helper(obj):
+        return obj.AxisRef if sub == "V_Axis" and getattr(obj, "AxisRef", "") else sub
+    if sub in ("Axis", "Axis0") and flipside.AXIS in obj.PropertiesList:
+        return obj.getPropertyByName(flipside.AXIS) or sub
+    return sub
+
+
+def _own_sketch(feature):
+    """The person's sketch: the profile, or what the helper object that is the profile was made from."""
+    from . import contours, flipside
+    profile = _profile(feature)
+    if contours.is_helper(profile):
+        return profile.Sketch
+    if flipside.PROP in profile.PropertiesList:
+        return profile.getPropertyByName(flipside.PROP)
+    return profile
+
+
 def _construction(text, feature):
     """"Construction line 2" -> "Line6@Sketch": the sketch's second construction line."""
     try:
         n = int(text.split()[-1])
-        sketch = feature.Profile[0] if isinstance(feature.Profile, (list, tuple)) else feature.Profile
+        sketch = _own_sketch(feature)
         count = 0
         for i, geo in enumerate(sketch.Geometry):
             if sketch.getConstruction(i) and "Line" in type(geo).__name__:
@@ -136,25 +159,25 @@ def _construction(text, feature):
 
 
 def sw_name(text, feature=None):
-    """The combo's text as SolidWorks names it: "Sketch:Edge4" -> "Line4@Sketch"."""
+    """The combo's text as SolidWorks names it: "Sketch:Edge4" -> "Line3@Sketch1"."""
     if text.lower().startswith("construction line") and feature is not None:
         return _construction(text, feature)
     if ":" not in text:
         return text
-    label, sub = text.split(":", 1)
+    name, sub = text.split(":", 1)              # FreeCAD writes the object's internal name, not its label
+    doc = feature.Document if feature is not None else App.ActiveDocument
+    obj = doc.getObject(name) if doc is not None else None
+    if obj is None and doc is not None:
+        obj = next(iter(doc.getObjectsByLabel(name)), None)
+    label = obj.Label if obj is not None else name
     if not sub.startswith("Edge"):
         return "%s@%s" % (sub, label)
     n = sub[4:]
-    doc = App.ActiveDocument
-    found = doc.getObjectsByLabel(label) if doc is not None else []
-    obj = found[0] if found else (doc.getObject(label) if doc is not None else None)
-    if obj is not None and obj.TypeId == "Sketcher::SketchObject":
-        try:
-            geo = obj.Geometry[int(n) - 1]
-            kind = "Line" if "Line" in type(geo).__name__ else type(geo).__name__.replace("Of", "")
-        except Exception:
-            kind = "Line"
-        return "%s%s@%s" % (kind, n, label)
+    if obj is not None and obj.TypeId == "Sketcher::SketchObject" and n.isdigit():
+        from . import pmboxes                   # EdgeN counts the shape's edges, not the sketch's entities
+        entity = pmboxes.sketch_entity(obj, int(n))
+        if entity:
+            return "%s@%s" % (entity, label)
     return "Edge<%s>@%s" % (n, label)
 
 
@@ -163,8 +186,9 @@ def _axis_label(feature, text):
         axis = feature.ReferenceAxis if feature is not None else None
     except (AttributeError, RuntimeError):
         axis = None
-    if axis and axis[0] and axis[0].TypeId == "Sketcher::SketchObject" and len(axis[1]) == 1:
+    if axis and axis[0] and axis[0].isDerivedFrom("Part::Part2DObject") and len(axis[1]) == 1:
         sub = axis[1][0]
+        sub = _sketch_axis_name(axis[0], sub)
         labels = {"V_Axis": "Vertical sketch axis", "H_Axis": "Horizontal sketch axis"}
         if sub in labels:
             return QtCore.QCoreApplication.translate("QObject", labels[sub])
@@ -245,7 +269,8 @@ class AxisBox(QtCore.QObject):
         if label is not None:
             label.hide()
         self.timer = QtCore.QTimer(self)
-        self.timer.timeout.connect(self.sync)
+        from . import safetimer
+        self.timer.timeout.connect(safetimer.calm(self.sync))
         self.timer.start(150)
         _AXIS_BOXES.add(self)
 
@@ -309,7 +334,7 @@ class AxisBox(QtCore.QObject):
                        for x in (box.XMin, box.XMax) for y in (box.YMin, box.YMax)
                        for z in (box.ZMin, box.ZMax)]
             if not extrudepm._looks_flat(feat):
-                pixels = [view.getPointOnViewport(pt)[:2] for pt in corners]
+                pixels = [viewpixel.on_screen(view, pt)[:2] for pt in corners]
                 if all(0 <= x <= w and 0 <= y <= h for x, y in pixels):
                     return
             # Keep a useful oblique zoom above. When a cut needs reframing,
@@ -326,7 +351,7 @@ class AxisBox(QtCore.QObject):
             rotation = namedviews.standard_rotation("Trimetric", feat.Document)
             inverse = rotation.inverted()
             points = [inverse.multVec(pt - center) for pt in corners]
-            extent = max(max(abs(pt.y), abs(pt.x) * h / w) for pt in points)
+            extent = max(max(abs(pt.y) / h, abs(pt.x) / w) for pt in points) * viewpixel.across(w, h)
             if extent <= 1e-7:
                 return
             direction = rotation.multVec(App.Vector(0, 0, -1))
@@ -537,7 +562,8 @@ class AxisBox(QtCore.QObject):
         # the actual end cut via pmpreview instead of drawing both.
         trimmed = (getattr(self.feature, "SWNativeTrim", False)
                    and getattr(self.feature, "SWParallelOffset", False))
-        self._preview(not trimmed and not self.waiting and not hint and self.feature.isValid())
+        self._preview(not trimmed and not self.waiting and not hint and self.feature.isValid()
+                      and not axisside.text(self.feature))
         pmboxes.mark(self.box, self.waiting)
         if self.combo.isVisible():
             self.combo.hide()
@@ -606,6 +632,13 @@ def _offset_default(doc):
     return 2.54 if pmlength.unit(doc)[0] in ("in", "ft") else 10.0
 
 
+def _centre(feat):
+    """The profile's middle. With Flip side to cut the profile is the outside of the sketch: the sketch's middle."""
+    from . import flipside
+    flipped = feat.TypeId == "PartDesign::Groove" and flipside.is_flipped(feat)
+    return (_own_sketch(feat) if flipped else _profile(feat)).Shape.BoundBox.Center
+
+
 def angle_to_vertex(feat, point):
     """The revolve angle (degrees, signed about the axis) from the profile to point."""
     import math
@@ -615,8 +648,7 @@ def angle_to_vertex(feat, point):
         raise RuntimeError("Pick the Axis of Revolution first.")
     d.normalize()
     try:
-        sketch = feat.Profile[0] if isinstance(feat.Profile, (list, tuple)) else feat.Profile
-        c = sketch.Shape.BoundBox.Center
+        c = _centre(feat)
     except Exception:
         raise RuntimeError("Up To Vertex needs the profile sketch.")
 
@@ -792,8 +824,7 @@ def angle_to_face(feat, face, offset=0.0, reverse=False):
     if d.Length < 1e-9:
         raise RuntimeError("Pick the Axis of Revolution first.")
     d.normalize()
-    sketch = feat.Profile[0] if isinstance(feat.Profile, (list, tuple)) else feat.Profile
-    c = sketch.Shape.BoundBox.Center
+    c = _centre(feat)
     foot = base + d * (c - base).dot(d)
     r = (c - foot).Length
     if r < 1e-9:
@@ -805,7 +836,18 @@ def angle_to_face(feat, face, offset=0.0, reverse=False):
         raise RuntimeError("The revolve does not reach that face.")
     a = min(angles, key=abs)
     step = math.degrees(offset / r) * (1 if reverse else -1)
-    return math.copysign(max(abs(a) + step, 0.01), a)
+    return math.copysign(_beyond(abs(a) + step), a)
+
+
+class OffsetTooLarge(ValueError):
+    pass
+
+
+def _beyond(angle):
+    """The angle, when the offset leaves something of the turn."""
+    if angle < 0.01:
+        raise OffsetTooLarge("The offset is larger than the turn to that face.")
+    return angle
 
 
 def angle_round(feat, point, sense):
@@ -823,8 +865,7 @@ def angle_to_face_way(feat, face, sense, offset=0.0, reverse=False):
     if d.Length < 1e-9:
         raise RuntimeError("Pick the Axis of Revolution first.")
     d.normalize()
-    sketch = feat.Profile[0] if isinstance(feat.Profile, (list, tuple)) else feat.Profile
-    c = sketch.Shape.BoundBox.Center
+    c = _centre(feat)
     foot = base + d * (c - base).dot(d)
     r = (c - foot).Length
     if r < 1e-9:
@@ -835,7 +876,7 @@ def angle_to_face_way(feat, face, sense, offset=0.0, reverse=False):
     if not angles:
         raise RuntimeError("The revolve does not reach that face.")
     step = math.degrees(offset / r) * (1 if reverse else -1)
-    return max(min(angles) + step, 0.01)
+    return _beyond(min(angles) + step)
 
 
 def _radial_angle(feat, face, which):
@@ -901,8 +942,30 @@ def remember(feat, which, choice, ref=None, offset=0.0, reverse=False):
     setattr(feat, "SWEndRef" + which, ref if (choice and ref) else None)
     setattr(feat, "SWEndOffset" + which, float(offset))
     setattr(feat, "SWEndReverse" + which, bool(reverse))
+    exact = turnends.EXACT + which
+    if choice != OFFSET and getattr(feat, exact, False):
+        setattr(feat, exact, False)
     if choice and ref:
         _watch(feat)
+
+
+def _keep_offset(feat, which, ref, offset, reverse, picked):
+    """Keeps Offset From Surface on the feature. A new pick ends parallel to its face (turnends); a feature made earlier
+    keeps its flat end until its face is picked again. Returns why the end cannot follow the face, or ""."""
+    remember(feat, which, OFFSET, ref, offset, reverse)
+    exact = turnends.EXACT + which
+    if picked and not getattr(feat, exact, False):
+        if exact not in feat.PropertiesList:
+            feat.addProperty("App::PropertyBool", exact, "End Condition", "Ends parallel to its face", 0, False, True)
+        setattr(feat, exact, True)
+    return turnends.can_offset(feat, which) if getattr(feat, exact, False) and turnends.enabled() else ""
+
+
+def _keep_offset_up(feat):
+    """The offset can change without the angle: the shape follows all the same."""
+    if getattr(feat, turnends.EXACT, False) or getattr(feat, turnends.EXACT + "2", False):
+        if "Touched" in feat.State:
+            feat.Document.recompute()
 
 
 def recall(feat, which):
@@ -963,6 +1026,8 @@ class RevolveFields(QtCore.QObject):
         self.angle2 = panel.findChild(QtWidgets.QAbstractSpinBox, "revolveAngle2")
         self.label2 = panel.findChild(QtWidgets.QLabel, "labelAngle2")
         self.choice = None          # "Up To Vertex" (FreeCAD cannot tell it from Blind)
+        self._shorter_way = False   # Offset From Surface: a new pick turns the shorter way to its face
+        self._profile_seen = None   # the profile the offset was last worked out for
         # FreeCAD 26.3+: its own Sides list and side 2 type (None before 26.3)
         self.sides = _native_sides(panel)
         self.mode2 = panel.findChild(QtWidgets.QComboBox, "changeMode2") if self.sides is not None else None
@@ -1206,6 +1271,47 @@ class RevolveFields(QtCore.QObject):
     def _native(self):
         return self.sides is not None and _alive(self.sides)
 
+    def _own_faces(self):
+        """FreeCAD reads a face of another body as if that body stood where this one does: the revolve can't be made then,
+        or ends at the wrong angle without a message. So it gets the same face of a hidden copy in its own body, as an
+        extrude does."""
+        try:
+            changed = False
+            for which, line in (("", self.face_line), ("2", self.face_line2)):
+                link = getattr(self.feat, "UpToFace" + which, None)
+                if getattr(self.feat, "Type" + which, "") != "UpToFace" or line is None or not _alive(line) or \
+                        not link or link[0] is None:
+                    continue
+                obj, sub = link[0], (list(link[1]) or [""])[0]
+                mine, element = otherbody.here(self.feat, obj, sub)
+                if mine is obj:
+                    continue
+                setattr(self.feat, "UpToFace" + which, (mine, [element]) if mine is not None else None)
+                line.blockSignals(True)
+                line.setProperty("FeatureName", mine.Name if mine is not None else None)    # (what OK writes)
+                line.setProperty("FaceName", element if mine is not None else None)
+                if mine is None:
+                    line.clear()
+                line.blockSignals(False)
+                changed = True
+            if changed:
+                otherbody.tidy(self.feat)
+                self.feat.Document.recompute()
+                self.sync()
+        except Exception as _fw_err:
+            _fw_log("revolvepm.py:own faces", _fw_err)
+
+    def _face_text(self, line, which):
+        """The box's text for the face that FreeCAD's own field names: the one that was picked, not its hidden copy."""
+        text = line.text() if line is not None and _alive(line) else ""
+        if ":" in text:
+            a, b = text.split(":", 1)
+            link = getattr(self.feat, "UpToFace" + which, None)
+            if link and link[0] is not None and getattr(link[0], "FwDatumRef", ""):
+                a = otherbody.source(link[0]).Label
+            text = "%s@%s" % (b, a)
+        return text
+
     def _native_face2(self):
         """26.3: Direction 2 is FreeCAD's own Up to face (kept linked to the face)."""
         return self._native() and self.sides.currentIndex() == 1 and self.mode2 is not None and \
@@ -1250,6 +1356,12 @@ class RevolveFields(QtCore.QObject):
             box = parallel_trim(self.feat)
             if box is None or not box.isValid():
                 return "Check the Revolve end cut, plane and profile."
+        if self._native() and self._flipped():
+            self._own_angles()      # OK can come before the next tick; what is left at UP_TO_FACE now is no plane through the axis
+            for which, on in ((1, self.mode.currentIndex() == UP_TO_FACE and self.face_box.count()),
+                              (2, self._native_face2() and self.box2.count())):
+                if on:
+                    return "Flip side to cut stops only at a plane through the axis. Select another one for Direction %d." % which
         if cur == "Up To Vertex" and self.vertex is None:
             return "Select a vertex away from the axis for Direction 1."
         if ((cur == OFFSET and self.offset_face is None) or
@@ -1259,6 +1371,8 @@ class RevolveFields(QtCore.QObject):
             if self.choice2 == "Up To Vertex":
                 return "Select a vertex away from the axis for Direction 2."
             return "Select a face or plane the profile reaches for Direction 2."
+        if self._fc() == TWO and self.choice2 == OFFSET and getattr(self, "_offset2_error", ""):
+            return self._offset2_error
         return None
 
     def _discard_pending_trim(self):
@@ -1286,7 +1400,7 @@ class RevolveFields(QtCore.QObject):
                 obj, subs = link
                 sub = subs[0] if subs else ""
                 try:
-                    previous = ("%s@%s" % (sub or "Plane", obj.Label),
+                    previous = ("%s@%s" % (sub or "Plane", otherbody.source(obj).Label),
                                 _ref_shape(obj, sub, self.feat), (obj, sub))
                 except Exception as error:
                     _fw_log("revolvepm.previous", error)
@@ -1317,7 +1431,7 @@ class RevolveFields(QtCore.QObject):
             if item == OFFSET and previous is not None:
                 self.offset_face, self.offset_ref = previous[:2], previous[2]
                 self._disarm_vertex()
-                self._apply_offset()
+                self._apply_offset(picked=True)
             else:
                 self._arm_vertex()
         else:
@@ -1408,6 +1522,7 @@ class RevolveFields(QtCore.QObject):
             App.Console.PrintError("FreeCAD: Direction 2 %s: %s\n" % (want, error))
             return
         self.arm2 = False
+        self._picked2 = True
         QtCore.QTimer.singleShot(0, Gui.Selection.clearSelection)
         # Keep the current observer on invalid picks. Removing then adding
         # it again inside addSelection can re-dispatch that same pick forever.
@@ -1429,7 +1544,44 @@ class RevolveFields(QtCore.QObject):
                 if spin is not None:
                     spin.setProperty("rawValue", angle)
                     spin.editingFinished.emit()
+        elif self.current() == "Up To Vertex" and self.vertex is not None:
+            try:
+                self._turn(angle_round(self.feat, self.vertex[1], self._sense()))
+            except RuntimeError as error:
+                Gui.getMainWindow().statusBar().showMessage(str(error), 4000)
+        elif self.current() == OFFSET and self.offset_face is not None:
+            self._shorter_way = False
+            self._apply_offset()
         self._apply2()
+
+    def _profile_moved(self):
+        """Offset From Surface is an arc at the profile's middle: another contour, or Thin Feature, has another
+        middle, so another angle. The page works it out at once instead of leaving it to the next rebuild."""
+        first, second = self.current() == OFFSET and self.offset_face is not None, self.choice2 == OFFSET and self.ref2 is not None
+        if not (first or second) or not self.feat.isValid():
+            self._profile_seen = None
+            return
+        middle = _centre(self.feat)
+        was, self._profile_seen = self._profile_seen, middle
+        if was is None or (was - middle).Length < 1e-7:
+            return
+        if first:
+            self._apply_offset()
+        if second:
+            self._apply2()
+
+    def _sense(self):
+        """+1 when Direction 1 goes the right-hand way about the axis, -1 with Reverse Direction."""
+        rev = self.view.findChild(QtWidgets.QCheckBox, "checkBoxReversed")
+        return -1 if rev is not None and rev.isChecked() else 1
+
+    def _turn(self, angle):
+        """Direction 1's angle, in FreeCAD's field."""
+        spin = self.view.findChild(QtWidgets.QAbstractSpinBox, "revolveAngle")
+        if spin is None or angle <= 1e-6 or abs(float(spin.property("rawValue")) - angle) < 1e-9:
+            return
+        spin.setProperty("rawValue", angle)
+        spin.editingFinished.emit()
 
     def _apply2(self):
         """Direction 2's angle up to the picked vertex or face (less or past the offset)."""
@@ -1437,13 +1589,18 @@ class RevolveFields(QtCore.QObject):
             return
         rev = self.view.findChild(QtWidgets.QCheckBox, "checkBoxReversed")
         sense = 1 if (rev is not None and rev.isChecked()) else -1       # the other way from Direction 1
+        off = self.choice2 == OFFSET
         try:
             if self.choice2 == "Up To Vertex":
                 a = angle_round(self.feat, self.ref2[1], sense)
             else:
-                off = self.choice2 == OFFSET
                 a = angle_to_face_way(self.feat, self.ref2[1], sense, self.offset2.value() if off else 0.0,
                                       off and self.reverse2.isChecked())
+            self._offset2_error = ""
+        except OffsetTooLarge as error:
+            self._offset2_error = str(error)
+            Gui.getMainWindow().statusBar().showMessage(str(error), 4000)
+            return
         except Exception as error:
             self.ref2 = None
             self.arm2 = True
@@ -1451,13 +1608,20 @@ class RevolveFields(QtCore.QObject):
             self.sync()
             Gui.getMainWindow().statusBar().showMessage(str(error), 4000)
             return
+        picked, self._picked2 = getattr(self, "_picked2", False), False
+        said = _keep_offset(self.feat, "2", self.ref2[2], self.offset2.value(), self.reverse2.isChecked(), picked) if off else ""
         if self.angle2 is not None and _alive(self.angle2):
             self.angle2.setProperty("rawValue", a)
             try:
                 self.angle2.editingFinished.emit()
             except Exception as _fw_err:
                 _fw_log("revolvepm.py:angle2", _fw_err)
-        remember(self.feat, "2", self.choice2, self.ref2[2], self.offset2.value(), self.reverse2.isChecked())
+        if off:
+            _keep_offset_up(self.feat)
+            if said:
+                Gui.getMainWindow().statusBar().showMessage(said, 8000)
+        else:
+            remember(self.feat, "2", self.choice2, self.ref2[2], self.offset2.value(), self.reverse2.isChecked())
 
     # --- Up To Surface: FreeCAD's Face button takes the next face click
     def _arm_face(self):
@@ -1495,7 +1659,7 @@ class RevolveFields(QtCore.QObject):
                     face = _ref_shape(o, sub, self.feat)
                     self.offset_face = ("%s@%s" % (sub or "Plane", o.Label), face)
                     self.offset_ref = (o, sub)
-                    self._apply_offset()
+                    self._apply_offset(picked=True)
                 except Exception as error:
                     App.Console.PrintError("FreeCAD: Offset From Surface: %s\n" % error)
                 QtCore.QTimer.singleShot(0, Gui.Selection.clearSelection)
@@ -1528,10 +1692,13 @@ class RevolveFields(QtCore.QObject):
         self._disarm_vertex()
         self.sync()
 
-    def _apply_offset(self):
-        """The angle up to the face, less the offset, as the Blind angle."""
+    def _apply_offset(self, picked=False):
+        """The angle up to the face, less the offset, as the Blind angle. A pick turns the shorter way to its
+        face; after that Direction 1 keeps the way it has, also when Reverse Direction was pressed."""
         if self.offset_face is None or not _alive(self.end):
             return
+        if picked:
+            self._shorter_way = self._picked1 = True        # until the offset fits: it may be larger than that turn at first
         try:
             feat = self.feat
             off, past = self.offset.value(), self.offset_reverse.isChecked()
@@ -1572,6 +1739,17 @@ class RevolveFields(QtCore.QObject):
             if getattr(feat, "SWParallelOffset", False):
                 feat.SWParallelOffset = False
             angle = angle_to_face(feat, self.offset_face[1], off, past)
+            sense = self._sense()
+            if not self._shorter_way and angle * sense < 0:
+                angle = angle_to_face_way(feat, self.offset_face[1], sense, off, past) * sense
+                _long_way(feat, True)
+            else:
+                _long_way(feat, False)
+            self._shorter_way = False
+        except OffsetTooLarge as error:         # maybe half typed: the pick stays, OK waits for a smaller one
+            self._offset_error = str(error)
+            Gui.getMainWindow().statusBar().showMessage(str(error), 4000)
+            return
         except Exception as error:
             self.offset_face = self.offset_ref = None
             self._arm_vertex()
@@ -1582,14 +1760,19 @@ class RevolveFields(QtCore.QObject):
         rev = self.view.findChild(QtWidgets.QCheckBox, "checkBoxReversed")
         if rev is not None and rev.isChecked() != (angle < 0):
             rev.setChecked(angle < 0)
+        said = ""
+        if self.offset_ref is not None:         # before the angle: that rebuilds the feature
+            said = _keep_offset(feat, "", self.offset_ref, off, past, getattr(self, "_picked1", False))
+            self._picked1 = False
         if spin is not None:
             spin.setProperty("rawValue", abs(angle))
             try:
                 spin.editingFinished.emit()
             except Exception as _fw_err:
                 _fw_log("revolvepm.py:516", _fw_err)
-        if self.offset_ref is not None:
-            remember(self.feat, "", OFFSET, self.offset_ref, self.offset.value(), self.offset_reverse.isChecked())
+        _keep_offset_up(feat)
+        if said:
+            Gui.getMainWindow().statusBar().showMessage(said, 8000)
 
     def removeSelection(self, *args):
         pass
@@ -1651,6 +1834,10 @@ class RevolveFields(QtCore.QObject):
                 _fw_log("revolvepm.py:557", _fw_err)
         return False
 
+    def _flipped(self):
+        from . import flipside
+        return self.feat.TypeId == "PartDesign::Groove" and flipside.is_flipped(self.feat)
+
     def _radial_limit(self, which):
         # The native task can retain the last Blind shape after rejecting
         # a radial plane. Recover only when an exact angle exists.
@@ -1666,11 +1853,13 @@ class RevolveFields(QtCore.QObject):
             angle = _radial_angle(self.feat, face, which)
         except Exception:
             return
-        label = "%s@%s" % (sub or "Plane", obj.Label)
+        label = "%s@%s" % (sub or "Plane", otherbody.source(obj).Label)
         item = (label, face, (obj, sub))
         spin = self.view.findChild(QtWidgets.QAbstractSpinBox, "revolveAngle" + which)
         if spin is None:
             return
+        other = self.face_button if which else self.face_button2
+        waiting = other is not None and _alive(other) and other.isChecked()
         if which:
             self.ref2 = item
             self.choice2 = "Up To Surface"
@@ -1682,19 +1871,31 @@ class RevolveFields(QtCore.QObject):
         spin.setProperty("rawValue", angle)
         spin.editingFinished.emit()
         remember(self.feat, which, "Up To Surface", item[2])
+        if waiting and _alive(other) and not other.isChecked():
+            other.click()       # the change of type ends FreeCAD's picking; the other direction was still waiting for its face
         self.sync()
+
+    def _own_angles(self):
+        """Up To Surface as an exact angle where FreeCAD's own does not get there. It refuses most planes through the axis; with
+        Flip side to cut it goes all the way round instead of stopping at the plane, and calls that valid."""
+        if not self._native() or waiting_for_axis(self.feat) or not (self._flipped() or not self.feat.isValid()):
+            return
+        for which, box, button in (("", self.mode, self.face_button), ("2", self.mode2, self.face_button2)):
+            if (box is not None and box.currentIndex() == UP_TO_FACE and
+                    button is not None and not button.isChecked() and
+                    (not which or self._native_face2())):
+                self._radial_limit(which)
 
     def _tick(self):
         if not _alive(self.end):
             self.timer.stop()
             self._disarm_vertex()
             return
-        if self._native() and not self.feat.isValid() and not waiting_for_axis(self.feat):
-            for which, box, button in (("", self.mode, self.face_button), ("2", self.mode2, self.face_button2)):
-                if (box is not None and box.currentIndex() == UP_TO_FACE and
-                        button is not None and not button.isChecked() and
-                        (not which or self._native_face2())):
-                    self._radial_limit(which)
+        from . import safetimer
+        if safetimer.rebuilding():
+            return          # the end's angle is a shape operation: at the next tick
+        self._own_faces()
+        self._own_angles()
         # FreeCAD re-shows its Mid Plane box and re-labels the angle on every mode change
         for w in (self.face_button, self.face_line, self.midplane):
             if w is not None and not w.isHidden():
@@ -1716,6 +1917,7 @@ class RevolveFields(QtCore.QObject):
             self._faces_seen = seen
             self.sync()
         self._faces_seen = seen
+        self._profile_moved()
 
     def sync(self):
         if not _alive(self.end):
@@ -1741,10 +1943,7 @@ class RevolveFields(QtCore.QObject):
         if cur == "Up To Surface" and self.choice == "Up To Surface":
             self._fill(self.face_box, self.surface[0] if self.surface else "", not self.surface)
         elif cur == "Up To Surface":
-            text = self.face_line.text() if self.face_line is not None else ""
-            if ":" in text:
-                a, b = text.split(":", 1)
-                text = "%s@%s" % (b, a)
+            text = self._face_text(self.face_line, "")
             self._fill(self.face_box, text, not text or (self.face_button is not None and self.face_button.isChecked()))
         # Up To Vertex / Offset From Surface: the angle comes from the pick (SolidWorks shows no angle)
         picked = cur in ("Up To Vertex", OFFSET, "Up To Surface")
@@ -1766,10 +1965,7 @@ class RevolveFields(QtCore.QObject):
             self.box2.setToolTip("Vertex: click the vertex Direction 2 goes up to" if c2 == "Up To Vertex"
                                  else "Face/Plane: click the face Direction 2 goes up to")
             if self._native_face2():
-                text = self.face_line2.text() if self.face_line2 is not None and _alive(self.face_line2) else ""
-                if ":" in text:
-                    a, b = text.split(":", 1)
-                    text = "%s@%s" % (b, a)
+                text = self._face_text(self.face_line2, "2")
                 self._fill(self.box2, text, not text or (self.face_button2 is not None and _alive(self.face_button2)
                                                          and self.face_button2.isChecked()))
             else:
@@ -1848,10 +2044,21 @@ def install(view):
                 extrudepm._flip_side(view, angle)     # SolidWorks 2024: Cut-Revolve's Flip side to cut
             except Exception as error:
                 App.Console.PrintLog("FreeCAD: Cut-Revolve Flip side to cut: %s\n" % error)
-    extrudepm._hide_native_extras(view)
+    _hide_native(view, feat)
     tidy = QtCore.QTimer(combo)
-    tidy.timeout.connect(lambda: _alive(view) and extrudepm._hide_native_extras(view))
+    tidy.timeout.connect(lambda: _alive(view) and _hide_native(view, feat))
     tidy.start(150)
+
+
+def _hide_native(view, feat):
+    """FreeCAD's rows SolidWorks' page does not have. 26.3's Start is one: SolidWorks' Revolve has no From (a revolve
+    that has a start keeps the rows)."""
+    extrudepm._hide_native_extras(view)
+    try:
+        from . import contours
+        contours.hide_start_rows(view, feat)
+    except ReferenceError:
+        pass        # the feature is gone, its page is closing
 
 
 _made = {}
@@ -1860,9 +2067,8 @@ _made = {}
 def _just_made(feat):
     # The command owns only the first panel. A quick second edit must
     # preserve the axis the user just accepted.
-    t = _made.pop(feat.Document.Name + "." + feat.Name, None)
-    import time
-    return t is not None and time.time() - t < 5.0
+    step = _made.pop(feat.Document.Name + "." + feat.Name, None)
+    return step is not None and step == App.getActiveTransaction()     # not one an import or a macro added
 
 
 # Track only constraints created with global links. Legacy LinkSub fields
@@ -1879,6 +2085,16 @@ def _key(obj, frame):
     delta = frame.inverse().multiply(pl)
     return (obj.Name, tuple(delta.Base), tuple(delta.Rotation.Q),
             obj.Shape.hashCode() if hasattr(obj, "Shape") else None)
+
+
+def _long_way(feat, on):
+    """Offset From Surface that goes round the longer way to its face (Reverse Direction pressed after the pick):
+    the offset is then taken off that way. Kept on the feature; parts saved without it keep their shape."""
+    if on and "SWEndLongWay" not in feat.PropertiesList:
+        feat.addProperty("App::PropertyBool", "SWEndLongWay", "End Condition", "Goes the longer way round to its end")
+        feat.setEditorMode("SWEndLongWay", 2)
+    if "SWEndLongWay" in feat.PropertiesList and feat.SWEndLongWay != bool(on):
+        feat.SWEndLongWay = bool(on)
 
 
 def _refresh_ends(feat, seen):
@@ -1920,6 +2136,8 @@ def _refresh_ends(feat, seen):
             sense = 1 if feat.Reversed else -1
             angle = (angle_round(feat, ref, sense) if choice == "Up To Vertex"
                      else angle_to_face_way(feat, ref, sense, off, reverse))
+        elif choice == OFFSET and getattr(feat, "SWEndLongWay", False):
+            angle = angle_to_face_way(feat, ref, -1 if feat.Reversed else 1, off, reverse)
         else:
             angle = (angle_to_vertex(feat, ref) if choice == "Up To Vertex"
                      else angle_to_face(feat, ref, off, reverse))
@@ -1980,8 +2198,7 @@ class _AppObserver:
         try:
             if (obj.TypeId in TYPES and not obj.Document.Restoring
                     and not getattr(obj.Document, "Transacting", False)):
-                import time
-                _made[obj.Document.Name + "." + obj.Name] = time.time()
+                _made[obj.Document.Name + "." + obj.Name] = App.getActiveTransaction()      # the command's undo step
         except Exception as _fw_err:
             _fw_log("revolvepm.py:686", _fw_err)
 
@@ -1990,6 +2207,9 @@ _observers = []
 
 
 def startup():
+    cleansketch.install()       # first: what the others look at is built from a clean sketch
+    axisside.install()
+    turnends.install()          # Up To Surface ends on its face
     if not _observers:
         o = _AppObserver()
         App.addDocumentObserver(o)

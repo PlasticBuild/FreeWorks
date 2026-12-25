@@ -15,7 +15,7 @@ Before this a placed ordinate set opened nothing on a pick: the line of values s
 it (or where Re-Align put it), and the precision and chain display could not be changed at all (only the
 right-click Jog, Add To Ordinate and Re-Align Ordinate).
 
-Off by default until the PC check passes: Preferences parameter "OrdinatePickPM" (Mod/FreeWorks/Drawings) = True,
+On by default. Switch: Preferences parameter "OrdinatePickPM" (Mod/FreeWorks/Drawings) = True,
 with drawannotedit's "SymbolPickPM" (its pick path). install() (drawannot calls it when it loads) adds the kind to
 drawannotedit (KINDS, editable, edit_symbol). Neither drawannotedit.py nor drawdimtools.py is changed.
 """
@@ -42,7 +42,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -237,7 +237,7 @@ def edit_ordinate(obj, page=None):
         sig.connect(later)
     pn.realign.clicked.connect(realign)
     pn.say(message)
-    D._show(pn)
+    D.show_picked(pn, obj)
     AE.EDIT[:] = [pn]
     return pn
 

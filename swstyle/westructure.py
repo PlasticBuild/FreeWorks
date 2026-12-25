@@ -27,6 +27,7 @@ Members are FrameForge profiles on straight paths, so they share Trim/Extend, En
 list with Structural Member. Arcs picked as path segments become curved members (the profile swept along
 the arc).
 """
+from . import viewpixel
 from . import editobj
 
 _FW_SEEN = set()
@@ -50,7 +51,7 @@ import FreeCADGui as Gui
 import Part
 from PySide import QtCore, QtWidgets
 
-from . import naming, wemember
+from . import naming, wemember, weplace, werebuild
 from . import pmboxes
 
 SYSTEM_COMMAND = "SWStyle_WEStructureSystem"
@@ -86,8 +87,9 @@ def _weicon(name, key=None):
 
 
 # ================================================================ geometry
-def _shape(obj, sub):
-    return Part.getShape(obj, sub, needSubElement=True) if sub else Part.getShape(obj)
+def _shape(obj, sub=""):
+    """What was picked, in the document's coordinates."""
+    return weplace.shape_of(obj, sub)
 
 
 def plane_of(obj, sub=""):
@@ -137,7 +139,7 @@ def picks_as(obj, sub=""):
 def direction_of(obj, sub=""):
     """A direction from an edge or axis (along it) or a plane or face (square to it)."""
     if not sub and ref_kind(obj) == "axis":         # origin or reference axis (wsref-fix01)
-        e = Part.getShape(obj).Edges[0]
+        e = _shape(obj).Edges[0]
         return App.Vector(e.tangentAt(e.FirstParameter)).normalize()      # an origin axis has no end vertices
     if sub.startswith("Edge"):
         e = _shape(obj, sub).Edges[0]
@@ -202,7 +204,7 @@ def _line_edges(edges):
     lines = []
     for e in edges:
         if e.Curve.TypeId != "Part::GeomLine":
-            raise ValueError("Only straight members can be built yet.")
+            raise ValueError("Members can follow lines and arcs only.")
         lines.append((e.Vertexes[0].Point, e.Vertexes[-1].Point))
     return lines
 
@@ -214,12 +216,56 @@ def _is_arc(obj, sub):
         return False
 
 
-def arc_segments(obj):
-    """Path Segment: the picked arcs [(sketch, edge)]; each becomes a curved member (the profile swept
-    along the arc), as SolidWorks builds members on arcs."""
-    if is_secondary(obj) or getattr(obj, "MemberType", "") != "Path Segment":
+def arc_edges(obj):
+    """The arcs of the members' path, in the document's coordinates: each becomes a curved member (the profile
+    swept along the arc), as SolidWorks builds members on arcs."""
+    if is_secondary(obj):
         return []
-    return [(o, s) for o, s in _subs(obj.Segments) if s.startswith("Edge") and _is_arc(o, s)]
+    kind = getattr(obj, "MemberType", "")
+    if kind == "Path Segment":
+        return [_shape(o, s).Edges[0].copy() for o, s in _subs(obj.Segments) if s.startswith("Edge") and _is_arc(o, s)]
+    if kind == "Face Plane Intersection":
+        return [e for e in _sections(obj) if e.Curve.TypeId == "Part::GeomCircle"]
+    return []
+
+
+def _sections(obj):
+    """Face Plane Intersection: where the planes cross the faces."""
+    edges = []
+    for f in [_shape(o, s) for o, s in _subs(obj.Faces)]:
+        for p, n in [plane_of(o, s) for o, s in _subs(obj.FacePlanes)]:
+            size = f.BoundBox.DiagonalLength * 4 + 10
+            cutter = Part.makePlane(2 * size, 2 * size, V(-size, -size, 0))
+            cutter.Placement = App.Placement(p, App.Rotation(V(0, 0, 1), n))
+            edges.extend(f.section(cutter).Edges)
+    return edges
+
+
+def _ways(edge):
+    """[(end point, the direction out of the edge there)] of a line or an arc."""
+    t0, t1 = edge.tangentAt(edge.FirstParameter).normalize(), edge.tangentAt(edge.LastParameter).normalize()
+    ends = [(edge.valueAt(edge.FirstParameter), t0 * -1), (edge.valueAt(edge.LastParameter), t1)]
+    return ends if edge.Orientation != "Reversed" else ends[::-1]
+
+
+def tangent_chains(lines, arcs):
+    """Merge Tangent Members: the paths that run on into one another through an arc. lines: [(start, end)], arcs:
+    edges. Returns (chains, inner): chains of indexes, lines first, then the arcs; inner: {(line, end)} the ends of
+    lines that run into an arc."""
+    ways = [_ways(Part.makeLine(a, b)) for a, b in lines] + [_ways(e) for e in arcs]
+    chain = list(range(len(ways)))
+    inner = set()
+    for i in range(len(ways)):
+        for j in range(max(i + 1, len(lines)), len(ways)):          # at least one of the two is an arc
+            for a, (p, d) in enumerate(ways[i]):
+                for q, e in ways[j]:
+                    if (p - q).Length < TOL and d.getAngle(e * -1) < 1e-4:
+                        old, new = chain[j], chain[i]
+                        chain = [new if c == old else c for c in chain]
+                        if i < len(lines):
+                            inner.add((i, a))
+    groups = [[k for k, c in enumerate(chain) if c == name] for name in sorted(set(chain))]
+    return [g for g in groups if len(g) > 1], inner
 
 
 def _subs(link):
@@ -277,7 +323,7 @@ def paths(obj):
             q = _shape(*target[0]).Vertexes[0].Point
             return [(p, q) for p in pts if (q - p).Length > TOL]
         refs = _subs(obj.Direction)
-        d = direction_of(*refs[0]) if refs else V(0, 0, 1)
+        d = direction_of(*refs[0]) if refs else weplace.place_of(_frame(obj)).Rotation.multVec(V(0, 0, 1))
         if obj.ReverseDirection:
             d = d * -1
         if condition == "Length":
@@ -296,15 +342,7 @@ def paths(obj):
             out.append((p, end))
         return out
     # Face Plane Intersection
-    faces = [_shape(o, s) for o, s in _subs(obj.Faces)]
-    planes = [plane_of(o, s) for o, s in _subs(obj.FacePlanes)]
-    edges = []
-    for f in faces:
-        for p, n in planes:
-            size = f.BoundBox.DiagonalLength * 4 + 10
-            cutter = Part.makePlane(2 * size, 2 * size, V(-size, -size, 0))
-            cutter.Placement = App.Placement(p, App.Rotation(V(0, 0, 1), n))
-            edges.extend(f.section(cutter).Edges)
+    edges = [e for e in _sections(obj) if e.Curve.TypeId != "Part::GeomCircle"]
     lines = _line_edges(edges)
     return merged(lines) if obj.MergeTangent else lines
 
@@ -378,6 +416,7 @@ class PrimaryMember(wemember.StructuralMember):
         obj.MemberType = list(TYPES)
         add("App::PropertyLinkSubListGlobal", "Segments", GROUP, "Path segments")
         add("App::PropertyBool", "MergeTangent", GROUP, "Merge Tangent Members")
+        _set_arcs_too(obj)
         add("App::PropertyLinkSubListGlobal", "Planes1", GROUP, "Reference planes (first set)")
         add("App::PropertyLinkSubListGlobal", "Planes2", GROUP, "Reference planes (second set)")
         add("App::PropertyLinkSubListGlobal", "Bounds", GROUP, "Bounding planes or faces")
@@ -399,6 +438,22 @@ class PrimaryMember(wemember.StructuralMember):
         obj.setEditorMode("Problem", 2)
         obj.Length = 100.0
         _add_rotation(obj)
+
+
+def _arcs_too(obj):
+    """Merge Tangent Members, Profile Alignment and the pierce point's offset hold for the members on arcs too. Before
+    0.5.5 they did nothing there: a frame saved then stays as it was built (a merged member would take away the ones
+    that its end caps and trims were made on) until one of these settings is changed on the page."""
+    return bool(getattr(obj, "ArcsToo", False))
+
+
+def _set_arcs_too(obj):
+    if is_secondary(obj):
+        return              # none of its members is on an arc
+    if "ArcsToo" not in obj.PropertiesList:
+        obj.addProperty("App::PropertyBool", "ArcsToo", GROUP, "Members on arcs are merged, aligned and offset too")
+        obj.setEditorMode("ArcsToo", 2)
+    obj.ArcsToo = True
 
 
 def _add_rotation(obj):
@@ -460,6 +515,23 @@ class ViewProviderPrimaryMember(wemember.ViewProviderStructuralMember):
         return True
 
 
+def _frame(obj):
+    """What the members are made on: the first pick, or for a Secondary Member what the first member it joins was."""
+    if not is_secondary(obj):
+        prop = {"Path Segment": "Segments", "Reference Plane": "Planes1", "Points And Length": "Points"}.get(
+            obj.MemberType, "Faces")
+        picks = _subs(getattr(obj, prop))
+        return picks[0][0] if picks else None
+    from . import wetrim
+    for ref in _joined(obj):
+        name, k = wetrim.member_of(ref)
+        sm = obj.Document.getObject(name)
+        base = wetrim.base_of(sm.Bodies[k]) if sm is not None and k < len(sm.Bodies) else None
+        if base is not None:
+            return weplace.frame_of(base)
+    return None
+
+
 def rebuild(obj):
     """Recreates a Primary Member's members (called from wemember's rebuild, in tree order)."""
     doc = obj.Document
@@ -479,7 +551,7 @@ def rebuild(obj):
     except Exception as e:
         obj.Problem = str(e)
         return
-    arcs = arc_segments(obj)
+    arcs = arc_edges(obj)
     if not lines and not arcs:
         return
     try:
@@ -491,9 +563,19 @@ def rebuild(obj):
     # Start/End Extend: at the ends of each whole member, not where it is split
     extends = [(float(obj.StartExtend) if f else 0.0, float(obj.EndExtend) if last else 0.0)
                for _a, _b, f, last in pieces]
+    chains, inner = tangent_chains(lines, arcs) if arcs and obj.MergeTangent and _arcs_too(obj) else ([], set())
+    extends = [tuple(0.0 if (k, end) in inner else d for end, d in enumerate(pair)) for k, pair in enumerate(extends)]
     path = doc.addObject("Part::Feature", "MemberPath")
-    path.Shape = Part.Compound([Part.makeLine(a, b) for a, b in lines] +
-                               [_shape(o, s).Edges[0].copy() for o, s in arcs])
+    path.addProperty("App::PropertyLinkGlobal", "PathFrame", GROUP, "What the members were made on")
+    path.setEditorMode("PathFrame", 2)
+    path.PathFrame = _frame(obj)
+    # the path is kept in the coordinates of the part it was made on, and goes where that part goes
+    own = weplace.place_of(path).inverse()
+    ends = [[own.multVec(p) for p in line] for line in lines]
+    if not own.isIdentity():
+        ends = [[V(*(round(x, 9) for x in p)) for p in line] for line in ends]
+    path.Shape = Part.Compound([Part.makeLine(a, b) for a, b in ends] +
+                               [weplace.placed(e, own).copy() for e in arcs])
     if App.GuiUp:
         path.ViewObject.Visibility = False
         if "ShowInTree" in path.ViewObject.PropertiesList:
@@ -503,25 +585,36 @@ def rebuild(obj):
              "mirror": ("Horizontal" if obj.MirrorAxis == "HorizontalAxis" else "Vertical") if obj.MirrorProfile else ""}
     profiles = [wemember._profile(doc, path, "Edge%d" % (k + 1), row, group, d1, d2)
                 for k, (d1, d2) in enumerate(extends)]
-    stands, curved = [], []
-    if arcs:
-        stands = [wemember._profile(doc, path, "Edge%d" % (len(lines) + k + 1), row, group, 0.0, 0.0)
-                  for k in range(len(arcs))]
-        doc.recompute([path] + stands)
-        curved = [wemember._arc_member(doc, p, path, "Edge%d" % (len(lines) + k + 1)) for k, p in enumerate(stands)]
-        doc.recompute(curved)
+    # an arc's member is swept from a profile that stands at the arc's end: it is turned and offset as the others
+    stands = [wemember._profile(doc, path, "Edge%d" % (len(lines) + k + 1), row, group, 0.0, 0.0)
+              for k in range(len(arcs))]
+    if stands:
+        werebuild.recompute(doc, [path] + stands)
+    turned = profiles + stands if stands and _arcs_too(obj) else profiles
     align = _subs(getattr(obj, "AlignTo", None))
     if align:
-        _align(profiles, direction_of(*align[0]), obj.AlignAxis, float(getattr(obj, "Rotation", 0.0)))
+        _align(turned, direction_of(*align[0]), obj.AlignAxis, float(getattr(obj, "Rotation", 0.0)))
     elif is_secondary(obj) and getattr(obj, "AlignMember", False):
         _align_to_members(obj, profiles)
     if getattr(obj, "PierceOffset", False):
-        for p in profiles:
+        for p in turned:
             pl = p.AttachmentOffset
             pl.Base = V(float(obj.Horizon), float(obj.Vertical), 0)
             p.AttachmentOffset = pl
-    obj.Members = [path] + profiles + stands + curved
-    obj.Bodies = profiles + curved
+    curved = []
+    if stands:
+        werebuild.recompute(doc, profiles + stands)
+        curved = [wemember._arc_member(doc, p, path, "Edge%d" % (len(lines) + k + 1)) for k, p in enumerate(stands)]
+        werebuild.recompute(doc, curved)
+    bodies = profiles + curved
+    whole = [wemember._merge(doc, [bodies[k] for k in chain]) for chain in chains]
+    if whole:
+        werebuild.recompute(doc, whole)
+        first = {chain[0]: m for chain, m in zip(chains, whole)}
+        inside = {k for chain in chains for k in chain}
+        bodies = [first.get(k, b) for k, b in enumerate(bodies) if k in first or k not in inside]
+    obj.Members = [path] + profiles + stands + curved + whole
+    obj.Bodies = bodies
 
 
 def _point_of(obj, sub):
@@ -745,7 +838,7 @@ def _spin(name, value, tip, low=-100000.0, high=100000.0):
     s = QtWidgets.QDoubleSpinBox()
     s.setObjectName(name)
     s.setRange(low, high)
-    s.setDecimals(2)
+    s.setDecimals(10)       # the value keeps its own digits (3.175 mm); the page shows the part's decimals (pmlength)
     s.setSuffix(" mm")
     s.setValue(value)
     s.setToolTip(tip)
@@ -759,6 +852,7 @@ class Panel:
         global _LAST
         _LAST = self
         self.obj, self.new, self.busy = obj, new, True
+        werebuild.editing(obj)
         _add_rotation(obj)
         wemember._ensure(obj)
         self.form = QtWidgets.QWidget()
@@ -879,6 +973,7 @@ class Panel:
             m.setObjectName("SWWEPMMerge%d" % TYPES.index(kind))
             m.setChecked(bool(self.obj.MergeTangent))
             m.toggled.connect(self._merge)
+            self.merges = getattr(self, "merges", []) + [m]         # one setting, on two of the pages
             lay.addWidget(m)
         lay.addStretch(1)
         self.lists_by_type[kind] = widgets
@@ -942,7 +1037,7 @@ class Panel:
         self.angle = QtWidgets.QDoubleSpinBox()
         self.angle.setObjectName("SWWEPMAngle")
         self.angle.setRange(-360.0, 360.0)
-        self.angle.setDecimals(2)
+        self.angle.setDecimals(10)
         self.angle.setSuffix("deg")
         self.angle.setValue(float(getattr(self.obj, "Rotation", 0.0)))
         self.angle.setToolTip("Rotates the profile about the path")
@@ -979,7 +1074,12 @@ class Panel:
         self.pierce_offset.toggled.connect(self._changed)
         self.horizon.valueChanged.connect(self._changed)
         self.vertical.valueChanged.connect(self._changed)
+        self._show_axis()
         return page
+
+    def _show_axis(self):
+        from . import smlive            # Mirror Profile's axis shown while it is on, never greyed (drawings-land281)
+        smlive.row(self.axis, self.mirror.isChecked())
 
     def _split_controls(self, lay):
         """Split Member: Reference (the split points, planes or faces) or Dimension (Split Length or
@@ -1079,6 +1179,7 @@ class Panel:
             return True
         now = _subs(self.obj.AlignTo)
         self.obj.AlignTo = [] if (obj, sub) in now else [(obj, sub)]
+        _set_arcs_too(self.obj)
         self._fill_align()
         self._apply()
         return True
@@ -1102,8 +1203,9 @@ class Panel:
         self.size.clear()
         rows = wemember.catalog().get(self.standard.currentText(), {}).get(self.kind.currentText(), [])
         self.size.addItems([r[0] for r in rows])
-        if size:
-            self.size.setCurrentText(size)
+        row = wemember.find_size(self.standard.currentText(), self.kind.currentText(), size) if size else None
+        if row is not None:
+            self.size.setCurrentText(row[0])
         self.size.blockSignals(False)
 
     def _standard_changed(self, *_a):
@@ -1161,6 +1263,11 @@ class Panel:
     def _merge(self, on):
         if not self.busy:
             self.obj.MergeTangent = on
+            _set_arcs_too(self.obj)
+            self.busy = True
+            for m in self.merges:
+                m.setChecked(on)
+            self.busy = False
             self._apply()
 
     def _fill(self):
@@ -1205,6 +1312,7 @@ class Panel:
         o.TransferMaterial = self.transfer.isChecked()
         o.MirrorAxis = self.axis.currentText()
         o.Rotation = self.angle.value()
+        was = o.AlignAxis, o.PierceOffset, float(o.Horizon), float(o.Vertical)
         o.AlignAxis = "VerticalAxis" if self.align_v.isChecked() else "HorizontalAxis"
         o.Split = self.split.isChecked()
         o.SplitType = "Dimension" if self.split_dim.isChecked() else "Reference"
@@ -1215,9 +1323,10 @@ class Panel:
         o.PiercePoint = self.pierce.currentText()
         o.PierceOffset = self.pierce_offset.isChecked()
         o.Horizon, o.Vertical = self.horizon.value(), self.vertical.value()
+        if was != (o.AlignAxis, o.PierceOffset, float(o.Horizon), float(o.Vertical)):
+            _set_arcs_too(o)
         self._show_offset()
-        from . import smlive            # Mirror Profile's axis shown while it is on, never greyed (drawings-land281)
-        smlive.row(self.axis, self.mirror.isChecked())
+        self._show_axis()
 
     def remove_current(self, w):
         if w is getattr(self, "split_list", None):
@@ -1339,10 +1448,15 @@ class Panel:
                 self.obj.Problem = "Select the members' paths."
             self._report()
             return False
+        if wemember.corrected(self.obj, self.size.currentText()):
+            self._changed()
         p = App.ParamGet(wemember.PARAMS)
         p.SetString("Standard", self.obj.Standard)
         p.SetString("Type", self.obj.Type)
         p.SetString("Size", self.obj.Size)
+        werebuild.editing(None)
+        werebuild.path_known(self.obj)
+        weplace.settle(self.obj.Document)
         self.obj.Document.commitTransaction()
         _close_transaction(False)
         self._close()
@@ -1352,7 +1466,8 @@ class Panel:
         doc = self.obj.Document
         doc.abortTransaction()
         _close_transaction(True)
-        wemember.refresh(doc)
+        werebuild.editing(None)
+        wemember.after_cancel(doc)
         self._close()
         return True
 
@@ -1410,12 +1525,9 @@ def member_axis(doc, ref):
     if sm is None or int(k) >= len(sm.Bodies):
         raise ValueError("A member of the pair is gone.")
     profile = _chain(sm.Bodies[int(k)])[-1]
-    support = getattr(profile, "AttachmentSupport", None)
-    if not support:
+    if not getattr(profile, "Target", None):
         raise ValueError("A member of the pair has no path.")
-    owner, subs = support[0]
-    sub = subs[0] if isinstance(subs, (list, tuple)) else subs
-    e = Part.getShape(owner, sub, needSubElement=True).Edges[0]
+    e = weplace.path_edge(profile)
     return e.Vertexes[0].Point, e.Vertexes[-1].Point
 
 
@@ -1638,6 +1750,9 @@ class SecondaryPanel(Panel):
         self.m_offset = _spin("SWWESMMemberOffset", float(o.PointOffset), "Member offset")
         for w in (self.p1_label, self.p1, self.p2_label, self.p2, self.equal, self.m_label, self.m_offset):
             fl.addWidget(w)
+        self._units(self.by_ratio.isChecked())
+        for w, value in ((self.p1, o.Offset1), (self.p2, o.Offset2), (self.m_offset, o.PointOffset)):
+            w.setValue(float(value))
         lay.addWidget(self.offset_box)
         self.align = QtWidgets.QPushButton("Align Member")
         self.align.setObjectName("SWWESMAlign")
@@ -1655,6 +1770,7 @@ class SecondaryPanel(Panel):
         lay.addStretch(1)
         for w in (self.d1, self.d2, self.p1, self.p2, self.m_offset):
             w.valueChanged.connect(self._changed)
+        self.by_distance.toggled.connect(self._distance)     # before _changed reads the values
         for w in (self.by_distance, self.equal, self.align):
             w.toggled.connect(self._changed)
         self.point_mode.currentIndexChanged.connect(self._changed)
@@ -1662,6 +1778,36 @@ class SecondaryPanel(Panel):
         self.pending = None         # the first member of a pair being picked, or a point waiting for its member
         self.lists_by_type = {}
         return page
+
+    def _units(self, ratio):
+        for w in (self.p1, self.p2, self.m_offset):
+            w.setSuffix("" if ratio else " mm")
+            w.setDecimals(4 if ratio else 10)
+            w.setSingleStep(0.05 if ratio else 1.0)
+            w.setRange(0.0 if ratio else -100000.0, 1.0 if ratio else 100000.0)
+
+    def _distance(self, on):
+        """Distance and Length Ratio show the same place on the members: 100 mm on a member of 400 is 0.25."""
+        if self.busy:
+            return
+        o = self.obj
+        if o.SecondaryType == "Point Member":
+            refs = [next((it[1] for it in json.loads(o.PointPairs or "[]") if len(it) > 1), None)]
+        else:
+            refs = next((p for p in json.loads(o.Pairs or "[]") if len(p) == 2), [None, None])
+        fields = [self.m_offset] if len(refs) == 1 else [self.p1, self.p2]
+        values = []
+        for w, ref in zip(fields, refs):
+            try:
+                a, b = member_axis(o.Document, ref)
+                values.append(w.value() * (b - a).Length if on else w.value() / (b - a).Length)
+            except Exception:           # no member picked yet
+                values.append(0.0 if on else min(max(w.value(), 0.0), 1.0))
+        self.busy = True
+        self._units(not on)
+        for w, value in zip(fields, values):
+            w.setValue(value)
+        self.busy = False
 
     def _show_type(self):
         kind = self.obj.SecondaryType
@@ -1676,9 +1822,6 @@ class SecondaryPanel(Panel):
         for w in (self.p2_label, self.p2):          # Equal: the second distance is the first one's (hidden)
             w.setVisible(kind == "Up To Members" and not self.equal.isChecked())
         self.active = self.points if kind == "Point Member" else self.pairs
-        unit = "" if self.by_ratio.isChecked() else " mm"
-        for w in (self.p1, self.p2, self.m_offset):
-            w.setSuffix(unit)
 
     def _set_type(self, kind):
         if self.busy or self.obj.SecondaryType == kind:
@@ -1984,7 +2127,7 @@ class LengthEdit(QtWidgets.QDoubleSpinBox):
         self.done = False
         try:
             if at is not None and view is not None:
-                x, y = Gui.ActiveDocument.ActiveView.getPointOnViewport(at)
+                x, y = viewpixel.on_screen(Gui.ActiveDocument.ActiveView, at)
                 self.move(int(x) + 8, int(view.height() - y) - self.sizeHint().height() // 2)
         except Exception as _fw_err:
             _fw_log("westructure.py:1889", _fw_err)

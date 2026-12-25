@@ -13,6 +13,7 @@ Each works on the sketch's own geometry with FreeCAD's split (the constraints at
 move with the pieces), so a piece is first made an entity of its own and then deleted or
 turned into construction. Each call is one Undo step.
 """
+import itertools
 import math
 
 import FreeCAD as App
@@ -84,9 +85,11 @@ def meets(sketch, gid, others):
 
 
 def cutters(sketch, gid, skip_construction=False):
-    """The entities that cut gid: every other one, without construction geometry if asked."""
+    """The entities that cut gid: every other one that somebody drew, without construction geometry if asked."""
+    from .fwsketch import unseen
+    skip = unseen.ids(sketch)
     return [j for j in range(len(sketch.Geometry))
-            if j != gid and not (skip_construction and sketch.getConstruction(j))]
+            if j != gid and j not in skip and not (skip_construction and sketch.getConstruction(j))]
 
 
 def cuts(sketch, gid, others):
@@ -120,6 +123,17 @@ def piece(g, us, u):
 
 # ---------------------------------------------------------------- making a piece its own entity
 def split_at(sketch, gid, at):
+    """Split entity gid at the point at. Returns the index of the new piece, None when there is none (a closed curve
+    opens there). A spline's pieces keep its points, so the points' own indexes can change."""
+    from .fwsketch import unseen
+    known = {sketch.getGeometryId(i) for i in range(sketch.GeometryCount)}
+    unseen.cut(sketch, gid, lambda geo: _split_at(sketch, geo, at))
+    skip = unseen.ids(sketch)
+    return next((i for i, g in enumerate(sketch.Geometry) if sketch.getGeometryId(i) not in known and i not in skip
+                 and not isinstance(g, Part.Point)), None)
+
+
+def _split_at(sketch, gid, at):
     """Split without letting a reversed arc's new joint move its outside ends."""
     next_id = sketch.GeometryCount
     result = sketch.split(gid, at)
@@ -153,29 +167,39 @@ def split_at(sketch, gid, at):
     return result
 
 
+def _at(sketch, lasting):
+    """The index the entity with that lasting id has now, None when it's gone."""
+    return next((i for i in range(sketch.GeometryCount) if sketch.getGeometryId(i) == lasting), None)
+
+
 def isolate(sketch, gid, lo, hi):
     """Splits entity gid so that the piece lo..hi is an entity of its own.
     Returns (piece id, [ids of the other pieces])."""
     g = sketch.Geometry[gid]
-    others = []
     lo_at, hi_at = point(g, lo), point(g, hi)     # a split can renumber the parameters
+    piece_id, others = sketch.getGeometryId(gid), []      # a split can renumber a spline's own points too
+
+    def at():
+        return _at(sketch, piece_id)
+
+    def result():
+        return at(), [i for i in range(sketch.GeometryCount) if sketch.getGeometryId(i) in others]
+
     if closed(g):
         whole = hi - lo >= period(g) - TOL
         split_at(sketch, gid, lo_at)                   # the circle opens at lo: gid is lo..lo+period
         if not whole:
-            split_at(sketch, gid, hi_at)               # gid is lo..hi, the rest is new
-            others.append(len(sketch.Geometry) - 1)
-        return gid, others
+            others.append(sketch.getGeometryId(split_at(sketch, at(), hi_at)))     # gid is lo..hi, the rest is new
+        return result()
     first, last = bounds(g)
     if lo > first + TOL:
-        split_at(sketch, gid, lo_at)                   # gid keeps first..lo, lo..last is new
-        others.append(gid)
-        gid = len(sketch.Geometry) - 1
-    g = sketch.Geometry[gid]
+        new = sketch.getGeometryId(split_at(sketch, gid, lo_at))     # gid keeps first..lo, lo..last is new
+        others.append(piece_id)
+        piece_id = new
+    g = sketch.Geometry[at()]
     if param(g, hi_at) < g.LastParameter - TOL:
-        split_at(sketch, gid, hi_at)                   # gid keeps lo..hi, hi..last is new
-        others.append(len(sketch.Geometry) - 1)
-    return gid, others
+        others.append(sketch.getGeometryId(split_at(sketch, at(), hi_at)))         # gid keeps lo..hi, hi..last is new
+    return result()
 
 
 def _drop(sketch, ids, construction):
@@ -228,14 +252,14 @@ def _switch(name):
 
 def keep_collinear_on():
     """A line trimmed in its middle: the pieces left stay Collinear, as SOLIDWORKS keeps them (the arcs of
-    a trimmed circle stay Coradial, fwsketch/trim.coradial). Off by default: Sketcher/General
+    a trimmed circle stay Coradial, fwsketch/trim.coradial). On by default: Sketcher/General
     FwTrimKeepCollinear."""
     return _switch("FwTrimKeepCollinear")
 
 
 def corner_arcs_on():
     """Corner takes arcs too (a line and an arc, two arcs), as SOLIDWORKS' Corner takes sketch entities,
-    not only lines. Off by default: Sketcher/General FwTrimCornerArcs."""
+    not only lines. On by default: Sketcher/General FwTrimCornerArcs."""
     return _switch("FwTrimCornerArcs")
 
 
@@ -320,6 +344,139 @@ def keep_collinear(sketch, line, others):
 # ---------------------------------------------------------------- the trims
 def trim_native(sketch, gid, picked, before=None):
     """Run inside the caller's transaction, before the first solve."""
+    from .fwsketch import unseen
+    if sketch.Geometry[gid].TypeId != "Part::GeomArcOfEllipse":
+        length, others = sketch.Geometry[gid].length(), {sketch.getGeometryId(i) for i in range(sketch.GeometryCount) if i != gid}
+        out = unseen.cut(sketch, gid, lambda geo: _trim_native(sketch, geo, picked, before))
+        _drop_specks(sketch, others, length)
+        return out
+    known = {sketch.getGeometryId(i) for i in range(sketch.GeometryCount) if i != gid}
+    if not _trim_part_ellipse(sketch, gid, picked):
+        unseen.cut(sketch, gid, lambda geo: _trim_native(sketch, geo, picked, before))
+    one_ellipse(sketch, known)
+
+
+def _drop_specks(sketch, others, length):
+    """A curve that only touches the others at its ends (a fillet's arc) goes whole. FreeCAD's trim() finds the touching
+    places a hair beside the ends and leaves a piece of 0.000001 mm at each: the sketch can't be solved with them.
+    others: the ids of the curves that were not trimmed; length: how long the trimmed curve was."""
+    specks = [i for i, g in enumerate(sketch.Geometry) if sketch.getGeometryId(i) not in others
+              and hasattr(g, "length") and g.length() < 1e-4 * min(1.0, length)]
+    if specks:
+        sketch.delGeometries(specks)
+
+
+def _turned(ellipse, p):
+    """The parameter of the point p along part of an ellipse, from its start up. Geom's parameter() names another place
+    now and then."""
+    d = p - ellipse.Location
+    c, s = math.cos(ellipse.AngleXU), math.sin(ellipse.AngleXU)
+    u = math.atan2((d.y * c - d.x * s) / ellipse.MinorRadius, (d.x * c + d.y * s) / ellipse.MajorRadius)
+    start = ellipse.FirstParameter
+    return start + (u - start + TOL) % (2.0 * math.pi) - TOL
+
+
+def _trim_part_ellipse(sketch, gid, picked):
+    """Trims part of an ellipse: FreeCAD's trim() took a piece too many about once in a hundred. The piece between the
+    cuts beside picked goes, the new ends are tied to what cut them. False when nothing cuts it (it goes whole then)."""
+    from . import geomkeep
+    from .fwsketch import unseen
+    curves = sketch.Geometry
+    g = curves[gid]
+    if g.Axis.z < 0:
+        return False
+    first, last = g.FirstParameter, g.LastParameter
+    skip = unseen.ids(sketch)
+    others = [(i, h) for i, h in enumerate(curves) if i != gid and i not in skip and not isinstance(h, Part.Point)]
+    others += [(-k - 1, h) for k, h in enumerate(sketch.ExternalGeo) if k >= 2 and not isinstance(h, Part.Point)]
+    cuts = []
+    for i, h in others:
+        try:
+            points = g.intersect(h)
+        except Exception:
+            continue
+        for q in points:
+            q = App.Vector(q.X, q.Y, 0) if hasattr(q, "X") else App.Vector(q.x, q.y, 0)
+            u = _turned(g, q)
+            if first + TOL < u < last - TOL:
+                cuts.append((u, i, q))
+    if not cuts:
+        return False
+    at = _turned(g, App.Vector(picked.x, picked.y, 0))
+    if at > last:                                       # beyond an end: the end nearer to it
+        at = last if at - last < first + 2.0 * math.pi - at else first
+    lo = max((c for c in cuts if c[0] <= at), key=lambda c: c[0], default=None)
+    hi = min((c for c in cuts if c[0] > at), key=lambda c: c[0], default=None)
+    piece = gid
+    if lo is not None and hi is not None:
+        piece = split_at(sketch, gid, lo[2])
+        if piece is None:
+            return False
+        sketch.delConstraints([k for k, c in enumerate(sketch.Constraints) if {c.First, c.Second} == {gid, piece}
+                               and c.Type in ("Coincident", "Equal", "Tangent")])
+    ends = [(gid, 2, lo)] if lo is not None else []
+    if hi is not None:
+        ends.append((piece, 1, hi))
+    geos = geomkeep.read(sketch)
+    if lo is not None:
+        geos[gid].setParameterRange(first, lo[0])
+    if hi is not None:
+        geos[piece].setParameterRange(hi[0], last)
+    sketch.Geometry = geos
+    if piece == gid:
+        gone = (gid, ends[0][1])
+        sketch.delConstraints([k for k, c in enumerate(sketch.Constraints)
+                               if any((getattr(c, side), int(getattr(c, side + "Pos"))) == gone
+                                      for side in ("First", "Second", "Third"))])
+    for i, pos, (_u, j, q) in ends:
+        corner = None
+        if hasattr(dict(others)[j], "StartPoint"):
+            corner = next((p for p in (1, 2) if (sketch.getPoint(j, p) - q).Length < TOL), None)
+        sketch.addConstraint(Sketcher.Constraint("PointOnObject", i, pos, j) if corner is None else
+                             Sketcher.Constraint("Coincident", i, pos, j, corner))
+    return True
+
+
+def one_ellipse(sketch, known):
+    """The two pieces left of part of an ellipse cut in its middle stay parts of one ellipse. FreeCAD ties only their
+    centers, so a size changed on one piece left the other as it was. known: the lasting ids of the other geometry."""
+    pieces = [i for i, g in enumerate(sketch.Geometry) if g.TypeId == "Part::GeomArcOfEllipse" and sketch.getGeometryId(i) not in known]
+    if len(pieces) != 2:
+        return
+    a, b = pieces
+    cons = sketch.Constraints
+    if any(c.Type == "Equal" and {c.First, c.Second} == {a, b} for c in cons):
+        return
+    # Ellipses around one center that share three points are the same ellipse (three numbers: two radii and an angle).
+    # Of the four ends the three that say most, unless they lie nearly in one place or straight across.
+    ellipse = sketch.Geometry[a]
+    turned = {}
+    for i, other in ((a, b), (b, a)):
+        for pos in (1, 2):
+            d = sketch.getPoint(i, pos) - ellipse.Location
+            along = d.x * math.cos(ellipse.AngleXU) + d.y * math.sin(ellipse.AngleXU)
+            across = d.y * math.cos(ellipse.AngleXU) - d.x * math.sin(ellipse.AngleXU)
+            turned[(i, pos, other)] = math.atan2(across / ellipse.MinorRadius, along / ellipse.MajorRadius)
+
+    def says(three):
+        u, v, w = (turned[k] for k in three)
+        return abs(math.sin(u - v) * math.sin(v - w) * math.sin(w - u))
+    best = max(itertools.combinations(turned, 3), key=says)
+    if says(best) > 0.01:
+        links = [Sketcher.Constraint("PointOnObject", i, pos, other) for i, pos, other in best]
+    else:
+        links = [Sketcher.Constraint("Equal", a, b), Sketcher.Constraint("PointOnObject", b, 1, a)]
+    if not any(c.Type == "Coincident" and {c.First, c.Second} == {a, b} and int(c.FirstPos) == int(c.SecondPos) == 3 for c in cons):
+        links.append(Sketcher.Constraint("Coincident", a, 3, b, 3))
+    ids = list(sketch.addConstraint(links))
+    if sketch.solve() != 0 or sketch.RedundantConstraints:
+        sketch.delConstraints(sorted(ids))
+        sketch.solve()
+        return
+    sketch.setVirtualSpace(ids, True)           # like the other relations a tool needs for its own shape
+
+
+def _trim_native(sketch, gid, picked, before=None):
     if before is None:
         before = sketch.Geometry[gid]
     if not isinstance(before, Part.ArcOfCircle) or before.Axis.z >= 0:
@@ -503,12 +660,14 @@ def trim_inside(sketch, gid, bounds_ids, picked, construction=False):
         raise ValueError("The entity must cross both bounding entities")
 
     lo, hi, b_lo, b_hi = span
+    lines = [sketch.getGeometryId(b_lo), sketch.getGeometryId(b_hi)]     # a cut spline renumbers what comes after it
 
     def change():
         at_lo, at_hi = point(g, lo), point(g, hi)
         before = g.copy()
         on_line = others_on_line(sketch, gid)
         p, rest = isolate(sketch, gid, lo, hi)
+        b_lo, b_hi = (_at(sketch, i) for i in lines)
         for r in rest:                              # the pieces that stay end on the bounding entities
             for at, b in ((at_lo, b_lo), (at_hi, b_hi)):
                 _tie(sketch, r, at, b)
@@ -529,10 +688,12 @@ def trim_outside(sketch, gid, bounds_ids, picked, construction=False):
         raise ValueError("The entity must cross both bounding entities")
 
     lo, hi, b_lo, b_hi = span
+    lines = [sketch.getGeometryId(b_lo), sketch.getGeometryId(b_hi)]     # a cut spline renumbers what comes after it
 
     def change():
         at_lo, at_hi = point(g, lo), point(g, hi)
         p, rest = isolate(sketch, gid, lo, hi)
+        b_lo, b_hi = (_at(sketch, i) for i in lines)
         _tie(sketch, p, at_lo, b_lo)                # the piece that stays ends on the bounding entities
         _tie(sketch, p, at_hi, b_hi)
         return _drop(sketch, rest, construction)

@@ -383,40 +383,107 @@ def views_of(page):
     return [v for v in page.Views if v.isDerivedFrom("TechDraw::DrawViewPart")]
 
 
+def page_of(o):
+    """The sheet o is on, itself or in a projection group or a crop, else None. (FreeCAD 26.3's own findParentPage() crashes
+    FreeCAD for a view that is on no sheet, as one is after Undo of the step before it was drawn.)"""
+    parents = o.InList
+    return next((p for p in parents if p.isDerivedFrom("TechDraw::DrawPage")), None) or next(
+        (page for page in (page_of(p) for p in parents if p.isDerivedFrom("TechDraw::DrawViewCollection") or
+                           p.isDerivedFrom("TechDraw::DrawViewClip")) if page is not None), None)
+
+
 def view_position(v):
-    """The view's centre on the sheet (a projection group member: the group's place plus its own)."""
+    """The view's centre on the sheet (in a projection group or a crop: that one's place plus its own)."""
     x, y = float(v.X), float(v.Y)
-    for o in v.InList:
-        if o.TypeId == "TechDraw::DrawProjGroup":
-            x, y = x + float(o.X), y + float(o.Y)
+    for o in _around(v):
+        x, y = x + float(o.X), y + float(o.Y)
     return x, y
 
 
+def _around(v):
+    """The projection group and the crop v is in: its place counts from theirs. (A group names its front view twice, as one
+    of its Views and as its Anchor.)"""
+    return [o for o in {q.Name: q for q in v.InList}.values()
+            if o.TypeId in ("TechDraw::DrawProjGroup", "TechDraw::DrawViewClip")]
+
+
+def tie(symbol, view, dx=0.0, dy=0.0):
+    """symbol stays (dx, dy) mm from the view's centre when the view, or the projection group or crop it is in, moves."""
+    on = [o.Name for o in _around(view)] + [view.Name]
+    for axis, away in (("X", dx), ("Y", dy)):
+        symbol.setExpression(axis, " + ".join("%s.%s" % (n, axis) for n in on) + (" + %.9f mm" % away if away else ""))
+
+
+def _held(group):
+    """What a link group or a part group shows (an opened STEP file with several solids), one by one: a view can then
+    follow the body that one of the solids becomes. The group itself when it was moved."""
+    from . import saveas
+    if not group.Placement.isIdentity():
+        return [group]
+    out = []
+    for o in saveas._shown_in(group):
+        if o.TypeId in saveas._CONTAINERS:
+            out += _held(o)
+        elif o.isDerivedFrom("App::Link") or o.isDerivedFrom("Part::Feature") and saveas._own_body(o):
+            out.append(o)
+    return out
+
+
+def _beside_bodies(doc):
+    """The solids shown that are in no Body, as an export writes them (saveas._solids)."""
+    from . import saveas
+    out = [o for o in doc.Objects if o.isDerivedFrom("Part::Feature") and o.TypeId != "PartDesign::Body" and o.Visibility
+           and saveas._outside(o) and not o.isDerivedFrom("Part::Datum") and not saveas._null_shape(o) and o.Shape.Solids
+           and not saveas._taken(o)]
+    for group in doc.Objects:
+        if group.TypeId in saveas._GROUPS and group.Visibility and saveas._outside(group):
+            held = [group] if group.TypeId == "App::Link" else _held(group)
+            if group not in held or not any(o.TypeId == "PartDesign::Body" for o in group.OutListRecursive):
+                out += [o for o in held if o.TypeId == "App::Part" or not saveas._no_shape(o)]
+    return out
+
+
 def model_shapes(doc):
-    """What a view of doc shows: the assembly, else the visible bodies, else the top-level shapes (links from
-    drawings in other files do not count)."""
+    """What a view of doc shows: the assembly, else the visible bodies and the solids beside them, else the top-level
+    shapes (links from drawings in other files do not count)."""
     tops = [o for o in doc.Objects if o.TypeId == "Assembly::AssemblyObject"]
     if tops:
         return tops[:1]
+    from . import wemember
+    if wemember.structural_members(doc):
+        shapes = _weldment_shapes(doc)
+        if shapes:
+            return shapes
     bodies = [o for o in doc.Objects if o.TypeId == "PartDesign::Body"]
+    beside = _beside_bodies(doc)
     if bodies:
-        return [b for b in bodies if getattr(b, "Visibility", True)] or bodies
+        shown = [b for b in bodies if getattr(b, "Visibility", True)]
+        return shown + [o for o in beside if o not in shown] or bodies
     tops = [o for o in doc.Objects if o.isDerivedFrom("Part::Feature") and o.Visibility
-            and not any(i.Document is doc for i in o.InList)][:20]
-    try:                        # a weldment: its bodies are the trimmed members inside the Structural Members
-        from . import wemember
-        if wemember.structural_members(doc):
-            from . import wecutlist
-            seen, out = set(), []
-            for _k, _p, o in wecutlist.entries(doc):
-                if o.Name not in seen:
-                    seen.add(o.Name)
-                    out.append(o)
-            if out:
-                return out + [o for o in tops if o.Name not in seen]
-    except Exception as _fw_err:
-        _fw_log("drawings.py:271", _fw_err)
-    return tops
+            and not any(i.Document is doc for i in o.InList)]
+    tops += [o for o in beside if o not in tops]
+    return [o for o in tops if not o.isDerivedFrom("Sketcher::SketchObject")] or tops     # a sketch by itself is drawn
+
+
+def _weldment_shapes(doc):
+    """What a view of a weldment shows: the shown Bodies that have a solid (the one that only holds the members' sketches
+    has none, and a drawing of it was empty), the member bodies and plates of the cut list, and the beads and other
+    solids beside them. Without a Body in the part also a surface shown by itself."""
+    from . import wemember, weplates, wetrim
+    bodies = [o for o in doc.Objects if o.TypeId == "PartDesign::Body"]
+    out = [o for o in bodies if o.Visibility and not o.Shape.isNull() and o.Shape.Solids]
+    # the bodies of wecutlist.entries, without their lengths and weights: that takes 10 ms a member, and this is asked
+    # for each time a part's window comes to the front
+    more = [wetrim.current_tip(doc, ref) for sm in wemember.structural_members(doc) for ref in wetrim.refs_of(sm)]
+    more += weplates.shown(doc)
+    more = [o for o in more if o is not None and not o.Shape.isNull()] + _beside_bodies(doc)
+    if not bodies:
+        more += [o for o in doc.Objects if o.isDerivedFrom("Part::Feature") and o.Visibility and
+                 not o.isDerivedFrom("Sketcher::SketchObject") and not any(i.Document is doc for i in o.InList)]
+    for o in more:
+        if o not in out:
+            out.append(o)
+    return out
 
 
 MADE_FROM = "FreeWorks:MadeFrom"
@@ -484,10 +551,16 @@ def view_frame(v):
     return d, x, d.cross(x)
 
 
+def shown_frame(v):
+    """view_frame as v is turned on the sheet: (direction to the viewer, what shows to the right, what shows upwards)."""
+    from . import drawannot
+    return drawannot.shown_frame(v)
+
+
 def projected_frame(parent, dx, dy, third_angle=True):
     ""
 
-    d, x, y = view_frame(parent)
+    d, x, y = shown_frame(parent)
     ax, ay = abs(dx), abs(dy)
     s = 1.0 if third_angle else -1.0
     if ax > 1e-9 and ay > 1e-9 and min(ax, ay) / max(ax, ay) > 0.5:
@@ -600,10 +673,11 @@ def parse_scale(text):
 
 
 def model_box(source):
+    import Part
     box = None
     for o in (source or []):
         try:
-            b = o.Shape.BoundBox
+            b = (o.Shape if hasattr(o, "Shape") else Part.getShape(o)).BoundBox         # (a part group has none)
         except Exception:
             continue
         if b.isValid():
@@ -788,6 +862,8 @@ def standard_3_view(page, source, third_angle=None):
                                       empty=not views_of(page) and auto_scale())
     d, x = ORIENTATIONS["Front"]
     front = new_view(page, shapes, _unit(d), _unit(x), (fx, fy))
+    from . import drawpartcfg
+    drawpartcfg.placed(front)
     _name_orientation(front, "Front")
     top_at = (fx, fy + sx * (bz * k / 2 + gap + by * k / 2))
     right_at = (fx + sx * (bx * k / 2 + gap + by * k / 2), fy)
@@ -836,15 +912,16 @@ def _clear_of_title_block(page, fx, fy, k, bx, by, bz, gap, sx, empty=True):
     return fx, fy, k
 
 
-def sheet_defaults(page):
-    ""
+def sheet_defaults(page, made=False):
+    """Set up a new sheet: projection and title block. made: just made here, from a drawing template that may hold views.
+    Any other sheet with views on it was set up somewhere else and stays as it is: another projection would move its views."""
 
     try:
-        if getattr(page, "FreeWorksSheet", False):
+        if getattr(page, "FreeWorksSheet", False) or (page.Views and not made):
             return
         tpl = getattr(page.Template, "Template", "") or ""
         name = tpl.replace("\\", "/").rsplit("/", 1)[-1].upper()
-        if "ANSI" in name or "ASME" in tpl.upper():
+        if ("ANSI" in name or "ASME" in tpl.upper()) and not page.Views:
             page.ProjectionType = "Third angle"
         page.addProperty("App::PropertyBool", "FreeWorksSheet", "FreeCAD", "Sheet set up with a standard title block and projection")
         page.FreeWorksSheet = True
@@ -1131,6 +1208,28 @@ def _first_box(doc, start):
     return path, (box, types)
 
 
+def _bind_links(doc):
+    """Every link of the drawing to another file is set again: FreeCAD keeps its path as it was from the folder of the
+    holding file. The views' own, and those of the shapes a view shows in place of its model: a part of an assembly, a
+    view model, a Broken-out Section, a moved copy. True when there are any."""
+    found = False
+    for obj in doc.Objects:
+        for prop in obj.PropertiesList:
+            kind = obj.getTypeIdOfProperty(prop)
+            if kind not in ("App::PropertyXLink", "App::PropertyXLinkList") or obj.isDerivedFrom("App::Link"):
+                continue
+            value = getattr(obj, prop)
+            if not value:
+                continue
+            clean = "Touched" not in obj.State
+            setattr(obj, prop, None if kind == "App::PropertyXLink" else [])
+            setattr(obj, prop, value)
+            if clean:
+                obj.purgeTouched()      # the same model: nothing to rebuild (the next save asked for it)
+            found = True
+    return found
+
+
 def _write_first(doc, path, old, ticket, *, with_refs=False):
     """Bind the editable file once and persist its drawing links before allowing Close."""
     from . import filecmds, filelock, saveas, scratchdoc
@@ -1140,7 +1239,19 @@ def _write_first(doc, path, old, ticket, *, with_refs=False):
         raise OSError("The drawing, assembly or destination changed. Choose the file again.")
     key = doc.Name
     if "SWTempDrawing" in doc.PropertiesList:
-        doc.SWTempDrawing = ""
+        holding, doc.SWTempDrawing = doc.SWTempDrawing, ""
+        try:
+            return _write_first_file(doc, path, old, key, with_refs)
+        except Exception:
+            # Refused: it is still the drawing or assembly that was not saved yet, and Save asks where again.
+            if scratchdoc.is_open(doc) and _file_key(doc.FileName) == _file_key(old):
+                doc.SWTempDrawing = holding
+            raise
+    return _write_first_file(doc, path, old, key, with_refs)
+
+
+def _write_first_file(doc, path, old, key, with_refs):
+    from . import filecmds, filelock, saveas, scratchdoc
     # Assembly saves have their own interrupted-write registry. Observe a
     # drawing across each write without counting intentional XSource changes.
     import sys
@@ -1165,6 +1276,7 @@ def _write_first(doc, path, old, ticket, *, with_refs=False):
                     "Keep the original files. Use File > Save As with a new name "
                     "and check the drawing views before closing.\n\n%s" % error) from error
 
+    review = None
     if held is not None and held[0] is doc:
         saveas._save_model_as(doc, path, with_refs=with_refs, first_path=old)
     else:
@@ -1173,35 +1285,36 @@ def _write_first(doc, path, old, ticket, *, with_refs=False):
             try:
                 watch.finish(path)
             except saveas._ReviewWrite as error:
-                protect_drawing(error)
-                raise
+                # An edit came in between. It is reported once the links are right: the file just written still finds
+                # its models from the folder of the holding file, and a drawing left like that opens without its views.
+                review = error
     if App.listDocuments().get(key) is not doc or not saveas._bound_to_file(doc, path):
         raise OSError("FreeCAD did not complete the first save.")
-    # Re-bind external references relative to the chosen destination.
-    relinked = False
-    for obj in doc.Objects:
-        xs = list(getattr(obj, "XSource", []) or [])
-        if xs:
-            obj.XSource = []
-            obj.XSource = xs
-            relinked = True
-    if relinked:
+    if _bind_links(doc):
         try:
             if (not scratchdoc.is_open(doc) or not saveas._bound_to_file(doc, path)
                     or filecmds.is_read_only(doc) or not filelock.save_over_ok(doc)
                     or not scratchdoc.is_open(doc) or not saveas._bound_to_file(doc, path)
                     or filecmds.is_read_only(doc)):
                 raise OSError("FreeCAD did not save the drawing links.")
-            # Start a fresh watch after the intentional XSource updates.
+            # Start a fresh watch after the intentional link updates.
             with saveas._WriteWatch(doc) as watch:
                 if doc.save() is False:
                     raise OSError("FreeCAD did not save the drawing links.")
                 if not scratchdoc.is_open(doc) or not saveas._bound_to_file(doc, path):
                     raise OSError("The drawing changed while saving its links.")
-                watch.finish(path)
+                try:
+                    watch.finish(path)
+                except saveas._ReviewWrite as error:
+                    review = review or error        # written with the right links all the same
         except Exception as error:
             protect_drawing(error)
             raise
+    if review is not None:
+        saveas._SmartSave.dirty.add(key)
+        if App.GuiUp:
+            Gui.getDocument(key).Modified = True
+        raise review
 
 
 def _ask_first(doc):
@@ -1434,7 +1547,8 @@ def saved_source(doc, drawing=None):
 
 def link_source(view, shapes):
     """The view's model, a link to the part's file (both files must be saved: see saved_source)."""
-    view.XSource = list(shapes)
+    from . import drawviews as DV
+    view.XSource = [DV.drawn(s) for s in shapes]
 
 
 def third_angle(page):
@@ -1482,7 +1596,7 @@ def aux_turn(parent, edge_index, d, along):
     ""
 
     try:
-        pd = view_frame(parent)[0]
+        pd, px, py = shown_frame(parent)
         e = parent.getEdgeByIndex(edge_index)
         a, b = e.Vertexes[0].Point, e.Vertexes[-1].Point
         ex, ey = b.x - a.x, b.y - a.y
@@ -1490,10 +1604,9 @@ def aux_turn(parent, edge_index, d, along):
         if L < 1e-9:
             return 0.0, along
         ex, ey = ex / L, ey / L
-        _pd, px, py = view_frame(parent)
         n = (d.dot(px), d.dot(py))                 # towards the new view on the sheet
         side = n[0] * -ey + n[1] * ex              # > 0: the new view is on the n0 = (-ey, ex) side
-        theta = math.degrees(math.atan2(ey, ex)) + float(getattr(parent, "Rotation", 0) or 0)
+        theta = math.degrees(math.atan2(ey, ex))   # of the edge as the turned parent shows it
         up = d.cross(along)                        # the new view's up (Direction x XDirection) shows along n0 at theta
         if (up.dot(pd) < 0) == (side > 0):
             return _deg(theta), along
@@ -1511,10 +1624,10 @@ def _deg(a):
 def auxiliary_frame(view, edge_index, dx, dy):
     """(direction, XDirection) of the Auxiliary View square to the view's straight edge edge_index, on the side
     of sheet offset (dx, dy)."""
-    d, x, y = view_frame(view)
+    d, x, y = shown_frame(view)
     e = view.getEdgeByIndex(edge_index)
     a, b = e.Vertexes[0].Point, e.Vertexes[-1].Point
-    ex, ey = b.x - a.x, b.y - a.y       # in the view's own 2D frame (y up)
+    ex, ey = b.x - a.x, b.y - a.y       # as the view shows it, turned with the view (y up)
     L = math.hypot(ex, ey)
     if L < 1e-9:
         raise ValueError("the edge has no length")
@@ -1589,6 +1702,13 @@ def projected_ghost(clicks, parent, p, shapes=None, third=True):
     return at, size
 
 
+DRAWN = 12          # pixels between press and release: less is a click with a slip, more draws a line or circle in one go
+
+
+def _nothing(p):
+    """A page without sheet_clicked or sheet_drawn."""
+
+
 class SheetClicks(QtCore.QObject):
     """Feeds left clicks and moves on the sheet (in sheet mm) to a handler while a PropertyManager runs."""
 
@@ -1596,6 +1716,8 @@ class SheetClicks(QtCore.QObject):
         super().__init__()
         self.page = page
         self.owner = owner
+        self.sketch = None              # drawplacing's preview of what is being placed
+        self.pressed = None             # where the mouse button went down (pixels) with a click that was taken
         self.view = page_view(page)
         if self.view is not None:
             self.view.viewport().installEventFilter(self)
@@ -1650,6 +1772,8 @@ class SheetClicks(QtCore.QObject):
             self.ghost(None)
         except Exception as _fw_err:
             _fw_log("drawings.py:ghost off", _fw_err)
+        if self.sketch is not None:
+            self.sketch.clear()
         if self.view is not None:
             try:
                 self.view.viewport().removeEventFilter(self)
@@ -1665,7 +1789,24 @@ class SheetClicks(QtCore.QObject):
             t = event.type()
             if t == QtCore.QEvent.MouseButtonPress and event.button() == QtCore.Qt.LeftButton:
                 p = to_sheet(self.view.mapToScene(event.position().toPoint()))
-                return bool(self.owner.sheet_click(p))
+                if isinstance(self.owner, _Panel) and not getattr(self.owner, "keep_placing", False):
+                    from . import drawpagestep
+                    drawpagestep.book(self.owner)
+                taken = bool(self.owner.sheet_click(p))
+                if taken:           # the press is used up: the mouse can move before the button is up
+                    from . import drawkeys
+                    drawkeys._drag().let_go()
+                    self.pressed = event.position().toPoint()
+                    if self.owner is not None:
+                        getattr(self.owner, "sheet_clicked", _nothing)(p)
+                return taken
+            if t == QtCore.QEvent.MouseButtonRelease and event.button() == QtCore.Qt.LeftButton and self.pressed is not None:
+                a, b, self.pressed = self.pressed, event.position().toPoint(), None
+                if math.hypot(b.x() - a.x(), b.y() - a.y()) >= DRAWN:
+                    p = to_sheet(self.view.mapToScene(b))
+                    getattr(self.owner, "sheet_drawn", _nothing)(p)
+                    getattr(self.owner, "sheet_clicked", _nothing)(p)
+                return False
             if t == QtCore.QEvent.MouseMove:
                 p = to_sheet(self.view.mapToScene(event.position().toPoint()))
                 self.owner.sheet_move(p)
@@ -2182,15 +2323,16 @@ def _apply_format_font(panel):
     box = getattr(panel, "doc_font", None)
     if box is None or box.isChecked():
         return
-    from . import drawpmparts as PP
+    from . import drawpmparts as PP, symbolbox
     family = PP.font_of(panel)
     for o in getattr(panel, "made", []):
         try:
             sym = getattr(o, "Symbol", None)
         except Exception:
             continue
-        if sym and 'font-family="osifont, Arial"' in sym:
-            o.Symbol = sym.replace('font-family="osifont, Arial"', 'font-family="%s"' % family)
+        text = symbolbox.font_lists(sym)
+        if 'font-family="osifont, Arial"' in text:
+            o.Symbol = symbolbox.one_font(text.replace('font-family="osifont, Arial"', 'font-family="%s"' % family))
 
 
 def order_groups(lay, titles):
@@ -2335,14 +2477,14 @@ class _Panel:
         self.clicks.stop()
         self.doc.commitTransaction()
         self.doc.recompute()
-        Gui.Control.closeDialog()
+        close_page(self)
         return True
 
     def reject(self):
         self.clicks.stop()
         self.doc.abortTransaction()
         self.doc.recompute()
-        Gui.Control.closeDialog()
+        close_page(self)
         return True
 
 
@@ -2819,6 +2961,8 @@ class ModelViewPanel(_SourcePick, _Panel):
             if name not in v.PropertiesList:
                 v.addProperty("App::PropertyString", name, "FreeCAD", "Model View option")
             setattr(v, name, val)
+        from . import drawpartcfg
+        drawpartcfg.placed(v, self.config.currentText())
         how = mirror_choice(self)
         if how:
             from . import drawviews as DV
@@ -2959,16 +3103,19 @@ class ModelViewPanel(_SourcePick, _Panel):
                 def _projected():
                     if SHOWN and SHOWN[0] is me and Gui.Control.activeDialog():
                         panel = ProjectedViewPanel(page, v)
-                        panel.keep_placing = True
+                        from . import drawpagestep
+                        drawpagestep.one_each(panel)
                         _show(panel)
                 QtCore.QTimer.singleShot(0, _projected)
         else:
+            from . import drawviewcmds
             bx, by = view_position(self.base)
             d, x, name = projected_frame(self.base, p[0] - bx, p[1] - by, third_angle(self.page))
             v = new_view(self.page, shapes, d, x, aligned_place(name, p, (bx, by)), self._scale(),
                          self.style.currentText())
             follow_parent_scale(v, self.base)
             set_parent(v, self.base)
+            drawviewcmds.keep_aligned(v)        # beside a turned view its middle is not level with that view's
             self.made.append(v)
         self.doc.recompute()
         return True
@@ -3035,6 +3182,7 @@ def set_parent(v, parent):
     v.SWParent = parent.Name
     try:
         from . import drawviewcmds
+        drawviewcmds.note_turn(v, parent)
         drawviewcmds.install_alignment()
     except Exception as _fw_err:
         _fw_log("drawings.py:2203", _fw_err)
@@ -3180,8 +3328,10 @@ def label_in_font(view, family, size):
 
 def _finish_child(panel, v):
     """What Projected and Auxiliary View do with the placed view: the PM's choices, the arrow, annotations."""
+    from . import drawviewcmds
     apply_view_groups(panel, v, panel.parent)
     set_parent(v, panel.parent)
+    drawviewcmds.keep_aligned(v)                # beside a turned view its middle is not level with that view's
     panel.doc.recompute()
     if panel.arrow.isChecked():
         from . import drawviews as DV
@@ -3252,9 +3402,14 @@ class ProjectedViewPanel(_Panel):
             _fw_log("drawings.py:projected ghost", _fw_err)
 
     def sheet_click(self, p):
+        from . import drawpagestep
+        return drawpagestep.place(self, lambda: self._place(p))
+
+    def _place(self, p):
+        from . import drawviews as DV
         bx, by = view_position(self.parent)
         d, x, name = projected_frame(self.parent, p[0] - bx, p[1] - by, third_angle(self.page))
-        v = new_view(self.page, self.parent.XSource or self.parent.Source, d, x, aligned_place(name, p, (bx, by)),
+        v = new_view(self.page, DV.source_shapes(self.parent), d, x, aligned_place(name, p, (bx, by)),
                      float(self.parent.getScale()) if hasattr(self.parent, "getScale") else float(self.parent.Scale),
                      self.style.currentText())
         _finish_child(self, v)
@@ -3357,8 +3512,9 @@ class AuxiliaryViewPanel(_Panel):
         if self.flip.isChecked():
             d, x = -d, -x
         scale = float(self.parent.getScale()) if hasattr(self.parent, "getScale") else float(self.parent.Scale)
+        from . import drawviews as DV
         turn, x = aux_turn(self.parent, self.edge, d, x)
-        v = new_view(self.page, self.parent.XSource or self.parent.Source, d, x, p, scale, self.style.currentText())
+        v = new_view(self.page, DV.source_shapes(self.parent), d, x, p, scale, self.style.currentText())
         try:
             v.Rotation = turn
         except Exception as _fw_err:
@@ -3437,6 +3593,42 @@ VIEW_PM = []      # the Drawing View PM opened by picking a view (drawselect), w
 SHOWN = []      # the drawing PropertyManager _show opened last
 
 
+# FreeCAD 26.3 has a task pane for each document and shows the one of the window in front. A page opened on the sheet is
+# out of sight, not closed, while the part is in front, and Gui.Control means the part's pane then.
+def show_page_dialog(panel):
+    Gui.Control.showDialog(panel)
+    panel.pane = getattr(App.ActiveDocument, "Name", "")
+
+
+def page_is_open(panel):
+    """panel's page is open, in sight or not."""
+    form = getattr(panel, "form", None)
+    form = form[0] if isinstance(form, (list, tuple)) and form else form
+    try:
+        return form is not None and form.parentWidget() is not None
+    except RuntimeError:                # deleted with its pane
+        return False
+
+
+def elsewhere(panel):
+    """panel's page is open in the pane of a document that is not in front."""
+    front = getattr(App.ActiveDocument, "Name", "")
+    return page_is_open(panel) and (getattr(panel, "pane", "") or front) != front
+
+
+def close_page(panel):
+    """Closes panel's page, and no other document's."""
+    if not elsewhere(panel):
+        Gui.Control.closeDialog()
+    elif panel.pane in App.listDocuments():
+        front = App.ActiveDocument.Name
+        App.setActiveDocument(panel.pane)
+        try:
+            Gui.Control.closeDialog()
+        finally:
+            App.setActiveDocument(front)
+
+
 def _ours_open():
     """The open task dialog is one of the drawing PropertyManagers (and no sketch is being edited)."""
     if not SHOWN:
@@ -3466,7 +3658,7 @@ def busy():
 
 def end_open_pm():
     ""
-    if not SHOWN or not Gui.Control.activeDialog():
+    if not SHOWN or not (Gui.Control.activeDialog() or page_is_open(SHOWN[0])):
         SHOWN[:] = []
         return
     panel = SHOWN[0]
@@ -3481,24 +3673,115 @@ def end_open_pm():
     QtWidgets.QApplication.processEvents()
 
 
-def _show(panel):
+def end_view_pm():
+    """The picked item's page gives its place to another one; its changes stay."""
+    if not VIEW_PM:
+        return
+    panel = VIEW_PM[0]
+    try:
+        panel.close_quietly()
+        if elsewhere(panel):
+            close_page(panel)
+    finally:
+        VIEW_PM[:] = []
+
+
+def _end_pages():
     if VIEW_PM:
         try:
-            VIEW_PM[0].close_quietly()
-        except Exception:
-            VIEW_PM[:] = []
+            end_view_pm()
+        except Exception as _fw_err:
+            _fw_log("drawings.py:end view pm", _fw_err)
     for _ in range(3):              # an OK can start a follow-on PM (Model View -> Projected View): end that too
-        if Gui.Control.activeDialog() and _ours_open():
+        if Gui.Control.activeDialog() and _ours_open() or SHOWN and elsewhere(SHOWN[0]):
             end_open_pm()
         else:
             break
     if Gui.Control.activeDialog():
         Gui.Control.closeDialog()
-    Gui.Control.showDialog(panel)
+
+
+def show_in_model(panel, model):
+    """Opens panel's page in the window of model (a document), for picks there. None when model has a page open."""
+    from . import drawsheet, drawviewcmds, fwtell
+    _end_pages()
+    if model is not None and drawviewcmds.show_model_window(model) and Gui.Control.activeDialog():
+        drawsheet.show_page(panel.page)
+        panel.reject()
+        fwtell.tell("Close the page that is open in %s first." % model.Label)
+        return None
+    return _show(panel)
+
+
+def _show(panel):
+    _end_pages()
+    show_page_dialog(panel)
     SHOWN[:] = [panel]
     _close_with_document(panel)
     _end_step_on_close(panel)
+    if isinstance(panel, _Panel):
+        from . import drawpagestep
+        drawpagestep.follow(panel)
     return panel
+
+
+PICKED = []     # [the PropertyManager a pick on the sheet opened, the picked item, what its fields showed then]
+
+
+def _fields(panel):
+    out = []
+    for w in panel.form.findChildren(QtWidgets.QWidget):
+        if isinstance(w, QtWidgets.QAbstractSpinBox):
+            out.append(w.value() if hasattr(w, "value") else w.text())
+        elif isinstance(w, QtWidgets.QComboBox):
+            out.append(w.currentText())
+        elif isinstance(w, QtWidgets.QAbstractButton):
+            out.append(w.isChecked())
+        elif isinstance(w, QtWidgets.QLineEdit) and not isinstance(
+                w.parent(), (QtWidgets.QAbstractSpinBox, QtWidgets.QComboBox)):
+            out.append(w.text())
+        elif isinstance(w, (QtWidgets.QPlainTextEdit, QtWidgets.QTextEdit)):
+            out.append(w.toPlainText())
+    return out
+
+
+def show_picked(panel, item):
+    """The PropertyManager of an item picked on the sheet. The keyboard stays on the sheet until a field is clicked
+    (SolidWorks: the arrows move the item, Delete, copy and paste act on it while its page is open)."""
+    panel.form.setProperty("swKeepKeys", True)
+    reject = panel._reject = panel.reject
+
+    def cancel():
+        done = reject()
+        if any(o is item for o in Gui.Selection.getSelection()):
+            Gui.Selection.clearSelection()          # SolidWorks: Esc closes the page and drops the pick
+        return done
+    panel.reject = cancel
+    _show(panel)
+    PICKED[:] = [panel, item, _fields(panel)]
+    return panel
+
+
+def picked_pm():
+    """The PropertyManager of a picked item while it is open, else None."""
+    if PICKED and SHOWN and SHOWN[0] is PICKED[0] and page_is_open(PICKED[0]):
+        return PICKED[0]
+    PICKED[:] = []
+    return None
+
+
+def end_picked():
+    """Close the page of the picked item. What was changed on it stays; nothing changed leaves no Undo step."""
+    panel = picked_pm()
+    if panel is None:
+        return False
+    same = _fields(panel) == PICKED[2]
+    PICKED[:] = []
+    if same and not panel.doc.HasPendingTransaction:
+        panel._reject()
+    else:
+        panel.accept()
+    return True
 
 
 def _end_step_on_close(panel):
@@ -3523,6 +3806,11 @@ def _end_step_on_close(panel):
             doc = App.listDocuments().get(name)
             if doc is None or not (SHOWN and SHOWN[0] is panel):
                 return stop()
+            if elsewhere(panel):
+                from . import drawpagestep
+                drawpagestep.wait_behind(panel)
+                return
+            panel.behind = False
             if Gui.Control.activeDialog():
                 return                                # still open (or a follow-on PM of its own)
             stop()
@@ -3576,13 +3864,13 @@ def _close_with_document(panel):
 
     def check():
         if name in App.listDocuments():
-            if Gui.Control.activeDialog():
+            if Gui.Control.activeDialog() or page_is_open(panel):
                 return
         else:
             try:
                 still = (SHOWN and SHOWN[0] is panel) or (VIEW_PM and VIEW_PM[0] is panel)
-                if Gui.Control.activeDialog() and still:
-                    Gui.Control.closeDialog()       # only this drawing's PM, never one opened since for another doc
+                if page_is_open(panel) and still:
+                    close_page(panel)               # only this drawing's PM, never one opened since for another doc
                 if SHOWN and SHOWN[0] is panel:
                     SHOWN[:] = []
             except Exception as _fw_err:
@@ -3663,7 +3951,8 @@ class _Command:
             v, e = picked_view_and_edge()
             if v is not None and e is not None:
                 try:
-                    ed = v.getEdgeByIndex(e)
+                    from . import drawannot as DA
+                    ed = DA.edge(v, e)
                     if len(ed.Vertexes) < 2 or not hasattr(ed.Curve, "Direction") and \
                             type(ed.Curve).__name__ not in ("Line", "LineSegment"):
                         v = e = None
@@ -3710,6 +3999,11 @@ def register():
         drawrefhl.install()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: referenced elements highlight: %s\n" % error)
+    try:
+        from . import drawdimontop
+        drawdimontop.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: dimensions on top: %s\n" % error)
     for name in COMMANDS:
         if name not in Gui.listCommands():
             Gui.addCommand(name, _Command(name))
@@ -3998,7 +4292,7 @@ def make_drawing(source=None, path=None, palette=True, template=None):
     else:
         page = newdoc.new_sheet(doc, show=False)
         newdoc.ask_sheet_format(page)
-    sheet_defaults(page)
+    sheet_defaults(page, made=True)
     try:
         from . import drawsheet
         drawsheet.sw_names(doc)

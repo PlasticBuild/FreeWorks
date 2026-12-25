@@ -17,13 +17,15 @@ model's edges:
 An angle measured from the sketch's own axes, or between lines the view shows no edge for (a fillet took the
 whole line), is left out, as before.
 
-Off by default until the PC check passes: Preferences parameter "ModelItemsAngles" (Mod/FreeWorks/Drawings) = True,
+On by default. Switch: Preferences parameter "ModelItemsAngles" (Mod/FreeWorks/Drawings) = True,
 read live (off: Model Items as before). install() (drawannot calls it when it loads) wraps drawannot.model_items.
 """
 
 import math
 
 import FreeCAD as App
+
+from . import cosmeticsafe
 
 PARAM_GROUP = "User parameter:BaseApp/Preferences/Mod/FreeWorks/Drawings"
 PARAM = "ModelItemsAngles"
@@ -45,7 +47,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -176,8 +178,8 @@ def _vertex_or_point(DA, view, q, verts, made):
     if ref is not None:
         return ref
     try:                                         # a centre the view has no point for: a point of ours there
-        made.append(view.makeCosmeticVertex(App.Vector(q.x, q.y, 0)))
-        view.Document.recompute([view])
+        made.append(cosmeticsafe.point(view, App.Vector(q.x, q.y, 0)))
+        cosmeticsafe.redrawn(view)
         return DA._vertex_near(view, q, DA.vertices(view), 1e-4)
     except Exception as error:
         _fw_log("drawmiangle centre", error)
@@ -247,7 +249,7 @@ def angle_items(DA, page, views=None, eliminate_duplicates=True, marked=True, no
                 continue
             unmarked = set(getattr(sk, "FWNotForDrawing", []) or [])
             for ci, c in enumerate(sk.Constraints):
-                if c.Type != "Angle":
+                if c.Type != "Angle" or getattr(c, "InVirtualSpace", False):     # hidden: not a model item
                     continue
                 is_marked = c.Driving and (c.Name or "#%d" % ci) not in unmarked
                 if (is_marked and not marked) or (not is_marked and not not_marked):

@@ -221,7 +221,8 @@ def _make_filter():
                 event.accept()
                 point = drop_point(view, td.coin_point(viewer, obj, td._pos(event)))
                 comp = insert(asm, part_doc, point)
-                _says("Inserted %s" % comp.Label)
+                from . import asmcore as ac
+                _says(ac.left_out_message(comp.LinkedObject) or "Inserted %s" % comp.Label)
                 return True
             except Exception as err:
                 _says("The part was not inserted: %s" % err)

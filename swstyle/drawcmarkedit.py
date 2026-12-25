@@ -3,7 +3,7 @@
 Extended lines, Centerline font, Use document defaults, Angle and Layer change the mark as they are set; OK keeps
 them, Cancel takes them back (one undo step), a click off it closes the PM keeping them.
 
-Off by default until the PC check passes: Preferences parameter "CenterMarkPickPM" (Mod/FreeWorks/Drawings) = True.
+On by default. Switch: Preferences parameter "CenterMarkPickPM" (Mod/FreeWorks/Drawings) = True.
 
 Center marks made by the Center Mark command and its auto inserts (rows of the view's SWCenterMarkAnchors). The
 PM's insert groups (Manual Insert Options, Auto Insert) are hidden while a placed mark is edited: they add marks,
@@ -12,6 +12,8 @@ of these (its center marks are saved natively, a separate path).
 """
 
 import FreeCAD as App
+
+from . import cosmeticsafe
 from PySide import QtCore, QtWidgets
 
 PARAM_GROUP = "User parameter:BaseApp/Preferences/Mod/FreeWorks/Drawings"
@@ -33,7 +35,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -69,7 +71,7 @@ def _tag_of(view, sub):
             ce = view.getCosmeticEdge(t)
             if ce is None:
                 continue
-            s, f = ce.Start, ce.End
+            s, f = cosmeticsafe.shown(view, ce.Start), cosmeticsafe.shown(view, ce.End)
             if ((s - a).Length < 1e-6 and (f - b).Length < 1e-6) or ((s - b).Length < 1e-6 and (f - a).Length < 1e-6):
                 return t
     except Exception as error:
@@ -89,7 +91,7 @@ def mark_of(view, sub):
 def centre_of(view, row):
     """The mark's centre in view geometry: the middle of its first cross line (the cross is symmetric)."""
     ce = view.getCosmeticEdge(row[1][0])
-    return App.Vector((ce.Start.x + ce.End.x) / 2, (ce.Start.y + ce.End.y) / 2, 0)
+    return cosmeticsafe.shown(view, (ce.Start + ce.End) * 0.5)
 
 
 def _layer_of_mark(view, row):
@@ -168,18 +170,26 @@ def edit_mark(view, row, page=None):
     if getattr(pn, "layer", None) is not None:
         pn.layer.activated.connect(later)              # its lines drawn again go on the layer at OK
     pn.say(message)
-    D._show(pn)
+    D.show_picked(pn, view)
     EDIT[:] = [pn]
     return pn
+
+
+def shows(view, row):
+    """The open page is the one of this mark."""
+    from . import drawings as D
+    pn = D.picked_pm()
+    if pn is None or not EDIT or EDIT[0] is not pn:
+        return False
+    return pn.editing[0] is view and (pn.editing[1] - centre_of(view, row)).Length < 1e-6
 
 
 def close_edit():
     """A click off the picked mark (the pick cleared) closes its Center Mark PM, keeping the changes (SolidWorks)."""
     from . import drawings as D
-    import FreeCADGui as Gui
     if not EDIT:
         return
     pn = EDIT[0]
     EDIT[:] = []
-    if D.SHOWN and D.SHOWN[0] is pn and Gui.Control.activeDialog():
-        pn.accept()
+    if D.picked_pm() is pn:
+        D.end_picked()

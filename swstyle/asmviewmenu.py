@@ -38,6 +38,7 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
+from . import asmfeature
 from . import rcmenus
 
 T_PIN = "Pin Dialog"
@@ -176,7 +177,7 @@ def _pool_now(comp, long_form=True):
 
 def _part_document(comp):
     try:
-        target = comp.getLinkedObject(True) if comp.TypeId == "App::Link" else comp
+        target = asmfeature.linked(comp) if comp.TypeId == "App::Link" else comp
         return target.Document
     except Exception:
         return None
@@ -225,7 +226,7 @@ def component_section(comp, skip=(), long_only=()):
 def _ref_groups(comp):
     """(origin, [(name, objects)] that have something): the component's planes, axes and origin points."""
     try:
-        target = comp.getLinkedObject(True) if comp.TypeId == "App::Link" else comp
+        target = asmfeature.linked(comp) if comp.TypeId == "App::Link" else comp
     except Exception:
         return None, []
     origin = getattr(target, "Origin", None)
@@ -306,8 +307,12 @@ def component_rows(comp):
     fn = getattr(asmmenu, "sw_component_rows", None)
     if fn is not None:
         try:
-            one, two = fn(comp)
-            return [_entry_from(e, comp) for e in one], [_entry_from(e, comp) for e in two]
+            one, two = ([_entry_from(e, comp) for e in line] for line in fn(comp))
+            if _inside(comp):       # FreeCAD's copy is "Pin<1>001": the tip says "Pin<1>", as the tree
+                from . import asmcore
+                for e in one + two:
+                    e.tip = str(e.tip or "").replace(comp.Label, asmcore.source_label(comp))
+            return one, two
         except Exception as error:
             App.Console.PrintLog("FreeCAD: sw_component_rows: %s\n" % error)
     pool = {}
@@ -335,12 +340,40 @@ def component_rows(comp):
 
 
 # --------------------------------------------------------------------------- A1 tree
-def tree_items(comp, view=None):
+def _inside(comp):
+    """The component is a part inside a subassembly of the assembly in front."""
+    try:
+        from . import asmrestructure
+        return getattr(comp, "TypeId", "") in ("App::Link", "Assembly::AssemblyLink") \
+            and asmrestructure.holder(comp) is not None
+    except Exception:
+        return False
+
+
+def _pick_inside(comp):
+    """A part inside a subassembly picked as its row in the tree is: through the subassembly. Picked already: left."""
+    from . import asmmenu
+    asm, path = asmmenu.path_of(comp)
+    if any(s.Object is asm and path in s.SubElementNames for s in Gui.Selection.getSelectionEx("*", 0)):
+        return
+    Gui.Selection.clearSelection()
+    Gui.Selection.addSelection(asm.Document.Name, asm.Name, path)
+
+
+def tree_items(comp, view=None, feature=None):
     pool = _pool(comp)
     out = [it for it in (_find(pool, "Invert Selection"), _find(pool, "Go To")) if it is not None]
     # the tree's short menu has no Move with Triad, even on a floating part (holds read: Pin shows
     # Fix, then Temporary Fix/Group); the long form keeps it, and the graphics area menu shows it
-    out += component_section(comp, long_only=("Move with Triad",))
+    # a part inside a subassembly: only what reaches it from here, as in the graphics area
+    skip = inner_skip(comp) if _inside(comp) else ()
+    if feature is not None and editable(feature):       # (under another copy of the part as well: it is the same feature)
+        # the feature is what was clicked: a Delete that means the whole component does not belong here
+        out += feature_section(feature)
+        feature, skip = None, tuple(skip) + ("Delete",)
+    out += component_section(comp, skip=skip, long_only=("Move with Triad",))
+    if feature is not None:
+        out += feature_section(feature)
     out.append(rcmenus.separator())
     out += [it for it in (_find(pool, t) for t in A1_TAIL) if it is not None]
     return out
@@ -350,6 +383,23 @@ def show_tree_menu(comp, pos, view=None):
     one, two = component_rows(comp)
     b = rcmenus.Builder("AsmTreeComponent", tree_items(comp, view), row=(one, two, set()), chevron=True)
     return rcmenus.show(b, pos)
+
+
+def show_row_menu(node, pos, view=None):
+    """The menu of a part's feature under its component in the tree (node.far): the component's rows and the feature's,
+    as a click on a face of that feature has them. None when the row is under no component."""
+    up = node.parent
+    while up is not None and getattr(up.obj, "TypeId", "") not in ("App::Link", "Assembly::AssemblyLink"):
+        up = up.parent
+    if up is None:
+        return None
+    one, two = component_rows(up.obj)
+    if editable(node.far):
+        one = feature_icons(node.far) + [e for e in one if e.label not in ("Suppress", "Unsuppress")]
+    b = rcmenus.Builder("AsmTreeFeature", tree_items(up.obj, view, node.far), row=(one, two, set()), chevron=True)
+    from . import fmmenu
+    fmmenu.LAST[0] = menu = rcmenus.show(b, pos)
+    return menu
 
 
 # --------------------------------------------------------------------------- A2 / A3 graphics area
@@ -381,9 +431,10 @@ def _feature_of(item):
         if owner is not None and owner.TypeId == "App::Link":
             owner = owner.getLinkedObject(True)
         if owner is not None and owner.TypeId == "PartDesign::Body":
-            from . import contextbar
-            found = contextbar.owner_feature(owner, leaf)
-            return found or owner.Tip
+            owner = owner.Tip or owner
+        if owner is not None and owner.isDerivedFrom("PartDesign::Feature"):
+            from . import contextbar        # the pick names the part's last feature, whichever one made the face
+            return contextbar.picked_feature(owner, leaf) or owner
         return owner
     except Exception:
         return None
@@ -392,6 +443,89 @@ def _feature_of(item):
 def _select_only(obj):
     Gui.Selection.clearSelection()
     Gui.Selection.addSelection(obj)
+
+
+# ---- a feature of the part that is edited in the assembly (Edit Component)
+def editable(feature, comp=None):
+    """The part that feature is in is being edited here (as comp, when given)."""
+    try:
+        from . import asmtools, confirmdelete, freezebar
+        editing = asmtools.editing()
+        if not editing or comp not in (None, editing[1]) or editing[0].Document is not App.ActiveDocument:
+            return False
+        body = confirmdelete.body_of(feature)
+        return body is not None and body is editing[1].getLinkedObject(True) and freezebar.can_edit(feature)
+    except Exception as _fw_err:
+        _fw_log("asmviewmenu.py:editable", _fw_err)
+        return False
+
+
+def edit_label(feature):
+    return "Edit Sketch" if feature.isDerivedFrom("Sketcher::SketchObject") else "Edit Feature"
+
+
+def edit_here(feature):
+    """Its page, as a double-click on its row opens it."""
+    from . import contextbar
+    return contextbar._open(feature)
+
+
+def suppress_here(feature):
+    from . import suppress
+    top = App.ActiveDocument
+    (suppress.unsuppress if feature.Suppressed else suppress.suppress)([feature])
+    top.recompute()
+
+
+def delete_here(feature):
+    """It is asked for as in the part's own window, and one Undo brings it back."""
+    from . import asmmenu
+    asmmenu.delete_features_here([feature])
+
+
+def feature_icons(feature):
+    """Edit Feature and Suppress, in front of the component's icons."""
+    from . import contextbar, icons
+    shell = rcmenus.shell()
+    out, off = _catalog(("EditFeature",)), bool(getattr(feature, "Suppressed", False))
+    for e in out:
+        e.label, e.run, e.enabled = edit_label(feature), lambda: edit_here(feature), True
+        e.tip = contextbar._tip(e.label, feature.Label)
+    if "Suppressed" in feature.PropertiesList:
+        name = "Unsuppress" if off else "Suppress"
+        icon = shell.binding(name).icon() if icons.stock() else \
+            icons.family("FW_FeatureResume" if off else "FW_FeatureSuppress")
+        out.append(contextbar.Entry("FeatureSuppress", name, icon, contextbar._tip(name, feature.Label),
+                                    lambda: suppress_here(feature)))
+    return out
+
+
+def feature_section(feature, go_to=None):
+    """The "Feature (name)" rows for a feature of a part in the assembly."""
+    rows = {}
+    try:
+        from . import fmmenu
+        rows = {r[0]: r for r in fmmenu.entries(rcmenus.shell(), feature) if r[0]}
+    except Exception as _fw_err:
+        _fw_log("asmviewmenu.py:388", _fw_err)
+    out = [rcmenus.header("Feature (%s)" % feature.Label, "HeaderFeature")]
+    here = editable(feature)
+    if here:
+        out += [rcmenus.action("FeatureEdit", edit_label(feature), lambda: edit_here(feature))]
+        if "Suppressed" in feature.PropertiesList:
+            out.append(rcmenus.action("FeatureSuppress", "Unsuppress" if feature.Suppressed else "Suppress",
+                                      lambda: suppress_here(feature)))
+    pc = rows.get("ParentChild")
+    if pc is not None:
+        out.append(rcmenus.action("FeatureParentChild", pc[1], pc[2], more=True))
+    if here and rows.get("Delete") is not None:     # (a sketch that a feature uses has none)
+        out.append(rcmenus.action("FeatureDelete", rows["Delete"][1], lambda: delete_here(feature)))
+    if go_to is not None:
+        out.append(go_to)
+    fav = rows.get("Favorites")
+    if fav is not None:
+        out.append(rcmenus.action("FeatureFavorites", fav[1], fav[2]))
+    return out
 
 
 def face_items(item, comp, sub=None):
@@ -429,23 +563,13 @@ def face_items(item, comp, sub=None):
     # Copy with Mates and Make Independent do not reach a part inside the subassembly yet, so they are left out
     # rather than shown doing nothing (NO DEAD CONTROLS). Fix / Float and Delete reach it once the Assemblies
     # thread's asmmenu.inner_source is there (pkg270), and come back then (pkg215).
-    out += component_section(comp, skip=A2_SKIP + (inner_skip(comp) if inner else ()))
     feature = _feature_of(item)
+    # on the part that is edited here Delete is the feature's, as the Delete key: the component's own is on its row
+    out += component_section(comp, skip=A2_SKIP + (inner_skip(comp) if inner else ()) +
+                             (("Delete",) if feature is not None and editable(feature) else ()))
     if feature is not None and leaf.startswith("Face"):
-        rows = {}
-        try:
-            from . import fmmenu
-            rows = {r[0]: r for r in fmmenu.entries(rcmenus.shell(), feature) if r[0]}
-        except Exception as _fw_err:
-            _fw_log("asmviewmenu.py:388", _fw_err)
-        out.append(rcmenus.header("Feature (%s)" % feature.Label, "HeaderFeature"))
-        pc = rows.get("ParentChild")
-        if pc is not None:
-            out.append(rcmenus.action("FeatureParentChild", pc[1], pc[2], more=True))
-        out.append(rcmenus.action("GoToFeature", px.T_GO_TO_FEATURE, lambda: px.go_to_feature(feature), more=True))
-        fav = rows.get("Favorites")
-        if fav is not None:
-            out.append(rcmenus.action("FeatureFavorites", fav[1], fav[2]))
+        out += feature_section(feature, rcmenus.action("GoToFeature", px.T_GO_TO_FEATURE,
+                                                       lambda: px.go_to_feature(feature), more=True))
     if leaf.startswith("Face"):
         from . import partmenu
         out += [rcmenus.header("Face", "HeaderFace"),
@@ -467,8 +591,10 @@ def face_items(item, comp, sub=None):
 A2_EDGE_ROW3 = ("SelectOther", "ZoomSelection", "ComponentPreview", "NormalTo", "Fillet", "Chamfer")
 
 
-def face_rows(comp, leaf="Face"):
+def face_rows(comp, leaf="Face", feature=None):
     one, _two = component_rows(comp)
+    if feature is not None and editable(feature):       # its Suppress is in the menu; the component's is on its row
+        one = [e for e in one if e.label not in ("Suppress", "Unsuppress")]
     one = [e for e in one if getattr(e, "enabled", True)]       # nothing greyed: Open Part with no part file (pkg213)
     if leaf.startswith("Vertex"):
         return (one, [], set())         # a vertex: the component's line only (read 2 D3 has none of its own)
@@ -571,7 +697,7 @@ def show_view_menu(pos, item):
         comp = holder
     target = inner_component(item, comp) or comp
     return rcmenus.show(rcmenus.Builder(name, _with_edit_assembly(face_items(item, target, sub=comp)),
-                                        row=face_rows(target, leaf), chevron=True), pos)
+                                        row=face_rows(target, leaf, _feature_of(item)), chevron=True), pos)
 
 
 def flexible_holder(item, comp):
@@ -681,9 +807,12 @@ def install():
     def show(shell, target, global_pos, view=None, *more, **named):
         try:
             from . import asmmenu
+            inside = _inside(target)
             if not (QtWidgets.QApplication.keyboardModifiers() & QtCore.Qt.ShiftModifier) and \
-                    asmmenu.kind(target) == "component":
-                if not Gui.Selection.isSelected(target):
+                    (inside or asmmenu.kind(target) == "component"):
+                if inside:
+                    _pick_inside(target)
+                elif not Gui.Selection.isSelected(target):
                     Gui.Selection.clearSelection()
                     Gui.Selection.addSelection(target)
                 menu = show_tree_menu(target, global_pos, view)
@@ -737,6 +866,17 @@ def _picked_leaf():
         return None
 
 
+def _picked_inside():
+    """The part inside a subassembly that the one pick goes through (its row in the tree, or a face), else None: the
+    toolbar over the pick is that part's, as its right-click menu is."""
+    try:
+        sel = Gui.Selection.getSelectionEx("", 0)[0]
+        chain = sel.Object.getSubObjectList(sel.SubElementNames[0])
+        return next((o for o in reversed(chain) if _inside(o)), None)
+    except Exception:
+        return None
+
+
 def hook_component_bar():
     from . import contextbar, asmmenu
     asmmenu.install()           # theirs first (row_entries); this one wraps it
@@ -760,7 +900,7 @@ def hook_component_bar():
                     and not contextbar.tool_running(shell):
                 comp = asmmenu.picked_component()
                 if comp is not None:
-                    return "part", bar_for(comp, _picked_leaf())
+                    return "part", bar_for(_picked_inside() or comp, _picked_leaf())
         except Exception as error:
             App.Console.PrintLog("FreeCAD: component bar: %s\n" % error)
         return original_sel(shell, *more, **named)

@@ -26,6 +26,7 @@ def _fw_log(site, err):
         return
 
 import json
+import math
 import os
 
 import FreeCAD as App
@@ -33,11 +34,12 @@ import FreeCADGui as Gui
 import Part
 from PySide import QtCore, QtWidgets
 
-from . import naming, smedgegeom
+from . import naming, smcopies, smedgegeom, smlive
 from .smbaseflange import _box, _spin
 from .smclosedcorner import _plane, face_at, face_normal, inside_point
 from .smedgeflange import error_label
 from .smunfold import _DeleteKey, _list, _sheet_body
+from .facemerge import tidy
 
 COMMAND = "SWStyle_SMWeldedCorner"
 TITLE = "Welded Corner"
@@ -118,7 +120,7 @@ def inside_edge(shape, weld):
     box.enlarge(1e-3)
     best = None
     for i, e in enumerate(shape.Edges, 1):
-        if e.Curve.TypeId != "Part::GeomLine" or abs(abs(e.tangentAt(0).dot(along)) - 1) > 1e-6:
+        if e.Degenerated or e.Curve.TypeId != "Part::GeomLine" or abs(abs(e.tangentAt(0).dot(along)) - 1) > 1e-6:
             continue
         p = e.CenterOfMass
         if not box.isInside(p):
@@ -127,6 +129,91 @@ def inside_edge(shape, weld):
         if best is None or d < best[0]:
             best = (d, i)
     return best[1] if best else None
+
+
+def with_fillet(shape, edges, radius):
+    """shape with its inside edges along the welds rounded; None when the radius does not fit."""
+    walls = [_walls_at(shape, e) for e in edges]
+    if None in walls:
+        return None
+    try:
+        if all(any(f.isSame(g) for g in shape.ancestorsOfType(e, Part.Face)) for e, pair in zip(edges, walls)
+               for f in pair):
+            out = shape.makeFillet(radius, edges)
+            if out.isValid():
+                return out
+    except Exception:       # the edge runs into closed bend ends
+        pass
+    beads = [_bead(shape, e, pair, radius) for e, pair in zip(edges, walls)]
+    if None in beads:
+        return None
+    out = tidy(shape.fuse(beads))
+    return out if out.isValid() and len(out.Solids) == len(shape.Solids) else None
+
+
+def _walls_at(shape, edge):
+    """The two flat walls that meet at an inside edge, or that the weld's narrow face there joins; or None."""
+    along = edge.tangentAt(0)
+
+    def inside(f, g):
+        """The walls face each other over the edge: each goes up from the other."""
+        across = g.CenterOfMass - f.CenterOfMass
+        return across.dot(face_normal(f)) > 1e-6 and across.dot(face_normal(g)) < -1e-6
+
+    beside = [f for f in shape.ancestorsOfType(edge, Part.Face) if _plane(f)]
+    if len(beside) != 2:
+        return None
+    if inside(*beside):
+        return beside
+    for strip, wall in (beside, beside[::-1]):
+        for e in strip.Edges:
+            if (e.isSame(edge) or e.Curve.TypeId != "Part::GeomLine"
+                    or abs(abs(e.tangentAt(0).dot(along)) - 1) > 1e-6):
+                continue
+            for g in shape.ancestorsOfType(e, Part.Face):
+                if _plane(g) and not g.isSame(strip) and inside(wall, g):
+                    return [wall, g]
+    return None
+
+
+def _bead(shape, edge, walls, radius):
+    """The metal a fillet adds between two flat walls, up to the ends of both; None when it is wider than they are."""
+    size = shape.BoundBox.DiagonalLength
+    n = [face_normal(f) for f in walls]
+    along = n[0].cross(n[1]).normalize()
+    # the line where the walls' planes meet, at the edge's middle
+    p, c = edge.CenterOfMass, n[0].dot(n[1])
+    d = [(f.CenterOfMass - p).dot(k) for f, k in zip(walls, n)]
+    corner = p + n[0] * ((d[0] - c * d[1]) / (1 - c * c)) + n[1] * ((d[1] - c * d[0]) / (1 - c * c))
+    into = [(k - m * c).normalize() for m, k in (n, n[::-1])]       # from that line up each wall
+    half = into[0].getAngle(into[1]) / 2
+    reach = radius / math.tan(half)
+    ends = [[], []]
+    for f, way in zip(walls, into):
+        spans = []
+        for at in (reach, reach * 0.9):
+            line = Part.makeLine(corner + way * at - along * size, corner + way * at + along * size)
+            parts = [sorted((v.Point - corner).dot(along) for v in e.Vertexes) for e in f.common(line).Edges]
+            parts = [q for q in parts if q[0] < 0 < q[1]]
+            if not parts:
+                return None
+            spans.append(parts[0])
+        for k in (0, 1):
+            ends[k].append((corner + way * reach + along * spans[0][k], spans[0][k] * -9 + spans[1][k] * 10))
+    a = corner - along * size
+    p, q = a + into[0] * reach, a + into[1] * reach
+    deep = a + (into[0] + into[1]).normalize() * (radius / math.sin(half) - radius)
+    sides = [Part.makeLine(a, p), Part.Arc(p, deep, q).toShape(), Part.makeLine(q, a)]
+    bead = Part.Face(Part.Wire(sides)).extrude(along * 2 * size)
+    for k, out in ((0, along * -1), (1, along)):        # flush with the ends of both walls
+        (p, u), (q, v) = ends[k]
+        tip = corner + along * ((u + v) / 2)
+        cut = (p - tip).cross(q - tip).normalize()
+        cut = cut if cut.dot(out) > 0 else cut * -1
+        half_space = Part.makeBox(4 * size, 4 * size, 4 * size, V(-2 * size, -2 * size, 0))
+        half_space.Placement = App.Placement(tip, App.Rotation(V(0, 0, 1), cut))
+        bead = bead.cut(half_space)
+    return bead if bead.Volume > 0 else bead.reversed()
 
 
 # ================================================================ feature
@@ -153,33 +240,47 @@ class SWWeldedCorner:
         base = obj.BaseFeature
         if base is None:
             raise ValueError("Welded Corner: needs a sheet metal part")
+        from . import simplefeature        # take: a part begun on the Front Plane has a Placement, the step gets it too
         shape, kept = smedgegeom.corner_base(base)
         _more_props(obj)
+        _follow(obj)
         welds = welds_of(obj, shape)
         text = symbol_text(obj) if obj.AddWeldSymbol and welds else ""
         if obj.SymbolText != text:
             obj.SymbolText = text
         obj.WeldShape = Part.makeCompound(welds) if welds else Part.Shape()
         if not welds:
-            obj.Shape = smedgegeom.corner_result(obj, shape, shape, kept)
+            simplefeature.take(obj, smedgegeom.corner_result(obj, shape, shape, kept))
             return
         out = shape.fuse(welds)
-        out = out.removeSplitter()
+        out = tidy(out)
         if obj.AddFillet and float(obj.FilletRadius) > 0:
             edges = [inside_edge(out, w) for w in welds]
             edges = [out.Edges[i - 1] for i in edges if i]
             if edges:
-                try:
-                    out = out.makeFillet(float(obj.FilletRadius), edges)
-                except Exception:
+                out = with_fillet(out, edges, float(obj.FilletRadius))
+                if out is None:
                     raise ValueError("Welded Corner: the fillet radius does not fit the corner")
-        obj.Shape = smedgegeom.corner_result(obj, shape, out, kept)
+        simplefeature.take(obj, smedgegeom.corner_result(obj, shape, out, kept))
+
+    def onDocumentRestored(self, obj):
+        from . import pointrefs
+        pointrefs.restored(obj, _follow)
 
     def dumps(self):
         return None
 
     def loads(self, state):
         return None
+
+
+def _follow(obj):
+    """The picked faces and the stopping point follow an edit before the weld."""
+    from . import pointrefs
+    base = obj.BaseFeature
+    pointrefs.follow(obj, base, "CornerPoints", "face", None, "CornerToWeld")
+    if obj.HasStop:
+        pointrefs.follow(obj, base, "StopPoint", {"V": "vertex", "E": "anyedge"}.get(obj.StoppingPoint[:1], "face"))
 
 
 def _more_props(obj):
@@ -236,17 +337,17 @@ def without_welds(body, shape):
     """shape (the part's last feature) with the welds of the body's Welded Corners taken out, for the
     flat pattern."""
     welds = []
-    for o in body.Group:
-        if is_welded_corner(o) and o.BaseFeature is not None and "Invalid" not in o.State:
-            try:
-                # all the material the feature added: the welds and their fillet welds
-                added = o.Shape.cut(o.BaseFeature.Shape)
-                welds += added.Solids or welds_of(o, smedgegeom.trimmed_shape(o.BaseFeature))
-            except Exception as _fw_err:
-                _fw_log("smweldedcorner.py:245", _fw_err)
+    for o, at, _by in smcopies.standing(body, is_welded_corner):
+        try:
+            # all the material the feature added: the welds and their fillet welds
+            added = o.Shape.cut(o.BaseFeature.Shape)
+            welds += [smcopies.put(weld, at) for weld in
+                      added.Solids or welds_of(o, smedgegeom.trimmed_shape(o.BaseFeature))]
+        except Exception as _fw_err:
+            _fw_log("smweldedcorner.py:245", _fw_err)
     if not welds:
         return shape
-    return shape.cut(welds).removeSplitter()
+    return tidy(shape.cut(welds))
 
 
 TEXTURE_COLOR = (0.62, 0.55, 0.45)     # weld metal
@@ -434,7 +535,7 @@ class Panel:
             f.addRow(w)
         self.texture.setChecked(bool(obj.AddTexture))
         self.symbol.setChecked(bool(obj.AddWeldSymbol))
-        self.define.setEnabled(bool(obj.AddWeldSymbol))
+        self.define.setVisible(bool(obj.AddWeldSymbol))
         self.symbol_dialog = None
         for w in (self.texture, self.symbol):
             w.toggled.connect(self._changed)
@@ -445,7 +546,7 @@ class Panel:
         box.setProperty("swstyle_pm_icon", _icon())
         self.form = [box]
         self.fillet.setChecked(bool(obj.AddFillet))
-        self.radius.setEnabled(bool(obj.AddFillet))
+        smlive.row(self.radius, bool(obj.AddFillet))
         self.fillet.toggled.connect(self._changed)
         self.radius.valueChanged.connect(self._changed)
         self.keys = _DeleteKey(self)
@@ -496,6 +597,7 @@ class Panel:
             QtCore.QTimer.singleShot(0, lambda: self._picked(doc, name, sub, at))
 
     def _picked(self, doc_name, name, sub, at):
+        at = smedgegeom.click(doc_name, name, sub, at)
         try:
             Gui.Selection.clearSelection()
         except Exception as _fw_err:
@@ -548,10 +650,10 @@ class Panel:
     def _changed(self, *_a):
         self.obj.AddTexture = self.texture.isChecked()
         self.obj.AddWeldSymbol = self.symbol.isChecked()
-        self.define.setEnabled(self.symbol.isChecked())
+        self.define.setVisible(self.symbol.isChecked())
         self.obj.AddFillet = self.fillet.isChecked()
         self.obj.FilletRadius = self.radius.value()
-        self.radius.setEnabled(self.fillet.isChecked())
+        smlive.row(self.radius, self.fillet.isChecked())
         self._apply()
 
     def _apply(self):

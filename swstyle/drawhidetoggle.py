@@ -3,7 +3,7 @@
 on one shows it again (a click on a shown edge hides it, as before). Before this a hidden edge vanished: the only way
 back was to find "EdgeN@View" in the PM's list and press Show.
 
-Off by default until the PC check passes: Preferences parameter "HideShowEdgesToggle" (Mod/FreeWorks/Drawings) =
+On by default. Switch: Preferences parameter "HideShowEdgesToggle" (Mod/FreeWorks/Drawings) =
 True.
 
 The faint lines are scene items over the sheet (as the placing previews are), drawn from the view's own edge
@@ -31,7 +31,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -108,7 +108,7 @@ def draw(panel):
 def toggle_click(panel, p):
     """A click on a hidden edge shows it again. True when it did; None to let the PM's own click run."""
     from . import drawannot as DA, drawviews as DV, drawviewcmds as VC
-    v = DV.view_at(panel.page, p)
+    v = DV.any_view_at(panel.page, p)
     if v is None:
         return None
     hit = DA.edge_at(v, DV.to_geometry(v, p), 2.0 / DV.view_scale(v))

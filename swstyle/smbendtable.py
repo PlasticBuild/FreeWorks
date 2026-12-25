@@ -25,8 +25,8 @@ Bend Calculation tables give the bend allowance by equations, one per range of b
 with T the thickness, R the inside radius (both in the table's units) and A the bend angle in degrees;
 the equations may use + - * / ** ( ), pi, sin, cos, tan, sqrt and radians.
 
-The flat pattern unfolds with one K-Factor: Bend Allowance, Bend Deduction, Bend Table and Bend Calculation
-values are turned into the K-Factor they give at the part's bend angle (its most common one).
+Every bend of the flat pattern gets its own value: Bend Allowance, Bend Deduction, Bend Table and Bend Calculation
+are turned into the K-Factor they give at that bend's angle and radius (k_at).
 """
 
 _FW_SEEN = set()
@@ -49,6 +49,7 @@ import os
 
 import FreeCAD as App
 import FreeCADGui as Gui
+import Part
 from PySide import QtCore, QtWidgets
 
 from . import naming, paths
@@ -500,36 +501,66 @@ def bend_angles(shape):
 
 
 def main_angle(shape):
-    angles = [a for a, _r in bend_angles(shape)]
+    """The angle most bends have. Round holes are no bends."""
+    from . import smunfold
+    faces = [f for inner, outer in smunfold.bends_of(shape) for f in inner + outer]
+    angles = [a for a, _r in bend_angles(Part.makeCompound(faces)) if a < 359.9] if faces else []
     if not angles:
         return 90.0
     return max(set(angles), key=angles.count)
 
 
-def k_of(base, shape=None):
-    """The K-Factor the flat pattern uses for the part whose first feature is base."""
-    if base is None:
-        return 0.5
-    kind = getattr(base, "SWBendAllowanceType", "K-Factor")
-    k = float(getattr(base, "SWKFactor", 0.5))
-    if kind not in ("Bend Table", "Bend Allowance", "Bend Deduction", CALCULATION):
-        return k
-    t = float(getattr(base, "Thickness", 1.0))
-    r = float(getattr(base, "Radius", 1.0))
-    t = t.Value if hasattr(t, "Value") else t
-    r = r.Value if hasattr(r, "Value") else r
-    angle = main_angle(shape) if shape is not None else 90.0
+def _own_values(obj):
+    """(kind, K-Factor, allowance, deduction, table name) of a flange's Custom Bend Allowance."""
+    get = lambda name, default: getattr(obj, name, default)
+    k = get("kfactor", get("KFactor", get("SWKFactor", 0.5)))
+    return (get("SWCustomType", "K-Factor"), float(k), float(get("SWCustomBA", 0.0)), float(get("SWCustomBD", 0.0)),
+            get("SWCustomTable", ""))
+
+
+def values_of(obj, own=False):
+    """(kind, K-Factor, allowance, deduction, table name) of the part's allowance (obj = its first feature), or of the
+    Custom Bend Allowance of the flange obj."""
+    kind = getattr(obj, "SWBendAllowanceType", "K-Factor")
+    if own or (kind == "K-Factor" and getattr(obj, "SWCustomType", "K-Factor") != "K-Factor"):
+        return _own_values(obj)         # Convert to Sheet Metal keeps the part's choice in the same properties
+    get = lambda name, default: getattr(obj, name, default)
+    return (kind, float(get("SWKFactor", 0.5)), float(get("SWBendAllowance", 0.0)), float(get("SWBendDeduction", 0.0)),
+            get("SWBendTable", "") or "")
+
+
+def k_at(obj, angle, r, t, own=False):
+    """The K-Factor of one bend (mm, degrees): the part's allowance, or with own the flange's Custom Bend Allowance."""
+    kind, k, ba, bd, name = values_of(obj, own)
     if kind == "Bend Allowance":
-        return k_from_allowance(float(base.SWBendAllowance), angle, r, t)
+        return k_from_allowance(ba, angle, r, t)
     if kind == "Bend Deduction":
-        return k_of_value("Bend Deduction", float(base.SWBendDeduction), angle, r, t)
-    obj = base.Document.getObject(getattr(base, "SWBendTable", "") or "")
-    table = table_of(obj) if obj is not None else None
+        ba = allowance_from_deduction(bd, angle, r, t)
+        if ba <= 0:
+            raise ValueError("The bend deduction %g mm leaves no material for the %g degree bend." % (
+                round(bd, 4), round(angle, 2)))
+        return k_from_allowance(ba, angle, r, t)
+    if kind not in ("Bend Table", CALCULATION):
+        return k
+    held = obj.Document.getObject(name) if name else None
+    table = table_of(held) if held is not None else None
     if table is None:
-        raise ValueError("The sheet metal part's bend table is missing.")
+        raise ValueError("The %s bend table is missing." % ("flange's" if own else "sheet metal part's"))
     if (table["type"] == CALCULATION) != (kind == CALCULATION):
         raise ValueError("Pick a %s table." % ("bend calculation" if kind == CALCULATION else "bend"))
     return k_from_table(table, t, r, angle)
+
+
+def k_of(base, shape=None):
+    """The K-Factor of the part whose first feature is base; for a table, an allowance or a deduction the one its most
+    common bend angle has (k_at gives each bend's own)."""
+    if base is None:
+        return 0.5
+    if values_of(base)[0] == "K-Factor":
+        return float(getattr(base, "SWKFactor", 0.5))
+    t = float(getattr(base, "Thickness", 1.0))
+    r = float(getattr(base, "Radius", 1.0))
+    return k_at(base, main_angle(shape) if shape is not None else 90.0, r, t)
 
 
 def k_from_table(table, t, r, angle):

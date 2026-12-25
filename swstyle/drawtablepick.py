@@ -6,7 +6,8 @@
 - Hole Table: Table Template, Tag Type (A, B, C... / 1, 2, 3..., Start at), Scheme (Show ANSI inch letter and number
   drill sizes, Combine same tags, Combine same sizes), Table Position (Attach to anchor point, Stationary corner),
   Border, Text Format, Layer. A change of tags or scheme updates the table and the tags beside the holes.
-- Revision Table: Options (Enable symbol when adding new revision, Lock first row), Table Position, Border, Text
+- Revision Table: Options (Enable symbol when adding new revision, Lock first row, Auto-update zone cells), Table Position,
+  Border, Text
   Format, Layer.
 - Table (general): Table Position, Border, Text Format, Layer.
 
@@ -14,7 +15,7 @@ The groups that pick something new (the Hole Table's Holes and Show hole centers
 Table Size, the Revision Table's Template, Symbol Shapes, Alpha/Numerical Control and Multi-sheet style, whose
 change on a placed table is not made here) are hidden on a placed table: no dead controls.
 
-Off by default until the PC check passes: Preferences parameter "TablePickPM" (Mod/FreeWorks/Drawings) = True.
+On by default. Switch: Preferences parameter "TablePickPM" (Mod/FreeWorks/Drawings) = True.
 """
 
 import FreeCAD as App
@@ -40,7 +41,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -232,7 +233,7 @@ def _hole_class():
                 t.SWMerges = []              # the TAG cells merged for Combine same tags are split again
             DT.update_table(t)
             new = _hole_opts(t)
-            if any(old[k] != new[k] for k in ("control", "start", "combine_sizes", "combine_tags")):
+            if not DT.HOLE_TAGS_FOLLOW and any(old[k] != new[k] for k in ("control", "start", "combine_sizes", "combine_tags")):
                 retag(t, self.page, old, new)
             _apply_common(self, t, now)
 
@@ -251,18 +252,23 @@ def _revision_class():
                                 "Multi-sheet style"))
 
         def load(self, t):
-            from . import drawtableedit as TE
+            from . import drawrevzone, drawtableedit as TE
             self.auto_symbol.setChecked(bool(getattr(t, "SWRevAutoSymbol", True)))
+            self.auto_zone.setChecked(drawrevzone.following(t))
             self.lock_first.setChecked(bool(getattr(t, TE.LOCK_FIRST, False)))
             _load_common(self, t)
 
         def settings(self):
             out = _common(self)
-            out.update(auto_symbol=self.auto_symbol.isChecked(), lock_first=self.lock_first.isChecked())
+            out.update(auto_symbol=self.auto_symbol.isChecked(), lock_first=self.lock_first.isChecked(),
+                       auto_zone=self.auto_zone.isChecked())
             return out
 
         def apply(self, t, now):
-            from . import drawtableedit as TE
+            from . import drawrevzone, drawtableedit as TE
+            if now["auto_zone"] != self.loaded["auto_zone"]:
+                drawrevzone.set_following(t, now["auto_zone"])
+                DT.fill_zones(t.Document)
             if "SWRevAutoSymbol" not in t.PropertiesList:
                 t.addProperty("App::PropertyBool", "SWRevAutoSymbol", "FreeCAD", "Revision Table settings")
             t.SWRevAutoSymbol = now["auto_symbol"]
@@ -313,7 +319,7 @@ def edit_table(t, page=None):
     if page is None:
         return None
     pn = CLASSES[t.SWTable]()(page, t)
-    D._show(pn)
+    D.show_picked(pn, t)
     EDIT[:] = [pn]
     return pn
 

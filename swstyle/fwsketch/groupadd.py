@@ -75,16 +75,20 @@ def join(sketch, geo, constraint):
     used = {int(_NAME.match(sketch.Constraints[i].Name).group(3)) for i in idx}
     j = max(used) + 1 if used else 0
     doc = sketch.Document
+    from .. import relationspm
+    before = relationspm._state(sketch)
     doc.openTransaction(STEP)
     try:
         for con in adds:
             n = sketch.addConstraint(con)
             sketch.renameConstraint(n, "FWGroup_%s%s_%d" % (m.group(1), m.group(2), j))
             j += 1
-        sketch.solve()
+        if relationspm._worse(relationspm._state(sketch), before):
+            raise ValueError("the sketch cannot take it")
         doc.recompute()
     except Exception as error:
         doc.abortTransaction()
+        sketch.solve()
         App.Console.PrintWarning("FreeCAD: %s: %s\n" % (STEP, error))
         return False
     doc.commitTransaction()

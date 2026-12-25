@@ -45,6 +45,10 @@ _COPYABLE = ("Coincident", "Horizontal", "Vertical", "Parallel", "Perpendicular"
 
 
 DROPPABLE = ("Equal", "Parallel", "Coincident", "PointOnObject", "Perpendicular", "Horizontal", "Vertical")
+# a copy held to the seed's turn line by line (RIGID_KEY) needs fewer of the Tangents it was copied with: a polygon
+# round its construction circle kept one too many and the sketch was Over Defined
+DROPPABLE_RIGID = DROPPABLE + ("Tangent",)
+LEARNT = ("Equal", "Parallel")          # what the trial for _drop may leave out
 DIMENSIONS = ("Distance", "DistanceX", "DistanceY", "Angle", "Radius", "Diameter")
 
 
@@ -84,7 +88,7 @@ def _delete(sketch, i):
                 _fw_log("sketchpattern.py:78", _fw_err)
 
 
-def drop_redundant(sketch, start):
+def drop_redundant(sketch, start, droppable=DROPPABLE, seeds=()):
     """A fully defined seed gives a fully defined pattern, never an over-defined one (SolidWorks 2025:
     a sketch pattern can fully define the sketch). Of what the pattern added (index >= start), a
     redundant relation goes and a redundant dimension becomes a driven one, as SolidWorks' would.
@@ -97,9 +101,12 @@ def drop_redundant(sketch, start):
     # the search runs first on a copy in a hidden document: there each switch-off and solve
     # costs no redraw (review 1119 pat2). What it finds is deleted here in one call, and the
     # search then runs here as well, where it normally reads the sketch clean at once.
-    first = sorted(set(_offline_search(sketch, start)))
+    driven = []
+    first = sorted(set(_offline_search(sketch, start, droppable, seeds, driven)))
+    for i in driven:
+        sketch.setDriving(i, False)
     _delete_many(sketch, first)
-    second = sorted(set(_search(sketch, start)))
+    second = sorted(set(_search(sketch, start, droppable)))
     _delete_many(sketch, second)
     # both lists in the numbering from before the first delete
     import bisect
@@ -107,11 +114,42 @@ def drop_redundant(sketch, start):
     return first + [survivors[j] for j in second]
 
 
-def _learn_template(sketch, trial):
+def _geos(c):
+    """The geometry a relation is said of, without the axes and the edges from outside."""
+    return [x for x in (c.First, c.Second, c.Third) if x is not None and x >= 0]
+
+
+def _reach(constraints, about):
+    """The indices of the relations a hidden copy of the sketch needs for a trial: those that hold the geometry about, straight
+    or through other geometry (None: all). What nothing ties to the pattern can't change what is spare in it, and every
+    solve of the trial had to carry it: a pattern of one rectangle among fifty took 20 s. Relations to edges from outside
+    stay out, a copy has none."""
+    inside = [i for i, c in enumerate(constraints)
+              if not any(x is not None and -2000 < x <= -3 for x in (c.First, c.Second, c.Third))]
+    if about is None:
+        return inside
+    of = {}
+    for i in inside:
+        for g in _geos(constraints[i]):
+            of.setdefault(g, []).append(i)
+    found, todo, seen = set(), [g for g in about if g >= 0], set()
+    while todo:
+        g = todo.pop()
+        if g in seen:
+            continue
+        seen.add(g)
+        for i in of.get(g, ()):
+            if i not in found:
+                found.add(i)
+                todo += _geos(constraints[i])
+    return sorted(found)
+
+
+def _learn_template(sketch, trial, about=None):
     """Runs trial(copy) on a copy of the sketch in a hidden document and returns what it
-    returns (the template keys of the relations found redundant); empty on any failure."""
-    keep = [i for i, c in enumerate(sketch.Constraints)
-            if not any(x is not None and -2000 < x <= -3 for x in (c.First, c.Second, c.Third))]
+    returns (the template keys of the relations found redundant); empty on any failure.
+    about: the geometry the trial is about, see _reach."""
+    keep = _reach(sketch.Constraints, about)
     doc = None
     made = []
     active = App.ActiveDocument
@@ -142,12 +180,12 @@ def _learn_template(sketch, trial):
             _fw_log("sketchpattern.py:_learn_template active", _fw_err)
 
 
-def _offline_search(sketch, start):
+def _offline_search(sketch, start, droppable=DROPPABLE, seeds=(), driven=None):
     """_search on a copy of the sketch in a hidden document; returns the indices found in the
     sketch's own numbering. Constraints on external geometry stay out of the copy (the search
     on the sketch itself then deals with any redundancy they take part in)."""
-    keep = [i for i, c in enumerate(sketch.Constraints)
-            if not any(x is not None and -2000 < x <= -3 for x in (c.First, c.Second, c.Third))]
+    cons = sketch.Constraints
+    keep = _reach(cons, {x for c in cons[start:] for x in _geos(c)} | set(seeds))
     if not any(i >= start for i in keep):
         return []
     doc = None
@@ -165,7 +203,13 @@ def _offline_search(sketch, start):
             if not cons[i].IsActive:
                 tmp.setActive(j, False)
         start_j = next(j for j, i in enumerate(keep) if i >= start)
-        return [keep[j] for j in _search(tmp, start_j)]
+        found = _search(tmp, start_j, droppable)
+        if seeds:
+            found = _search_resized(tmp, start_j, droppable, seeds, found)
+            # dimensions that proved spare with another size: the sketch as it lies would not name them
+            driven += [i for j, i in enumerate(keep) if j >= start_j and j not in found and cons[i].Driving
+                       and not tmp.getDriving(j)]
+        return [keep[j] for j in found]
     except Exception as _fw_err:
         _fw_log("sketchpattern.py:_offline_search", _fw_err)
         return []
@@ -181,12 +225,59 @@ def _offline_search(sketch, start):
             _fw_log("sketchpattern.py:_offline_search active", _fw_err)
 
 
-def _search(sketch, start, droppable=DROPPABLE):
-    """The pattern's relations (index >= start) that are redundant. They are left switched off
+def _search_resized(sketch, start, droppable, seeds, found):
+    """found, and what else proves spare once the seed gets another size. A level polygon or an arc slot lies so that
+    its spare relations do not show until then: the first size change left the sketch Over Defined."""
+    other_sizes(sketch, start, seeds, (1.07, 0.95), lambda end, fits: found.extend(
+        i for i in (_search(sketch, start, droppable, end) if fits else ()) if i not in found))
+    return found
+
+
+def other_sizes(sketch, start, seeds, factors, visit):
+    """Calls visit(end, whether the sketch could take it) at each size of the seed times each of the factors. The relations
+    below start are the sketch's own; end is the index of the visit's own dimension, or None."""
+    def resize(k, value, end):
+        for factor in factors:
+            try:
+                sketch.setDatum(k, App.Units.Quantity("%.9g mm" % (value * factor)))
+            except ValueError:              # a size the sketch cannot have: FreeCAD takes it back
+                visit(None, False)
+                continue
+            visit(end, True)
+        sketch.setDatum(k, App.Units.Quantity("%.9g mm" % value))
+
+    from .fwsketch import patternties
+    poles = {c.First for c in sketch.Constraints[:start] if patternties.is_pole(c)}     # their circles show a weight, no size
+    seeds = [g for g in seeds if g not in poles]
+    geometry, own = sketch.Geometry, set(seeds)
+    for k, c in enumerate(sketch.Constraints[:start]):          # the sizes the seed has
+        if c.Type in ("Distance", "Radius", "Diameter") and c.Driving and c.IsActive and c.First in own \
+                and (c.Second in own or c.Second <= -2000) and c.Value > 1e-6:
+            resize(k, c.Value, None)
+    tried = set()
+    for g in seeds:                                             # and one it could get
+        kind = dimtools._kind(geometry[g])
+        if kind not in ("line", "arc", "circle") or kind in tried:
+            continue
+        tried.add(kind)
+        value = geometry[g].length() if kind == "line" else geometry[g].Radius
+        trial = sketch.addConstraint(dimtools._constraint("Distance" if kind == "line" else "Radius", g, value))
+        if not _redundant(sketch):          # else the seed's size is given already
+            resize(trial, value, trial)
+        sketch.delConstraint(trial)
+        sketch.solve()
+
+
+def _search(sketch, start, droppable=DROPPABLE, end=None):
+    """The pattern's relations (index >= start, below end when given) that are redundant. They are left switched off
     for the caller to delete. A redundant dimension becomes driven instead."""
     off = []                               # switched off as redundant
     kept = []                              # named by the solver, but switching them off freed the sketch
     fresh = None                           # the reading taken right after the last switch-off
+    rigid = droppable is DROPPABLE_RIGID
+    # a turn of a copy's line (its other lines hold it as well: a slot has three lines and needs one turn less)
+    plain = lambda c: not c.Name or c.Name.startswith("FwPattern")     # the user or a tool gave it no name of its own
+    turn = lambda c: rigid and c.Type == "Angle" and c.FirstPos == 0 and plain(c)
     # relations are switched off (setActive), not deleted, while the search runs: a delete shifts
     # every constraint index and each expression above it had to be moved, one recompute each,
     # which made a 12-copy circular pattern take 5 minutes (review 1119 pat2)
@@ -194,13 +285,14 @@ def _search(sketch, start, droppable=DROPPABLE):
         for _round in range(400):
             red = fresh if fresh is not None else _redundant(sketch)
             fresh = None
-            if not red:
+            if not red and not (rigid and sketch.PartiallyRedundantConstraints):
                 break
             cons = sketch.Constraints
-            mine = [i for i in red if start <= i < len(cons) and i not in off and i not in kept]
+            last = len(cons) if end is None else end
+            mine = [i for i in red if start <= i < last and i not in off and i not in kept]
             if mine:
                 i = max(mine)
-                if cons[i].Type in droppable:
+                if cons[i].Type in droppable or turn(cons[i]):
                     before = _dof(sketch)
                     sketch.setActive(i, False)
                     fresh = _redundant(sketch)
@@ -217,13 +309,12 @@ def _search(sketch, start, droppable=DROPPABLE):
                 if cons[i].Type in DIMENSIONS and cons[i].Driving:
                     sketch.setDriving(i, False)
                     continue
-                if droppable is DROPPABLE:
+                if droppable != LEARNT:
                     break
             dof = _dof(sketch)
-            for i in range(len(cons) - 1, start - 1, -1):
-                c = cons[i]
-                if i in off or c.Type not in ("Equal", "Parallel") or c.Name:
-                    continue
+            spare = [i for i in range(last - 1, start - 1, -1) if i not in off and plain(cons[i])]
+            types = LEARNT + (("Tangent", "PointOnObject") if rigid else ())
+            for i in [i for i in spare if cons[i].Type in types] + [i for i in spare if turn(cons[i])]:
                 sketch.setActive(i, False)
                 _redundant(sketch)
                 if dof is not None and _dof(sketch) == dof:
@@ -268,9 +359,9 @@ def _params():
 
 
 def anchor(sketch, geo):
-    """The point an instance hangs on: a circle's or arc's centre, else the start point."""
+    """The point an instance hangs on: a circle's, an ellipse's or an arc's centre, else the start point."""
     kind = dimtools._kind(sketch.Geometry[geo])
-    return (geo, 3) if kind in ("circle", "arc") else (geo, 1)
+    return (geo, 3) if kind in ("circle", "arc", "ellipse", "conic_arc") else (geo, 1)
 
 
 def _spacing(count, total, equal):
@@ -290,35 +381,184 @@ def _free_name(sketch, base):
     return name
 
 
+def _relations_of(sketch, mapping, original):
+    """What a copy gets: (its own relations, as the seed's; its Equals to the seed, last: of a redundant group the newest is
+    the one named, so a spare Equal goes and the copy keeps the seed's own relations (review 1119 pat1/pat2);
+    [(seed line, its copy)] of the Horizontal and Vertical lines)."""
+    from .fwsketch import patternties
+    C = dimtools._constraint
+    own, lines = [], []
+    for c in sketch.Constraints:
+        if patternties.is_pole(c) and c.First in mapping and c.Second in mapping:
+            own.append(patternties.alignment(c, mapping))
+            continue
+        if c.Type not in _COPYABLE or (c.Name or "").startswith("SWBlock:"):    # a block's hidden hold (reviewer 11-19)
+            continue
+        refs = [x for x in (c.First, c.Second, c.Third) if x is not None and x > -2000]
+        if not refs or any(x not in mapping for x in refs if x >= 0) or not any(x >= 0 for x in refs):
+            continue
+        if any(x < 0 for x in refs):
+            continue
+        touch = patternties.touching(sketch, c, mapping)
+        if touch is not None:
+            if touch:
+                own.append(C(*touch))
+            continue
+        args = [c.Type, mapping[c.First], c.FirstPos]
+        if c.Second is not None and c.Second > -2000:
+            args += [mapping[c.Second], c.SecondPos]
+        if c.Type == "Symmetric" and c.Third is not None and c.Third > -2000:
+            args += [mapping[c.Third], c.ThirdPos]
+        if c.Type == "PointOnObject":
+            args = args[:4]     # no point of the curve: with one FreeCAD refuses it, and the copy went without
+        if c.Type in ("Equal", "Parallel", "Perpendicular", "Tangent") and c.FirstPos == 0 and c.SecondPos == 0:
+            args = [c.Type, mapping[c.First], mapping[c.Second]]
+        elif c.Type in ("Horizontal", "Vertical"):
+            # a rotated copy is no longer horizontal or vertical: it keeps its turn from the
+            # seed instead, so a fully defined seed gives fully defined instances (2025)
+            if c.Second <= -2000 or c.Second == c.First and original[c.First].TypeId == "Part::GeomLineSegment":
+                lines.append((c.First, mapping[c.First]))
+            continue
+        try:
+            own.append(C(*args))
+        except Exception as _fw_err:
+            _fw_log("sketchpattern.py:220", _fw_err)
+    equals = [C("Equal", g, n) for g, n in mapping.items() if patternties.has_equal(original[g])]
+    return own, equals, lines
+
+
+def _turned_by(a, b, degrees):
+    """The Angle that holds line b to line a turned by degrees."""
+    return dimtools._constraint("Angle", a, b, math.radians(degrees)) if degrees > 0 else \
+        dimtools._constraint("Angle", b, a, math.radians(-degrees))
+
+
+def _add_followers(sketch, angles):
+    """Adds [(angle, k)] to the sketch. The first is the one spacing angle SolidWorks shows; the others are hidden followers,
+    k times that one (fix305; <name>_t<n>: exprkeep takes them with it when it is deleted). FreeCAD solves the sketch
+    several times for each expression it is given, so they go in before the other relations of the copies: 74 of them in a
+    pattern of 16 rectangles took 8 s after those."""
+    taken = {c.Name for c in sketch.Constraints}
+    spacing = _free_name(sketch, SPACING_NAME)
+    numbers = (n for n in range(1, len(taken) + len(angles) + 1) if "%s_t%d" % (spacing, n) not in taken)
+    first = sketch.ConstraintCount
+    for j, (angle, _k) in enumerate(angles):
+        angle.Name = "%s_t%d" % (spacing, next(numbers)) if j else spacing
+    sketch.addConstraint([angle for angle, _k in angles])
+    if len(angles) < 2:
+        return
+    sketch.setVirtualSpace(list(range(first + 1, sketch.ConstraintCount)), True)
+    # an angle that does not come back from radians as it went in is written again with every expression after it: last
+    value = sketch.getDatum(first).Value
+    order = sorted((sketch.getDatum(first + j).Value != angles[j][1] * value, j) for j in range(1, len(angles)))
+    from .fwsketch import holdstill
+    with holdstill.at_rest(sketch, len(order) if sketch.ConstraintCount > holdstill.MANY else 0):
+        for _again, j in order:
+            try:
+                sketch.setExpression(".Constraints.%s" % angles[j][0].Name,
+                                     ("%d * " % angles[j][1] if angles[j][1] != 1 else "") + ".Constraints.%s" % spacing)
+            except Exception as _fw_err:
+                _fw_log("sketchpattern.py:follower", _fw_err)
+
+
+def learn_checked(sketch, trials, about=None):
+    """What the first of the trials finds whose copy proves to follow the original. trials: functions of a hidden copy of
+    the sketch, as patternties.learn returns. Whether a relation is spare is for FreeCAD's solver to say, and its rank test
+    can be wrong for the numbers of one place: then the copy is tried in another place."""
+    first = None
+    for trial in trials:
+        held = []
+        drop = _learn_template(sketch, lambda tmp: (lambda found, ok: held.append(ok) or found)(*trial(tmp)), about)
+        if held and held[0]:
+            return drop
+        first = drop if first is None else first
+    return first
+
+
+def _learn_rigid(sketch, entities, centre, step, dim_radius, centre_point):
+    """What each copy goes without and the ties it needs (patternties.learn), found on one copy turned by step."""
+    import Part
+    from .fwsketch import patternties
+    C = dimtools._constraint
+    cx, cy = centre
+    if math.hypot(cx, cy) < 1e-9:
+        centre_ref = (-1, 1)
+    elif centre_point is not None and centre_point[0] > -3:
+        centre_ref = (int(centre_point[0]), int(centre_point[1]))
+    else:
+        centre_ref = (sketch.addGeometry(Part.Point(App.Vector(cx, cy, 0)), True), 1)
+
+    def skeleton(mapping):
+        """The two spokes, the radius and the angle between them."""
+        ag, apos = patternties.anchor(sketch, entities, anchor(sketch, entities[0]), centre)
+        a0 = sketch.getPoint(ag, apos)
+        radius = math.hypot(a0.x - cx, a0.y - cy)
+        if radius <= 1e-9:
+            return None
+        spokes = [sketch.addGeometry(Part.LineSegment(App.Vector(cx, cy, 0), sketch.getPoint(g, apos)), True)
+                  for g in (ag, mapping[ag])]
+        for line, g in zip(spokes, (ag, mapping[ag])):
+            sketch.addConstraint([C("Coincident", line, 1, *centre_ref), C("Coincident", line, 2, g, apos)])
+        sketch.addConstraint([C("Equal", *spokes), _turned_by(spokes[0], spokes[1], step)])
+        return centre_ref, (ag, apos), int(dim_radius and patternties.takes(sketch, [C("Distance", spokes[0], radius)]))
+
+    return patternties.learn(
+        sketch, entities, App.Placement(App.Vector(), App.Rotation(App.Vector(0, 0, 1), step), App.Vector(cx, cy, 0)),
+        lambda mapping, original: _relations_of(sketch, mapping, original)[:2], skeleton,
+        lambda a, b: _turned_by(a, b, step),
+        lambda first: _search_resized(sketch, first, DROPPABLE_RIGID, entities, []),
+        lambda: patternties.turned(sketch.getPoint(*centre_ref), step))
+
+
 def make_pattern(sketch, entities, centre, count, total_deg, equal=True, reverse=False,
-                 dim_radius=True, dim_spacing=True, skip=(), centre_point=None, _drop=None, _learn=False):
+                 dim_radius=True, dim_spacing=True, skip=(), centre_point=None, _learn=False, _rigid=None):
     """Adds count-1 rotated copies of entities about centre (sketch x, y); returns the
     new geometry ids per instance ([] for an instance in skip: SolidWorks' Instances to Skip,
     numbered 1 .. count-1 from the original; its site keeps its spoke, so the spacing holds)."""
     C = dimtools._constraint
     import Part
-    from .fwsketch import helpers as _helpers
+    from .fwsketch import helpers as _helpers, patternties
     entities = _helpers.with_helpers(sketch, [g for g in entities if g >= 0])   # an arc slot's centre line comes along (reviewer 11-19)
     _first_geo = sketch.GeometryCount
     entities = [g for g in sorted(set(entities)) if g >= 0]
     if not entities or count < 2:
         return []
     first_new = len(sketch.Constraints)
+    names = patternties.Names(sketch)
     step = _spacing(count, total_deg, equal) * (-1 if reverse else 1)
-    if _drop is None and not _learn and count > 2:
-        # every copy gets the same relations, so which of them are redundant is learnt once,
-        # on a two-instance pattern in a hidden copy of the sketch, and those are left out of
-        # every copy. The search over the whole pattern was what took minutes (review 1119 pat2).
-        _drop = _learn_template(sketch, lambda tmp: make_pattern(
+    skip = {int(k[0] if isinstance(k, (tuple, list)) else k) for k in skip} - {0}
+    from . import textwhole
+    plain, texts = textwhole.apart(sketch, entities)
+    if texts:       # a text's copies are texts: relations between hundreds of letter curves took minutes
+        made = make_pattern(sketch, plain, centre, count, total_deg, equal, reverse, dim_radius, dim_spacing, skip,
+                            centre_point) if plain else [[] for _k in range(count - 1)]
+        for k in range(1, count):
+            if k not in skip:
+                turn = App.Rotation(App.Vector(0, 0, 1), k * step)
+                made[k - 1] = list(made[k - 1]) + textwhole.copies(
+                    sketch, texts, App.Placement(App.Vector(), turn, App.Vector(centre[0], centre[1], 0)))
+        return made
+    rigid = App.ParamGet(GENERAL).GetBool(RIGID_KEY, False) if _rigid is None else _rigid
+    rigid = rigid and dim_spacing               # the turns follow the spacing dimension
+    if rigid:
+        entities = patternties.with_poles(sketch, entities, count - 1 - len(skip))
+    drop = set()
+    about = list(entities) + ([int(centre_point[0])] if centre_point is not None else [])
+    # which relations every copy goes without, and the ties it needs besides, is found once, on a small pattern in a hidden
+    # copy of the sketch, before the sketch gets its first copy. The search over the whole pattern was what took minutes
+    # (review 1119 pat2)
+    if rigid:
+        turned = step if 5.0 < abs(step) < 175.0 else math.copysign(60.0, step)      # not on or opposite to the seed
+        drop = learn_checked(sketch, [lambda tmp, a=a: _learn_rigid(tmp, entities, centre, a, dim_radius, centre_point)
+                                      for a in [turned] + [math.copysign(a, step) for a in (47.0, 71.0, 33.0)]], about)
+    elif count > 2 and not _learn:
+        drop = _learn_template(sketch, lambda tmp: make_pattern(
             tmp, entities, centre, 3, 2 * abs(step), True, step < 0, dim_radius, dim_spacing, (), None,
-            _learn=True))
-    _drop = set(_drop or ())
-    tags = []                                    # (index in cons, template key) for the first copy
-    learnt = {}                                  # constraint index: template key, learnt copy only
+            _learn=True, _rigid=False), about)
+    tags = []                                    # (index in cons, template key) of the trial's last copy
+    learnt = {}                                  # constraint index: template key
     gap_ids = []                                 # gap angles to tie to the spacing, after the clean-up
-    turns = []                                   # (index in cons) of the rigid turns
-    turn_ids = []
-    rigid = (not _learn) and App.ParamGet(GENERAL).GetBool(RIGID_KEY, False)
+    followers = []                               # (angle, k): the rigid turns, k times the spacing
     spacing_name = None
     cx, cy = centre
     at_origin = abs(cx) < 1e-9 and abs(cy) < 1e-9
@@ -332,9 +572,10 @@ def make_pattern(sketch, entities, centre, count, total_deg, equal=True, reverse
     else:
         centre_ref = (sketch.addGeometry(Part.Point(App.Vector(cx, cy, 0)), True), 1)
     ag, apos = anchor(sketch, entities[0])
+    if rigid:
+        ag, apos = patternties.anchor(sketch, entities, (ag, apos), centre)
     a0 = sketch.getPoint(ag, apos)
     radius = math.hypot(a0.x - cx, a0.y - cy)
-    skip = {int(k[0] if isinstance(k, (tuple, list)) else k) for k in skip} - {0}
     instances = []
     locks = []                                   # (seed line, its copy, k): H/V lines turned
     sites = []                                   # (k, mapping or None)
@@ -352,42 +593,15 @@ def make_pattern(sketch, entities, centre, count, total_deg, equal=True, reverse
             mapping[g] = sketch.addGeometry(copy, sketch.getConstruction(g))
         instances.append(mapping)
         sites.append((k, mapping, turn))
-        rel = []
-        for c in sketch.Constraints:
-            if c.Type not in _COPYABLE or (c.Name or "").startswith("SWBlock:"):    # a block's hidden hold (reviewer 11-19)
-                continue
-            refs = [x for x in (c.First, c.Second, c.Third) if x is not None and x > -2000]
-            if not refs or any(x not in mapping for x in refs if x >= 0) or not any(x >= 0 for x in refs):
-                continue
-            if any(x < 0 for x in refs):
-                continue
-            args = [c.Type, mapping[c.First], c.FirstPos]
-            if c.Second is not None and c.Second > -2000:
-                args += [mapping[c.Second], c.SecondPos]
-            if c.Type == "Symmetric" and c.Third is not None and c.Third > -2000:
-                args += [mapping[c.Third], c.ThirdPos]
-            if c.Type in ("Equal", "Parallel", "Perpendicular", "Tangent") and c.FirstPos == 0 and c.SecondPos == 0:
-                args = [c.Type, mapping[c.First], mapping[c.Second]]
-            elif c.Type in ("Horizontal", "Vertical") and c.Second is not None and c.Second <= -2000:
-                # a rotated copy is no longer horizontal or vertical: it keeps its turn from the
-                # seed instead, so a fully defined seed gives fully defined instances (2025)
-                locks.append((c.First, mapping[c.First], k))
-                continue
-            try:
-                rel.append(C(*args))
-            except Exception as _fw_err:
-                _fw_log("sketchpattern.py:220", _fw_err)
-        # the pattern's Equals last: of a redundant group the newest is the one named, so a
-        # spare Equal goes and the copy keeps the seed's own relations (review 1119 pat1/pat2)
-        for g, n in mapping.items():
-            if dimtools._kind(original[g]) in ("line", "circle", "arc"):
-                rel.append(C("Equal", g, n))
+        own, equals, turned_lines = _relations_of(sketch, mapping, original)
+        locks += [(g, n, k) for g, n in turned_lines]
+        rel = own + equals
         for p, c in enumerate(rel):
-            if ("r", p) in _drop:
+            if ("r", p) in drop:
                 continue
-            if k == (count - 1 if _learn else 1):
+            if k == count - 1:
                 tags.append((len(cons), ("r", p)))
-            cons.append(c)
+            cons.append(names.copy(c))
     if radius > 1e-9:
         anchors = [(ag, apos)] + [(m[ag], apos) if m else None for _k, m, _t in sites]
         lines = []
@@ -398,19 +612,20 @@ def make_pattern(sketch, entities, centre, count, total_deg, equal=True, reverse
                 end = sites[k - 1][2].multVec(App.Vector(a0.x, a0.y, 0))
             line = sketch.addGeometry(Part.LineSegment(App.Vector(cx, cy, 0), App.Vector(end.x, end.y, 0)), True)
             lines.append(line)
-            cons.append(C("Coincident", line, 1, centre_ref[0], centre_ref[1]))
+            cons.append(names.line(C("Coincident", line, 1, centre_ref[0], centre_ref[1])))
             if a is not None:
-                cons.append(C("Coincident", line, 2, a[0], a[1]))
+                cons.append(names.line(C("Coincident", line, 2, a[0], a[1])))
         anchors = [(line, 2) for line in lines]      # the spoke ends: skipped sites included
         for line in lines[1:]:
-            cons.append(C("Equal", lines[0], line))
+            cons.append(names.line(C("Equal", lines[0], line)))
         if dim_radius:
             cons.append(C("Distance", lines[0], radius))
         base = len(sketch.Constraints)
-        sketch.addConstraint(cons)
-        learnt = {base + j: key for j, key in tags}
-        tags = []
-        cons = []
+        if not rigid or len(lines) < 2:          # rigid: after the angles (_add_followers)
+            sketch.addConstraint(cons)
+            learnt = {base + j: key for j, key in tags}
+            tags = []
+            cons = []
         if dim_spacing and len(lines) > 1:
             # one spacing dimension, between the first two spokes; the other gaps follow it through
             # Equal construction chords (equal chords on equal spokes are equal angles), and each
@@ -420,51 +635,41 @@ def make_pattern(sketch, entities, centre, count, total_deg, equal=True, reverse
             first_angle = len(sketch.Constraints)
             for k in range(1, len(lines)):
                 a, b = (lines[k - 1], lines[k]) if step > 0 else (lines[k], lines[k - 1])
+                gap = C("Angle", a, 1, b, 1, math.radians(abs(step)))
+                if rigid:
+                    followers.append((gap, 1))
+                    continue
                 if k > 1:
                     gaps.append(len(cons))
-                cons.append(C("Angle", a, 1, b, 1, math.radians(abs(step))))
+                cons.append(gap)
             geo = sketch.Geometry
-            first_k = count - 1 if _learn else 1
             seen = {}
             if rigid:
                 # SolidWorks: each instance is the seed turned, so a copy keeps its turn from the
                 # seed, not from its own spoke (a spoke follows the seed about the centre while an
-                # H/V seed stays put, and a free seed line turned without its copies)
-                # turns of one spacing only (a skipped site breaks the chain), so each is a plain
-                # follower of the spacing dimension; a full circle also links round the closing gap
-                maps = {0: None}
-                maps.update({k: mapping for k, mapping, _t in sites if mapping is not None})
-                links = []                       # (from k, to k): to is from turned by one step
-                held = set()                     # copies a link turns with the seed
-                k = 1
-                while k in maps:
-                    links.append((k - 1, k))
-                    held.add(k)
-                    k += 1
-                if abs(abs(total_deg) - 360.0) < 1e-9 and equal:
-                    k = count - 1
-                    while k in maps and k not in held:
-                        links.append((k, (k + 1) % count))
-                        held.add(k)
-                        k -= 1
-                locks = [x for x in locks if x[2] not in held]
-                for f, t in links:
-                    for g in entities:
-                        if dimtools._kind(original[g]) != "line":
+                # H/V seed stays put, and a free seed line turned without its copies). From the seed itself, not from
+                # the copy before: a copy deleted later takes nothing from the ones after it
+                locks = []
+                made = {k: mapping for k, mapping, _t in sites if mapping is not None}
+                entity_of = lambda k, q: entities[q] if not k else made[k][entities[q]]
+
+                def turn(a, b, k):
+                    followers.append((_turned_by(a, b, step * k), k))
+
+                for k in made:
+                    for q, g in enumerate(entities):
+                        if dimtools._kind(original[g]) != "line" or ("t", q) in drop:
                             continue
-                        a = g if maps[f] is None else maps[f][g]
-                        b = g if maps[t] is None else maps[t][g]
-                        turns.append(len(cons))
-                        if step > 0:
-                            cons.append(C("Angle", a, b, math.radians(step)))
-                        else:
-                            cons.append(C("Angle", b, a, math.radians(-step)))
+                        turn(g, made[k][g], k)
+                ends = patternties.hold(sketch, [key[1] for key in drop if key[0] == "tie"], entity_of, list(made), centre_ref,
+                                        lambda a, b: cons.append(names.tie(C("Equal", a, b))), turn, names)
+                cons += ends
             for g, n, k in locks:
                 q = seen.get(k, 0)
                 seen[k] = q + 1
-                if ("l", q) in _drop:
+                if ("l", q) in drop:
                     continue
-                if k == first_k:
+                if k == count - 1:
                     tags.append((len(cons), ("l", q)))
                 spoke = lines[k]
                 du = geo[spoke].EndPoint - geo[spoke].StartPoint
@@ -479,18 +684,22 @@ def make_pattern(sketch, entities, centre, count, total_deg, equal=True, reverse
                     cons.append(C("Angle", spoke, 1, n, pos, between))
                 else:
                     cons.append(C("Angle", n, pos, spoke, 1, -between))
-            base = len(sketch.Constraints)
-            sketch.addConstraint(cons)
-            learnt.update({base + j: key for j, key in tags})
-            tags = []
-            cons = []
-            spacing_name = _free_name(sketch, SPACING_NAME)
-            sketch.renameConstraint(first_angle, spacing_name)
-            # the other gaps follow the named one through expressions, set once the clean-up has
-            # run: a delete below an expression meant moving every expression, one recompute each
-            # (review 1119 pat2)
-            gap_ids = [base + j for j in gaps]
-            turn_ids = [base + j for j in turns]
+            if rigid:
+                _add_followers(sketch, followers)
+                sketch.addConstraint(cons)
+                cons = []
+            else:
+                base = len(sketch.Constraints)
+                sketch.addConstraint(cons)
+                learnt.update({base + j: key for j, key in tags})
+                tags = []
+                cons = []
+                spacing_name = _free_name(sketch, SPACING_NAME)
+                sketch.renameConstraint(first_angle, spacing_name)
+                # the other gaps follow the named one through expressions, set once the clean-up has
+                # run: a delete below an expression meant moving every expression, one recompute each
+                # (review 1119 pat2)
+                gap_ids = [base + j for j in gaps]
         elif equal and len(anchors) > 2:
             # no spacing dimension, yet the spacing stays equal (tester SK9-08: a radius edit
             # left 42/48 degree gaps): construction chords between neighbours are Equal; on equal
@@ -504,10 +713,10 @@ def make_pattern(sketch, entities, centre, count, total_deg, equal=True, reverse
                 e2 = sketch.getPoint(g2, p2)
                 ch = sketch.addGeometry(Part.LineSegment(App.Vector(e1.x, e1.y, 0), App.Vector(e2.x, e2.y, 0)), True)
                 chords.append(ch)
-                cons.append(C("Coincident", ch, 1, g1, p1))
-                cons.append(C("Coincident", ch, 2, g2, p2))
+                cons.append(names.line(C("Coincident", ch, 1, g1, p1)))
+                cons.append(names.line(C("Coincident", ch, 2, g2, p2)))
             for ch in chords[1:]:
-                cons.append(C("Equal", chords[0], ch))
+                cons.append(names.line(C("Equal", chords[0], ch)))
             sketch.addConstraint(cons)
             cons = []
     elif cons:
@@ -517,9 +726,9 @@ def make_pattern(sketch, entities, centre, count, total_deg, equal=True, reverse
     if _learn:
         # on the trial only spare Equals go: a copy that keeps all its corners joined and its turn
         # solves reliably; with a corner left to the lengths the spacing could not be edited
-        return {learnt[i] for i in _search(sketch, first_new, ("Equal", "Parallel")) if i in learnt}
-    gone = drop_redundant(sketch, first_new) or []
-    if spacing_name and (gap_ids or turn_ids):
+        return {learnt[i] for i in _search(sketch, first_new, LEARNT) if i in learnt}
+    gone = drop_redundant(sketch, first_new, DROPPABLE_RIGID if rigid else DROPPABLE) or []
+    if spacing_name and gap_ids:
         import bisect
         gone = sorted(gone)
         hidden = []
@@ -535,24 +744,18 @@ def make_pattern(sketch, entities, centre, count, total_deg, equal=True, reverse
                 sketch.setExpression(".Constraints[%d]" % j, ".Constraints.%s" % spacing_name)
             except Exception as _fw_err:
                 _fw_log("sketchpattern.py:gap expression", _fw_err)
-        for i in turn_ids:
-            if i in gone:
-                continue
-            try:
-                j = i - bisect.bisect_left(gone, i)
-                # a copy's turn is a hidden follower of the spacing, like the other gaps
-                sketch.renameConstraint(j, _free_name(sketch, "%s_t%d" % (spacing_name, j)))
-                hidden.append(j)
-                sketch.setExpression(".Constraints[%d]" % j, ".Constraints.%s" % spacing_name)
-            except Exception as _fw_err:
-                _fw_log("sketchpattern.py:rigid turn", _fw_err)
         if hidden:
             try:
                 sketch.setVirtualSpace(hidden, True)
             except Exception as _fw_err:
                 _fw_log("sketchpattern.py:gap hide", _fw_err)
     _helpers.hide_new(sketch, _first_geo)
+    patternties.hide(sketch, names)
     sketch.solve()
+    if rigid and _redundant(sketch):
+        # the turns, now read from the spacing's expression, can show one more relation to be spare
+        _delete_many(sketch, _search(sketch, first_new, DROPPABLE_RIGID))
+        sketch.solve()
     return [sorted(m.values()) for m in instances]
 
 
@@ -562,6 +765,7 @@ class CircularPatternPage(sketchtoolpm.ToolPage):
     PIXMAP = "Sketcher_Rotate"
     TRANSACTION = "Circular Sketch Pattern"
     KIND = "circular"
+    LOOK_PICKED = LOOK_NEW = True
     STATE = ("cx", "cy", "reverse", "count", "angle", "equal", "dim_radius", "dim_spacing", "show_count")
 
     def build(self):
@@ -658,16 +862,24 @@ class CircularPatternPage(sketchtoolpm.ToolPage):
         self._filling = False
         self.observer = sketchtoolpm.PickObserver(self)
         Gui.Selection.addObserver(self.observer)
-        for sub in relationspm.picked_subs(self.sketch):
-            self.picked(sub)
+        self._filling = True        # one preview of all the picks, not one after each
+        try:
+            for sub in relationspm.picked_subs(self.sketch):
+                self.picked(sub)
+        finally:
+            self._filling = False
+        if self.entities:
+            self.changed()
         from .sketchmove import _FreeClick
         self.free = _FreeClick(self)          # clicks in the view while Instances to Skip is active
         _from_edit(self)
 
-    def remake(self, rec):
-        st = rec["state"]
-        make_pattern(self.sketch, rec["seed"], (st["cx"], st["cy"]), st["count"], st["angle"], st["equal"],
-                     st["reverse"], st["dim_radius"], st["dim_spacing"], [tuple(k) for k in st.get("skip", [])])
+    def begin(self):
+        was = self._open
+        super().begin()
+        if not was:
+            from . import patternedit
+            patternedit.take_out(self)
 
     # --- Instances to Skip (as Linear Pattern) ----------------------------------------------------
     def eventFilter(self, obj, event):
@@ -723,7 +935,9 @@ class CircularPatternPage(sketchtoolpm.ToolPage):
         self.centre_box.clear()
         self.centre_box.addItem(name)
         # fix305: known before Center X/Y change, so the pattern their change makes goes round this point
-        self.centre_point = (g, pos, q.x, q.y) if g >= 0 or g <= -3 else None
+        from . import patternedit
+        g = patternedit.outside(self, g)
+        self.centre_point = (g, pos, q.x, q.y) if g is not None and (g >= 0 or g <= -3) else None
         self.cx.setValue(q.x)
         self.cy.setValue(q.y)
         self._centre_on(False)
@@ -801,11 +1015,6 @@ class CircularPatternPage(sketchtoolpm.ToolPage):
             self._fill_skip()
             self.changed()
 
-    def reject(self):
-        super().reject()
-        from . import patternedit
-        patternedit.restore(self)
-
     def _number(self, g, value, suffix, low, high, tip):
         box = unitbox.UnitSpinBox(g.body)
         box.setRange(low, high)
@@ -828,24 +1037,26 @@ class CircularPatternPage(sketchtoolpm.ToolPage):
             g, pos = (item.geo, item.pos) if item.pos in (1, 2, 3) else anchor(self.sketch, item.geo)
             self.point_picked(self.sketch.getPoint(g, pos), item)      # Instances to Skip
             return
-        if item is None or item.geo < 0 or item.geo in self.entities:
+        from . import patternedit
+        geo = patternedit.outside(self, item.geo) if item is not None else None
+        if geo is None or geo < 0 or geo in self.entities:
             return
         if self.instances and item.geo >= self._base:
             return          # a copy: not a pattern entity
         if item.pos not in (relationspm.NONE,) and dimtools._kind(self.sketch.Geometry[item.geo]) != "point":
             return          # an end point: pick the entity itself
-        self.entities.append(item.geo)
+        self.entities.append(geo)
         self.list.addItem(_entity_name(self.sketch, item.geo))
         self.changed()
 
     def selection_changed(self):
         pass
 
-    def undo_work(self):
-        super().undo_work()
+    def undo_work(self, refresh=True):
+        super().undo_work(refresh)
         orig = getattr(self, "_original", None)
-        if orig is None:
-            return
+        if orig is None or getattr(self, "_edit_record", None) is not None:
+            return              # (editing: the old pattern is back, see patternedit.take_out)
         sk = self.sketch
         try:
             extra = list(range(orig[0], len(sk.Geometry)))
@@ -901,18 +1112,24 @@ class CircularPatternPage(sketchtoolpm.ToolPage):
     def changed(self, *args):
         if self._filling:
             return
-        self.undo_work()
+        from . import patternedit
+        self.undo_work(refresh=not self.entities or patternedit.unchanged(self))      # else the new preview draws it
         self._show_polar()
         self.instances = []
         if not self.entities:
             self.callout.setText("")
             self._show_view_callout()
             return
+        if patternedit.unchanged(self):
+            self.show_note("")
+            self._show_counts()     # the pattern in the sketch is the one the page shows
+            return
         self.begin()
         self._base = len(self.sketch.Geometry)
         try:
-            self.instances = make_pattern(self.sketch, self.entities, (self.cx.value(), self.cy.value()),
-                                          self.count.value(), self.angle.value(), self.equal.isChecked(),
+            self.instances = make_pattern(self.sketch, self.entities,
+                                          (patternedit.value(self, "cx"), patternedit.value(self, "cy")),
+                                          self.count.value(), patternedit.value(self, "angle"), self.equal.isChecked(),
                                           self.reverse.isChecked(), self.dim_radius.isChecked(),
                                           self.dim_spacing.isChecked(),
                                           [k for k in self.skip if k[0] < self.count.value()],
@@ -920,9 +1137,12 @@ class CircularPatternPage(sketchtoolpm.ToolPage):
         except Exception as error:
             self.show_note("Could not pattern: %s" % error, True)
             return
-        sketchtoolpm._refresh(self.sketch)
+        sketchtoolpm.settle(self.sketch, True)      # make_pattern ends with a solve
         bad = list(self.sketch.ConflictingConstraints) + list(self.sketch.RedundantConstraints)
         self.show_note("The pattern over-defines the sketch." if bad else "", bool(bad))
+        self._show_counts()
+
+    def _show_counts(self):
         spacing = _spacing(self.count.value(), self.angle.value(), self.equal.isChecked())
         self.callout.setText("Instances: %d   Spacing: %s°" % (self.count.value(), _num(spacing))
                              if self.show_count.isChecked() else "")
@@ -964,6 +1184,8 @@ class CircularPatternPage(sketchtoolpm.ToolPage):
 
     def finish(self):
         from . import patternedit
+        if patternedit.unchanged(self):
+            return
         patternedit.remember(self)
         p = _params()
         p.SetInt("Instances", self.count.value())
@@ -1006,6 +1228,7 @@ def _from_edit(page):
         patternedit.apply_state(page, rec)
     finally:
         page._filling = False
+    patternedit.opened(page, rec)
     page.changed()
 
 

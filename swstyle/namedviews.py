@@ -38,7 +38,7 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
-from . import paths
+from . import paths, viewpixel
 
 NAMED = "SWNamedViews"
 TURN = "SWStandardViews"
@@ -314,7 +314,7 @@ def fit_when_turned(view):
             from .cleanopen import view_alive      # rcmenus pkg270: the view may be gone or hidden by now
             if not view_alive(view):
                 return
-            view.fitAll()
+            viewpixel.fit(view)
         except Exception as _fw_err:
             _fw_log("namedviews.py:301", _fw_err)
     QtCore.QTimer.singleShot(max(0, turn) + 60, fit)

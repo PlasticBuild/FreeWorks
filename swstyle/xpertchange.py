@@ -116,8 +116,8 @@ def _repoint_children(feature, old_shape, target, skip=()):
             continue
         subs = []
         for sub in base[1]:
-            name = sub.split(".")[-1].lstrip("?") if sub else ""
-            got = _carry(old_shape, name, target.Shape) if name else None
+            name = sub.split(".")[-1] if sub else ""
+            got = _carry(old_shape, name, target.Shape) if name and not name.startswith("?") else None    # lost stays lost
             subs.append(got or sub)
         try:
             child.Base = (target, subs)

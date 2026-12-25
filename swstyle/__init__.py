@@ -6,6 +6,13 @@
 from . import bundle as _bundle
 _bundle.install(__name__, __path__[0])
 
+# names FreeCAD 27.2 takes away: put back where they are gone, before anything of ours uses them (see fcnames.py)
+try:
+    from . import fcnames as _fcnames
+    _fcnames.install()
+except Exception as _fw_err:
+    print("FreeWorks: fcnames: %r" % (_fw_err,))
+
 # shibfix-1217: QTimer.singleShot(ms, callable) through timers Qt never deletes (see safetimer.py)
 try:
     from . import safetimer as _safetimer
@@ -33,3 +40,17 @@ try:
     _holdguard.install()
 except Exception as _fw_err:
     print("FreeWorks: holdguard: %r" % (_fw_err,))
+
+# an object brought back by Undo keeps following its equations (see exprlinks.py)
+try:
+    from . import exprlinks as _exprlinks
+    _exprlinks.install()
+except Exception as _fw_err:
+    print("FreeWorks: exprlinks: %r" % (_fw_err,))
+
+# a part closed after Cancel in a drawing of it does not crash FreeCAD (see closelinks.py)
+try:
+    from . import closelinks as _closelinks
+    _closelinks.install()
+except Exception as _fw_err:
+    print("FreeWorks: closelinks: %r" % (_fw_err,))

@@ -234,7 +234,7 @@ def convert(box, doc=None, precision=None):
     def text_from_value(v):
         if not state["on"]:
             if real_suffix() in ANGLE_SUFFIXES:
-                return "%.*f" % (angle_decimals(doc), v)
+                return _shown(v, angle_decimals(doc))
             return _shown(v, state["dec"])
         places = digits
         if sketch and state["power"] == 1:
@@ -319,6 +319,7 @@ def convert(box, doc=None, precision=None):
         real_set_suffix(shown)
 
     _track_input(box)
+    reselect = _number_selected(box)
     blocked = box.blockSignals(True)
     try:
         v = box.value()
@@ -337,6 +338,8 @@ def convert(box, doc=None, precision=None):
             box.setSingleStep(state["step"] * 0.1 * k)    # 0.1 in a step, as 1 mm was
         real_set_suffix(fixed_suffix(power))
         box.setValue(v)
+        if reselect:
+            box.selectAll()
     finally:
         box.blockSignals(blocked)
     try:
@@ -481,6 +484,34 @@ def _places(doc, kind, cache=None):
     return n
 
 
+_QUANTITY = re.compile(r"^(-?\d+(?:([.,])(\d+))?)(\s?)([^\d\s.,]+)$")
+
+
+def halves_up(box, text):
+    """The text of a FreeCAD quantity field with its number rounded as everywhere else on the page. FreeCAD rounds an
+    exact half to the even digit: a depth of 10.125 read 10.12 in the box and 10.13 on its label. Display only, the
+    field keeps its value; pmkeys.fc_text_back puts FreeCAD's own text back before the field reads it again."""
+    m = _QUANTITY.match(text or "")
+    if m is None:
+        return text
+    try:
+        number, point, digits, gap, unit_text = m.groups()
+        finest = places = len(digits or "")
+        from . import unitspage
+        if unit_text in ("°", "deg") and not box.property("fw_bare_units") and places == unitspage.decimals():
+            # FreeCAD writes an angle with the Length decimals
+            places = _places(App.ActiveDocument, "angle")
+            finest = min(places, finest)
+        value = float(box.property("rawValue")) / App.Units.Quantity("1 " + unit_text).Value
+        new = _shown(value, places, converted=True)
+        if abs(float(new) - float(number.replace(",", "."))) > 1.5 * 10 ** -finest:
+            return text         # not this value's text
+        return new.replace(".", point or ".") + gap + unit_text
+    except Exception as _fw_err:
+        _fw_log("pmlength.py:halves_up", _fw_err)
+        return text
+
+
 def fine_places(value, factor, minimum):
     """Keep tiny drills and fractional sizes distinct in boxes and tables."""
     for n in range(minimum, 8):
@@ -519,6 +550,13 @@ def _shown(v, dec, *, converted=False):
             pass
     text = "%.*f" % (places, value)
     return text[1:] if text.startswith("-") and not text.strip("-0.") else text
+
+
+def _number_selected(box):
+    """The page gave this box the focus with its number selected, before the box was converted. The new text moves
+    that selection to the unit: a 6 typed over 10.00mm then gave 10.006. The caller selects the number again."""
+    edit = box.lineEdit()
+    return edit.hasSelectedText() and edit.selectedText() in (edit.text(), box.cleanText())
 
 
 def _track_input(box):
@@ -574,7 +612,7 @@ def convert_angle(box, doc=None, precision=None, *, sketch=False):
             return _shown(v, n) + "deg"
         now = real_suffix()
         if now in ANGLE_SUFFIXES:
-            return "%.*f" % (n, v)
+            return _shown(v, n)
         if now in SHOWN_UNITS:
             return _shown(v, n)
         return QtCore.QLocale().toString(float(v), "f", box.decimals())   # the page turned it to another kind
@@ -625,6 +663,7 @@ def convert_angle(box, doc=None, precision=None, *, sketch=False):
 
     box._refresh_document_units = refresh
     _track_input(box)
+    reselect = _number_selected(box)
     blocked = box.blockSignals(True)
     try:
         v = box.value()
@@ -637,6 +676,8 @@ def convert_angle(box, doc=None, precision=None, *, sketch=False):
         box.validate = validate
         box.setValue(v)
         box.setSuffix(real_suffix())        # the text again, with the decimals
+        if reselect:
+            box.selectAll()
     finally:
         box.blockSignals(blocked)
     return True

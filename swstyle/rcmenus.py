@@ -57,7 +57,7 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
-from . import contextbar, events, paths
+from . import contextbar, events, paths, viewpixel
 from .widgets import alive
 
 Qt = QtCore.Qt
@@ -820,8 +820,7 @@ def _eased_zoom(box):
             cam = view.getCameraNode()
             pad = max(box.DiagonalLength * 0.15, 1.0)
             vb = coin.SbBox3f(box.XMin - pad, box.YMin - pad, box.ZMin - pad, box.XMax + pad, box.YMax + pad, box.ZMax + pad)
-            vp = view.getViewer().getSoRenderManager().getViewportRegion()
-            cam.viewBoundingBox(vb, vp.getViewportAspectRatio(), 1.0)
+            cam.viewBoundingBox(vb, 1.0, 1.0)       # right for every shape of view: FreeCAD widens what a tall one shows itself
         return camanim.animate_change(fit)
     except Exception as _fw_err:
         App.Console.PrintLog("zoom to selection, eased: %s\n" % _fw_err)
@@ -841,7 +840,7 @@ def zoom_box(box):
     if _eased_zoom(box):
         return
     if box is None:
-        Gui.runCommand("Std_ViewFitSelection", 0)
+        viewpixel.fit_selection()
         return
     try:
         from pivy import coin
@@ -849,11 +848,10 @@ def zoom_box(box):
         cam = view.getCameraNode()
         pad = max(box.DiagonalLength * 0.15, 1.0)
         vb = coin.SbBox3f(box.XMin - pad, box.YMin - pad, box.ZMin - pad, box.XMax + pad, box.YMax + pad, box.ZMax + pad)
-        vp = view.getViewer().getSoRenderManager().getViewportRegion()
-        cam.viewBoundingBox(vb, vp.getViewportAspectRatio(), 1.0)
+        cam.viewBoundingBox(vb, 1.0, 1.0)
     except Exception as error:
         App.Console.PrintLog("FreeCAD: zoom to selection: %s\n" % error)
-        Gui.runCommand("Std_ViewFitSelection", 0)
+        viewpixel.fit_selection()
 
 
 def selection_tools_menu(more=False):
@@ -2721,16 +2719,8 @@ def select_other_hide(action):
     if body is None or getattr(body, "ViewObject", None) is None:
         return False
     doc = body.Document
-    doc.openTransaction("Hide")
-    try:
-        body.ViewObject.Visibility = False
-    except BaseException:
-        try:
-            doc.abortTransaction()
-        except Exception:
-            pass
-        raise
-    doc.commitTransaction()
+    from . import swkeys as keys
+    keys.set_visible(body, False)
     _select_other_hidden.append((doc.Name, body.Name))
     if hover is not None:
         hover.hidden.append((doc.Name, body.Name))     # Ctrl+Shift+Tab in the view shows these too
@@ -2745,16 +2735,8 @@ def select_other_show_last():
         obj = doc.getObject(name) if doc is not None else None
         if obj is None or obj.ViewObject is None:
             continue
-        doc.openTransaction("Show")
-        try:
-            obj.ViewObject.Visibility = True
-        except BaseException:
-            try:
-                doc.abortTransaction()
-            except Exception:
-                pass
-            raise
-        doc.commitTransaction()
+        from . import swkeys as keys
+        keys.set_visible(obj, True)
         _swk, hover = _hover_keys()
         if hover is not None:
             hover.hidden = [h for h in hover.hidden if h != (doc_name, name)]

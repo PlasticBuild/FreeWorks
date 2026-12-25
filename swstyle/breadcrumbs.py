@@ -190,7 +190,7 @@ def chain():
                         picked=kind == "body"))
     second, under = None, None
     if kind in ELEMENTS:
-        owner = contextbar.owner_feature(obj, sub)
+        owner = contextbar.picked_feature(obj, sub)
         if owner is not None and owner.TypeId != BODY:
             row.append(Item("feature", owner, "", feature_icon(owner), _label(owner), _label(owner)))
             under = len(row) - 1

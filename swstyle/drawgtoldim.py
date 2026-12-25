@@ -17,7 +17,7 @@ On:
   sheet tick it goes back there when the dimension's text or view moved. A frame whose dimension was deleted
   stays where it is, no longer attached.
 
-Off by default until the PC check passes: Preferences parameter "GtolAttachDimension" (Mod/FreeWorks/Drawings) =
+On by default. Switch: Preferences parameter "GtolAttachDimension" (Mod/FreeWorks/Drawings) =
 True, read live (off: clicks place frames as before; frames already attached keep following). install()
 (drawannot calls it when it loads) wraps GeometricTolerancePanel.build and sheet_click, and drawattach.follow_scale.
 """
@@ -45,7 +45,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 

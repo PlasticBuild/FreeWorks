@@ -115,6 +115,7 @@ def _clear(obj, index, size):
     obj.delGeometries([p])
 
 
+_FACTOR = re.compile(r"^\d+ \* ")         # a sketch pattern's copy k turns by k times the spacing
 _FOLLOWER = re.compile(r"^\.Constraints\.(([A-Za-z_][A-Za-z0-9_]*)_t\d+)$")
 
 
@@ -131,7 +132,7 @@ def _followers(obj, dangling=False):
     names = {c.Name for c in obj.Constraints if c.Name} if dangling else None
     for path, expr in engine:
         m = _FOLLOWER.match(path)
-        if not m or m.group(2).startswith("Offset") or expr.strip() != ".Constraints." + m.group(2):
+        if not m or m.group(2).startswith("Offset") or _FACTOR.sub("", expr.strip()) != ".Constraints." + m.group(2):
             continue
         if dangling and (m.group(2) in names or m.group(1) not in names):
             continue

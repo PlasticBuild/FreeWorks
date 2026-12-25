@@ -4,14 +4,14 @@
 Model Items (Annotations) gets a "Cosmetic thread callouts" row under "Cosmetic threads", as SolidWorks lists it.
 On, each cosmetic thread of the model that a destination view sees (end on, or from the side) gets its callout
 (the thread's own Thread callout text, e.g. "M10x1.5 - 6H" or "1/4-20 UNC - 2A", with the depth when it is
-blind) as a note with a leader to the thread: end on, to the thread's circle at its upper right; from the side,
+blind, in the drawing's length unit) as a note with a leader to the thread: end on, to the thread's circle at its upper right; from the side,
 to the middle of the thread's outer line. The note is a FreeCAD note like any other (picked, it opens the Note
 PM; it is attached to its view and moves with it). Eliminate duplicates (on) puts each thread's callout on the
 sheet once, in the first view that sees it. A thread with "With thread callout" off has no callout to put.
 
 Before this Model Items drew the cosmetic threads' lines only; their callouts never reached the drawing.
 
-Off by default until the PC check passes: Preferences parameter "CosmeticThreadCallouts" (Mod/FreeWorks/Drawings)
+On by default. Switch: Preferences parameter "CosmeticThreadCallouts" (Mod/FreeWorks/Drawings)
 = True, read when the Model Items PM opens (off: the row is not shown). install() (drawannot calls it when it
 loads) wraps ModelItemsPanel's build and bring_in.
 
@@ -45,7 +45,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -82,24 +82,23 @@ def thread_callouts(DA, page, views, eliminate_duplicates=True):
         if eliminate_duplicates else set()
     made = []
     for view in views:
-        for o in DA._model_objects(view):
-            text = str(getattr(o, "Callout", "") or "").strip()
-            info = getattr(o, "ThreadInfo", "")
+        for o, t in DA.shown_threads(view):
+            text = shown_text(page.Document, o)
+            info = o.ThreadInfo
             key = "threadcallout:%s#%s" % (o.Document.Name, o.Name)
-            if not text or not info or key in seen:
+            if not text or key in seen:
                 continue
             try:
-                t = json.loads(info)
                 p3 = leader_point(DA, view, t)
             except Exception as error:
                 _fw_log("drawthreadcallout thread", error)
                 continue
             if p3 is None:
                 continue
-            tip = DA._sheet(view, p3)
+            tip = DA.shown_sheet(view, p3)
             at = (tip[0] + OFFSET, tip[1] + OFFSET)
             fmt = {"align": "Left", "angle": 0.0, "size": DA.TEXT_SIZE, "border": "None"}
-            body, reach = DA.note_svg(text, at, tip, "Filled arrow", **fmt)
+            body, reach = DA.note_svg(text, at, tip, "Filled arrow", doc=page.Document, **fmt)
             s = DA.svg_symbol(page, "Note", body, reach, at, "Note%d" % (1 + len(
                 [n for n in doc.Objects if getattr(n, "SWAnnotation", "") == "Note"])), "Note")
             s.addProperty("App::PropertyString", "SWText", "FreeCAD", "note text")
@@ -126,52 +125,71 @@ def thread_callouts(DA, page, views, eliminate_duplicates=True):
 LINK = "SWThreadCallout"            # "document#object" of the thread
 LINK_VIEW = "SWThreadCalloutView"   # the view its leader is in
 LINK_INFO = "SWThreadCalloutInfo"   # the thread's ThreadInfo when the leader was placed
-LINK_TEXT = "SWThreadCalloutText"   # the thread's callout when the note last took it
+LINK_TEXT = "SWThreadCalloutText"   # the thread's callout (in millimetres) when the note last took it
+LINK_SHOWN = "SWThreadCalloutShown" # the text the note was given then, in the drawing's unit
+
+
+def shown_text(doc, thread):
+    """The thread's callout in the length unit of the drawing doc, with two decimals as its hole callouts have."""
+    from . import drawannot, holethreads
+    return holethreads.words(thread, drawannot._drawing_factor(doc), 2)
 
 
 def link(note, thread, view, info):
     for name, doc in ((LINK, "the cosmetic thread this callout follows"), (LINK_VIEW, "the view of its leader"),
                       (LINK_INFO, "the thread's place when the leader was set"),
                       (LINK_TEXT, "the thread's callout the note last took")):
-        if name not in note.PropertiesList:
-            note.addProperty("App::PropertyString", name, "FreeCAD", doc)
-            try:
-                note.setPropertyStatus(name, "Hidden")
-            except Exception as error:
-                _fw_log("drawthreadcallout hide", error)
+        _add(note, name, doc)
     setattr(note, LINK, "%s#%s" % (thread.Document.Name, thread.Name))
     setattr(note, LINK_VIEW, view.Name)
     setattr(note, LINK_INFO, info)
-    setattr(note, LINK_TEXT, str(getattr(thread, "Callout", "") or "").strip())
+    _took(note, thread)
+
+
+def _add(note, name, doc):
+    if name not in note.PropertiesList:
+        note.addProperty("App::PropertyString", name, "FreeCAD", doc)
+        try:
+            note.setPropertyStatus(name, "Hidden")
+        except Exception as error:
+            _fw_log("drawthreadcallout hide", error)
+
+
+def _took(note, thread):
+    """Remembers what the note shows of its thread now."""
+    from . import holethreads
+    _add(note, LINK_SHOWN, "the text the note last took")
+    setattr(note, LINK_TEXT, holethreads.plain(thread))
+    setattr(note, LINK_SHOWN, note.SWText)
 
 
 def thread_of(note):
-    doc_name, _sep, name = str(getattr(note, LINK, "") or "").partition("#")
-    try:
-        doc = App.getDocument(doc_name)
-    except Exception:
-        return None
-    return doc.getObject(name) if doc is not None else None
+    from . import drawmodeldocs, holethreads
+    key = str(getattr(note, LINK, "") or "")
+    return holethreads.find(drawmodeldocs.find(note.Document, key)[0], key.partition("#")[2])
 
 
 def follow(DA, note):
     """The note rewritten from its thread (its callout text, its leader at the thread). True when it changed."""
-    import json
     thread = thread_of(note)
     if thread is None:
         return False
-    text = str(getattr(thread, "Callout", "") or "").strip()
+    from . import holethreads
+    text = shown_text(note.Document, thread)
     info = getattr(thread, "ThreadInfo", "") or ""
     changed = False
-    if text and text != getattr(note, LINK_TEXT, ""):
+    taken = getattr(note, LINK_TEXT, "")
+    own = note.SWText == getattr(note, LINK_SHOWN, taken)       # no text typed over it
+    if text and (holethreads.plain(thread) != taken or (own and text != note.SWText)):
         note.SWText = text                  # the thread changed: its new callout (text typed over it is replaced)
-        setattr(note, LINK_TEXT, text)
+        _took(note, thread)                 # or only the drawing's unit did: typed text stays
         changed = True
     if info and info != getattr(note, LINK_INFO, ""):
         view = note.Document.getObject(getattr(note, LINK_VIEW, "") or "")
-        p3 = leader_point(DA, view, json.loads(info)) if view is not None else None
+        shown = next(DA.shown_threads(view, [thread]), None) if view is not None else None
+        p3 = leader_point(DA, view, shown[1]) if shown is not None else None
         if p3 is not None:
-            tip = DA._sheet(view, p3)
+            tip = DA.shown_sheet(view, p3)
             dx, dy = tip[0] - note.SWTip.x, tip[1] - note.SWTip.y
             note.SWTip = App.Vector(tip[0], tip[1], 0)
             note.X, note.Y = float(note.X) + dx, float(note.Y) + dy

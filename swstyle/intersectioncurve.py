@@ -25,6 +25,7 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
 from . import contextbar, convertentities as CE, sketchtoolpm
+from .fwsketch import frames
 
 TITLE = "Intersection Curve"
 COMMAND = "SWStyle_IntersectionCurve2D"
@@ -107,6 +108,8 @@ def intersect(sketch, obj, sub):
     plain = 0
     for s in subs:
         try:
+            if CE.reads_off(sketch, obj):
+                raise ValueError
             sketch.addExternal(obj.Name, s, True, True)    # defining, intersection (FreeCAD 1.1)
         except TypeError:
             sketch.addExternal(obj.Name, s)
@@ -187,11 +190,12 @@ def _plain_section(sketch, obj, sub):
     link a Body's sketch to an object outside the Body)."""
     import Part
     try:
-        shape = obj.Shape.getElement(sub) if sub else obj.Shape
+        shape = frames.in_document(obj, obj.Shape.getElement(sub) if sub else obj.Shape)
         pl = sketch.getGlobalPlacement()
         bb = shape.BoundBox
         size = 4 * max(bb.DiagonalLength, 1.0)
-        plane = Part.makePlane(size, size, App.Vector(-size / 2, -size / 2, 0))
+        mid = pl.inverse().multVec(bb.Center)       # round the shape: far from the sketch's origin the curve came out cut off
+        plane = Part.makePlane(size, size, App.Vector(mid.x - size / 2, mid.y - size / 2, 0))
         plane.Placement = pl.multiply(plane.Placement)
         edges = shape.section(plane).Edges
     except Exception as _fw_err:

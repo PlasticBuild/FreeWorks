@@ -36,7 +36,7 @@ PICK = 2.0          # mm on the sheet
 # The drawing's Cosmetic Thread PM with the part feature's Thread class (ANSI Inch) and With thread callout rows, as
 # SOLIDWORKS's PM has them: the class goes into the callout, and the thread is made with or without its callout.
 # Off: the PM as before (the class from the standard, always a callout).
-THREAD_CLASS_ROWS = False
+THREAD_CLASS_ROWS = True
 THREAD_CLASSES = ("", "1B", "2B", "3B", "1A", "2A", "3A")
 
 
@@ -45,12 +45,12 @@ def class_shown(standard):
     return THREAD_CLASS_ROWS and standard == "ANSI Inch"
 
 
-def callout_text(ct, standard, name, internal, end, length, other, thread_class="", with_callout=True):
-    """The PM's Thread Callout text: the part feature's own callout (blank without a callout)."""
+def callout_text(ct, standard, name, internal, end, length, other, thread_class="", with_callout=True, written=None):
+    """The PM's Thread Callout text: the part feature's own callout (blank without a callout). written(mm): a length."""
     if THREAD_CLASS_ROWS and not with_callout:
         return ""
     cls = thread_class if class_shown(standard) else ""
-    return ct.callout(standard, name, internal, end, length, other, cls)
+    return ct.callout(standard, name, internal, end, length, other, cls, length=written)
 
 
 def feature_values(values, thread_class, with_callout):
@@ -72,23 +72,25 @@ def model_edge(view, centre, radius):
     """The part edge behind a circle of the view (geometry centre, radius): (object, "EdgeN") of the circle seen
     end on, the one nearest the viewer when a hole has two; None if there is none."""
     d, x, y = D.view_frame(view)
-    best = None
+    best, middle = None, DA._shown_centre(view)
     for o in DV.source_shapes(view):
         holder = o
         try:
             if o.TypeId == "PartDesign::Body" and o.Tip is not None:
                 holder = o.Tip
-            sh = holder.Shape
+            sh = DA.shown_shape(holder)
         except Exception:
             continue
         for n, e in enumerate(sh.Edges):
+            if e.Degenerated:       # the pole of a ball-shaped corner: no length and no curve
+                continue
             c = getattr(e, "Curve", None)
             if type(c).__name__ != "Circle" or abs(c.Radius - radius) > 1e-4:
                 continue
             ax = V(c.Axis)
             if abs(abs(ax.dot(d)) - 1) > 1e-6:
                 continue
-            g = DA._project(view, V(c.Center))
+            g = DA.shown_point(view, V(c.Center), middle)
             if math.hypot(g.x - centre[0], g.y - centre[1]) > 1e-3:
                 continue
             depth = V(c.Center).dot(d)
@@ -267,7 +269,8 @@ class CosmeticThreadPanel(D._Panel):
             other = (found[0] if g["internal"] else found[0] - 1.0825318 * found[1]) if found else 0.0
         self.callout.setText(callout_text(ct, std, self.size.currentText(), g["internal"], self.end.currentText(),
                                           g["length"], other, self.thread_class.currentText(),
-                                          self.with_callout.isChecked()))
+                                          self.with_callout.isChecked(),
+                                          ct.written(DA._drawing_factor(self.doc), 2)))    # as the note will say it
         self.say("OK adds the thread to %s." % self.edge[1].Document.Label)
 
     # ---- picking

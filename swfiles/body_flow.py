@@ -96,6 +96,17 @@ def new_body_tool(feature):
     return tool
 
 
+def boss_of(feature):
+    """The boss a new body is made from: its BaseFeature, or what that stands on. After an edit FreeWorks puts a hidden
+    "Merge result" step (swstyle.multibody) behind a boss that follows overlapping bodies, and that step is then the
+    BaseFeature."""
+    boss, seen = feature.BaseFeature, set()
+    while boss is not None and not hasattr(boss, "AddSubShape") and boss.Name not in seen:
+        seen.add(boss.Name)
+        boss = getattr(boss, "BaseFeature", None)
+    return boss
+
+
 class AddBody:
     """SOLIDWORKS 'Merge result' off: the bodies before the boss plus the boss as a body of its own.
     BaseFeature is the boss (built on the tree as usual, so up-to-next ends still find their faces);
@@ -109,7 +120,7 @@ class AddBody:
         feature.Proxy = self
 
     def execute(self, feature):
-        boss, previous = feature.BaseFeature, feature.Previous
+        boss, previous = boss_of(feature), feature.Previous
         if boss is None:
             feature.Shape = Part.Shape()
             raise ValueError("New body: the boss is missing")
@@ -122,6 +133,77 @@ class AddBody:
 
     def loads(self, _state):
         pass
+
+
+class JoinBody(AddBody):
+    """A boss on several bodies that touch each other: it joins the bodies it stands on, and the others stay as they
+    were. PartDesign's own fuse makes one solid of everything that touches."""
+
+    def execute(self, feature):
+        boss, previous = boss_of(feature), feature.Previous
+        if boss is None or previous is None:
+            feature.Shape = Part.Shape()
+            raise ValueError("Join bodies: the boss or the feature before it is missing")
+        tool = joined = new_body_tool(boss)
+        others = []
+        for body in solids_of(previous.Shape):
+            if body.distToShape(tool)[0] < 1e-6:
+                both = joined.fuse(body)
+                if len(both.Solids) <= len(joined.Solids):
+                    joined = self._faces_merged(both)
+                    continue
+            others.append(body)
+        feature.Shape = Part.makeCompound(others + solids_of(joined))
+
+    @staticmethod
+    def _faces_merged(both):
+        """The joined body with the faces that run on merged into one, or as it is when FreeCAD can't: merging two
+        pieces of one cylinder can fail, or leave a corner 0.7 mm wide."""
+        try:
+            merged = both.copy().removeSplitter()
+            wide = max(0.01, 10 * both.getTolerance(1, Part.Vertex))
+            good = len(merged.Solids) == len(both.Solids) and merged.getTolerance(1, Part.Vertex) <= wide
+        except Exception:
+            return both
+        return merged if good else both
+
+
+class PatternBodies(AddBody):
+    """A pattern of features that work on one of several bodies: that body has the copies, and the others stay as they were.
+    PartDesign's pattern makes one solid of everything that touches (Limitador de torque: a fillet of the hub is copied, and
+    five bodies of the clutch melt)."""
+
+    def execute(self, feature):
+        pattern, previous = feature.BaseFeature, feature.Previous
+        if pattern is None or previous is None:
+            feature.Shape = Part.Shape()
+            raise ValueError("Pattern bodies: the pattern or the feature before it is missing")
+        steps = [(solids_of(seed.BaseFeature.Shape), solids_of(seed.Shape))
+                 for seed in seeds_of(pattern) if getattr(seed, "BaseFeature", None) is not None]
+        bodies = solids_of(previous.Shape)
+        others = [body for body in bodies if steps and all(_twin(body, a) and _twin(body, b) for a, b in steps)]
+        whole = pattern.Shape
+        if len(bodies) != len(others) + 1 or not others:
+            raise ValueError("Pattern bodies: the pattern works on more than one body")
+        for body in others:
+            if abs(body.cut(whole).Volume) > 1e-6 * body.Volume:
+                raise ValueError("Pattern bodies: the pattern reaches into another body")
+        rest = whole.cut(others)
+        if not rest.Solids or abs(rest.Volume + sum(body.Volume for body in others) - whole.Volume) > 1e-6 * whole.Volume:
+            raise ValueError("Pattern bodies: the bodies can't be told apart")
+        feature.Shape = Part.makeCompound(solids_of(JoinBody._faces_merged(rest)) + others)
+
+
+def seeds_of(pattern):
+    """The features that a pattern copies. OK on the pattern's page can put FreeWorks' own pattern in the place of FreeCAD's,
+    and that one keeps them in Features."""
+    return list(getattr(pattern, "Originals", None) or getattr(pattern, "Features", None) or [])
+
+
+def _twin(body, bodies):
+    """True when the same solid is among bodies."""
+    return any(abs(body.Volume - other.Volume) < 1e-7 * body.Volume and len(body.Faces) == len(other.Faces)
+               and (body.CenterOfMass - other.CenterOfMass).Length < 1e-6 for other in bodies)
 
 
 def feature_piece(feature):

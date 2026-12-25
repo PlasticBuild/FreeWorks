@@ -28,6 +28,8 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
 from . import drawings as D
+from . import drawleaderstay
+from . import symbolbox
 from .drawtdtools import MENU as TD_MENU     # the FreeCAD drawing tools SolidWorks has no button for
 
 PARAM = "User parameter:BaseApp/Preferences/Mod/FreeWorks/Drawings"
@@ -56,13 +58,12 @@ def update_all_views(page):
         drawdocprops.release(doc)          # sheets held on open (auto-update off) follow again
     except Exception as _fw_err:
         _fw_log("drawmenus.py:58", _fw_err)
-    n = 0
-    for o in doc.Objects:
-        if o.isDerivedFrom("TechDraw::DrawViewPart"):
-            o.touch()
-            n += 1
+    from . import drawviews
+    views = [o for o in doc.Objects if o.isDerivedFrom("TechDraw::DrawViewPart")]
+    for o in views + drawviews.old_shapes(views):
+        o.touch()
     doc.recompute()
-    return n
+    return len(views)
 
 
 # =========================================================================== View
@@ -74,7 +75,7 @@ DISPLAY = {"FreeWorks_DrawDisplayWireframe": "Wireframe", "FreeWorks_DrawDisplay
 # View > Display on a drawing, as SOLIDWORKS: views whose Display Style says Use parent style follow their parent's new
 # style (and their own children that do too), and a picked child given a style of its own stops using its parent's.
 # Off: only the views picked (else all the sheet's) change; children keep the style they had.
-DISPLAY_FOLLOWS_PARENT = False
+DISPLAY_FOLLOWS_PARENT = True
 
 
 def style_targets(views, picked, parent_of, children_of, uses_parent):
@@ -194,14 +195,11 @@ def sheet_dxf(page):
     """The sheet as DXF text, as File > Save As DXF writes it."""
     import os
     import tempfile
-    import TechDraw
-    from . import drawdxf
-    raw = os.path.join(tempfile.mkdtemp(), "techdraw.dxf")
-    TechDraw.writeDXFPage(page, raw)
-    out = os.path.join(tempfile.mkdtemp(), "sheet.dxf")
-    drawdxf.convert(raw, out, drawdxf.DEFAULT_VERSION, 1.0, True, "TrueType")
-    with open(out, "r", encoding="utf-8", errors="replace") as f:
-        return f.read()
+    from . import drawexport
+    with tempfile.TemporaryDirectory(prefix="fw_dxf_", ignore_cleanup_errors=True) as folder:
+        out = drawexport.write_dxf(page.Document, os.path.join(folder, "sheet.dxf"), [page])[0]
+        with open(out, "r", encoding="utf-8", errors="replace") as f:
+            return f.read()
 
 
 def copy_to_dwg(page):
@@ -217,11 +215,11 @@ def copy_to_dwg(page):
 def sheet_svg(page):
     import os
     import tempfile
-    import TechDrawGui
-    out = os.path.join(tempfile.mkdtemp(), "sheet.svg")
-    TechDrawGui.exportPageAsSvg(page, out)
-    with open(out, "r", encoding="utf-8", errors="replace") as f:
-        return f.read()
+    from . import drawexport
+    with tempfile.TemporaryDirectory(prefix="fw_svg_", ignore_cleanup_errors=True) as folder:
+        out = drawexport.write_svg(os.path.join(folder, "sheet.svg"), page)
+        with open(out, "r", encoding="utf-8", errors="replace") as f:
+            return f.read()
 
 
 def copy_to_illustrator(page):
@@ -264,7 +262,7 @@ ANNOTATION_TYPES = ("TechDraw::DrawViewDimension", "TechDraw::DrawViewBalloon", 
 
 # The sheet's own annotations only (View > Hide/Show > Annotations and the Hide/Show Annotations click mode); off:
 # every annotation of the drawing, whatever sheet it is on.
-ANNOTATIONS_PER_SHEET = False
+ANNOTATIONS_PER_SHEET = True
 
 
 def annotations_of(page):
@@ -293,7 +291,7 @@ def _set_flag(page, name, on):
 # View > Hide/Show > Annotations as SOLIDWORKS' display filter: it acts on this sheet only, and turning it back on
 # shows only what it hid; annotations hidden one by one (Hide, Hide/Show Annotations, Hide dangling) stay hidden.
 # Off: every annotation of the drawing (all sheets) is shown or hidden.
-ANNOTATION_FILTER_KEEPS_HIDDEN = False
+ANNOTATION_FILTER_KEEPS_HIDDEN = True
 FILTER_MARK = "SWHiddenByFilter"
 
 
@@ -425,9 +423,9 @@ def zone_lines_svg(page):
     for j in range(1, rows):
         y = y0 + (y1 - y0) * j / rows
         out.append('<line x1="%g" y1="%g" x2="%g" y2="%g"/>' % (x0, y, x1, y))
-    return ('<svg xmlns="http://www.w3.org/2000/svg" width="%gmm" height="%gmm" viewBox="0 0 %g %g">'
-            '<g stroke="#4080c0" stroke-width="0.18" stroke-dasharray="3 2" fill="none">%s</g></svg>'
-            % (w, h, w, h, "".join(out)))
+    return symbolbox.whole('<svg xmlns="http://www.w3.org/2000/svg" width="%gmm" height="%gmm" viewBox="0 0 %g %g">'
+                           '<g stroke="#4080c0" stroke-width="0.18" stroke-dasharray="3 2" fill="none">%s</g></svg>'
+                           % (w, h, w, h, "".join(out)))
 
 
 def zone_lines(page, on=None):
@@ -505,7 +503,7 @@ def add_hyperlink(page, url, obj=None, at=None):
     if obj is None:
         from . import drawannot as DA
         at = at or (D.sheet_size(page)[0] / 2.0, D.sheet_size(page)[1] / 2.0)
-        body, reach = DA.note_svg(url, at)
+        body, reach = DA.note_svg(url, at, doc=page.Document)
         obj = DA.svg_symbol(page, "Note", body, reach, at, "Note%d" % (1 + len(
             [o for o in page.Document.Objects if getattr(o, "SWAnnotation", "") == "Note"])), "Note")
         obj.addProperty("App::PropertyString", "SWText", "FreeCAD", "note text")
@@ -616,78 +614,58 @@ def weldment_cut_list(page, view=None, at=None):
 
 
 # =========================================================================== Tools > Align (annotations)
-def _box(o):
-    from . import drawblocks
-    x, y = float(o.X), float(o.Y)
-    if o.TypeId == "TechDraw::DrawViewSymbol":
-        hw, hh = drawblocks.symbol_box(o)
-        pad = 5.0 if getattr(o, "SWAnnotation", "") else 0.0
-        hw, hh = max(0.5, hw - pad), max(0.5, hh - pad)
-    else:
-        hw = hh = 0.0
-    return x - hw, y - hh, x + hw, y + hh
-
-
 def align(objs, how):
-    """Tools > Align: Left, Right, Top, Bottom (edges), Horizontal, Vertical (centres) of the picked
-    annotations; Space Evenly Across / Down."""
+    """Tools > Align: Left, Right, Top, Bottom (the edges of texts and symbols, whatever their leaders do), Horizontal, Vertical
+    (their middles) of the picked annotations and dimension texts; Space Evenly Across / Down."""
+    from . import annobox
     objs = [o for o in objs if hasattr(o, "X") and hasattr(o, "Y")]
     if len(objs) < 2:
         return 0
-    boxes = {o.Name: _box(o) for o in objs}
-    if how == "Left":
-        v = min(b[0] for b in boxes.values())
+    boxes = {o.Name: annobox.of(o) for o in objs}
+    at = {o.Name: annobox.place(o) for o in objs}         # on the sheet: a dimension's own X, Y go by its view
+    held = drawleaderstay.hold(objs)
+
+    def to(o, value, k):
+        by = value - at[o.Name][k]
+        annobox.shift(o, 0.0 if k else by, by if k else 0.0)
+    if how in ("Left", "Right", "Top", "Bottom"):
+        side = {"Left": 0, "Bottom": 1, "Right": 2, "Top": 3}[how]
+        v = (min if side < 2 else max)(b[side] for b in boxes.values())
         for o in objs:
-            o.X = float(o.X) + v - boxes[o.Name][0]
-    elif how == "Right":
-        v = max(b[2] for b in boxes.values())
-        for o in objs:
-            o.X = float(o.X) + v - boxes[o.Name][2]
-    elif how == "Top":
-        v = max(b[3] for b in boxes.values())
-        for o in objs:
-            o.Y = float(o.Y) + v - boxes[o.Name][3]
-    elif how == "Bottom":
-        v = min(b[1] for b in boxes.values())
-        for o in objs:
-            o.Y = float(o.Y) + v - boxes[o.Name][1]
-    elif how == "Horizontal":
-        v = float(objs[0].Y)
+            to(o, at[o.Name][side % 2] + v - boxes[o.Name][side], side % 2)
+    elif how in ("Horizontal", "Vertical"):
+        k = 1 if how == "Horizontal" else 0
         for o in objs[1:]:
-            o.Y = v
-    elif how == "Vertical":
-        v = float(objs[0].X)
-        for o in objs[1:]:
-            o.X = v
+            to(o, at[objs[0].Name][k], k)
     elif how in ("Across", "Down"):
-        k = "X" if how == "Across" else "Y"
-        objs = sorted(objs, key=lambda o: float(getattr(o, k)))
-        a, b = float(getattr(objs[0], k)), float(getattr(objs[-1], k))
+        k = 0 if how == "Across" else 1
+        objs = sorted(objs, key=lambda o: at[o.Name][k])
+        a, b = at[objs[0].Name][k], at[objs[-1].Name][k]
         for i, o in enumerate(objs):
-            setattr(o, k, a + (b - a) * i / (len(objs) - 1))
+            to(o, a + (b - a) * i / (len(objs) - 1), k)
     elif how in ("TightAcross", "TightDown"):
         # Space Tightly: each one put against the one before, edge to edge, from the first
-        k, lo, hi = ("X", 0, 2) if how == "TightAcross" else ("Y", 1, 3)
-        objs = sorted(objs, key=lambda o: float(getattr(o, k)))
+        k, lo, hi = (0, 0, 2) if how == "TightAcross" else (1, 1, 3)
+        objs = sorted(objs, key=lambda o: at[o.Name][k])
         edge = boxes[objs[0].Name][hi]
         for o in objs[1:]:
             b = boxes[o.Name]
-            setattr(o, k, float(getattr(o, k)) + edge - b[lo])
+            to(o, at[o.Name][k] + edge - b[lo], k)
             edge += b[hi] - b[lo]
     elif how == "BetweenLines":
         # Align Between Lines: the inner ones centred between the outermost two (left and right)
-        objs = sorted(objs, key=lambda o: float(o.X))
+        objs = sorted(objs, key=lambda o: at[o.Name][0])
         if len(objs) >= 3:
-            mid = (float(objs[0].X) + float(objs[-1].X)) / 2.0
+            mid = (at[objs[0].Name][0] + at[objs[-1].Name][0]) / 2.0
             for o in objs[1:-1]:
-                o.X = mid
+                to(o, mid, 0)
     elif how == "Stagger":
         # Stagger: every other one stepped out, so stacked dimension texts do not sit on each other
-        objs = sorted(objs, key=lambda o: float(o.Y))
+        objs = sorted(objs, key=lambda o: at[o.Name][1])
         step = max(3.5, max(boxes[o.Name][2] - boxes[o.Name][0] for o in objs) + 2.0)
-        x0 = float(objs[0].X)
         for i, o in enumerate(objs):
-            o.X = x0 + (step if i % 2 else 0.0)
+            to(o, at[objs[0].Name][0] + (step if i % 2 else 0.0), 0)
+    drawleaderstay.put(held)
     objs[0].Document.recompute()
     return len(objs)
 
@@ -713,7 +691,8 @@ def picked_edge():
             for sub in s.SubElementNames:
                 if sub.startswith("Edge"):
                     try:
-                        return o, o.getEdgeByIndex(int(sub[4:]))
+                        from . import drawannot as DA
+                        return o, DA.edge(o, int(sub[4:]))
                     except Exception as _fw_err:
                         _fw_log("drawmenus.py:830", _fw_err)
     return None, None
@@ -1172,10 +1151,10 @@ class _Command:
                     pass
                 raise
             doc.commitTransaction()
-        elif n == "FreeWorks_DrawCopyToDWG":
-            copy_to_dwg(page)
-        elif n == "FreeWorks_DrawCopyToIllustrator":
-            copy_to_illustrator(page)
+        elif n in ("FreeWorks_DrawCopyToDWG", "FreeWorks_DrawCopyToIllustrator"):
+            from . import drawready
+            if not drawready.blocked(self.GetResources()["MenuText"].replace("&", ""), doc, [page]):
+                (copy_to_dwg if n == "FreeWorks_DrawCopyToDWG" else copy_to_illustrator)(page)
         elif n == "FreeWorks_DrawZoomToSheet":
             zoom_to_sheet(page)
         elif n == "FreeWorks_DrawPreviousSheet":

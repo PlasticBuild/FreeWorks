@@ -13,8 +13,11 @@ a chamfered member end) and the Weld To face, out to the edge of the Weld From f
 no open groove it falls back to a fillet of the bead size. The weld symbol follows the groove type.
 
 Weld Path (instead of Weld Geometry) welds picked edges: each edge where its body meets another body's face.
-Other Side adds the bead on the far side of the joint (the from-body's opposite face), with its own bead
-size; Staggered (with Other Side) places the other side's intermittent beads half a pitch on.
+Selection welds the picked faces or edges; Both sides also welds the far side of the joint (the from-body's
+opposite face), with its own bead size; All around welds the whole outline the picked edge belongs to, round its
+corners. From/To Length keeps the bead to a stretch of the path: a start distance from either end and a length.
+Intermittent Weld takes a weld length with a gap or a pitch, along the whole path; Staggered (with Both sides)
+places the other side's beads half a pitch on.
 Smart Weld Selection Tool: drag across the faces in the 3D view; the first body's faces go in Weld From,
 the others' in Weld To. Define Weld Symbol sets the weld symbol (arrow and other side, contour, field weld,
 all around, process); the bead shows it in the 3D view.
@@ -36,6 +39,7 @@ def _fw_log(site, err):
         return
 
 import json
+import math
 import os
 
 import FreeCAD as App
@@ -43,7 +47,7 @@ import FreeCADGui as Gui
 import Part
 from PySide import QtCore, QtWidgets
 
-from . import naming, wetrim
+from . import naming, viewpixel, wepick, weplace, weplates, werebuild, wetrim
 from . import pmboxes
 
 COMMAND = "SWStyle_WEWeldBead"
@@ -51,6 +55,8 @@ TITLE = "Weld Bead"
 LABEL = "Weld Bead"
 GROUP = "Weld Bead"
 TYPES = ("Full length", "Intermittent", "Staggered")
+SIDES = ("Selection", "Both sides", "All around")
+SPACINGS = (("gap", "Gap and weld length"), ("pitch", "Pitch and weld length"))
 HINT = "Select the Weld From and Weld To faces."
 PATH_HINT = "Select the edges to weld along."
 SYMBOLS = ("None", "Fillet", "Square Groove", "V Groove", "Bevel Groove", "U Groove", "J Groove", "Flare-V",
@@ -82,7 +88,16 @@ def _load(text, default):
 def new_path():
     return {"from": [], "to": [], "size": 3.0, "type": "Full length", "length": 10.0, "pitch": 20.0,
             "tangent": True, "mode": "Weld Geometry", "edges": [], "other": False, "other_size": 3.0,
-            "bead": "Fillet Bead", "groove": "Bevel"}
+            "bead": "Fillet Bead", "groove": "Bevel", "side": "Selection", "spacing": "pitch", "gap": 10.0,
+            "fromto": False, "fromto_start": 0.0, "fromto_flip": False, "fromto_length": 0.0, "along": True}
+
+
+def side_of(path):
+    """Selection, Both sides or All around (a path saved before these has only Other Side)."""
+    side = path.get("side")
+    if side == "All around":
+        return side
+    return "Both sides" if path.get("other") else "Selection"
 
 
 # ---------------------------------------------------------------- faces
@@ -95,18 +110,23 @@ def face_ref(obj, sub):
         return None
     if face.ShapeType != "Face":
         return None
-    ref = wetrim.ref_of(obj)
+    ref = weplates.tip_ref(obj)
     if ref is not None:
-        u0, u1, v0, v1 = face.ParameterRange
-        p = face.valueAt((u0 + u1) / 2, (v0 + v1) / 2)
-        if not face.isInside(p, 1e-6, True):
-            p = face.CenterOfMass
-        item = {"kind": "body", "ref": ref, "point": [p.x, p.y, p.z], "type": face.Surface.TypeId}
-        if face.Surface.TypeId == "Part::GeomPlane":
-            n = face.normalAt(0, 0)
-            item["normal"] = [n.x, n.y, n.z]
-        return item
+        return wepick.keep(dict(on_face(face), kind="body", ref=ref), obj)
     return {"kind": "face", "obj": obj.Name, "sub": sub}
+
+
+def on_face(face):
+    """A point on the face and what to know it by."""
+    u0, u1, v0, v1 = face.ParameterRange
+    p = face.valueAt((u0 + u1) / 2, (v0 + v1) / 2)
+    if not face.isInside(p, 1e-6, True):
+        p = face.CenterOfMass
+    item = {"point": [p.x, p.y, p.z], "type": face.Surface.TypeId}
+    if face.Surface.TypeId == "Part::GeomPlane":
+        n = face.normalAt(0, 0)
+        item["normal"] = [n.x, n.y, n.z]
+    return item
 
 
 def edge_ref(obj, sub):
@@ -118,43 +138,61 @@ def edge_ref(obj, sub):
         return None
     if edge.ShapeType != "Edge":
         return None
-    ref = wetrim.ref_of(obj)
+    ref = weplates.tip_ref(obj)
     if ref is not None:
-        p = edge.valueAt((edge.FirstParameter + edge.LastParameter) / 2)
-        return {"kind": "body", "ref": ref, "point": [p.x, p.y, p.z], "edge": True}
+        return wepick.keep(dict(on_edge(edge), kind="body", ref=ref), obj)
     return {"kind": "edge", "obj": obj.Name, "sub": sub}
+
+
+def on_edge(edge):
+    """The edge's middle and, for a straight one, the way it runs."""
+    p = edge.valueAt((edge.FirstParameter + edge.LastParameter) / 2)
+    item = {"point": [p.x, p.y, p.z], "edge": True}
+    if edge.Curve.TypeId == "Part::GeomLine":
+        item["dir"] = list(edge.tangentAt(edge.FirstParameter))
+    return item
 
 
 def _body_of(doc, item, sources):
     if item.get("kind") in ("face", "edge"):
         return doc.getObject(item.get("obj", ""))
-    return next((s for s in sources if wetrim.ref_of(s) == item["ref"]), None) \
+    return next((s for s in sources if weplates.tip_ref(s) == item["ref"]), None) \
         or wetrim.current_tip(doc, item["ref"])
 
 
 def resolve_edge(doc, item, sources):
-    """(the body the edge is on, the edge)."""
+    """(the body the edge is on, its shape, the edge)."""
     body = _body_of(doc, item, sources)
     if body is None:
-        return None, None
+        return None, None, None
+    shape = weplace.solid_of(body)
     if item.get("kind") == "edge":
         try:
-            return body, body.Shape.getElement(item["sub"])
+            return body, shape, shape.getElement(item["sub"])
         except Exception:
-            return None, None
+            return None, None, None
+    item = wepick.now(item, body)
     p = Part.Vertex(App.Vector(*item["point"]))
-    best = min(body.Shape.Edges, key=lambda e: e.distToShape(p)[0], default=None)
-    return body, best
+    edges = shape.Edges
+    if item.get("dir"):         # an end that a trim has moved: not the long edge that runs by where it was
+        edges = wepick.along(edges, App.Vector(*item["dir"])) or edges
+    best = min(edges, key=lambda e: e.distToShape(p)[0], default=None)
+    return body, shape, best
 
 
 def _solids(doc, sources, skip):
-    """The shapes a Weld Path edge can be welded to: the sources and the document's visible solids."""
+    """The shapes a Weld Path edge can be welded to: the sources (all members, not shown yet while they are made again)
+    and the document's other visible solids."""
+    from . import wemember
+    # a member's other shapes: from before a trim or a cut, or from after a feature that was made later than the bead
+    others = {m for sm in wemember.structural_members(doc) for m in sm.Members} | \
+        {o for te in wetrim.chain(doc) for o in te.Created}
     out = []
     for o in list(sources) + list(doc.Objects):
         if o is skip or o in out or is_weld_bead(o) or not hasattr(o, "Shape"):
             continue
         try:
-            if not o.Shape.Solids or not o.Visibility:
+            if not o.Shape.Solids or o not in sources and (o in others or not o.Visibility):
                 continue
         except Exception:
             continue
@@ -170,7 +208,7 @@ def _edge_chain(shape, edge):
         e = todo.pop()
         for v in e.Vertexes:
             for g in shape.ancestorsOfType(v, Part.Edge):
-                if any(g.isSame(x) for x in out):
+                if g.Degenerated or any(g.isSame(x) for x in out):
                     continue
                 te = e.tangentAt(e.Curve.parameter(v.Point))
                 tg = g.tangentAt(g.Curve.parameter(v.Point))
@@ -185,20 +223,20 @@ def edge_welds(doc, path, sources):
     body's face."""
     out = []
     for item in path.get("edges", []):
-        body, edge = resolve_edge(doc, item, sources)
+        body, shape, edge = resolve_edge(doc, item, sources)
         if edge is None:
             continue
-        edges = _edge_chain(body.Shape, edge) if path.get("tangent", True) else [edge]
+        edges = _edge_chain(shape, edge) if path.get("tangent", True) else [edge]
         others = _solids(doc, sources, body)
         for e in edges:
             if any(_same(e, x[0]) for x in out):
                 continue
             mid = e.valueAt((e.FirstParameter + e.LastParameter) / 2)
-            g = next((f for o in others for f in o.Shape.Faces if _on(e, f)), None)
+            g = next((f for o in others for f in weplace.solid_of(o).Faces if _on(e, f)), None)
             if g is None:
                 continue
             ng = _normal(g, mid)
-            f = next((h for h in body.Shape.ancestorsOfType(e, Part.Face)
+            f = next((h for h in shape.ancestorsOfType(e, Part.Face)
                       if abs(_normal(h, mid).dot(ng)) < 1 - 1e-6), None)
             if f is not None:
                 out.append((e, f, g))
@@ -210,21 +248,22 @@ def resolve(doc, item, sources):
     if item.get("kind") == "face":
         obj = doc.getObject(item.get("obj", ""))
         try:
-            return obj.Shape, obj.Shape.getElement(item["sub"])
+            shape = weplace.solid_of(obj)
+            return shape, shape.getElement(item["sub"])
         except Exception:
             return None, None
-    body = next((s for s in sources if wetrim.ref_of(s) == item["ref"]), None) \
+    body = next((s for s in sources if weplates.tip_ref(s) == item["ref"]), None) \
         or wetrim.current_tip(doc, item["ref"])
     if body is None:
         return None, None
+    item = wepick.now(item, body)
     p = Part.Vertex(App.Vector(*item["point"]))
     normal = App.Vector(*item["normal"]) if "normal" in item else None
     best, best_d = None, None
-    for f in body.Shape.Faces:
+    # a plane keeps its direction (not the tube's inside face next to it)
+    for f in body.Shape.Faces if normal is None else wepick.facing(body.Shape.Faces, normal):
         if f.Surface.TypeId != item.get("type", f.Surface.TypeId):
             continue
-        if normal is not None and f.normalAt(0, 0).dot(normal) < 1 - 1e-6:
-            continue        # a plane keeps its direction (not the tube's inside face next to it)
         d = f.distToShape(p)[0]
         if best_d is None or d < best_d:
             best, best_d = f, d
@@ -285,7 +324,7 @@ def _near_welds(froms, tos, gap):
     out = []
     for f in froms:
         for e in f.Edges:
-            if e.Curve.TypeId != "Part::GeomLine" or e.Length < TOL:
+            if e.Degenerated or e.Curve.TypeId != "Part::GeomLine" or e.Length < TOL:
                 continue
             best = None
             for g in tos:
@@ -324,8 +363,175 @@ def _pieces(edge, kind, length, pitch, start=0.0, backwards=False):
     return out
 
 
+def _meets(edge, face, gap):
+    """The edge lies on the face or, at a joint with a gap, runs along it at most gap away."""
+    if _on(edge, face):
+        return True
+    if gap <= 0 or face.Surface.TypeId != "Part::GeomPlane":
+        return False
+    pts, n, c = edge.discretize(7), face.normalAt(0, 0), face.CenterOfMass
+    away = [abs((p - c).dot(n)) for p in pts]
+    return max(away) <= gap + TOL and max(away) - min(away) < TOL \
+        and any(face.distToShape(Part.Vertex(p))[0] <= gap + TOL for p in pts)
+
+
+def _all_around(welds, bodies, gap=0.0):
+    """All around: every edge of the outline each welded edge belongs to, where its body meets the other one.
+    gap: the largest gap of the joint, 0 where the bodies touch."""
+    out = []
+    for edge, f, g, *_back in welds:
+        own = next((s for s in bodies if any(edge.isSame(e) for e in s.Edges)), None)
+        if own is None:
+            out.append((edge, f, g))
+            continue
+        on_f = any(f.isSame(h) for h in own.Faces)          # the edge is the from face's (else the to face's)
+        others = [g if on_f else f] + [h for s in bodies if s is not own for h in s.Faces]     # the picked face first
+        todo, seen = [edge], [edge]
+        while todo:
+            e = todo.pop()
+            mid = e.valueAt((e.FirstParameter + e.LastParameter) / 2)
+            wall = next((h for h in others if _meets(e, h, gap)), None)
+            if wall is None:
+                continue
+            n = _normal(wall, mid)
+            side = next((h for h in own.ancestorsOfType(e, Part.Face) if abs(_normal(h, mid).dot(n)) < 1 - 1e-6), None)
+            if side is None:
+                continue
+            if not any(_same(e, x[0]) for x in out):
+                out.append((e, side, wall) if on_f else (e, wall, side))
+            for v in e.Vertexes:
+                for k in own.ancestorsOfType(v, Part.Edge):
+                    if not any(k.isSame(x) for x in seen):
+                        seen.append(k)
+                        if _meets(k, wall, gap) or any(_meets(k, h, gap) for h in others):
+                            todo.append(k)
+    return out
+
+
+def _ends(edge):
+    return edge.valueAt(edge.FirstParameter), edge.valueAt(edge.LastParameter)
+
+
+def chains(welds, start=None):
+    """The welds in the order they run, end to end: [[(weld, runs backwards)]]. start: a point the first chain
+    starts near (the other side runs the same way as the first one)."""
+    left, out = list(welds), []
+    while left:
+        line = [(left.pop(0), False)]
+        grown = True
+        while grown and left:
+            grown = False
+            tail = _ends(line[-1][0][0])[0 if line[-1][1] else 1]
+            head = _ends(line[0][0][0])[1 if line[0][1] else 0]
+            for w in left:
+                a, b = _ends(w[0])
+                if min((a - tail).Length, (b - tail).Length) < TOL * 10:
+                    line.append((w, (b - tail).Length < (a - tail).Length))
+                elif min((a - head).Length, (b - head).Length) < TOL * 10:
+                    line.insert(0, (w, (a - head).Length < (b - head).Length))
+                else:
+                    continue
+                left.remove(w)
+                grown = True
+                break
+        out.append(line)
+    if start is not None:
+        for i, line in enumerate(out):
+            head = _ends(line[0][0][0])[1 if line[0][1] else 0]
+            tail = _ends(line[-1][0][0])[0 if line[-1][1] else 1]
+            if (tail - start).Length < (head - start).Length - TOL:
+                out[i] = [(w, not back) for w, back in reversed(line)]
+    return out
+
+
+def chain_start(line):
+    w, back = line[0]
+    return _ends(w[0])[1 if back else 0]
+
+
+def spans(total, path, kind, shift=0.0):
+    """The welded stretches [(from, to)] of a path total long: From/To Length, then Intermittent within it."""
+    lo, hi = 0.0, total
+    if path.get("fromto"):
+        lo = max(float(path.get("fromto_start", 0.0)), 0.0)
+        if lo >= total - TOL:
+            raise ValueError("The start distance is past the end of the weld path (%g mm)." % round(total, 2))
+        run = float(path.get("fromto_length", 0.0))
+        hi = min(lo + run, total) if run > TOL else total
+        if path.get("fromto_flip"):
+            lo, hi = total - hi, total - lo
+    length, pitch = float(path.get("length", 0.0)), float(path.get("pitch", 0.0))
+    if kind not in ("Intermittent", "Staggered") or length <= TOL or pitch <= length + TOL:
+        return [(lo, hi)]
+    out, s = [], shift
+    while s < hi - lo - TOL:
+        out.append((lo + s, min(lo + s + length, hi)))
+        s += pitch
+    if path.get("fromto_flip") and path.get("fromto"):
+        out = sorted((lo + hi - b, lo + hi - a) for a, b in out)
+    return out
+
+
+def _part_of(edge, a, b):
+    if a <= TOL and b >= edge.Length - TOL:
+        return edge
+    p0, p1 = edge.getParameterByLength(max(a, 0.0)), edge.getParameterByLength(min(b, edge.Length))
+    return (Part.Edge(edge.Curve, p0, p1) if edge.Curve.TypeId != "Part::GeomLine"
+            else Part.LineSegment(edge.valueAt(p0), edge.valueAt(p1)).toShape())
+
+
+def along_chain(line, wanted):
+    """[(piece of edge, from face, to face)] of a chain's stretches, and the corners a stretch runs round as
+    [(point, weld before, weld after)]."""
+    pieces, corners, at = [], [], 0.0
+    total = sum(w[0].Length for w, _b in line)
+    for i, (w, back) in enumerate(line):
+        n = w[0].Length
+        for a, b in wanted:
+            lo, hi = max(a, at) - at, min(b, at + n) - at
+            if hi - lo > TOL * 10:
+                lo, hi = (n - hi, n - lo) if back else (lo, hi)
+                pieces.append((_part_of(w[0], lo, hi), w[1], w[2]))
+        at += n
+        joint = _ends(w[0])[0 if back else 1]
+        if i + 1 < len(line):
+            if any(a < at - TOL and b > at + TOL for a, b in wanted):
+                corners.append((joint, w, line[i + 1][0]))
+        elif len(line) > 2 and (joint - chain_start(line)).Length < TOL * 10 \
+                and any(a < TOL for a, _b in wanted) and any(b > total - TOL for _a, b in wanted):
+            corners.append((joint, w, line[0][0]))
+    return pieces, corners
+
+
+def corner_bead(point, before, after, size):
+    """The bead round an outside corner: the fillet's section turned from one side to the next, or None."""
+    f1, f2, g = before[1], after[1], before[2]
+    if g.Surface.TypeId != "Part::GeomPlane" or not g.isSame(after[2]):
+        return None
+    axis = _normal(g, point)
+    n1, n2 = _normal(f1, point), _normal(f2, point)
+    if max(abs(n1.dot(axis)), abs(n2.dot(axis))) > 1e-6:
+        return None
+    turn = math.degrees(math.atan2(n1.cross(n2).dot(axis), n1.dot(n2)))
+    if abs(turn) < 0.01:
+        return None
+    # an outside corner: the next side runs back from this one's plane
+    mid = after[0].valueAt((after[0].FirstParameter + after[0].LastParameter) / 2)
+    if (mid - point).dot(n1) > -TOL:
+        return None
+    tri = Part.Face(Part.makePolygon([point, point + axis * size, point + n1 * size, point]))
+    return tri.revolve(point, axis, turn)
+
+
 def bead(edge, f, g, size):
     """A fillet weld of leg `size` along edge, in the corner between faces f and g."""
+    if edge.Curve.TypeId != "Part::GeomLine" and not _round(edge, f, g):
+        try:
+            b = _curved_bead(edge, f, g, size)
+            if b is not None:
+                return b
+        except Exception as _fw_err:
+            _fw_log("weweld.py:curved-bead", _fw_err)
     p = edge.valueAt(edge.FirstParameter)
     t = edge.tangentAt(edge.FirstParameter)
     n1, n2 = _normal(f, p), _normal(g, p)
@@ -363,6 +569,55 @@ def groove_bead(edge, f, g, size):
     return _along(edge, Part.makePolygon([p, q, r, p]), p)
 
 
+def _round(edge, f, g):
+    """Whether one section turned about the edge's axis fits both faces all along it."""
+    c = edge.Curve
+    if c.TypeId != "Part::GeomCircle":
+        return False
+    for s in (f.Surface, g.Surface):
+        axis = getattr(s, "Axis", None)
+        if axis is None or abs(abs(axis.dot(c.Axis)) - 1) > 1e-6:
+            return False
+        at = getattr(s, "Center", None) if s.TypeId != "Part::GeomPlane" else c.Center
+        if at is None or (c.Center - at).cross(axis).Length > 1e-4:
+            return False
+    return True
+
+
+def _curved_bead(edge, f, g, size):
+    """A fillet weld along a curved edge whose faces turn on their way (one pipe on another): its section stands
+    square to the edge everywhere, with a leg of `size` along each face. None where it can't be made."""
+    total, closed = edge.Length, edge.isClosed()
+    n = max(12, min(96, int(math.ceil(total / 2.0))))
+    rows = []
+    for i in range(n if closed else n + 1):
+        u = edge.getParameterByLength(total * i / n) if i < n else edge.LastParameter      # (a rounding past the end is an error)
+        p, t = edge.valueAt(u), edge.tangentAt(u)
+        n1, n2 = _normal(f, p), _normal(g, p)
+        v1, v2 = n1.cross(t), n2.cross(t)
+        if v1.Length < 1e-9 or v2.Length < 1e-9:
+            return None
+        rows.append((p, v1.normalize(), v2.normalize(), n1, n2))
+    # the legs run away from the other face; which way is told where the faces meet at the clearest angle
+    _p, a, b, n1, n2 = max(rows, key=lambda r: abs(r[1].dot(r[4])))
+    s1, s2 = size if a.dot(n2) > 0 else -size, size if b.dot(n1) > 0 else -size
+    rails = []
+    for pts in ([r[0] for r in rows], [r[0] + r[1] * s1 for r in rows], [r[0] + r[2] * s2 for r in rows]):
+        c = Part.BSplineCurve()
+        c.interpolate(Points=pts, Parameters=[i / n for i in range(n + 1)], PeriodicFlag=closed)
+        rails.append(c.toShape())
+    faces = [Part.makeRuledSurface(rails[i], rails[(i + 1) % 3]) for i in range(3)]
+    if not closed:
+        for r in (rows[0], rows[-1]):
+            faces.append(Part.Face(Part.makePolygon([r[0], r[0] + r[1] * s1, r[0] + r[2] * s2, r[0]])))
+    shell = Part.makeShell([x for y in faces for x in y.Faces])
+    shell.sewShape()
+    solid = Part.makeSolid(shell)
+    if solid.Volume < 0:
+        solid.reverse()
+    return solid if solid.isValid() and solid.Volume > TOL else None
+
+
 def _along(edge, tri, p):
     if edge.Curve.TypeId == "Part::GeomLine":
         return Part.Face(tri).extrude(edge.valueAt(edge.LastParameter) - p)
@@ -374,8 +629,9 @@ def _along(edge, tri, p):
     return sweep.shape()
 
 
-def _other_side(welds, shapes, tos):
-    """Other Side: where the face opposite each welded from-face (on the same body) meets the to-faces."""
+def _other_side(welds, shapes, tos, gap=0.0):
+    """Other Side: where the face opposite each welded from-face (on the same body) meets the to-faces, or runs
+    along them across the joint's gap."""
     out = []
     for e0, f, _g in welds:
         if f.Surface.TypeId != "Part::GeomPlane":
@@ -394,7 +650,7 @@ def _other_side(welds, shapes, tos):
             if (h.CenterOfMass - f.CenterOfMass).dot(n) > far + TOL * 100:
                 continue
             for e in h.Edges:
-                g = next((t for t in tos if _on(e, t)), None)
+                g = next((t for t in tos if _meets(e, t, gap)), None)
                 if g is None or any(_same(e, x[0]) for x in welds + out):
                     continue
                 t0, t = e0.tangentAt(e0.FirstParameter), e.tangentAt(e.FirstParameter)
@@ -402,15 +658,19 @@ def _other_side(welds, shapes, tos):
     return out
 
 
-def path_shapes(doc, path, sources):
-    froms, tos, shapes = [], [], []
+def path_shapes(doc, path, sources, corners=None, lengths=None):
+    """The beads of one weld path. corners: a list that also gets the pieces round the outside corners of an
+    All around weld (kept apart: they are not part of the weld's length). lengths: a list that gets each bead's
+    length along its edge."""
+    froms, tos, shapes, bodies, gap = [], [], [], [], 0.0
     if path.get("mode") == "Weld Path":
         welds = edge_welds(doc, path, sources)
         tos = [g for _e, _f, g in welds]
         for item in path.get("edges", []):
-            body, _edge = resolve_edge(doc, item, sources)
+            body, shape, _edge = resolve_edge(doc, item, sources)
             if body is not None:
-                shapes.append(body.Shape)
+                shapes.append(shape)
+        bodies = [weplace.solid_of(o) for o in _solids(doc, sources, None)]
     else:
         picked = {"from": [], "to": []}
         for key, out in (("from", froms), ("to", tos)):
@@ -419,6 +679,7 @@ def path_shapes(doc, path, sources):
                 if face is None:
                     continue
                 picked[key].append(face)
+                bodies.append(shape)
                 if key == "from":
                     shapes.append(shape)
                 for x in (_tangent_chain(shape, face) if path.get("tangent", True) else [face]):
@@ -432,21 +693,54 @@ def path_shapes(doc, path, sources):
             # than the bead (a member end under a tube's rounded corner).
             near = _near_welds(picked["from"], picked["to"], float(path.get("size", 3.0)))
             if near:
-                welds = near
+                welds, gap = near, float(path.get("size", 3.0))
     kind, length, pitch = path.get("type"), float(path.get("length", 0)), float(path.get("pitch", 0))
     if kind == "Staggered" and not path.get("other"):
         kind = "Intermittent"
+    make = groove_bead if path.get("bead") == "Groove Bead" else bead
+    around = side_of(path) == "All around"
+    if around:
+        welds = _all_around(welds, bodies, gap)
+    if around or path.get("fromto") or (path.get("along") and kind != "Full length"):
+        return _along_path(path, kind, welds, _other_side(welds, shapes, tos, gap) if path.get("other") else [], make,
+                           corners if around and make is bead else None, lengths)
     sides = [(welds, float(path.get("size", 3.0)), 0.0)]
     if path.get("other"):
-        sides.append((_other_side(welds, shapes, tos), float(path.get("other_size", path.get("size", 3.0))),
+        sides.append((_other_side(welds, shapes, tos, gap), float(path.get("other_size", path.get("size", 3.0))),
                       pitch / 2 if kind == "Staggered" else 0.0))
     beads = []
     for edges, size, start in sides:
         for edge, f, g, *back in edges:
             for piece in _pieces(edge, kind, length, pitch, start, bool(back and back[0])):
-                b = (groove_bead if path.get("bead") == "Groove Bead" else bead)(piece, f, g, size)
+                b = make(piece, f, g, size)
                 if b is not None and not b.isNull():
                     beads.append(b)
+                    if lengths is not None:
+                        lengths.append(piece.Length)
+    return beads
+
+
+def _along_path(path, kind, welds, others, make, corners, lengths=None):
+    """The beads with From/To Length, Intermittent and All around taken along the whole path, edge after edge."""
+    size = float(path.get("size", 3.0))
+    beads, start = [], None
+    for side, leg, shift in ((welds, size, 0.0), (others, float(path.get("other_size", size)),
+                                                 float(path.get("pitch", 0.0)) / 2 if kind == "Staggered" else 0.0)):
+        for line in chains([w[:3] for w in side], start):
+            if start is None:
+                start = chain_start(line)
+            wanted = spans(sum(w[0].Length for w, _b in line), path, kind, shift)
+            pieces, turns = along_chain(line, wanted)
+            for piece, f, g in pieces:
+                b = make(piece, f, g, leg)
+                if b is not None and not b.isNull():
+                    beads.append(b)
+                    if lengths is not None:
+                        lengths.append(piece.Length)
+            for point, before, after in turns if corners is not None else ():
+                b = corner_bead(point, before, after, leg)
+                if b is not None and not b.isNull():
+                    corners.append(b)
     return beads
 
 
@@ -591,7 +885,7 @@ class WeldBead:
     def __init__(self, obj):
         add = obj.addProperty
         add("App::PropertyString", "Paths", GROUP, "Weld paths (JSON)")
-        add("App::PropertyLinkList", "Sources", GROUP, "The shapes the welded faces are on")
+        add("App::PropertyLinkListGlobal", "Sources", GROUP, "The shapes the welded faces are on")
         add("App::PropertyLinkList", "Created", GROUP, "Objects made by this feature")
         add("App::PropertyString", "Outputs", GROUP, "Unused: a weld bead changes no member")
         add("App::PropertyFloat", "TotalLength", GROUP, "Length of all the beads")
@@ -604,11 +898,14 @@ class WeldBead:
         obj.Proxy = self
 
     def execute(self, obj):
-        beads = []
+        from . import wesuppress
+        if wesuppress.without(obj):
+            return
+        beads, corners, lengths = [], [], []
         texts = []
         at = []
         for path in _load(obj.Paths, []):
-            made = path_shapes(obj.Document, path, list(obj.Sources))
+            made = path_shapes(obj.Document, path, list(obj.Sources), corners, lengths)
             solids = [s for b in made for s in b.Solids]
             at.append(solids[0].BoundBox.Center if solids else App.Vector())
             beads += made
@@ -618,14 +915,27 @@ class WeldBead:
             obj.SymbolAt = at
         if obj.SymbolText != "\n".join(texts):
             obj.SymbolText = "\n".join(texts)
-        obj.TotalLength = sum(_bead_length(b) for b in beads)
-        obj.Shape = Part.makeCompound(beads) if beads else Part.Shape()
+        obj.TotalLength = sum(lengths)
+        obj.Shape = Part.makeCompound(beads + corners) if beads else Part.Shape()
+        werebuild.check(obj)
+        from . import wemember
+        if lost(obj) and not wemember.refreshing():
+            raise RuntimeError("The weld path's edges no longer lie on another body. Edit the weld bead and pick them again.")
+
+    def onDocumentRestored(self, obj):
+        wepick.restored(obj)
 
     def dumps(self):
         return None
 
     def loads(self, state):
         return None
+
+
+def lost(obj):
+    """True for a Weld Path that has edges, none of which lies on another body any more."""
+    return obj.Shape.isNull() and any(path.get("mode") == "Weld Path" and path.get("edges")
+                                      for path in _load(obj.Paths, []))
 
 
 def symbol_of(path):
@@ -637,7 +947,7 @@ def symbol_of(path):
            "other": {"symbol": kind if path.get("other") else "None",
                      "size": "%g" % path.get("other_size", path.get("size", 3.0)) if path.get("other") else "",
                      "lp": lp if path.get("other") else "", "contour": "None"},
-           "field": False, "around": False, "stagger": path.get("type") == "Staggered", "process": ""}
+           "field": False, "around": side_of(path) == "All around", "stagger": path.get("type") == "Staggered", "process": ""}
     stored = path.get("symbol") or {}
     for k, v in stored.items():
         if isinstance(v, dict):
@@ -667,10 +977,19 @@ def symbol_text(path):
 
 
 def _bead_length(b):
-    """A bead's length: its volume over its cross-section (a triangle)."""
+    """The length of a bead of which only the shape is known: its middle rim. Along a straight edge the three are
+    equal, round a pipe two of them are as long as the edge."""
     try:
-        f = min(b.Faces, key=lambda x: x.Area if len(x.Edges) == 3 else 1e99)
-        return b.Volume / f.Area
+        caps = [x for x in b.Faces if len(x.Edges) == 3 and (x.Surface.TypeId == "Part::GeomPlane" or x.findPlane())]
+        rims = [e for e in b.Edges if not any(e.isSame(c) for x in caps for c in x.Edges)] if len(caps) == 2 else \
+            [e for e in b.Edges if e.isClosed()]
+        if len(rims) == 3:
+            return sorted(e.Length for e in rims)[1]
+        ends = [x.Area for x in b.Faces if len(x.Edges) == 3 and x.Surface.TypeId == "Part::GeomPlane"
+                and all(e.Curve.TypeId == "Part::GeomLine" for e in x.Edges)]
+        if not ends:        # round a closed edge: no end faces, and two of the three rims are as long as the edge
+            return sorted(e.Length for e in b.Edges if e.isClosed())[1]
+        return b.Volume / min(ends)
     except Exception as _fw_err:
         _fw_log("weweld.py:503", _fw_err)
         return 0.0
@@ -692,8 +1011,8 @@ def build(obj):
             # the members a picked edge may be welded to rebuild before the bead too
             from . import wemember
             for sm in wemember.structural_members(doc):
-                for k in range(len(sm.Bodies)):
-                    o = wetrim.current_tip(doc, "%s:%d" % (sm.Name, k), obj)
+                for ref in wetrim.refs_of(sm):
+                    o = wetrim.current_tip(doc, ref, obj)
                     if o is not None and o not in sources:
                         sources.append(o)
     obj.Sources = sources
@@ -781,7 +1100,7 @@ class ViewProviderWeldBead:
                 self.sensor = coin.SoNodeSensor(self._follow_camera, None)
                 self.sensor.attach(cam)
                 self.camera = cam
-            h = max(view.getSize()[1], 1)
+            h = viewpixel.across(*view.getSize())
             rot = cam.orientation.getValue()
             look = rot.multVec(coin.SbVec3f(0, 0, -1))
             pos = App.Vector(*cam.position.getValue().getValue())
@@ -858,11 +1177,23 @@ def _spin(name, value, lo=0.0, hi=10000.0):
     w = QtWidgets.QDoubleSpinBox()
     w.setObjectName(name)
     w.setRange(lo, hi)
-    w.setDecimals(2)
+    w.setDecimals(10)       # the value keeps its own digits (3.175 mm); the page shows the part's decimals (pmlength)
     w.setSuffix(" mm")
     w.setValue(value)
     w.setKeyboardTracking(False)     # the bead updates on Enter / Tab: "0.5in" is read whole, not "0.5" mid-typing
     return w
+
+
+def _radios(parent, name, items):
+    """{text: radio button} of one choice, and its button group."""
+    group, out = QtWidgets.QButtonGroup(parent), {}
+    for text, tip in items:
+        b = QtWidgets.QRadioButton(text)
+        b.setObjectName(name + text.replace(" ", ""))
+        b.setToolTip(tip)
+        group.addButton(b)
+        out[text] = b
+    return out, group
 
 
 class _Keys(QtCore.QObject):
@@ -970,29 +1301,20 @@ class Panel:
         self.tangent = QtWidgets.QCheckBox("Tangent propagation")
         self.tangent.setObjectName("SWWEWeldTangent")
         f.addRow(self.tangent)
-        self.kinds = QtWidgets.QComboBox()
-        self.kinds.setObjectName("SWWEWeldType")
-        self.kinds.addItems(list(TYPES))
-        self.kinds.setItemData(2, "Intermittent beads on both sides, the other side's half a pitch on (needs Other Side)",
-                               QtCore.Qt.ToolTipRole)
-        f.addRow(self.kinds)
-        self.length = _spin("SWWEWeldLength", 10.0, 0.01)
-        self.length_label = QtWidgets.QLabel("Weld length")
-        f.addRow(self.length_label, self.length)
-        self.pitch = _spin("SWWEWeldPitch", 20.0, 0.01)
-        self.pitch_label = QtWidgets.QLabel("Pitch")
-        f.addRow(self.pitch_label, self.pitch)
+        self.sides, self._side_group = _radios(settings, "SWWEWeldSide", (
+            ("Selection", "Welds the selected faces or edges"),
+            ("Both sides", "Also welds the far side of the joint"),
+            ("All around", "Welds all round the outline the selection belongs to")))
+        for b in self.sides.values():
+            f.addRow(b)
+        self.other_size = _spin("SWWEWeldOtherSize", 3.0, 0.01)
+        self.other_size.setToolTip("Bead size on the other side")
+        self.other_size_label = QtWidgets.QLabel("Other side")
+        f.addRow(self.other_size_label, self.other_size)
         self.symbol = QtWidgets.QPushButton("Define Weld Symbol...")
         self.symbol.setObjectName("SWWEWeldSymbol")
         self.symbol.setToolTip("Sets the weld symbol shown with the bead")
         f.addRow(self.symbol)
-        self.other = QtWidgets.QCheckBox("Other Side")
-        self.other.setObjectName("SWWEWeldOther")
-        self.other.setToolTip("Also welds the far side of the joint")
-        f.addRow(self.other)
-        self.other_size = _spin("SWWEWeldOtherSize", 3.0, 0.01)
-        self.other_size_label = QtWidgets.QLabel("Bead size")
-        f.addRow(self.other_size_label, self.other_size)
         self.error = QtWidgets.QLabel("")
         self.error.setObjectName("SWWEWeldError")
         self.error.setWordWrap(True)
@@ -1001,11 +1323,55 @@ class Panel:
         pickprompt.style(self.error)     # look audit AI1: the start prompt in the yellow box
         f.addRow(self.error)
 
-        for w in (paths, settings):
+        fromto = _box("From/To Length")
+        f = fromto.layout()
+        self.fromto = QtWidgets.QCheckBox("From/To Length")
+        self.fromto.setObjectName("SWWEWeldFromTo")
+        self.fromto.setToolTip("Welds only a stretch of the path")
+        f.addRow(self.fromto)
+        self.flip = QtWidgets.QCheckBox("Reverse Direction")
+        self.flip.setObjectName("SWWEWeldFromToFlip")
+        self.flip.setToolTip("Measures from the other end of the path")
+        f.addRow(self.flip)
+        self.from_start = _spin("SWWEWeldFromToStart", 0.0, 0.0)
+        self.from_start.setToolTip("Start distance: from the end of the path to the start of the bead")
+        self.from_start_label = QtWidgets.QLabel("Start distance")
+        f.addRow(self.from_start_label, self.from_start)
+        self.run = _spin("SWWEWeldFromToLength", 10.0, 0.01)
+        self.run.setToolTip("Weld length: from the start of the bead")
+        self.run_label = QtWidgets.QLabel("Weld length")
+        f.addRow(self.run_label, self.run)
+
+        intermittent = _box("Intermittent Weld")
+        f = intermittent.layout()
+        self.inter = QtWidgets.QCheckBox("Intermittent Weld")
+        self.inter.setObjectName("SWWEWeldIntermittent")
+        self.inter.setToolTip("Welds in lengths with gaps between them")
+        f.addRow(self.inter)
+        self.staggered = QtWidgets.QCheckBox("Staggered")
+        self.staggered.setObjectName("SWWEWeldStaggered")
+        self.staggered.setToolTip("The other side's beads lie between the first side's")
+        f.addRow(self.staggered)
+        self.spacings, self._spacing_group = _radios(intermittent, "SWWEWeldSpacing", (
+            (SPACINGS[0][1], "The gap from the end of one bead to the start of the next"),
+            (SPACINGS[1][1], "The pitch from the start of one bead to the start of the next")))
+        for b in self.spacings.values():
+            f.addRow(b)
+        self.length = _spin("SWWEWeldLength", 10.0, 0.01)
+        self.length_label = QtWidgets.QLabel("Weld length")
+        f.addRow(self.length_label, self.length)
+        self.gap = _spin("SWWEWeldGap", 10.0, 0.01)
+        self.gap_label = QtWidgets.QLabel("Gap")
+        f.addRow(self.gap_label, self.gap)
+        self.pitch = _spin("SWWEWeldPitch", 20.0, 0.01)
+        self.pitch_label = QtWidgets.QLabel("Pitch")
+        f.addRow(self.pitch_label, self.pitch)
+
+        for w in (paths, settings, fromto, intermittent):
             w.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Maximum)
         paths.setProperty("swstyle_pm_title", TITLE)
         paths.setProperty("swstyle_pm_icon", "SWStyle_WEWeldBead")
-        self.form = [paths, settings]
+        self.form = [paths, settings, fromto, intermittent]
         for which, w in (("from", self.from_list), ("to", self.to_list), ("edges", self.edge_list)):
             k = _Keys(self, which)
             self._filters.append(k)
@@ -1017,15 +1383,18 @@ class Panel:
         self.smart.toggled.connect(self._smart)
         self.symbol.clicked.connect(self.define_symbol)
         self.path_list.currentRowChanged.connect(self._path_picked)
-        self.kinds.currentIndexChanged.connect(self._changed)
         self.groove.currentIndexChanged.connect(self._changed)
         self.beads["Groove Bead"].toggled.connect(self._changed)
-        for w in (self.size, self.length, self.pitch, self.other_size):
+        for w in (self.size, self.length, self.pitch, self.gap, self.other_size, self.from_start, self.run):
             w.valueChanged.connect(self._changed)
-        for w in (self.tangent, self.other, self.by_path):
+        for w in (self.tangent, self.by_path, self.fromto, self.flip, self.inter, self.staggered):
             w.toggled.connect(self._changed)
+        for group in (self._side_group, self._spacing_group):
+            group.buttonToggled.connect(lambda _b, on: on and self._changed())
         self.busy = False
         Gui.Selection.clearSelection()
+        from . import weendcap
+        weendcap.faces_only(self, lambda me: me.paths[me.current].get("mode") != "Weld Path")
         Gui.Selection.addObserver(self)
 
     # ---------------------------------------------------------------- state
@@ -1037,8 +1406,7 @@ class Panel:
     def _label(self, k, item):
         doc = self.obj.Document
         if item.get("kind") == "body":
-            tip = wetrim.current_tip(doc, item["ref"])
-            label = tip.Label if tip is not None else item["ref"]
+            label = wetrim.label_of(doc, item["ref"])
         else:
             o = doc.getObject(item.get("obj", ""))
             label = o.Label if o is not None else item.get("obj", "")
@@ -1074,18 +1442,34 @@ class Panel:
             w.setVisible(groove)
         self.size.setValue(float(p.get("size", 3.0)))
         self.tangent.setChecked(bool(p.get("tangent", True)))
-        other = bool(p.get("other"))
-        self.other.setChecked(other)
+        side = side_of(p)
+        other = side == "Both sides"
+        self.sides[side].setChecked(True)
         self.other_size.setValue(float(p.get("other_size", p.get("size", 3.0))))
         for w in (self.other_size, self.other_size_label):
             w.setVisible(other)
-        self.kinds.model().item(2).setEnabled(other)
-        self.kinds.setCurrentText(p.get("type", "Full length"))
+        on = bool(p.get("fromto"))
+        self.fromto.setChecked(on)
+        for w in (self.flip, self.from_start, self.from_start_label, self.run, self.run_label):
+            w.setVisible(on)
+        self.flip.setChecked(bool(p.get("fromto_flip")))
+        self.from_start.setValue(float(p.get("fromto_start", 0.0)))
+        self.run.setValue(float(p.get("fromto_length", 0.0)) or 10.0)
         inter = p.get("type") in ("Intermittent", "Staggered")
-        for w in (self.length, self.length_label, self.pitch, self.pitch_label):
+        by_gap = p.get("spacing", "pitch") == "gap"
+        self.inter.setChecked(inter)
+        self.staggered.setVisible(inter and other)
+        self.staggered.setChecked(p.get("type") == "Staggered")
+        self.spacings[dict(SPACINGS)["gap" if by_gap else "pitch"]].setChecked(True)
+        for w in [self.length, self.length_label] + list(self.spacings.values()):
             w.setVisible(inter)
+        for w in (self.gap, self.gap_label):
+            w.setVisible(inter and by_gap)
+        for w in (self.pitch, self.pitch_label):
+            w.setVisible(inter and not by_gap)
         self.length.setValue(float(p.get("length", 10.0)))
         self.pitch.setValue(float(p.get("pitch", 20.0)))
+        self.gap.setValue(max(float(p.get("pitch", 20.0)) - float(p.get("length", 10.0)), 0.01))
         self.set_active(self.active)
         if not _ready(p):
             self.error.setText(PATH_HINT if by_path else HINT)
@@ -1117,18 +1501,33 @@ class Panel:
         if self.busy:
             return
         p = self.paths[self.current]
+        if abs(float(p.get("other_size", 3.0)) - float(p.get("size", 3.0))) < 1e-9 \
+                and abs(self.other_size.value() - float(p.get("other_size", 3.0))) < 1e-9:
+            self.busy = True
+            self.other_size.setValue(self.size.value())     # one size on both sides until the other has its own
+            self.busy = False
         p["size"] = self.size.value()
         p["bead"] = "Groove Bead" if self.beads["Groove Bead"].isChecked() else "Fillet Bead"
         p["groove"] = self.groove.currentText()
         p["tangent"] = self.tangent.isChecked()
-        p["other"] = self.other.isChecked()
+        p["side"] = next(name for name, b in self.sides.items() if b.isChecked())
+        p["other"] = p["side"] == "Both sides"
         p["other_size"] = self.other_size.value()
-        p["type"] = self.kinds.currentText()
-        if p["type"] == "Staggered" and not p["other"]:
-            p["type"] = "Intermittent"          # Staggered needs both sides
+        p["type"] = "Full length" if not self.inter.isChecked() else \
+            "Staggered" if self.staggered.isChecked() and p["other"] else "Intermittent"
         p["mode"] = "Weld Path" if self.by_path.isChecked() else "Weld Geometry"
         p["length"] = self.length.value()
-        p["pitch"] = self.pitch.value()
+        p["spacing"] = "gap" if self.spacings[dict(SPACINGS)["gap"]].isChecked() else "pitch"
+        # by gap, the pitch kept with the path is the weld length and the gap (the symbol and tables read it)
+        p["pitch"] = self.length.value() + self.gap.value() if p["spacing"] == "gap" else self.pitch.value()
+        first = self.fromto.isChecked() and not p.get("fromto")
+        p["fromto"] = self.fromto.isChecked()
+        p["fromto_flip"] = self.flip.isChecked()
+        p["fromto_start"] = self.from_start.value()
+        if first and not p.get("fromto_length"):
+            p["fromto_length"] = self.path_length(p)
+        elif p["fromto"] and not first:
+            p["fromto_length"] = self.run.value()
         obj = self.obj
         obj.Paths = json.dumps(self.paths)
         self.error.hide()
@@ -1141,6 +1540,17 @@ class Panel:
         except Exception as error:
             self.error.setText(str(error))
             self.error.show()
+
+    def path_length(self, p):
+        """The whole length of a weld path (what From/To Length starts with)."""
+        try:
+            whole = dict(p, fromto=False, type="Full length", other=False)
+            lengths = []
+            path_shapes(self.obj.Document, whole, list(self.obj.Sources), None, lengths)
+            return round(sum(lengths), 2) or self.run.value()
+        except Exception as _fw_err:
+            _fw_log("weweld.py:path-length", _fw_err)
+            return self.run.value()
 
     # ---------------------------------------------------------------- weld symbol
     def define_symbol(self):
@@ -1261,7 +1671,7 @@ class Panel:
         p = self.paths[self.current]
         if p.get("mode") == "Weld Path":
             item = edge_ref(picked, sub)
-            if item is None or item in p.setdefault("edges", []):
+            if item is None or self._known(p.setdefault("edges", []), item):
                 return
             p["edges"].append(item)
             self._changed()
@@ -1269,12 +1679,15 @@ class Panel:
         item = face_ref(picked, sub)
         if item is None:
             return
-        if item in p["from"] or item in p["to"]:
+        if self._known(p["from"] + p["to"], item):
             return
         p[self.active].append(item)
         if self.active == "from" and not p["to"]:
             self.active = "to"
         self._changed()
+
+    def _known(self, items, item):
+        return wepick.known(items, item, lambda ref: wetrim.current_tip(self.obj.Document, ref))
 
     def remove_current(self, which):
         lst = {"from": self.from_list, "to": self.to_list, "edges": self.edge_list}[which]

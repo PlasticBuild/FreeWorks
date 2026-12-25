@@ -38,8 +38,11 @@ import math
 import FreeCAD as App
 import Part
 
+from . import bodynames
 from . import simplefeature as sf
 from .simplefeature import Field
+from . import bodyrefs, bodyspeed
+from .facemerge import tidy
 
 V = App.Vector
 COMMAND = "SWStyle_Flex"
@@ -190,7 +193,7 @@ def reshape(shape, f, spacing=SPACING):
         if solid.Volume < 0:
             solid.reverse()
         solids.append(solid)
-    return solids[0] if len(solids) == 1 else Part.makeCompound(solids)
+    return solids[0] if len(solids) == 1 else bodynames.compound(solids)
 
 
 def _seam_edges(face):
@@ -390,6 +393,21 @@ def previewing(obj):
     return editing or new
 
 
+def full_for_save(doc):
+    """pagesave: the file is written while the page of a Flex in doc is open: it gets the fine one."""
+    import FreeCADGui as Gui
+    vp = Gui.getDocument(doc.Name).getInEdit()
+    obj = editobj.of(vp) if vp is not None else None
+    if obj is None or getattr(obj, "SWStyleKind", "") != "Flex":
+        return
+    _FULL.add(obj.Name)
+    try:
+        obj.touch()
+        doc.recompute()
+    finally:
+        _FULL.discard(obj.Name)
+
+
 def _finish_unedited(doc_name, name):
     try:
         doc = App.getDocument(doc_name)
@@ -421,9 +439,14 @@ PLANE_COLOURS = ((0.9, 0.15, 0.15), (0.15, 0.75, 0.2))
 AXIS_COLOURS = ((0.9, 0.1, 0.1), (0.1, 0.7, 0.1), (0.1, 0.2, 0.9))
 
 
+def _part(obj):
+    """What the Flex bends: the picked bodies, or the whole part."""
+    return bodyrefs.part_of(obj, obj.BaseFeature.Shape, keep=False)[0]
+
+
 def overlay_geometry(obj):
     """{"planes": [(colour, [4 corners])], "triad": (origin, [(colour, tip)]), "bend": (a, b) or None}"""
-    base = obj.BaseFeature.Shape if obj.BaseFeature is not None else Part.Shape()
+    base = _part(obj) if obj.BaseFeature is not None else Part.Shape()
     if base.isNull():
         return None
     triad, start, end = trim_range(obj, base)
@@ -649,7 +672,7 @@ class PlaneDrag:
 
     def frame(self):
         obj = self.panel.obj
-        base = obj.BaseFeature.Shape
+        base = _part(obj)
         triad, start, end = trim_range(obj, base)
         geo = overlay_geometry(obj)
         return triad, start, end, geo
@@ -751,7 +774,7 @@ class PlaneDrag:
             return
         z += getattr(self, "grab", 0.0)
         obj = self.panel.obj
-        triad, start, end = trim_range(obj, obj.BaseFeature.Shape)
+        triad, start, end = trim_range(obj, _part(obj))
         lo = start - obj.TrimPlane1.Value         # where the plane is with no offset
         hi = end + obj.TrimPlane2.Value
         gap = max((hi - lo) * 1e-3, 1e-3)
@@ -832,7 +855,7 @@ def align_bend_axis(obj, direction=None):
     """Align Bend Axis to Selection: the triad turns about Z so the bend axis (its X) runs along
     the picked edge, as far as it can square to Z."""
     direction = direction or _picked_direction()
-    base = obj.BaseFeature.Shape if obj.BaseFeature is not None else None
+    base = _part(obj) if obj.BaseFeature is not None else None
     if direction is None or base is None:
         return False
     plain = frame(base, obj.FlexAxis, 0.0)        # the bend axis turns about Z only
@@ -846,7 +869,7 @@ def align_bend_axis(obj, direction=None):
 
 def align_principal(obj):
     """Center and Align to Principle: the triad at the part's centre with Z along its longest side."""
-    base = obj.BaseFeature.Shape if obj.BaseFeature is not None else None
+    base = _part(obj) if obj.BaseFeature is not None else None
     if base is None:
         return False
     box = base.BoundBox
@@ -874,7 +897,7 @@ def menu_entries(obj):
 _OVERLAYS = {}
 
 
-class FlexPanel(sf.Panel):
+class FlexPanel(bodyspeed.QuickPanel):
     def __init__(self, obj, *args, **kw):
         super().__init__(obj, *args, **kw)
         try:
@@ -930,7 +953,7 @@ class FlexPanel(sf.Panel):
         if obj.FlexType != "Bending" or getattr(obj, "BaseFeature", None) is None:
             return
         try:
-            _triad, start, end = trim_range(obj, obj.BaseFeature.Shape)
+            _triad, start, end = trim_range(obj, _part(obj))
         except Exception:
             return
         length = end - start
@@ -967,7 +990,12 @@ class FlexPanel(sf.Panel):
 
     def reject(self):
         self._stop_overlay()
-        return super().reject()
+        name = self.obj.Name
+        _FULL.add(name)             # as it was before: not the coarse preview
+        try:
+            return super().reject()
+        finally:
+            _FULL.discard(name)
 
     def accept(self):
         self._stop_overlay()
@@ -1131,6 +1159,12 @@ def _bend_fits(base, triad, angle, length, start=None):
 
 
 def _compute(obj, base):
+    base, back_in = bodyrefs.part_of(obj, base)
+    result = _flexed(obj, base)
+    return (back_in(result) if back_in else result), None
+
+
+def _flexed(obj, base):
     triad, start, end = trim_range(obj, base)
     length = end - start
     if length <= 1e-6:
@@ -1179,10 +1213,10 @@ def _compute(obj, base):
     if not getattr(obj, "HardEdges", True):
         # Hard edges off: the faces split for the flex are joined again into smooth ones
         try:
-            result = result.removeSplitter()
+            result = tidy(result)
         except Exception as _fw_err:
             _fw_log("flex.py:1071", _fw_err)
-    return result, None
+    return result
 
 
 def _is(*kinds):
@@ -1193,7 +1227,9 @@ SPEC = sf.Spec(
     COMMAND, "Flex", "Flex",
     "Bends, twists, tapers or stretches the part between two trim planes.",
     "FEATURES_FLEX", "Part_Shapebuilder",
-    [Field("FlexType", "radio", "Flex type", "Bending", values=["Bending", "Twisting", "Tapering", "Stretching"],
+    [Field("Bodies", "pick", "Bodies for Flex", tip="Pick a face of each body to flex; empty: all bodies",
+           what=("Face", "Edge", "Vertex"), many=True, optional=True, shown=bodyrefs.several, box="Flex Input"),
+     Field("FlexType", "radio", "Flex type", "Bending", values=["Bending", "Twisting", "Tapering", "Stretching"],
            box="Flex Input"),
      # SolidWorks shows Angle and Radius together, each following the other: the one typed last
      # drives (BendBy, kept off the page)

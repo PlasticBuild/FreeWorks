@@ -56,6 +56,7 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
 from . import asmcore as ac
+from . import asmfeature
 from . import linkmat     # FreeCAD 26.3: a link's ShapeMaterial is ShapeAppearance
 
 XR = "External References"
@@ -134,7 +135,7 @@ def referenced_docs(asm_doc):
     def walk(a, depth=0):
         for c in ac.components(a):
             try:
-                lo = c.getLinkedObject(True)
+                lo = asmfeature.linked(c)       # (a subassembly's file, the part behind an assembly hole)
             except Exception:
                 lo = None
             d = getattr(lo, "Document", None)
@@ -370,7 +371,8 @@ def relink_missing(asm_doc):
         try:
             d = next((x for x in App.listDocuments().values() if x.FileName and os.path.samefile(x.FileName, path)), None)
             if d is None:
-                d = App.openDocument(path)
+                from . import asmhealth
+                d = asmhealth.load(path)
             obj = d.getObject(objname) if d is not None else None
             if obj is None:
                 continue
@@ -551,7 +553,8 @@ def _missing_reference(joint):
                     return True
         except Exception:
             return True
-    return False
+    from . import asmtrail
+    return asmtrail.lost_pick(joint)    # a Width's second face, a Hinge's flat face...
 
 
 MISSING_WARN = "#d8a400"
@@ -585,6 +588,12 @@ _EDIT = {}
 
 def edit_colours(asm, comp, start=True):
     """Use specified colors when editing parts in assemblies."""
+    from . import cleanopen
+    with cleanopen.unchanged(asm.Document):         # a look for a while is no edit of the file
+        _edit_colours(asm, comp, start)
+
+
+def _edit_colours(asm, comp, start):
     if start:
         if not on(EDIT_COLORS):
             return

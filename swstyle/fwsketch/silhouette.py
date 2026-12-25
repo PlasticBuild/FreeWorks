@@ -27,9 +27,12 @@ def _fw_log(site, err):
     except Exception:
         return
 
+from .. import viewpixel
 import math
 
 import FreeCAD as App
+
+from . import frames
 
 MARK = "FreeWorksSilhouette"
 LABEL = "Silhouette Edge"
@@ -57,10 +60,21 @@ def _faces_with_outline(shape):
 def _sides(face, kind, normal):
     if kind in ANALYTIC:
         exact = [outline(face, kind, side, normal) for side in (0, 1)]
+        if kind == "Sphere" and exact[0] is not None and not _all_on(face, exact[0]):
+            exact = [None, None]    # part of a ball shows part of the circle; outline() itself looks at one point only
         if any(e is not None for e in exact):
             return list(enumerate(exact))
         return [(100 + k, e) for k, e in enumerate(sampled_outlines(face, normal))]   # slanted: sampled
     return list(enumerate(sampled_outlines(face, normal)))
+
+
+def _all_on(face, edge):
+    """The whole edge lies on the face (looked at in 16 places)."""
+    import Part
+    try:
+        return all(face.distToShape(Part.Vertex(p))[0] <= 1e-4 for p in edge.discretize(17)[:-1])
+    except Exception:
+        return False
 
 
 def outline(face, kind, side, normal):
@@ -211,6 +225,17 @@ def _fit(points):
         return None
 
 
+def _level(points, normal):
+    """The points of an outline that is flat across the view, put exactly into one plane square to normal. They
+    come out of a bisection, a few 1e-5 mm off: enough to tilt the arc through them, and then FreeCAD projects it
+    into the sketch as a spline, which Offset Entities can't take. An outline that is not flat stays as it is."""
+    a = points[0]
+    off = [(p - a).dot(normal) for p in points]
+    if max(abs(x) for x in off) >= max(1e-6, max((p - a).Length for p in points) * 2e-4):
+        return points
+    return [p - normal * x for p, x in zip(points, off)]
+
+
 def _chains(rows, periodic):
     """Joins each row's crossings into curves: crossing k of a row goes on with the nearest
     crossing of the next row. rows: [[point, ...] per row]. Returns [[point, ...]]."""
@@ -340,7 +365,7 @@ def sampled_outlines(face, normal):
             periodic = (face.Surface.isUPeriodic() if not along_u else face.Surface.isVPeriodic()) \
                 if hasattr(face.Surface, "isUPeriodic") else False
             for chain in _chains(rows, periodic):
-                edge = _fit(chain)
+                edge = _fit(_level(chain, n))
                 if edge is not None:
                     found.append(edge)
     found = _distinct(found)
@@ -381,7 +406,7 @@ def _screen_distance(view, edge, pos):
     best = None
     prev = None
     for p in pts:
-        q = view.getPointOnViewport(p)
+        q = viewpixel.on_screen(view, p)
         q = (q[0], q[1])
         if prev is not None:
             ax, ay = prev
@@ -401,17 +426,32 @@ def _near_on_screen(view, bb, pos, pixels):
     for x in (bb.XMin, bb.XMax):
         for y in (bb.YMin, bb.YMax):
             for z in (bb.ZMin, bb.ZMax):
-                q = view.getPointOnViewport(App.Vector(x, y, z))
+                q = viewpixel.on_screen(view, App.Vector(x, y, z))
                 xs.append(q[0]); ys.append(q[1])
     return min(xs) - pixels <= pos[0] <= max(xs) + pixels and min(ys) - pixels <= pos[1] <= max(ys) + pixels
 
 
+def _owner(obj):
+    """The feature that made a Body's faces, for a Body: an outline that hangs on the Body itself can never be
+    linked into one of its own sketches (the Body holds the sketch, so FreeCAD sees a circle)."""
+    if not obj.isDerivedFrom("PartDesign::Body"):
+        return obj
+    try:
+        tip = obj.Tip
+        if tip is not None and tip.Shape.countElement("Face") == obj.Shape.countElement("Face"):
+            return tip
+    except Exception as _fw_err:
+        _fw_log("fwsketch/silhouette.py:owner", _fw_err)
+    return obj
+
+
 def nearest(view, sketch, pos=None, pixels=PIXELS):
-    """(source object, face index, side, edge) of the outline under the pointer, or None. Only
+    """(source object, face index, side, edge in the document) of the outline under the pointer, or None. Only
     faces whose box is under the pointer are looked at (a big part stays quick on hover)."""
     pos = pos or view.getCursorPos()
     normal = _sketch_normal(sketch)
     found = None
+    looked = set()
     for obj in sketch.Document.Objects:
         if obj is sketch or not hasattr(obj, "Shape") or getattr(obj, MARK, False) \
                 or obj.isDerivedFrom("Sketcher::SketchObject"):
@@ -421,7 +461,11 @@ def nearest(view, sketch, pos=None, pixels=PIXELS):
                 continue
         except Exception as _fw_err:
             _fw_log("fwsketch/silhouette.py:422", _fw_err)
-        shape = obj.Shape
+        obj = _owner(obj)
+        if obj.Name in looked:
+            continue
+        looked.add(obj.Name)
+        shape = frames.in_document(obj, obj.Shape)
         if shape.isNull() or not shape.Solids or not _near_on_screen(view, shape.BoundBox, pos, pixels):
             continue
         for i, face, kind in _faces_with_outline(shape):
@@ -450,13 +494,15 @@ class SilhouetteFeature:
     @staticmethod
     def _props(obj):
         if not hasattr(obj, "Source"):
-            obj.addProperty("App::PropertyLink", "Source", "Silhouette", "The part whose face it outlines")
+            # Global: it stands in the document and its source inside a Body, a plain link makes FreeCAD warn
+            obj.addProperty("App::PropertyLinkGlobal", "Source", "Silhouette", "The part whose face it outlines")
         if not hasattr(obj, "Face"):
             obj.addProperty("App::PropertyInteger", "Face", "Silhouette", "0-based face index")
         if not hasattr(obj, "Side"):
             obj.addProperty("App::PropertyInteger", "Side", "Silhouette", "Which of the two outlines")
         if not hasattr(obj, "Direction"):
-            obj.addProperty("App::PropertyVector", "Direction", "Silhouette", "Seen along (sketch normal)")
+            obj.addProperty("App::PropertyVector", "Direction", "Silhouette",
+                            "Seen along (sketch normal, in the part's own coordinates)")
         if not hasattr(obj, MARK):
             obj.addProperty("App::PropertyBool", MARK, "Silhouette", "FreeCAD silhouette edge")
             setattr(obj, MARK, True)
@@ -472,6 +518,9 @@ class SilhouetteFeature:
         try:
             face = src.Shape.Faces[obj.Face]
             edge = outline(face, type(face.Surface).__name__, obj.Side, obj.Direction)
+            # this object stands in the document, not in src's body: it is placed as that body is (a place given
+            # with the shape would be lost, FreeCAD puts the shape at the Placement when it rebuilds)
+            place = frames.container_placement(src)
         except Exception:
             edge = None
         if edge is None:
@@ -479,6 +528,8 @@ class SilhouetteFeature:
             if obj.Shape.isNull():
                 obj.Shape = Part.Shape()
             return
+        if not obj.Placement.isSame(place, 1e-12):
+            obj.Placement = place
         obj.Shape = edge
 
     def dumps(self):
@@ -510,7 +561,7 @@ def name_of(obj):
 def make(sketch, source, face, side):
     """The silhouette object for that outline (the same one again when it exists)."""
     doc = sketch.Document
-    normal = _sketch_normal(sketch)
+    normal = frames.direction_in(source, _sketch_normal(sketch))
     for o in doc.Objects:
         if getattr(o, MARK, False) and o.Source == source and o.Face == face and o.Side == side \
                 and (o.Direction - normal).Length < 1e-9:

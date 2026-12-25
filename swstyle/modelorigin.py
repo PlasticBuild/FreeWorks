@@ -19,6 +19,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+from . import viewpixel
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore
@@ -104,7 +105,7 @@ class ModelOrigin(QtCore.QObject):
         return view if view is not None and hasattr(view, "getSceneGraph") else None
 
     def _pixel(self, view, base):
-        x, y = view.getPointOnScreen(base)
+        x, y = viewpixel.on_screen(view, base)
         a = view.getPoint(int(x), int(y))
         b = view.getPoint(int(x) + 10, int(y))
         return max((b - a).Length / 10.0, 1e-9)

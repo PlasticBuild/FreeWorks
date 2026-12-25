@@ -125,12 +125,13 @@ def sw_label(obj, sub, before=()):
             name = _sketch_name(obj, sub)
             return name if "@" in name else "%s@%s" % (name, obj.Label)
         for kind in ("Face", "Edge", "Vertex"):
-            if sub.startswith(kind):
-                n = 1 + sum(1 for o, s in before if (s or "").startswith(kind) and not _is_sketch(o))
-                return "%s<%d>" % (kind, n)
+            if sub.split(".")[-1].startswith(kind):
+                n = 1 + sum(1 for o, s in before if (s or "").split(".")[-1].startswith(kind) and not _is_sketch(o))
+                return "%s<%d>" % (kind, n) if "." not in sub else "%s<%d>@%s" % (kind, n, obj.Label)
     except Exception as _fw_err:
         _fw_log("refplanelook.py:name", _fw_err)
-    return obj.Label if not sub else "%s@%s" % (sub, obj.Label)
+    from . import refplane
+    return refplane.name_of(obj, sub)
 
 
 def sw_name(ref, refs):

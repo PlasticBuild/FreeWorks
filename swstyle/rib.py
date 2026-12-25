@@ -30,8 +30,10 @@ import FreeCADGui as Gui
 import Part
 from PySide import QtCore, QtWidgets
 
+from . import bodynames
 from . import naming, pmboxes, sketchstart
 from . import simplefeature as sf
+from .facemerge import tidy
 
 
 def _error_css():
@@ -70,15 +72,16 @@ def _slab(side, thickness, normal):
 
 def rib_solid(part, wire, normal, thickness, flip=False, side="Both", direction="Parallel",
               draft=0.0, outward=False, extension="Linear", reference="At sketch plane",
-              reference_index=0, others=(), region_cache=None):
+              reference_index=0, others=(), region_cache=None, found=None):
     """The rib for an open wire in a plane with this normal, or None.
 
     Parallel to Sketch (SolidWorks' default): the line's ends are carried on in their own
     direction past the part; the pieces of the plane that the line and the part close off are
     the rib's face, given its thickness across the plane (both sides, or one side). When the
-    line closes off pieces on both of its sides, flip picks the other side. A draft (straight
-    line only) makes the walls lean away from the line, thicker towards the part (thinner
-    with outward).
+    line closes off pieces on both of its sides, flip picks the other side. A draft makes the
+    walls lean away from the line, thicker towards the part (thinner with outward); a line of
+    several segments leans from the one reference_index names. found: a list that gets the
+    references Next Reference goes through (equal ones make the same rib).
 
     Normal to Sketch: a band as thick as asked along the line, pushed from the sketch plane
     into the part until it meets it (flip pushes the other way).
@@ -113,9 +116,9 @@ def rib_solid(part, wire, normal, thickness, flip=False, side="Both", direction=
     for face in faces:
         if draft > 1e-9:
             solid = _drafted(face, wire, shift, low, high, draft, outward, pick,
-                             part if reference == "At wall interface" else None, reference_index)
+                             part if reference == "At wall interface" else None, reference_index, found)
             if solid is None:
-                raise RuntimeError("A rib draft needs one straight rib line")
+                raise RuntimeError("A rib draft needs a straight line in the rib sketch")
         else:
             solid = face.extrude(shift * (high - low))
             solid.translate(shift * low)
@@ -149,59 +152,78 @@ def _meet_part(rib, part, thickness):
             continue
     if out is not rib:
         try:
-            out = out.removeSplitter()
+            out = tidy(out)
         except Exception as _fw_err:
             _fw_log("rib.py:137", _fw_err)
     return out
 
 
-def _drafted(face, wire, n, low, high, angle, outward, side, part=None, reference_index=0):
+def straight_lines(wire):
+    """The segments of a rib line that a draft can lean from."""
+    return [e for e in wire.OrderedEdges if "Line" in type(e.Curve).__name__]
+
+
+def _drafted(face, wire, n, low, high, angle, outward, side, part=None, reference_index=0, found=None):
     """The face's rib with walls leaning by angle away from a straight line. The thickness is
     the rib's at the sketch line, or (part given: At wall interface) at the wall where the
-    face meets the part; reference_index picks which wall when there are several (Next
-    Reference)."""
+    face meets the part. reference_index is Next Reference: the segment of the line that the
+    draft leans from, or, with a line of one segment, which wall when there are several."""
     import math
-    edges = wire.OrderedEdges
-    if len(edges) != 1 or "Line" not in type(edges[0].Curve).__name__:
+    lines = straight_lines(wire)
+    if not lines:
         return None
-    a, b = edges[0].Vertexes[0].Point, edges[0].Vertexes[-1].Point
+    single = len(wire.Edges) == 1
+    line = lines[reference_index % len(lines)]
+    a, b = line.Vertexes[0].Point, line.Vertexes[-1].Point
     u = b - a
     u.normalize()
     v = n.cross(u)
     v.normalize()
     if side < 0:
         v = v * -1.0
-    reach = face.BoundBox.DiagonalLength * 2 + 1.0
+    if not single:
+        # towards the rib: the side of this segment that the face is on
+        middle = (a + b) * 0.5
+        step = v * min(1e-3, line.Length * 1e-3)
+        ahead, behind = (face.isInside(middle + step * k, 1e-7, False) for k in (1.0, -1.0))
+        if behind if ahead != behind else (face.CenterOfMass - middle).dot(v) < 0:
+            v = v * -1.0
     t = math.tan(math.radians(angle)) * (-1.0 if outward else 1.0)
+    lean_low, lean_high = low < 0, high > 0
+    walls = []
     if part is not None:
         walls = [e for e in face.Edges
                  if Part.Vertex(e.valueAt((e.FirstParameter + e.LastParameter) / 2.0)).distToShape(wire)[0] > 1e-6
                  and e.distToShape(part)[0] < 1e-6]
         if walls:
             walls.sort(key=lambda e: (e.CenterOfMass - a).dot(v))
-            wall = walls[reference_index % len(walls)]
+            wall = walls[reference_index % len(walls) if single else 0]
             far = (wall.CenterOfMass - a).dot(v)         # the thickness holds at the wall's middle
             at_wall = far * t            # the walls have grown this much by the wall
-            if low < 0:
+            if lean_low:
                 low += at_wall
-            if high > 0:
+            if lean_high:
                 high -= at_wall
             if high - low < 1e-6:
                 raise RuntimeError("The rib draft runs out of thickness before the sketch plane")
-    grow = reach * t
-    if outward:
-        # the walls meet where the rib runs out of thickness
-        reach = min(reach, (high - low) / 2.0 / abs(t)) if abs(t) > 1e-12 else reach
-        grow = reach * t
-    lo_far = low - grow if low < 0 else low
-    hi_far = high + grow if high > 0 else high
+    if found is not None:
+        found.append([round((e.CenterOfMass - a).dot(v), 6) for e in walls] if single else list(range(len(lines))))
+    reach = face.BoundBox.DiagonalLength * 2 + 1.0
+    # how far the walls go each way from the reference: they meet where the rib runs out of thickness
+    ends = [0.0 if single else -reach, reach]
+    lean = abs(t) * (lean_low + lean_high)
+    if lean > 1e-12:
+        meet = (high - low) / lean
+        ends = [ends[0], min(reach, meet)] if t < 0 else [max(ends[0], -meet), ends[1]]
+    lows = [low - d * t if lean_low else low for d in ends]
+    highs = [high + d * t if lean_high else high for d in ends]
     centre = a - u * (reach * 4)
-    pts = [centre + n * low, centre + v * reach + n * lo_far, centre + v * reach + n * hi_far,
-           centre + n * high]
+    pts = [centre + v * ends[0] + n * lows[0], centre + v * ends[1] + n * lows[1],
+           centre + v * ends[1] + n * highs[1], centre + v * ends[0] + n * highs[0]]
+    pts = [q for i, q in enumerate(pts) if not q.isEqual(pts[i - 1], 1e-9)]
     section = Part.Face(Part.makePolygon(pts + [pts[0]]))
     wedge = section.extrude(u * (reach * 8))
-    lo = min(low, lo_far)
-    hi = max(high, hi_far)
+    lo, hi = min(lows), max(highs)
     slab = face.extrude(n * (hi - lo))
     slab.translate(n * lo)
     out = slab.common(wedge)
@@ -421,6 +443,60 @@ def _open_wire(sketch):
     return wires[0] if wires else None
 
 
+def contour_of(wires, edge):
+    """Which of the rib lines this sketch edge belongs to, or None."""
+    middle = Part.Vertex(edge.valueAt((edge.FirstParameter + edge.LastParameter) / 2.0))
+    for i, wire in enumerate(wires):
+        if middle.distToShape(wire)[0] < 1e-6:
+            return i
+    return None
+
+
+def _picked_subs(link):
+    """The element names of a one-object pick ("" for a whole object); [] without one."""
+    if not link:
+        return []
+    subs = link[1]
+    return [s for s in (subs if isinstance(subs, (list, tuple)) else [subs])]
+
+
+def contours(obj, wires):
+    """Selected Contours: the rib lines picked (all of the sketch's while none is), in the order picked."""
+    subs = [s for s in _picked_subs(getattr(obj, "Contours", None)) if s]
+    if not subs:
+        return list(wires)
+    out = []
+    for sub in subs:
+        try:
+            i = contour_of(wires, obj.Sketch.Shape.getElement(sub))
+        except Exception:
+            i = None
+        if i is not None and i not in out:
+            out.append(i)
+    if not out:
+        raise RuntimeError("The lines under Selected Contours are gone from the rib sketch. Select them again, "
+                           "or clear the list to use the whole sketch")
+    return [wires[i] for i in out]
+
+
+def _part_of(obj, base):
+    """(the body the rib joins, the part's other bodies): Selected Body in a part with several."""
+    picked = getattr(obj, "SelectedBody", None)
+    solids = list(base.Solids)
+    if not picked or picked[0] is None or len(solids) < 2:
+        return base, []
+    from .loftsweep import body_holds
+    for sub in _picked_subs(picked) or [""]:
+        try:
+            item = picked[0].Shape.getElement(sub) if sub else picked[0].Shape
+        except Exception:
+            continue
+        for solid in solids:
+            if body_holds(solid, item):
+                return solid, [s for s in solids if s is not solid]
+    raise RuntimeError("The body the rib joins is gone. Select it again under Selected Body")
+
+
 def _free_rib_line(sketch):
     """A sketch Rib may start on when picked: open lines only (one or several, as SolidWorks
     allows), and not one another feature already uses (the rectangle a Shell's boss came
@@ -472,7 +548,62 @@ def ensure(obj):
         obj.DraftReference = "At sketch plane"
     if "DraftReferenceIndex" not in have:
         obj.addProperty("App::PropertyInteger", "DraftReferenceIndex", "Rib",
-                        "Next Reference: which wall the thickness is measured at")
+                        "Next Reference: which wall the thickness is measured at, or which segment of the line "
+                        "the draft leans from")
+    if "Contours" not in have:
+        obj.addProperty("App::PropertyLinkSub", "Contours", "Rib",
+                        "Selected Contours: the sketch lines that make ribs (none: all of them)")
+        obj.setEditorMode("Contours", 2)
+    if "SelectedBody" not in have:
+        obj.addProperty("App::PropertyLinkSub", "SelectedBody", "Rib",
+                        "Selected Body: the body the rib joins in a part with several (none: the whole part)")
+        obj.setEditorMode("SelectedBody", 2)
+
+
+def name_rib(obj, rib, base, wire, normal):
+    """The solid of a rib that goes Parallel to Sketch with names that stay: its two walls, a face along each piece of
+    the line, and one on each face of the part it stands on (skinnames), so that a Fillet along it outlives its draft
+    switched on or off. A rib of several pieces, or with a face that is none of these, keeps FreeCAD's names."""
+    from . import skinnames
+    sketch = obj.Sketch.Shape
+    n = App.Vector(normal).normalize()
+
+    def middle(edge):
+        return edge.valueAt(edge.getParameterByLength(edge.Length / 2.0))
+
+    def named(kind, many, at):
+        """The lasting name of the sketch's line or corner that stands at this point."""
+        for i, element in enumerate(many):
+            if (element.Point if kind == "Vertex" else middle(element)).isEqual(at, 1e-6):
+                return skinnames.element_name(sketch, "%s%d" % (kind, i + 1))
+        return ""
+
+    def labels():
+        if len(rib.Solids) != 1:
+            return None
+        pieces = [(named("Edge", sketch.Edges, middle(e)), Part.Vertex(middle(e))) for e in wire.Edges]
+        ends = [(named("Vertex", sketch.Vertexes, v.Point), v)
+                for v in (wire.OrderedVertexes[0], wire.OrderedVertexes[-1])]
+        out = {}
+        for i, face in enumerate(rib.Faces):
+            point = skinnames.inner_point(face)
+            lean = face.normalAt(*face.Surface.parameter(point)).dot(n) if isinstance(face.Surface, Part.Plane) else 0.0
+            along = [name for name, mark in pieces if face.distToShape(mark)[0] < 1e-6]
+            if abs(lean) > 0.3:         # a draft of 60 degrees at the most
+                out[i] = "wall|%s" % ("high" if lean > 0 else "low")
+            elif along:
+                out[i] = "line|%s" % along[0] if len(along) == 1 and along[0] else ""
+            else:
+                under = skinnames.face_under(base, point)
+                if under is not None:
+                    name = skinnames.element_name(base, "Face%d" % (under + 1))
+                    out[i] = name and "on|" + name
+                else:                   # the line carried on past its end
+                    past = [name for name, mark in ends if face.distToShape(mark)[0] < 1e-6]
+                    out[i] = "past|%s" % past[0] if len(past) == 1 and past[0] else ""
+        told = list(out.values())
+        return out if all(told) and len(set(told)) == len(told) else None
+    return skinnames.put_faces(obj, rib, labels)
 
 
 class RibFeature:
@@ -497,33 +628,49 @@ class RibFeature:
         from . import fcache
         ckey = fcache.key(obj, base)
         hit = fcache.get(ckey)
-        if hit is not None:
+        if hit is not None and ckey in self._found():
+            self.references = self._found()[ckey]
             sf.store(obj, hit[0], hit[1])
             return
+        chosen = contours(obj, wires)
+        part, rest = _part_of(obj, base)
+        found = []
         rib = None
         panel = current()
         cache = None
         if (panel is not None and panel.obj is obj and len(wires) == 1 and not fcache.BYPASS[0]):
             cache = panel.regions
-        for wire in wires:
-            one = rib_solid(base, wire, normal, float(obj.Thickness), obj.Flip, obj.ThicknessSide,
+        for wire in chosen:
+            one = rib_solid(part, wire, normal, float(obj.Thickness), obj.Flip, obj.ThicknessSide,
                             obj.ExtrusionDirection, float(obj.DraftAngle) if obj.DraftOn else 0.0,
                             bool(obj.DraftOutward), obj.Extension, obj.DraftReference,
-                            int(obj.DraftReferenceIndex), [w for w in wires if w is not wire], cache)
+                            int(obj.DraftReferenceIndex), [w for w in chosen if w is not wire], cache, found)
             if one is None:
                 continue
             rib = one if rib is None else rib.fuse(one)
         if rib is None:
             raise RuntimeError("The rib line does not close a region against the part")
-        result = base.fuse(rib)
+        if len(chosen) == 1 and obj.ExtrusionDirection != "Normal":
+            rib = name_rib(obj, rib, base, chosen[0], normal)
+        result = part.fuse(rib)
         try:
-            result = result.removeSplitter()
+            result = tidy(result)
         except Exception as _fw_err:
             _fw_log("rib.py:461", _fw_err)
-        solids = result.Solids
-        final = solids[0] if len(solids) == 1 else Part.makeCompound(solids)
+        solids = rest + list(result.Solids)
+        final = solids[0] if len(solids) == 1 else bodynames.compound(solids)
         fcache.put(ckey, final, rib)    # ensure() ran before lookup, no inputs changed during the build
+        self.references = max(found or [[0]], key=len)
+        self._found()[ckey] = self.references
         sf.store(obj, final, rib)
+
+    references = [0]        # what Next Reference goes through with these settings
+
+    def _found(self):
+        """{cache key: references} of the shapes this rib has put in fcache."""
+        if not hasattr(self, "_seen") or len(self._seen) > 200:
+            self._seen = {}
+        return self._seen
 
     def onDocumentRestored(self, obj):
         obj.Proxy = self
@@ -641,6 +788,7 @@ class _Guides:
     def __init__(self, obj):
         self.obj = obj
         self.detail = False
+        self.picking = ""           # the pick box in use: its lines or bodies have to be in view
         self.overlay = self.tv = self.last = None
         self.lines = None
 
@@ -698,12 +846,65 @@ class _Guides:
         return [pair(a, b)], rails, [pair(mid, tip), pair(tip, back + span),
                                      pair(tip, back - span), pair(back + span, back - span)]
 
+    def _show_picks(self):
+        """While a box takes picks the part shows as it is before the rib, with the rib sketch for Selected
+        Contours (its lines are inside the rib)."""
+        self.clear()
+        if self.obj.BaseFeature is None:
+            return
+        from Show import TempoVis
+        self.tv = TempoVis(self.obj.Document)
+        self.tv.hide(self.obj, links_too=False)
+        self.tv.show(self.obj.BaseFeature, links_too=False)
+        if self.picking == "contours" and self.obj.Sketch is not None:
+            self.tv.show(self.obj.Sketch, links_too=False)
+
+    def reference(self):
+        """The segment a draft leans from and the way it leans, drawn on the rib: Next Reference goes on to
+        the next one. Nothing for a line of one segment."""
+        obj, sk = self.obj, self.obj.Sketch
+        body = obj.getParentGeoFeatureGroup()
+        if (self.detail or not obj.DraftOn or obj.ExtrusionDirection != "Parallel" or sk is None or body is None
+                or not obj.Visibility or "Invalid" in obj.State or obj.AddSubShape.isNull()):
+            return None
+        normal = sk.Placement.Rotation.multVec(App.Vector(0, 0, 1))
+        shape = obj.AddSubShape.copy()
+        shape.Placement = obj.Placement.multiply(shape.Placement)
+        place = body.getGlobalPlacement()
+        lines, arrows = [], []
+        for wire in contours(obj, _open_wires(sk)):
+            straight = straight_lines(wire)
+            if len(wire.Edges) < 2 or not straight:
+                continue
+            edge = straight[int(obj.DraftReferenceIndex) % len(straight)]
+            a, b = [v.Point for v in edge.Vertexes]
+            along = b - a
+            size = min(along.Length * .25, shape.BoundBox.DiagonalLength * .05)
+            along.normalize()
+            across = normal.cross(along)
+            mid = (a + b) * .5
+            if not shape.isInside(mid + across * min(1e-2, size * .1), 1e-6, True):
+                across = across * -1
+            tip, back = mid + across * size, mid + across * (.62 * size)
+            span = along * (.18 * size)
+            pair = lambda x, y: (place.multVec(x), place.multVec(y))
+            lines.append(pair(a, b))
+            arrows += [pair(mid, tip), pair(tip, back + span), pair(tip, back - span), pair(back + span, back - span)]
+        return (lines, [], arrows) if lines else None
+
     def refresh(self):
         try:
+            if self.picking:
+                self._show_picks()
+                return
             lines = self.segments()
-            if not lines:
+            over = None if lines else self.reference()      # drawn on the rib, which stays in view
+            if not lines and not over:
                 self.clear()
                 return
+            if over and self.tv is not None:
+                self.clear()
+            lines = lines or over
             from . import filletpm
             from pivy import coin
             if self.overlay is None:
@@ -726,7 +927,7 @@ class _Guides:
             layer.addChild(depth)
             self.overlay._lines(layer, [], (0., .05, 1.), 2, axis)
             self.overlay._lines(layer, [], (.22, .22, .22), 3, arrow)
-            if self.tv is None:
+            if self.tv is None and not over:
                 from Show import TempoVis
                 self.tv = TempoVis(self.obj.Document)
                 self.tv.hide(self.obj, links_too=False)
@@ -740,8 +941,9 @@ class _Guides:
 class RibPanel(QtCore.QObject):
     """The Rib PropertyManager (SolidWorks): Parameters - Thickness (first side / both sides /
     second side) and the thickness, Extrusion direction (parallel / normal to sketch), Flip
-    material side, Draft On/Off + angle + Draft outward, Type Linear / Natural (parallel only);
-    Selected Contours - the rib sketch (click the box, then another sketch, to swap it)."""
+    material side, Draft On/Off + angle + Draft outward, Next Reference, Type Linear / Natural (normal
+    only); Selected Body - the body the rib joins, in a part with several; Selected Contours - the sketch
+    lines that make ribs (click the box, then lines of the sketch; another sketch takes its place)."""
 
     def __init__(self, obj, new):
         super().__init__()
@@ -810,6 +1012,7 @@ class RibPanel(QtCore.QObject):
         self.flip = QtWidgets.QCheckBox("Flip material side")
         self.flip.setObjectName("SWRibFlip")
         self.flip.setChecked(bool(obj.Flip))
+        self.flip.setProperty("swlayout_indent", 0)     # stands under the direction buttons, not at the draft's fields
         self.flip.toggled.connect(self._changed)
         layout.addWidget(self.flip)
         grid = QtWidgets.QGridLayout()
@@ -837,7 +1040,7 @@ class RibPanel(QtCore.QObject):
         self.outward = QtWidgets.QCheckBox("Draft outward")
         self.outward.setObjectName("SWRibDraftOutward")
         self.outward.setChecked(bool(obj.DraftOutward))
-        grid.addWidget(self.draft_on, 0, 0)
+        grid.addWidget(self.draft_on, 0, 0, QtCore.Qt.AlignLeft)
         grid.addWidget(self.draft, 0, 1)
         self.references = {}
         group = QtWidgets.QButtonGroup(self.form)
@@ -853,7 +1056,6 @@ class RibPanel(QtCore.QObject):
         grid.addWidget(self.outward, 3, 1)
         self.next_ref = QtWidgets.QPushButton("Next Reference")
         self.next_ref.setObjectName("SWRibNextReference")
-        self.next_ref.setToolTip("Measure the thickness at the next wall the rib meets")
         self.next_ref.clicked.connect(self._next_reference)
         grid.addWidget(self.next_ref, 4, 1)
         layout.addLayout(grid)
@@ -879,18 +1081,15 @@ class RibPanel(QtCore.QObject):
         self.error.setWordWrap(True)
         self.error.setStyleSheet(_error_css())
         layout.addWidget(self.error)
-        self.contours_form = QtWidgets.QWidget()
-        self.contours_form.setWindowTitle("Selected Contours")
-        clay = QtWidgets.QVBoxLayout(self.contours_form)
-        self.contours = QtWidgets.QListWidget()
-        self.contours.setObjectName("SWRibContours")
-        self.contours.setFixedHeight(8 + 18 * 2)
-        self.contours.setToolTip("The rib sketch. Click here, then another sketch, to use that one instead.")
-        clay.addWidget(self.contours)
-        clay.addStretch(1)
-        self.picking = False
-        self.contours.viewport().installEventFilter(self)
-        self.form = [self.form, self.contours_form]
+        self.picking = ""           # "contours", "body" or "": the box that takes the picks
+        self.contours_form, self.contours = self._pick_box(
+            "Selected Contours", "SWRibContours", 3, "contours",
+            "The rib sketch. Click here, then the lines of the sketch that make ribs. "
+            "Another sketch takes this one's place.")
+        self.body_form, self.body_list = self._pick_box(
+            "Selected Body", "SWRibBody", 1, "body",
+            "Click here, then the body the rib joins (empty: every body it meets)")
+        self.form = [self.form] + ([self.body_form] if self._several_bodies() else []) + [self.contours_form]
         try:
             Gui.Selection.addObserver(self)
         except Exception as _fw_err:
@@ -918,20 +1117,89 @@ class RibPanel(QtCore.QObject):
         except Exception as error:
             App.Console.PrintLog("FreeCAD: rib contours fold: %s\n" % error)
 
+    def _pick_box(self, title, name, rows, kind, tip):
+        """(group, list): a box of picks. Click it to pick, click it again to stop."""
+        form = QtWidgets.QWidget()
+        form.setWindowTitle(title)
+        lay = QtWidgets.QVBoxLayout(form)
+        box = QtWidgets.QListWidget()
+        box.setObjectName(name)
+        box.setFixedHeight(8 + 18 * rows)
+        box.setToolTip(tip)
+        lay.addWidget(box)
+        lay.addStretch(1)
+        box.viewport().installEventFilter(self)
+        pmboxes.bind(box, remove=lambda row: self._take_out(kind, row), clear=lambda: self._take_out(kind))
+        return form, box
+
+    def _body_name(self):
+        """The name the selected body has in the Solid Bodies folder."""
+        obj, base = self.obj, self.obj.BaseFeature
+        try:
+            from . import multibody
+            chain = multibody._chain(obj.getParentGeoFeatureGroup())
+            solids = base.Shape.Solids
+            names = multibody._history_names(chain[:chain.index(base) + 1], solids)
+            joined = _part_of(obj, base.Shape)[0]
+            return next(n for n, s in zip(names, solids) if s.isSame(joined))
+        except Exception as error:
+            _fw_log("rib:body name", error)
+            return base.Label if base is not None else ""
+
+    def _several_bodies(self):
+        base = self.obj.BaseFeature
+        try:
+            return base is not None and len(base.Shape.Solids) > 1
+        except Exception:
+            return False
+
+    def _references(self):
+        """What Next Reference goes through: segments of the line, or walls at different distances."""
+        return list(getattr(self.obj.Proxy, "references", None) or [0])
+
     def _next_reference(self):
-        self.obj.DraftReferenceIndex = int(self.obj.DraftReferenceIndex) + 1
+        refs, now = self._references(), int(self.obj.DraftReferenceIndex)
+        following = range(now + 1, now + len(refs) + 1)     # past walls as far away as this one: the same rib
+        self.obj.DraftReferenceIndex = next((i for i in following if refs[i % len(refs)] != refs[now % len(refs)]), now + 1)
         self._changed()
 
     def eventFilter(self, watched, event):
         if not isinstance(event, QtCore.QEvent):
             return False        # a stale PySide wrapper (QLayoutItem etc.) can arrive here
         try:
-            if event.type() == QtCore.QEvent.MouseButtonPress:
-                self.picking = not self.picking
-                self._show_contours()
+            if event.type() == QtCore.QEvent.MouseButtonPress and event.button() == QtCore.Qt.LeftButton:
+                box = watched.parent()
+                kind = "contours" if box is self.contours else "body"
+                on_row = box.itemAt(event.position().toPoint()) is not None and bool(self._picks(kind))
+                self._pick(kind if on_row or self.picking != kind else "")     # a row is chosen to delete it
         except Exception as _fw_err:
             _fw_log("rib.py:753", _fw_err)
         return False
+
+    def _pick(self, kind):
+        """The box that takes the picks from now on ("" for none)."""
+        if kind != self.picking:
+            self.picking = self.guides.picking = kind
+            self.guides.refresh()
+            QtCore.QTimer.singleShot(0, Gui.Selection.clearSelection)
+        self._show_contours()
+
+    def _picks(self, kind):
+        link = getattr(self.obj, "Contours" if kind == "contours" else "SelectedBody", None)
+        return [(link[0], s) for s in _picked_subs(link)] if link and link[0] is not None else []
+
+    def _set_picks(self, kind, picks):
+        value = (picks[0][0], [s for _o, s in picks]) if picks else None
+        setattr(self.obj, "Contours" if kind == "contours" else "SelectedBody", value)
+        self.obj.Document.recompute()
+        self._enable()
+        self._show_state()
+        self._show_contours()
+
+    def _take_out(self, kind, row=None):
+        """Delete on a row, or Clear Selections."""
+        picks = self._picks(kind)
+        self._set_picks(kind, [] if row is None else picks[:row] + picks[row + 1:])
 
     def addSelection(self, doc, name, sub, pnt):
         try:
@@ -943,21 +1211,50 @@ class RibPanel(QtCore.QObject):
             return
         try:
             d = App.getDocument(doc)
-            sk = d.getObject(name) if d else None
-            if sk is None or sk.TypeId != SKETCH or sk is self.obj.Sketch:
+            picked = d.getObject(name) if d else None
+            if picked is None or d is not self.obj.Document:
                 return
-            old = self.obj.Sketch
-            self.obj.Sketch = sk
-            self.picking = False
+            (self._contour_picked if self.picking == "contours" else self._body_picked)(picked, sub.split(".")[-1])
+        except Exception as error:
+            App.Console.PrintLog("FreeCAD: rib pick: %s\n" % error)
+
+    def _contour_picked(self, sketch, sub):
+        """A line of the rib sketch goes into Selected Contours, or out of it; another sketch replaces it."""
+        if sketch.TypeId != SKETCH:
+            return
+        QtCore.QTimer.singleShot(0, Gui.Selection.clearSelection)
+        old = self.obj.Sketch
+        if sketch is not old:
+            self.picking = self.guides.picking = ""
+            self.guides.clear()
+            self.obj.Contours = None
+            self.obj.Sketch = sketch
             if old is not None:
                 old.Visibility = True
-            sk.Visibility = False
-            self.obj.Document.recompute()
-            self._show_state()
-            self._show_contours()
+            sketch.Visibility = False
+            self._set_picks("contours", [])
+            return
+        if not sub.startswith("Edge"):
+            return
+        wires = _open_wires(sketch)
+        line = contour_of(wires, sketch.Shape.getElement(sub))
+        if line is None:
+            return
+        picks, kept = self._picks("contours"), []
+        for owner, name in picks:
+            try:
+                if contour_of(wires, sketch.Shape.getElement(name)) != line:
+                    kept.append((owner, name))
+            except Exception as _fw_err:
+                _fw_log("rib.py:lost contour", _fw_err)     # a line the sketch no longer has
+        self._set_picks("contours", kept if len(kept) < len(picks) else picks + [(sketch, sub)])
+
+    def _body_picked(self, picked, sub):
+        """The body clicked is the one the rib joins; the box is done then."""
+        if picked is self.obj.BaseFeature and sub:
             QtCore.QTimer.singleShot(0, Gui.Selection.clearSelection)
-        except Exception as error:
-            App.Console.PrintLog("FreeCAD: rib contour: %s\n" % error)
+            self.picking = self.guides.picking = ""
+            self._set_picks("body", [(picked, sub)])
 
     def _stop(self):
         self.guides.clear()
@@ -968,13 +1265,25 @@ class RibPanel(QtCore.QObject):
             _fw_log("rib.py:786", _fw_err)
 
     def _show_contours(self):
-        sk = self.obj.Sketch
-        rows = [sk.Label] if sk is not None else []
-        if [self.contours.item(i).text() for i in range(self.contours.count())] != rows:
-            self.contours.clear()
-            for r in rows:
-                self.contours.addItem(r)
-        pmboxes.mark(self.contours, self.picking, need=not rows)
+        """The rows of both pick boxes, and which one takes the picks."""
+        sketch = self.obj.Sketch
+        name = sketch.Label if sketch is not None else ""
+        lines = ["%s-Contour<%d>" % (name, i + 1) for i in range(len(self._picks("contours")))]
+        bodies = [self._body_name()] if self._picks("body") else []
+        for box, rows, kind in ((self.contours, lines or ([name] if name else []), "contours"),
+                                (self.body_list, bodies, "body")):
+            if [box.item(i).text() for i in range(box.count())] != rows:
+                box.clear()
+                for r in rows:
+                    box.addItem(r)
+            pmboxes.mark(box, self.picking == kind, need=kind == "contours" and not rows)
+
+    def _segments(self):
+        """How many segments the rib line has (the longest, with several)."""
+        try:
+            return max(len(w.Edges) for w in contours(self.obj, _open_wires(self.obj.Sketch)))
+        except Exception:
+            return 0
 
     def _enable(self):
         on = self.draft_on.isChecked()
@@ -982,7 +1291,9 @@ class RibPanel(QtCore.QObject):
         self.outward.setEnabled(on)
         for b in self.references.values():      # the reference location shows with the draft
             b.setVisible(on)
-        self.next_ref.setVisible(on)
+        self.next_ref.setVisible(on and self.dirs["Parallel"].isChecked() and len(set(self._references())) > 1)
+        self.next_ref.setToolTip("Lean the draft from the next segment of the rib line" if self._segments() > 1 else
+                                 "Measure the thickness at the next wall the rib meets")
         normal = self.dirs["Normal"].isChecked()      # Type is a Normal to Sketch choice (SolidWorks)
         self.type_label.setVisible(normal)
         for b in self.types.values():
@@ -1000,7 +1311,10 @@ class RibPanel(QtCore.QObject):
         obj.Extension = [k for k, b in self.types.items() if b.isChecked()][0]
         obj.DraftReference = [k for k, b in self.references.items() if b.isChecked()][0]
         self._enable()
+        from . import configedits
+        configedits.keep(obj)       # a number per configuration stays per configuration
         obj.Document.recompute()
+        self._enable()          # Next Reference goes by what the rib has now
         self._show_state()
 
     def _show_state(self):
@@ -1052,6 +1366,8 @@ def make(sketch):
     if body is None or body.Tip is None:
         App.Console.PrintWarning("FreeCAD: Rib needs a sketch in a body with a solid\n")
         return None
+    from . import asmincontext
+    doc = asmincontext.begin(doc)       # the part's own file while it is edited in an assembly
     doc.openTransaction("Rib")
     try:
         obj = body.newObject(TYPE, "Rib")
@@ -1063,7 +1379,7 @@ def make(sketch):
         doc.recompute()
         sketch.Visibility = False
         Gui.Selection.clearSelection()
-        Gui.ActiveDocument.setEdit(obj.Name)
+        asmincontext.open_page(obj)
     except BaseException:
         try:
             doc.abortTransaction()
@@ -1094,7 +1410,7 @@ def run():
     if body is None:
         return False
     Gui.Selection.clearSelection()
-    _watch["before"] = {o.Name for o in doc.Objects if o.TypeId == SKETCH}
+    _watch["before"] = {o.Name for o in body.Document.Objects if o.TypeId == SKETCH}
     _watch["sketch"] = None
     _watch["ticks"] = 0
     picker = sketchstart.PlanePicker(body, title="Rib", icon="FEATURES_RIB",
@@ -1180,11 +1496,13 @@ class _Command:
                 "Pixmap": "PartDesign_Pad"}
 
     def IsActive(self):
+        from . import asmincontext
         doc = App.ActiveDocument
-        return doc is not None and any(o.TypeId == "PartDesign::Body" for o in doc.Objects)
+        return asmincontext.has_part(doc) or sketchstart.import_waits(doc)
 
     def Activated(self):
-        run()
+        if not sketchstart.take_imported(COMMAND):
+            run()
 
 
 def register():

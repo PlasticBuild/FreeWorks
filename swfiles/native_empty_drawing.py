@@ -8,6 +8,7 @@ from xml.etree.ElementTree import ParseError, parse
 
 import FreeCAD as App
 
+from . import fcsheets
 from .sldtree.container import read_streams
 
 
@@ -46,11 +47,9 @@ def matches(data, kind, streams, *, template=False):
 
 
 def blank_svg():
-    resources = Path(App.getResourceDir())
-    for root in (resources, resources / "share"):
-        candidate = root / "Mod/TechDraw/Templates/ISO/A4_Landscape_blank.svg"
-        if candidate.is_file():
-            return candidate
+    candidate = Path(fcsheets.stock("ISO/A4_Landscape_blank.svg"))
+    if candidate.is_file():
+        return candidate
     raise ValueError("FreeCAD's blank landscape A4 sheet is unavailable")
 
 

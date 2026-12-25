@@ -20,14 +20,18 @@ def _fw_log(site, err):
         return
 
 import math
+import re
+import sys
 
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
+from . import cosmeticsafe
 from . import drawings as D
 from . import drawviews as DV
 from . import drawannot as DA
+from . import symbolbox
 
 V = App.Vector
 FROM_MODEL = 10.0          # SolidWorks' offset distances: from the model, and between dimensions
@@ -205,7 +209,7 @@ def space_evenly(dims):
 # smallest nearest the model, and dimensions that do not overlap along the view (a chain) share one row instead of
 # each taking a row of its own. Off: each view's across dimensions all go above (or all below) by the majority,
 # one row each, and the same for up dimensions.
-ARRANGE_SIDES_AND_ROWS = False
+ARRANGE_SIDES_AND_ROWS = True
 ROW_GAP = 0.0           # mm clear between two dimensions sharing a row: 0, chained ones share an extension line
 
 
@@ -825,10 +829,11 @@ def offsets(doc=None):
     return tuple(out)
 
 
-def ordinate_svg(values, direction, line_off, text_h=DA.TEXT_SIZE, jog=True):
+def ordinate_svg(values, direction, line_off, text_h=DA.TEXT_SIZE, jog=True, places=None):
     """SVG body of an ordinate set about (0, 0) = the view centre. values: [(feature pos along, feature pos
     across, text)] in view-relative sheet mm; direction 'h' (texts on a line above/below at across = line_off)
-    or 'v'. Texts too close get jogged apart (the extension line bends)."""
+    or 'v'. Texts too close get jogged apart (the extension line bends), or stand at places (one along per value: a
+    set opened from a SOLIDWORKS drawing)."""
     out = []
     gap = text_h * 1.2
     order = sorted(range(len(values)), key=lambda i: values[i][0])
@@ -838,15 +843,16 @@ def ordinate_svg(values, direction, line_off, text_h=DA.TEXT_SIZE, jog=True):
         a = values[i][0]
         if jog and last is not None and a - last < gap:
             a = last + gap                       # Jog lines (Document Properties > Dimensions > Ordinate)
-        placed[i] = a
+        placed[i] = a if places is None else places[i]
         last = a
+    flat, bend = (2.0, 1.5) if places is None else (5.0, 5.0)
     for i, (a, c, text) in enumerate(values):
         t = placed[i]
         sgn = 1 if line_off >= c else -1
-        knee = line_off - sgn * 2.0
+        knee = line_off - sgn * flat
         start = c + sgn * 1.0
         if direction == "h":
-            pts = [(a, start), (a, knee - sgn * 1.5)] + ([(t, knee)] if abs(t - a) > 1e-6 else []) + [(t, line_off)]
+            pts = [(a, start), (a, knee - sgn * bend)] + ([(t, knee)] if abs(t - a) > 1e-6 else []) + [(t, line_off)]
             svg_pts = " ".join("%g,%g" % (x, -y) for x, y in pts)
             out.append('<polyline points="%s" fill="none" stroke="#000" stroke-width="0.25"/>' % svg_pts)
             tx, ty = t, line_off + sgn * (text_h * 0.3)
@@ -854,7 +860,7 @@ def ordinate_svg(values, direction, line_off, text_h=DA.TEXT_SIZE, jog=True):
                        'transform="rotate(-90 %g %g)">%s</text>' % (tx + text_h * 0.35, -ty, text_h, tx + text_h * 0.35,
                                                                    -ty, DA._esc(text)))
         else:
-            pts = [(start, a), (knee - sgn * 1.5, a)] + ([(knee, t)] if abs(t - a) > 1e-6 else []) + [(line_off, t)]
+            pts = [(start, a), (knee - sgn * bend, a)] + ([(knee, t)] if abs(t - a) > 1e-6 else []) + [(line_off, t)]
             svg_pts = " ".join("%g,%g" % (x, -y) for x, y in pts)
             out.append('<polyline points="%s" fill="none" stroke="#000" stroke-width="0.25"/>' % svg_pts)
             tx = line_off + sgn * 0.8
@@ -892,8 +898,7 @@ def make_ordinate(page, view, base, points, direction="h", line_off=None, precis
         setattr(s, name, val)
     redraw_ordinate(s)
     try:
-        s.setExpression("X", "%s.X" % view.Name)
-        s.setExpression("Y", "%s.Y" % view.Name)
+        D.tie(s, view)
     except Exception as _fw_err:
         _fw_log("drawdimtools.py:737", _fw_err)
     return s
@@ -901,6 +906,24 @@ def make_ordinate(page, view, base, points, direction="h", line_off=None, precis
 
 def _pts_text(pts):
     return ";".join("%.6g,%.6g" % (p[0], p[1]) for p in pts)
+
+
+def ordinate_look(s, values):
+    """(text height, [each value's text place along] or None) of an ordinate set. SWOrdinateLook, "height|scale|direction|
+    value:place;...", holds the places a SOLIDWORKS drawing was opened with; they are left as soon as the set or its view
+    is another one (a value more or less, another scale, turned, other letters in Document Properties)."""
+    now = dim_look(s.Document)[0]
+    try:
+        height, scale, direction, places = s.SWOrdinateLook.split("|")
+        there = dict(map(float, p.split(":")) for p in places.split(";"))
+        same = direction == s.SWOrdinateDirection and ordinate_options(s)[1] and abs(float(height) - now) < 0.05 * now and \
+            abs(float(scale) - DV.view_scale(s.Document.getObject(s.SWOrdinateView))) < 1e-9
+        keys = [min(there, key=lambda q: abs(q - v)) for v in values]
+        if same and len(set(keys)) == len(values) == len(there) and all(abs(q - v) < 0.02 for q, v in zip(keys, values)):
+            return now, [there[q] for q in keys]
+    except (AttributeError, ValueError):
+        pass
+    return now, None
 
 
 def ordinate_points(s):
@@ -961,8 +984,65 @@ def _driven_hex():
         return "#808080"
 
 
-def redraw_ordinate(s):
-    """The ordinate set drawn again from its points and options."""
+def dim_look(doc):
+    """(font-size, arrow length) in mm for the dimensions that FreeWorks draws itself (chamfer, arc length, ordinate,
+    angular running): letters and arrows as large as those of TechDraw's dimensions beside them."""
+    try:
+        from . import drawdocprops
+        v = dict(drawdocprops.defaults(), **drawdocprops.stored(doc))
+        return drawdocprops.letter_size(DA.doc_font(doc), v["dim_height"]), drawdocprops.arrow_size(v) or 3.0
+    except Exception as _fw_err:
+        _fw_log("drawdimtools.py:dim_look", _fw_err)
+        return 3.5, 3.0
+
+
+def in_grey(body):
+    """An svg body in the colour of the dimensions added in a drawing."""
+    grey = _driven_hex()
+    body = body.replace('stroke="#000"', 'stroke="%s"' % grey).replace('fill="#000"', 'fill="%s"' % grey)
+    return body.replace('<text ', '<text fill="%s" ' % grey)
+
+
+def layer_look(s):
+    """The look of its layer on a dimension that was just drawn again. One that was hidden stays hidden."""
+    if getattr(s, "SWLayer", ""):
+        from . import drawpmparts
+        drawpmparts.apply_layer(s, look_only=True)
+
+
+def dim_arrow(tip, way, size):
+    """svg of a dimension's arrow, as slim as TechDraw's. way: the direction from the tip along its line (svg coordinates)."""
+    n = math.hypot(*way) or 1.0
+    ux, uy = way[0] / n * size, way[1] / n * size
+    return '<path d="M%g %g L%g %g L%g %g Z" fill="#000"/>' % (
+        tip[0], tip[1], tip[0] + ux - uy / 6, tip[1] + uy + ux / 6, tip[0] + ux + uy / 6, tip[1] + uy - ux / 6)
+
+
+def restyle(doc):
+    """OK in Document Properties: the dimensions that FreeWorks draws take its text and arrow size."""
+    from . import drawannot, drawarcrunedit, drawdimfollow
+    for s in list(doc.Objects):
+        kind = getattr(s, "SWAnnotation", "")
+        try:
+            if kind == "Ordinate" and hasattr(s, "SWOrdinatePoints"):
+                redraw_ordinate(s)
+            elif kind == "ChamferDimension" and hasattr(s, "SWChamferEdges"):
+                refresh_chamfer(s, True)
+            elif kind == "AngularRunning" and hasattr(s, "SWAngularPoints"):
+                view = doc.getObject(s.SWAngularView)
+                if view is not None:
+                    drawdimfollow.redraw_angular(sys.modules[__name__], drawannot, s, view, drawdimfollow.angular_points(s))
+            elif kind == "ArcLength" and hasattr(s, "SWArcLengthGeom"):
+                if drawarcrunedit._custom(s):
+                    drawarcrunedit.redraw_arc(s, drawarcrunedit.arc_settings(s))
+                else:
+                    refresh_arc_length(s, True)
+        except Exception as error:
+            App.Console.PrintLog("FreeCAD: %s: %s\n" % (s.Label, error))
+
+
+def redraw_ordinate(s, look=True):
+    """The ordinate set drawn again from its points and options. look: with the look of its layer."""
     view = s.Document.getObject(s.SWOrdinateView)
     if view is None:
         return False
@@ -993,13 +1073,15 @@ def redraw_ordinate(s):
         shown = d - prev[d] if as_chain else d
         vals.append((p[ax] * k, p[across] * k, _trail(("%%.%df" % precision) % abs(shown), s.Document)))
     line_off = float(s.SWOrdinateLine)
-    body, placed = ordinate_svg(vals, direction, line_off, jog=jog)
-    body = body.replace('stroke="#000"', 'stroke="%s"' % _driven_hex()).replace(
-        '<text ', '<text fill="%s" ' % _driven_hex())
-    reach = max([abs(v[0]) for v in vals] + [abs(v[1]) for v in vals] + [abs(line_off) + 15, 10])
+    height, places = ordinate_look(s, [d for d, _p in ds])
+    body, placed = ordinate_svg(vals, direction, line_off, height, jog, places)
+    body = in_grey(body)
+    reach = max([abs(v[0]) for v in vals] + [abs(v[1]) for v in vals] + [abs(t) for t in placed.values()]
+                + [abs(line_off) + 15 * max(1.0, height / DA.TEXT_SIZE), 10])
     R = max(5.0, reach + 5.0)
-    s.Symbol = ('<svg xmlns="http://www.w3.org/2000/svg" width="%gmm" height="%gmm" viewBox="%g %g %g %g">%s</svg>'
-                % (2 * R, 2 * R, -R, -R, 2 * R, 2 * R, body))
+    s.Symbol = symbolbox.square(body, R)
+    if look:
+        layer_look(s)
     return True
 
 
@@ -1040,7 +1122,7 @@ def realign_ordinate(s):
 # SolidWorks: one value of an ordinate set can be picked and deleted on its own; the set keeps its zero and the
 # rest, and the jogs are worked out again. Here the set is one annotation, so Remove From Ordinate (its right-click
 # menu) picks the values to drop: a click on a value's text or on the point it measures. Off: no menu item.
-ORDINATE_REMOVE = False
+ORDINATE_REMOVE = True
 
 
 def ordinate_layout(s):
@@ -1063,7 +1145,9 @@ def ordinate_layout(s):
         groups[d].append(i)
     line_off = float(s.SWOrdinateLine)
     vals = [(allp[groups[d][0]][ax] * k, allp[groups[d][0]][1 - ax] * k, "") for d in order]
-    _body, placed = ordinate_svg(vals, s.SWOrdinateDirection, line_off, jog=jog)
+    size = re.search(r'font-size="([\d.]+)"', symbolbox.plain(s.Symbol))      # (an older drawing's set: as it is drawn)
+    size = float(size.group(1)) if size else dim_look(s.Document)[0]
+    _body, placed = ordinate_svg(vals, s.SWOrdinateDirection, line_off, size, jog, ordinate_look(s, order)[1])
     return [(d, groups[d], placed[n], vals[n][0], vals[n][1]) for n, d in enumerate(order)], line_off
 
 
@@ -1147,9 +1231,15 @@ class _OrdinateFollow:
             if obj.TypeId in ("TechDraw::DrawViewPart", "TechDraw::DrawProjGroupItem") and any(
                     getattr(o, "SWOrdinateView", "") == obj.Name for o in obj.Document.Objects):
                 key = (obj.Document.Name, obj.Name)
-                QtCore.QTimer.singleShot(0, lambda k=key: self.later(k))
+                QtCore.QTimer.singleShot(0, lambda k=key: self.look(k))
         except Exception as _fw_err:
             _fw_log("drawdimtools.py:900", _fw_err)
+
+    def look(self, key, tries=8):
+        """Once the view is drawn: after a change of its scale the vertices are those of the old lines at the new scale
+        until then, and the set showed half of its values."""
+        from . import drawready
+        drawready.when_drawn(lambda: self.later(key, tries))
 
     def later(self, key, tries=8):
         """TechDraw may still be drawing the view: look again a few times until its vertices have moved."""
@@ -1161,7 +1251,7 @@ class _OrdinateFollow:
             if refresh_ordinates(doc, v):
                 doc.recompute()
             elif tries > 0:
-                QtCore.QTimer.singleShot(400, lambda: self.later(key, tries - 1))
+                QtCore.QTimer.singleShot(400, lambda: self.look(key, tries - 1))
         except Exception as _fw_err:
             _fw_log("drawdimtools.py:914", _fw_err)
 
@@ -1229,7 +1319,7 @@ def ordinate_values(s):
 # --------------------------------------------------------------------------- picking in views
 def vertex_at(page, p, tol_mm=2.0):
     """(view, vertex index, geometry point) of the model vertex nearest sheet point p."""
-    v = DV.view_at(page, p, tol_mm + 1.0)      # a corner of the view is on its edge
+    v = DV.any_view_at(page, p, tol_mm + 1.0)      # a corner of the view is on its edge
     if v is None or not v.isDerivedFrom("TechDraw::DrawViewPart"):
         return None, None, None
     g = DV.to_geometry(v, p)
@@ -1246,7 +1336,7 @@ def ordinate_pick(page, p, tol_mm=2.0):
     """(view, vertex index or -1, geometry point) an Ordinate Dimension click picks, as SolidWorks: a circle or arc
     gives its centre, a vertex itself, a straight edge the point on it under the pointer (index: an end vertex, so
     the dimension follows it). (view, None, None) on empty sheet in a view, (None, None, None) off the views."""
-    v = DV.view_at(page, p, tol_mm + 1.0)
+    v = DV.any_view_at(page, p, tol_mm + 1.0)
     if v is None or not v.isDerivedFrom("TechDraw::DrawViewPart"):
         return None, None, None
     g = DV.to_geometry(v, p)
@@ -1269,6 +1359,9 @@ def ordinate_pick(page, p, tol_mm=2.0):
     if near is not None and near[0] <= tol:
         return v, near[1], (near[2].x, near[2].y)
     if hit is not None:
+        hole = _marked(v, hit[0])
+        if hole is not None:
+            return v, vertex_of(*hole[2]), hole[2]
         import Part
         e = hit[1]
         try:
@@ -1518,14 +1611,24 @@ def _chamfer_body(page, view, chamfer, lead, text_at, text):
     (a, b) = chamfer
     tip = (x0 + (a[0] + b[0]) / 2 * k, y0 + (a[1] + b[1]) / 2 * k)
     rx, ry = DA._rel(text_at, tip)
-    tw = DA._text_width(text)
+    size, arrow = dim_look(page.Document)
+    tw = DA._text_width(text, size)
     side = 1 if rx < 0 else -1          # the shoulder runs towards the text
-    sx = side * 4.0
-    body = DA._arrow(rx, ry, sx * 0, 0) + \
+    sx = side * SHOULDER
+    body = '<line x1="0" y1="0" x2="%g" y2="%g" stroke="#000" stroke-width="%g"/>' % (rx, ry, DA.STROKE) + \
+        dim_arrow((rx, ry), (-rx, -ry), arrow) + \
         '<line x1="0" y1="0" x2="%g" y2="0" stroke="#000" stroke-width="%g"/>' % (sx, DA.STROKE) + \
         '<text x="%g" y="%g" font-size="%g" font-family="osifont,sans-serif" text-anchor="%s">%s</text>' % (
-            sx + side * 1.0, DA.TEXT_SIZE * 0.35, DA.TEXT_SIZE, "start" if side > 0 else "end", DA._esc(text))
-    return body, max(DA._reach(text_at, tip), tw + 6)
+            sx + side * 1.0, size * 0.35, size, "start" if side > 0 else "end", DA._esc(text))
+    return in_grey(body), max(DA._reach(text_at, tip), tw + 6)
+
+
+SHOULDER = 4.0          # mm: the level piece of a chamfer dimension's leader
+
+
+def chamfer_text_middle(doc, text):
+    """How far (mm) the middle of a chamfer dimension's text is from its place, the bend of its leader."""
+    return SHOULDER + 1.0 + DA._text_width(text, dim_look(doc)[0]) / 2
 
 
 def _edges_text(chamfer, lead):
@@ -1559,8 +1662,7 @@ def make_chamfer_dimension(page, view, chamfer, lead, text_at, fmt="1 X 45°", p
         s.addProperty("App::PropertyString", name, "FreeCAD", "Chamfer dimension")
         setattr(s, name, val)
     try:
-        s.setExpression("X", "%s.X + %g mm" % (view.Name, text_at[0] - x0))
-        s.setExpression("Y", "%s.Y + %g mm" % (view.Name, text_at[1] - y0))
+        D.tie(s, view, text_at[0] - x0, text_at[1] - y0)
     except Exception as _fw_err:
         _fw_log("drawdimtools.py:1223", _fw_err)
     return s
@@ -1610,38 +1712,41 @@ def follow_chamfer(view, chamfer, lead):
     return None
 
 
+def refresh_chamfer(s, always=False):
+    """One chamfer dimension, drawn again when its chamfer has changed, or always."""
+    doc = s.Document
+    view = doc.getObject(s.SWChamferView)
+    old = _edges_of(s.SWChamferEdges)
+    if view is None or old is None:
+        return
+    got = follow_chamfer(view, *old)
+    if got is None:
+        return
+    tl = s.SWChamferTolerance.split(";")
+    tol = lambda t: (t.split("|")[0], float(t.split("|")[1]), float(t.split("|")[2]))
+    prec = int(getattr(s, "SWChamferPrecision", "2") or 2)
+    text = chamfer_text(got[0], got[1], s.SWChamferFormat, prec, tol(tl[0]), tol(tl[1]))
+    edges = _edges_text(*got)
+    if text == s.SWChamferText and edges == s.SWChamferEdges and not always:
+        return
+    page = next((p for p in s.InList if p.TypeId == "TechDraw::DrawPage"), None)
+    body, reach = _chamfer_body(page, view, got[0], got[1], (float(s.X), float(s.Y)), text)
+    font = DA.doc_font(doc)
+    if font:
+        body = DA.with_font(body, font)
+    s.Symbol = symbolbox.square(body, max(5.0, reach + 5.0))
+    layer_look(s)
+    s.SWChamferText = text
+    s.SWChamferEdges = edges
+
+
 def refresh_chamfers(doc):
     """Chamfer dimensions read their chamfer as the model has it now (SolidWorks keeps them associative)."""
     for s in list(doc.Objects):
         if getattr(s, "SWAnnotation", "") != "ChamferDimension" or not hasattr(s, "SWChamferEdges"):
             continue
         try:
-            view = doc.getObject(s.SWChamferView)
-            old = _edges_of(s.SWChamferEdges)
-            if view is None or old is None:
-                continue
-            got = follow_chamfer(view, *old)
-            if got is None:
-                continue
-            tl = s.SWChamferTolerance.split(";")
-            tol = lambda t: (t.split("|")[0], float(t.split("|")[1]), float(t.split("|")[2]))
-            prec = int(getattr(s, "SWChamferPrecision", "2") or 2)
-            text = chamfer_text(got[0], got[1], s.SWChamferFormat, prec, tol(tl[0]), tol(tl[1]))
-            edges = _edges_text(*got)
-            if text == s.SWChamferText and edges == s.SWChamferEdges:
-                continue
-            page = next((p for p in s.InList if p.TypeId == "TechDraw::DrawPage"), None)
-            x0, y0 = D.view_position(view)
-            at = (float(s.X), float(s.Y))
-            body, reach = _chamfer_body(page, view, got[0], got[1], at, text)
-            font = DA.doc_font(doc)
-            if font:
-                body = DA.with_font(body, font)
-            R = max(5.0, reach + 5.0)
-            s.Symbol = ('<svg xmlns="http://www.w3.org/2000/svg" width="%gmm" height="%gmm" viewBox="%g %g %g %g">'
-                        '%s</svg>' % (2 * R, 2 * R, -R, -R, 2 * R, 2 * R, body))
-            s.SWChamferText = text
-            s.SWChamferEdges = edges
+            refresh_chamfer(s)
         except Exception as error:
             App.Console.PrintLog("FreeCAD: chamfer dimension: %s\n" % error)
 
@@ -1753,7 +1858,7 @@ def _drop_points(view, dim):
                 if radius and len(refs) == 2 and all(obj == view for obj, _ in refs):
                     siblings.append((other, refs, radius))
             if siblings:
-                view.Document.recompute([view])
+                cosmeticsafe.redrawn(view)
                 for other, refs, radius in siblings:
                     ends = _linear_ends(other.SWLinearCentre, radius, other.Type)
                     names = [_vertex_at(view, p) for p in ends]
@@ -1766,8 +1871,8 @@ def _place_linear(view, dim, c, r, kind):
     """dim measures across circle (c, r) as kind, between two points of ours on its sides."""
     _drop_points(view, dim)
     a, b = _linear_ends(c, r, kind)
-    tags = [view.makeCosmeticVertex(a), view.makeCosmeticVertex(b)]
-    view.Document.recompute([view])
+    tags = [cosmeticsafe.point(view, a), cosmeticsafe.point(view, b)]
+    cosmeticsafe.redrawn(view)
     refs = [_vertex_at(view, a), _vertex_at(view, b)]
     if None in refs:
         raise RuntimeError("no points on the circle's sides")
@@ -2042,21 +2147,23 @@ class InferenceDrag(QtCore.QObject):
                 _s, lines = inference(page, d, q)
                 self.show_lines(gv, lines)
             elif t == QtCore.QEvent.MouseButtonRelease and self.dim:
-                key = self.dim
+                key, at0 = self.dim, self.at0
                 self.dim = None
                 self.clear()
-                QtCore.QTimer.singleShot(60, lambda: self.snap(key))
+                QtCore.QTimer.singleShot(60, lambda: self.snap(key, at0))
         except Exception as e:
             App.Console.PrintWarning("FreeCAD: dimension inference: %s\n" % e)
         return False
 
-    def snap(self, key):
+    def snap(self, key, at0=None):
         try:
             d = App.getDocument(key[0]).getObject(key[1])
             page = D.active_page()
             if d is None or page is None:
                 return
             p = label_centre(page, d)
+            if at0 is not None and math.hypot(p[0] - at0[0], p[1] - at0[1]) < 1e-6:
+                return                  # only clicked: a click moved it into line and marked the drawing as changed
             (sx, sy), lines = inference(page, d, p)
             if lines:
                 x0, y0 = D.view_position(view_of(d))
@@ -2256,8 +2363,7 @@ def make_angular_running(page, view, centre, ref, points, precision=2, arcs=None
         s.addProperty(kind, name, "FreeCAD", "Angular running dimension")
         setattr(s, name, val)
     try:
-        s.setExpression("X", "%s.X" % view.Name)
-        s.setExpression("Y", "%s.Y" % view.Name)
+        D.tie(s, view)
     except Exception as _fw_err:
         _fw_log("drawdimtools.py:1540", _fw_err)
     return s
@@ -2279,6 +2385,7 @@ def _angular_body(view, centre, ref, points, precision, arcs, as_chain):
     out = []
     vals = []
     prev = 0.0
+    size = dim_look(doc)[0]
     for deg in [0.0] + angs:
         ang = a0 + math.radians(deg)
         (x1, y1), (x2, y2) = pt(ang, 1.0), pt(ang, R + 2.0)
@@ -2287,14 +2394,14 @@ def _angular_body(view, centre, ref, points, precision, arcs, as_chain):
         prev = deg
         tx, ty = pt(ang, R + 3.5)
         out.append('<text x="%g" y="%g" font-size="%g" font-family="osifont,sans-serif" text-anchor="middle">%s</text>'
-                   % (tx, ty, DA.TEXT_SIZE, DA._esc(("%%.%df\u00b0" % precision) % shown)))
+                   % (tx, ty, size, DA._esc(("%%.%df\u00b0" % precision) % shown)))
         vals.append(shown)
     if arcs and angs:
         (sx, sy), (ex, ey) = pt(a0, R), pt(a0 + math.radians(angs[-1]), R)
         big = 1 if angs[-1] > 180 else 0
         out.append('<path d="M%g %g A%g %g 0 %d 0 %g %g" fill="none" stroke="#000" stroke-width="0.25"/>'
                    % (sx, sy, R, R, big, ex, ey))
-    return out, vals, math.hypot(cx, cy) + R + 10
+    return [in_grey(piece) for piece in out], vals, math.hypot(cx, cy) + R + 6.5 + size
 
 
 def refresh_angular_running(doc):
@@ -2331,8 +2438,8 @@ def refresh_angular_running(doc):
             if font:
                 body = DA.with_font(body, font)
             R = max(5.0, reach + 5.0)
-            s.Symbol = ('<svg xmlns="http://www.w3.org/2000/svg" width="%gmm" height="%gmm" viewBox="%g %g %g %g">'
-                        '%s</svg>' % (2 * R, 2 * R, -R, -R, 2 * R, 2 * R, body))
+            s.Symbol = symbolbox.square(body, R)
+            layer_look(s)
             s.SWAngularValues = vals
             s.SWAngularPoints = pts
         except Exception as error:
@@ -2536,7 +2643,7 @@ class ChamferDimensionPanel(D._Panel):
     def sheet_click(self, p):
         if len(self.edges) < 2:
             # the edge-pick reach: an outline edge lies on the view's box, so a click on it may fall just outside
-            v = DV.view_at(self.page, p, 2.0)
+            v = DV.any_view_at(self.page, p, 2.0)
             if v is None or not v.isDerivedFrom("TechDraw::DrawViewPart"):
                 self.say("Click an edge in a view.")
                 return True
@@ -2566,7 +2673,8 @@ class ChamferDimensionPanel(D._Panel):
 def symmetric_text(dim):
     """Symmetric Linear Diametric Dimension: twice the distance from the centerline, with the diameter sign."""
     try:
-        v = float(dim.getRawValue())
+        from . import breakkeep
+        v = float(breakkeep.measured(dim))
     except Exception as _fw_err:
         _fw_log("drawdimtools.py:1800", _fw_err)
         return None
@@ -2588,8 +2696,10 @@ def make_symmetric_diameter(page, view, edge, axis, at, places=2):
     page.Document.recompute()
     t = symmetric_text(dim)
     if t:
+        from . import drawdimpm
         dim.Arbitrary = True
         dim.FormatSpec = t
+        drawdimpm.note_written(dim)
     page.Document.recompute()
     return dim
 
@@ -2599,9 +2709,14 @@ def refresh_symmetric(doc):
     n = 0
     for dim in doc.Objects:
         if getattr(dim, "SWSymmetricDiameter", False):
+            from . import drawdimpm
+            if drawdimpm.options_of(dim):       # edited in the Dimension page: its text is worked out there
+                n += bool(drawdimpm.follow_model(dim))
+                continue
             t = symmetric_text(dim)
             if t and dim.FormatSpec != t:
                 dim.FormatSpec = t
+                drawdimpm.note_written(dim)
                 n += 1
     return n
 
@@ -2627,7 +2742,7 @@ class SymmetricDiameterPanel(D._Panel):
     def sheet_click(self, p):
         if len(self.edges) < 2:
             # the edge-pick reach: an outline edge lies on the view's box, so a click on it may fall just outside
-            v = DV.view_at(self.page, p, 2.0)
+            v = DV.any_view_at(self.page, p, 2.0)
             if v is None or not v.isDerivedFrom("TechDraw::DrawViewPart"):
                 self.say("Click an edge in a view.")
                 return True
@@ -2783,11 +2898,50 @@ PICK_COLOUR = QtGui.QColor(255, 140, 0)          # SolidWorks' orange pick highl
 HOVER_COLOUR = QtGui.QColor(0, 120, 215)
 
 
+def _marked(view, i):
+    """What the center mark with the line Edge<i> of view stands for, as entity_at gives it: its hole or arc, else (a
+    slot's mark) the point in its middle, index -1 when the view has no vertex there. None for any other line."""
+    if not getattr(view, "SWCenterMarks", None):
+        return None
+    try:
+        from . import drawcmarkedit
+        row = drawcmarkedit.mark_of(view, "Edge%d" % i)
+        if row is None:
+            return None
+        mid = DA._middle_of_mark(view, row[1][0])       # its first line is the short one through the centre
+        if mid is None:
+            return None
+        hit = min(((abs(r - row[2]), j, c, r) for j, c, r in DA.circles(view) if (c - mid).Length < 1e-4),
+                  key=lambda h: h[0], default=None)
+        if hit is None:
+            n = next((n for n, q in DA.vertices(view) if math.hypot(q.x - mid.x, q.y - mid.y) < 1e-4), -1)
+            return "vertex", n, (mid.x, mid.y)
+        e = view.getEdgeByIndex(hit[1])
+        return "circle", hit[1], (hit[2].x, hit[2].y), hit[3], e.isClosed() or len(e.Vertexes) < 2
+    except Exception as _fw_err:
+        _fw_log("drawdimtools.py:marked", _fw_err)
+        return None
+
+
+def _circle_at(view, g, tol):
+    """The circle or arc whose line runs within tol of geometry point g: (index, centre, radius). DA.circle_at takes an arc
+    for its whole circle, and picked a slot's end where nothing is drawn."""
+    import Part
+    near = sorted(((abs(math.hypot(g[0] - c.x, g[1] - c.y) - r), i, c, r) for i, c, r in DA.circles(view)), key=lambda h: h[0])
+    for dist, i, c, r in near:
+        if dist > tol:
+            break
+        e = view.getEdgeByIndex(i)
+        if e.isClosed() or e.distToShape(Part.Vertex(V(g[0], g[1], 0)))[0] <= tol:
+            return i, c, r
+    return None
+
+
 def entity_at(page, p):
     """What Smart Dimension picks under sheet point p: (view, entity) where entity is
     ("vertex", index, (x, y)), ("circle", edge index, (cx, cy), r, full) or ("line", edge index, (ax, ay), (bx, by))
     in the view's geometry; vertices win over edges near a corner (SolidWorks). (None, None) if nothing."""
-    v = DV.view_at(page, p, PICK_EDGE + 1.0)
+    v = DV.any_view_at(page, p, PICK_EDGE + 1.0)
     if v is None or not v.isDerivedFrom("TechDraw::DrawViewPart"):
         return None, None
     k = max(DV.view_scale(v), 1e-9)
@@ -2803,7 +2957,7 @@ def entity_at(page, p):
     if best:
         return v, ("vertex", best[1], best[2])
     tol = PICK_EDGE / k
-    hit_c = DA.circle_at(v, g, tol)
+    hit_c = _circle_at(v, g, tol)
     hit_l = DA.line_at(v, g, tol)
     dc = abs(math.hypot(g[0] - hit_c[1].x, g[1] - hit_c[1].y) - hit_c[2]) if hit_c else None
     dl = DA._dist_seg(g, hit_l[1], hit_l[2]) if hit_l else None
@@ -2817,7 +2971,8 @@ def entity_at(page, p):
         return v, ("circle", i, (c.x, c.y), r, full)
     if hit_l:
         i, a, b = hit_l
-        return v, ("line", i, (a.x, a.y), (b.x, b.y))
+        hole = _marked(v, i) if FORCE[0] != "Angle" else None       # an angle is measured to the mark's line itself
+        return v, hole or ("line", i, (a.x, a.y), (b.x, b.y))
     return v, None
 
 
@@ -2889,6 +3044,8 @@ def angle_rays(a, b, m):
 
 
 def _ref(view, ent):
+    if ent[0] == "vertex" and ent[1] < 0:
+        return _centre_ref(view, ent[2])
     return ("Vertex%d" if ent[0] == "vertex" else "Edge%d") % ent[1]
 
 
@@ -3026,6 +3183,7 @@ def _arc_body(page, view, picks, at, precision):
         return cx + rad * math.cos(ang), -(cy + rad * math.sin(ang))
     r0 = arc[3] * k
     out = []
+    size, arrow = dim_look(page.Document)
     for ang in (a1, a1 + sw):
         (x1, y1), (x2, y2) = pt(ang, r0 + 1.0), pt(ang, R + 1.5)
         out.append('<line x1="%g" y1="%g" x2="%g" y2="%g" stroke="#000" stroke-width="0.25"/>' % (x1, y1, x2, y2))
@@ -3034,8 +3192,8 @@ def _arc_body(page, view, picks, at, precision):
                % (sx, sy, R, R, ex, ey))
     for ang, sgn in ((a1, 1), (a1 + sw, -1)):          # arrows point along the arc, outwards to the ends
         tip = pt(ang, R)
-        t = ang + sgn * 3.0 / max(R, 1e-6)
-        b1, b2 = pt(t, R - 0.5), pt(t, R + 0.5)
+        t = ang + sgn * arrow / max(R, 1e-6)
+        b1, b2 = pt(t, R - arrow / 6), pt(t, R + arrow / 6)
         out.append('<path d="M%g %g L%g %g L%g %g Z" fill="#000"/>' % (tip[0], tip[1], b1[0], b1[1], b2[0], b2[1]))
     value = arc_length_value(picks)
     text = ("%%.%df" % precision) % value
@@ -3043,9 +3201,9 @@ def _arc_body(page, view, picks, at, precision):
         text = "\u2322" + text
     tx, ty = pt(a1 + sw / 2, R + 1.5)
     out.append('<text x="%g" y="%g" font-size="%g" font-family="osifont,sans-serif" text-anchor="middle">%s</text>'
-               % (tx, ty, DA.TEXT_SIZE, DA._esc(text)))
-    reach = math.hypot(cx, cy) + R + 10
-    return out, value, reach
+               % (tx, ty, size, DA._esc(text)))
+    reach = math.hypot(cx, cy) + R + 6.5 + size
+    return [in_grey(piece) for piece in out], value, reach
 
 
 def make_arc_length(page, view, picks, at, precision=2):
@@ -3068,8 +3226,7 @@ def make_arc_length(page, view, picks, at, precision=2):
             s.addProperty(kind, name, "FreeCAD", "Arc length dimension")
             setattr(s, name, val)
         try:
-            s.setExpression("X", "%s.X" % view.Name)
-            s.setExpression("Y", "%s.Y" % view.Name)
+            D.tie(s, view)
         except Exception as _fw_err:
             _fw_log("drawdimtools.py:2270", _fw_err)
     finally:
@@ -3128,8 +3285,15 @@ def _centre_ref(view, c):
     for i, q in DA.vertices(view):
         if abs(q.x - c[0]) < 1e-4 and abs(q.y - c[1]) < 1e-4:
             return "Vertex%d" % i
-    view.makeCosmeticVertex(V(c[0], c[1], 0))
-    view.Document.recompute([view])
+    if math.hypot(c[0], c[1]) < 1e-6 and view.TypeId == "TechDraw::DrawViewDetail":
+        # FreeCAD takes the point in the very middle of a detail view off it, and that is where most details have their hole. A
+        # point of ours would not go with the hole, so the detail is put 0.00001 mm beside it: then the hole has its own.
+        from . import drawdetailcircle
+        x, y = drawdetailcircle.place(view)
+        drawdetailcircle.put(view, x + 1e-5, y)
+    else:
+        cosmeticsafe.point(view, V(c[0], c[1], 0))
+    cosmeticsafe.redrawn(view)
     for i, q in DA.vertices(view):
         if abs(q.x - c[0]) < 1e-4 and abs(q.y - c[1]) < 1e-4:
             return "Vertex%d" % i
@@ -3275,6 +3439,33 @@ def settle_labels(page):
     except Exception as _fw_err:
         _fw_log("drawdimtools.py:settle_labels", _fw_err)
         return 0
+
+
+class _DrawnAgain:
+    """FreeCAD counts a picked dimension that is drawn again as dragged: after a rebuild, and once more after a real drag. Let go
+    by a pick in the tree or by a command, it wrote a "Drag Dimension" step: the Redo list was gone, and a dimension almost in
+    line with another one moved. It is told at once that the drag is over (a click on the sheet does it too, InferenceDrag)."""
+    waiting = set()             # (document, dimension) names
+
+    def slotChangedObject(self, obj, prop):
+        if prop in ("X", "Y"):
+            self.slotRecomputedObject(obj)
+
+    def slotRecomputedObject(self, obj):
+        if obj.TypeId == "TechDraw::DrawViewDimension" and Gui.Selection.isSelected(obj):
+            if not self.waiting:
+                QtCore.QTimer.singleShot(0, self.run)
+            self.waiting.add((obj.Document.Name, obj.Name))
+
+    def run(self):
+        if QtWidgets.QApplication.mouseButtons() != QtCore.Qt.NoButton:         # it may be dragged right now
+            QtCore.QTimer.singleShot(100, self.run)
+            return
+        names, _DrawnAgain.waiting = self.waiting, set()
+        docs = App.listDocuments()
+        dims = [docs[d].getObject(n) for d, n in names if d in docs]
+        for page in {D.page_of(o) for o in dims if o is not None} - {None}:
+            settle_labels(page)
 
 
 SMART_EVENTS = (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonRelease, QtCore.QEvent.MouseButtonDblClick,
@@ -3684,7 +3875,7 @@ class SmartPickPanel:
 
     def accept(self):
         self._end_tool()
-        Gui.Control.closeDialog()
+        D.close_page(self)
         return True
 
     def reject(self):
@@ -3693,7 +3884,7 @@ class SmartPickPanel:
     def close_quietly(self):
         """Gives the PM's place to another (the placed dimension's PM): the tool stays on."""
         try:
-            Gui.Control.closeDialog()
+            D.close_page(self)
         except Exception as _fw_err:
             _fw_log("drawdimtools.py:2750", _fw_err)
 
@@ -3710,14 +3901,13 @@ class SmartPickPanel:
 def _show_pick_panel(page):
     try:
         if D.VIEW_PM:
-            D.VIEW_PM[0].close_quietly()
-            D.VIEW_PM[:] = []
+            D.end_view_pm()
             if Gui.Control.activeDialog():
                 Gui.Control.closeDialog()   # the Drawing View / Dimension PM gives its place to the Dimension PM
         if Gui.Control.activeDialog():
             return None              # another PM is open: the tool still works, as before
         pan = SmartPickPanel(page)
-        Gui.Control.showDialog(pan)
+        D.show_page_dialog(pan)
         D.VIEW_PM[:] = [pan]
         return pan
     except Exception as error:
@@ -3893,6 +4083,8 @@ def register():
     App.addDocumentObserver(register.follow)
     _wrap_menu()
     register.inference = InferenceDrag()
+    register.again = _DrawnAgain()
+    App.addDocumentObserver(register.again)
     _install_filter(register.inference)
     GroupWatch.start()
 
@@ -3913,38 +4105,43 @@ def follow_arc(view, cx, cy, r):
     return best[1:]
 
 
+def refresh_arc_length(s, always=False):
+    """One arc length dimension, drawn again when its arc has changed, or always."""
+    doc = s.Document
+    view = doc.getObject(s.SWArcLengthView)
+    if view is None:
+        return
+    cx, cy, r = (float(v) for v in s.SWArcLengthGeom.split(","))
+    got = follow_arc(view, cx, cy, r)
+    if got is None:
+        return
+    i, c, rad, a, b = got
+    picks = (("arc", i, c, rad), ("point", -1, a), ("point", -1, b))
+    value = arc_length_value(picks)
+    geom = "%.6g,%.6g,%.6g" % (c[0], c[1], rad)
+    if abs(value - s.SWArcLengthValue) < 1e-6 and geom == s.SWArcLengthGeom and not always:
+        return
+    page = next((p for p in s.InList if p.TypeId == "TechDraw::DrawPage"), None)
+    x0, y0 = D.view_position(view)
+    ax, ay = (float(v) for v in s.SWArcLengthAt.split(","))
+    out, value, reach = _arc_body(page, view, picks, (x0 + ax, y0 + ay), s.SWArcLengthPrecision)
+    body = "".join(out)
+    font = DA.doc_font(doc)
+    if font:
+        body = DA.with_font(body, font)
+    s.Symbol = symbolbox.square(body, max(5.0, reach + 5.0))
+    layer_look(s)
+    s.SWArcLengthValue = value
+    s.SWArcLengthEdge = int(i)
+    s.SWArcLengthGeom = geom
+
+
 def refresh_arc_lengths(doc):
     """Arc length dimensions read their arc as the model has it now (SolidWorks dimensions are associative)."""
     for s in list(doc.Objects):
         if getattr(s, "SWAnnotation", "") != "ArcLength" or not hasattr(s, "SWArcLengthGeom"):
             continue
         try:
-            view = doc.getObject(s.SWArcLengthView)
-            if view is None:
-                continue
-            cx, cy, r = (float(v) for v in s.SWArcLengthGeom.split(","))
-            got = follow_arc(view, cx, cy, r)
-            if got is None:
-                continue
-            i, c, rad, a, b = got
-            picks = (("arc", i, c, rad), ("point", -1, a), ("point", -1, b))
-            value = arc_length_value(picks)
-            geom = "%.6g,%.6g,%.6g" % (c[0], c[1], rad)
-            if abs(value - s.SWArcLengthValue) < 1e-6 and geom == s.SWArcLengthGeom:
-                continue
-            page = next((p for p in s.InList if p.TypeId == "TechDraw::DrawPage"), None)
-            x0, y0 = D.view_position(view)
-            ax, ay = (float(v) for v in s.SWArcLengthAt.split(","))
-            out, value, reach = _arc_body(page, view, picks, (x0 + ax, y0 + ay), s.SWArcLengthPrecision)
-            body = "".join(out)
-            font = DA.doc_font(doc)
-            if font:
-                body = DA.with_font(body, font)
-            R = max(5.0, reach + 5.0)
-            s.Symbol = ('<svg xmlns="http://www.w3.org/2000/svg" width="%gmm" height="%gmm" viewBox="%g %g %g %g">'
-                        '%s</svg>' % (2 * R, 2 * R, -R, -R, 2 * R, 2 * R, body))
-            s.SWArcLengthValue = value
-            s.SWArcLengthEdge = int(i)
-            s.SWArcLengthGeom = geom
+            refresh_arc_length(s)
         except Exception as error:
             App.Console.PrintLog("FreeCAD: arc length dimension: %s\n" % error)

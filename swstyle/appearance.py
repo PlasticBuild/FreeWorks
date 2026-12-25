@@ -162,10 +162,16 @@ def stored(body):
     return dict(getattr(body, PROP, {}) or {})
 
 
+def look_only(obj, prop):
+    """prop holds how obj looks: writing it leaves nothing to rebuild, so saving does not ask for a rebuild either."""
+    if prop in obj.PropertiesList:      # (each time: a file made before has the property without this)
+        obj.setPropertyStatus(prop, ["Hidden", "Output", "NoRecompute"])
+
+
 def store(body, values):
     if PROP not in body.PropertiesList:
         body.addProperty("App::PropertyMap", PROP, "FreeCAD", "Appearances (face, feature, body, part)")
-        body.setEditorMode(PROP, 2)
+    look_only(body, PROP)
     setattr(body, PROP, values)
 
 
@@ -691,6 +697,50 @@ def apply(targets, rgbt):
                 store(obj, values)
                 _stamp(obj, "part")
                 paint_loose(obj)
+
+
+MOST_FACES = 60     # each face with a colour of its own is looked for again after every feature: beyond this only the main colour
+
+
+def take_over(body, source):
+    """The colours of an imported solid go to the part made from it (its first feature, the body's base): the
+    colour most of its area has to the body, the others to their faces. Without this the part turned grey at its
+    first feature. Call it inside the step that makes the body."""
+    try:
+        base = next((o for o in body.Group if o.TypeId == "PartDesign::FeatureBase"), None)
+        if base is None or source.ViewObject is None or base.ViewObject is None:
+            return
+        faces = base.Shape.Faces
+        values, own = {}, stored(source)
+        if own:                                     # given with Appearances while it was still an import
+            whole = own.get("feature:" + source.Name) or own.get("body") or own.get("part")
+            if whole:
+                values["body"] = whole
+            prefix = "face:%s:" % source.Name
+            for k, v in own.items():
+                if k.startswith(prefix):
+                    values["face:%s:%s" % (base.Name, k[len(prefix):])] = v
+        else:                                       # the file's own colours
+            def rgbt(m):
+                return tuple(m.DiffuseColor[:3]) + (m.Transparency,)
+            look = [encode(rgbt(m)) for m in source.ViewObject.ShapeAppearance]
+            plain = encode(rgbt(base.ViewObject.ShapeAppearance[0]))
+            if len(look) != len(faces):
+                look = look[:1] * len(faces)
+            area = {}
+            for f, c in zip(faces, look):
+                area[c] = area.get(c, 0.0) + f.Area
+            main = max(area, key=area.get) if area else plain
+            if main != plain:
+                values["body"] = main
+            others = {"face:%s:Face%d" % (base.Name, i): c for i, c in enumerate(look, 1) if c != main}
+            if len(others) <= MOST_FACES:
+                values.update(others)
+        if values:
+            store(body, values)
+            paint(body)
+    except Exception as _fw_err:
+        _fw_log("appearance.py:take_over", _fw_err)
 
 
 def _stamp(holder, key):

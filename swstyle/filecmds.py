@@ -406,7 +406,8 @@ def view_image(width, height):
         # the page printed the dark scene. Without Print background it is taken out while the picture is made
         taken = [] if background == "Current" else _take_scene(view)
         try:
-            view.saveImage(path, int(width), int(height), background)
+            from . import viewpicture
+            viewpicture.save(view, path, int(width), int(height), background)
         finally:
             _put_scene(view, taken)
         image = QtGui.QImage(path)
@@ -1177,7 +1178,9 @@ class FindReferencesDialog(QtWidgets.QDialog):
             if answer == QtWidgets.QMessageBox.Cancel:
                 return
             if answer == QtWidgets.QMessageBox.Yes:
+                from . import pagesave
                 for d in changed:
+                    pagesave.before_save(d)     # a page is open: its feature as OK would make it
                     try:
                         d.save()
                     except Exception as _fw_err:
@@ -1842,7 +1845,7 @@ class PackAndGoDialog(QtWidgets.QDialog):
         return written
 
     def _write_files(self, plan, work, base, bar):
-        from . import scratchdoc
+        from . import saveas, scratchdoc
         targets, sources = _pack_destinations(plan, base, work)
         _pack_confirm(bar, [path for path, ticket in targets if ticket[1] is not None])
         written = [path for path, _ in targets]
@@ -1862,9 +1865,8 @@ class PackAndGoDialog(QtWidgets.QDialog):
                 else:
                     if not scratchdoc.is_open(d) or _pack_key(d.FileName) != _pack_key(src):
                         raise RuntimeError("A source document changed during Pack and Go.")
-                    with _without_session_locks(d):
-                        if d.saveCopy(stage) is False or not os.path.getsize(stage):
-                            raise OSError("Could not save the packed copy of %s." % name)
+                    with saveas._NoEdit(), _without_session_locks(d):       # packing is no edit of the open models
+                        saveas.save_copy(d, stage, name)
                     if not scratchdoc.is_open(d):
                         raise RuntimeError("A source document closed while packing.")
                     inc = getattr(self, "include", {}).get("simulation")
@@ -1955,8 +1957,8 @@ def strip_results(path):
         # Saving over the unfiltered copy would leave a backup containing
         # simulation data beside the intended deliverable.
         filtered = _pack_pending(path)
-        if copy.saveCopy(filtered) is False or not os.path.getsize(filtered):
-            raise OSError("FreeCAD did not save the packed copy.")
+        from . import saveas
+        saveas.save_copy(copy, filtered, os.path.basename(path))
     except Exception:
         if filtered:
             _pack_discard(filtered)
@@ -1986,7 +1988,9 @@ def send_to():
     folder = tempfile.mkdtemp(prefix="freeworks-sendto-")
     name = os.path.basename(doc.FileName) if doc.FileName else doc.Label + ".FCStd"
     path = os.path.join(folder, name)
-    doc.saveCopy(path)
+    from . import saveas
+    with saveas._NoEdit():
+        saveas.save_copy(doc, path)
     return send_file(path)
 
 

@@ -3,7 +3,7 @@
 Maximum arc radius, Line Format (line style, thickness) and Layer change it as they are set; OK keeps them, Cancel
 takes them back (one undo step), a click off it closes the PM keeping them.
 
-Off by default until the PC check passes: Preferences parameters "RevisionCloudPickPM" and "SymbolPickPM"
+On by default. Switch: Preferences parameters "RevisionCloudPickPM" and "SymbolPickPM"
 (Mod/FreeWorks/Drawings) = True (the pick goes through drawannotedit's symbol pick).
 
 The cloud keeps its outline when it is made (SWCloudGeom: width and height of a rectangle or ellipse, the corner
@@ -43,7 +43,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -253,7 +253,7 @@ def edit_cloud(obj, page=None):
         w.currentTextChanged.connect(later)             # after _shape_changed's own message: this one replaces it
     pn.arc.valueChanged.connect(later)
     pn.say(message)
-    D._show(pn)
+    D.show_picked(pn, obj)
     EDIT[:] = [pn]
     AE.EDIT[:] = [pn]                                   # a click off it (drawannotedit.close_edit) keeps the change
     return pn
@@ -261,10 +261,9 @@ def edit_cloud(obj, page=None):
 
 def close_edit():
     from . import drawings as D
-    import FreeCADGui as Gui
     if not EDIT:
         return
     pn = EDIT[0]
     EDIT[:] = []
-    if D.SHOWN and D.SHOWN[0] is pn and Gui.Control.activeDialog():
-        pn.accept()
+    if D.picked_pm() is pn:
+        D.end_picked()

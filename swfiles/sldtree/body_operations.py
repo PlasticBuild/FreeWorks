@@ -5,6 +5,7 @@ from math import isfinite
 from struct import unpack_from
 
 from .archive import read_classes
+from .normalize import row_position
 
 
 IDENTITY = (1., 0., 0., 0., 1., 0., 0., 0., 1.)
@@ -165,13 +166,8 @@ def _mid_tree_move(tree, raw, payload, names, operation):
     picked = [body for body in (repeated, selected) if body in decoded["part_bodies"]]
     if picked:
         row["native_body_ids"] = picked[:1]
-    order = {entry["name"]: entry["source_id"] for entry in raw}
     features = tree["features"]
-    position = len(features)
-    for index, item in enumerate(features):
-        if (order.get(item.get("name")) or -1) > operation["source_id"]:
-            position = index
-            break
+    position = row_position(features, raw, names, operation)
     row["parents"] = [features[position - 1]["name"]] if position else []
     features.insert(position, row)
     return True

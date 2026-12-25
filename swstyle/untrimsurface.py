@@ -13,6 +13,8 @@ Picking edges of the face instead gives Edge Untrim Type: Extend edges (the face
 picked edges to its natural edges) or Connect endpoints (the picked edges are replaced by a curve
 on the surface straight across between their ends). Edges of a hole fill that hole only.
 
+One feature takes several faces, or edges of several faces, of the same surface body.
+
 Merge with original: the untrimmed face takes the picked face's place in its surface body, and
 the original is hidden; without it, the untrimmed face is a new surface body beside the original.
 """
@@ -34,6 +36,7 @@ import FreeCADGui as Gui
 import Part
 from PySide import QtCore, QtWidgets
 
+from . import ownframe
 from . import pickguard
 from . import pmboxes
 from . import naming
@@ -44,15 +47,27 @@ LABEL = "Surface-Untrim"
 ICON = "FEATURES_UNTRIM_SURFACE"
 TYPES = ["All edges", "Internal edges", "External edges"]
 EDGE_TYPES = ["Extend edges", "Connect endpoints"]
+WHAT = "Pick the trimmed surface faces, or edges of them."
 INFINITE = 1e99
 
 
 # --------------------------------------------------------------------------- the geometry
 def _on_surface(surface, wire):
-    fix = Part.ShapeFix.Face(surface, 1e-6, True)
-    fix.add(wire)
-    fix.perform()
-    return fix.face()
+    """The part of the surface inside the wire. A face that is turned over has its wire the other way round for the
+    bare surface, which gives a face with everything but the inside: then the wire is used the other way."""
+    first = None
+    for turn in (False, True):
+        if turn:
+            wire = wire.copy()
+            wire.reverse()
+        fix = Part.ShapeFix.Face(surface, 1e-6, True)
+        fix.add(wire)
+        fix.perform()
+        face = fix.face()
+        if not face.isNull() and face.isValid() and face.Area > 0:
+            return face
+        first = first or face
+    return first
 
 
 def _grown(surface, own, k, grow):
@@ -123,7 +138,7 @@ def parent_face(source, face, depth=6):
         if obj is not source and obj.isDerivedFrom("Part::Feature") and \
                 not obj.isDerivedFrom("Sketcher::SketchObject"):
             try:
-                for f in Part.getShape(obj).Faces:
+                for f in ownframe.shape(obj).Faces:
                     if _coplanar(face, f) and face.Area + 1e-6 < f.Area < 1e12 and \
                             f.isInside(face.CenterOfMass, 1e-6, True):
                         if best is None or f.Area > best.Area:
@@ -143,10 +158,6 @@ def untrim(face, kind, distance=0.0, exclude=False, parent=None):
         result = _on_surface(face.Surface, face.OuterWire)
     elif parent is not None and not exclude:
         result = _on_surface(face.Surface, parent.OuterWire)
-        if result.Area < 0:
-            wire = parent.OuterWire.copy()
-            wire.reverse()
-            result = _on_surface(face.Surface, wire)
         if kind == "External edges":
             for hole in holes:
                 cut = result.cut(_on_surface(face.Surface, hole))
@@ -166,10 +177,6 @@ def untrim(face, kind, distance=0.0, exclude=False, parent=None):
 
 def _rebuild(face, outer, holes):
     result = _on_surface(face.Surface, outer)
-    if result.Area < 0:          # the wire ran the other way round: face the same way as before
-        outer = outer.copy()
-        outer.reverse()
-        result = _on_surface(face.Surface, outer)
     for hole in holes:
         cut = result.cut(_on_surface(face.Surface, hole))
         if cut.Faces:
@@ -245,9 +252,23 @@ def untrim_edges(face, edges, kind, distance=0.0, exclude=False):
     return result
 
 
+def _by_face(faces, edges):
+    """[(face number, its edges)] for picked edges: an edge between two faces goes with the face that has another
+    picked edge, else with the first of the two."""
+    owners = [[k for k, f in enumerate(faces) if any(_same(e, x) for x in f.Edges)] for e in edges]
+    found = {}
+    for e, own in sorted(zip(edges, owners), key=lambda q: len(q[1])):
+        if not own:
+            raise RuntimeError("Pick edges of a surface face")
+        found.setdefault(next((k for k in own if k in found), own[0]), []).append(e)
+    return sorted(found.items())
+
+
 class UntrimSurface:
+    FRAME_FROM = ("Edges", "Face")
+
     def __init__(self, obj):
-        obj.addProperty("App::PropertyLinkSubGlobal", "Face", "Untrim Surface", "The trimmed surface face")
+        obj.addProperty("App::PropertyLinkSubGlobal", "Face", "Untrim Surface", "The trimmed surface faces")
         obj.addProperty("App::PropertyEnumeration", "UntrimType", "Untrim Surface",
                         "All edges, only the holes (Internal) or only the outline (External)")
         obj.UntrimType = TYPES
@@ -259,38 +280,37 @@ class UntrimSurface:
         _edge_props(obj)
         obj.Proxy = self
 
+    def mustExecute(self, obj):
+        return ownframe.left_behind(obj)
+
+    @ownframe.worked
     def execute(self, obj):
         _edge_props(obj)
-        edges = []
-        if obj.Edges:
-            source, subs = obj.Edges
-            whole = Part.getShape(source)
-            edges = [whole.getElement(x) for x in subs if x.startswith("Edge")]
-        if edges:
-            owners = [f for f in whole.Faces if any(_same(e, x) for e in edges for x in f.Edges)]
-            if not owners:
-                raise RuntimeError("Pick edges of a surface face")
-            face = owners[0]
-            new = untrim_edges(face, edges, obj.EdgeUntrimType, obj.Distance, obj.ExcludeParent)
-        elif obj.Face is None or not obj.Face[1]:
+        from . import sewtol, surfacefeatures
+        faces, edges = _picks(obj)
+        if not faces and not edges:
             obj.Shape = Part.Shape()
+            surfacefeatures.take(obj, [])
             return
-        else:
-            source, subs = obj.Face
-            sub = subs[0] if isinstance(subs, (list, tuple)) else subs
-            whole = Part.getShape(source)
+        source = _source(obj)
+        whole = ownframe.shape(source)
+        done, new = [], []
+        if edges:
+            for k, mine in _by_face(whole.Faces, [whole.getElement(x) for x in edges]):
+                done.append(whole.Faces[k])
+                new.append(untrim_edges(done[-1], mine, obj.EdgeUntrimType, obj.Distance, obj.ExcludeParent))
+        for sub in faces:
             face = whole.getElement(sub)
             parent = None
             if not obj.ExcludeParent and _infinite(face):
                 parent = parent_face(source, face)
-            new = untrim(face, obj.UntrimType, obj.Distance, obj.ExcludeParent, parent)
-        if obj.Merge and len(whole.Faces) > 1:
-            others = [f for f in whole.Faces if not f.isSame(face)]
-            from . import sewtol
-            shell = sewtol.sewn(others + [new], 1e-4)
-            obj.Shape = shell
-        else:
-            obj.Shape = new
+            done.append(face)
+            new.append(untrim(face, obj.UntrimType, obj.Distance, obj.ExcludeParent, parent))
+        others = [f for f in whole.Faces if not any(f.isSame(x) for x in done)] if obj.Merge else []
+        parts = others + new
+        shape = sewtol.sewn(parts, 1e-4) if len(parts) > 1 else parts[0]
+        surfacefeatures.take(obj, [source] if obj.Merge else [])       # before the shape: a new one has none yet
+        ownframe.put(obj, shape)
 
     def onDocumentRestored(self, obj):
         _edge_props(obj)
@@ -322,6 +342,18 @@ def _source(obj):
     if obj.Edges:
         return obj.Edges[0]
     return obj.Face[0] if obj.Face is not None else None
+
+
+def _picks(obj):
+    """(faces, edges): the names picked. Either faces or edges, never both."""
+    if obj.Edges:
+        edges = [x for x in obj.Edges[1] if x.startswith("Edge")]
+        if edges:
+            return [], edges
+    if obj.Face is None:
+        return [], []
+    subs = obj.Face[1]
+    return [x for x in ([subs] if isinstance(subs, str) else subs) if x], []
 
 
 class View:
@@ -360,6 +392,19 @@ class View:
         Gui.ActiveDocument.setEdit(vobj.Object.Name)
         return True
 
+    def onDelete(self, vobj, subelements):
+        """The original shows again when the feature is deleted (SolidWorks)."""
+        try:
+            from . import surfacefeatures
+            obj = vobj.Object
+            if hasattr(obj, "FwTaken"):
+                surfacefeatures.give_back(obj)
+            elif obj.Merge and _source(obj) is not None:        # made by an older version
+                surfacefeatures.let_go(obj, _source(obj).Name)
+        except Exception as _fw_err:
+            _fw_log("untrimsurface.onDelete", _fw_err)
+        return True
+
     def dumps(self):
         return None
 
@@ -381,10 +426,10 @@ class Panel:
         lay = QtWidgets.QVBoxLayout(page)
         self.box = QtWidgets.QListWidget()
         self.box.setObjectName("SWStyle_UntrimFace")
-        self.box.setMaximumHeight(40)
-        self.box.setToolTip("The trimmed surface face")
+        self.box.setMaximumHeight(64)
+        self.box.setToolTip("The trimmed surface faces, or edges of them. Pick one again to take it out")
         pmboxes.mark(self.box, True)
-        pmboxes.bind(self.box, lambda row: self._clear_pick(), self._clear_pick)
+        pmboxes.bind(self.box, self._drop, self._clear_pick)
         lay.addWidget(self.box)
         _edge_props(obj)
         self.face_label = QtWidgets.QLabel("Face Untrim Type")
@@ -453,13 +498,10 @@ class Panel:
         obj = self.obj
         self.busy = True
         self.box.clear()
-        edges = bool(obj.Edges)
-        if edges:
-            for sub in obj.Edges[1]:
-                self.box.addItem("%s.%s" % (obj.Edges[0].Label, sub))
-        elif obj.Face is not None:
-            subs = obj.Face[1]
-            self.box.addItem("%s.%s" % (obj.Face[0].Label, subs[0] if subs else ""))
+        faces, edges = _picks(obj)
+        for sub in faces + edges:
+            self.box.addItem("%s.%s" % (_source(obj).Label, sub))
+        edges = bool(edges)
         for name, button in self.types.items():
             button.setChecked(name == obj.UntrimType)
             button.setVisible(not edges)
@@ -474,17 +516,10 @@ class Panel:
         self.busy = False
         if "Invalid" in obj.State:
             self.note.setText(obj.getStatusString())
-        elif obj.Face is None and not obj.Edges:
-            self.note.setText("Pick the trimmed surface face, or edges of it.")
+        elif not faces and not edges:
+            self.note.setText(WHAT)
         else:
             self.note.setText("")
-        self._show_source()
-
-    def _show_source(self):
-        obj = self.obj
-        src = _source(obj)
-        if src is not None and src.ViewObject is not None:
-            src.ViewObject.Visibility = not obj.Merge
 
     def _changed(self, *args):
         if self.busy:
@@ -520,36 +555,29 @@ class Panel:
         Gui.Selection.clearSelection()
         if holder is None or holder is self.obj or not element.startswith(("Face", "Edge")):
             return
-        self._begin()
-        old = _source(self.obj)
-        if element.startswith("Edge"):
-            # edges of the face: Edge Untrim Type (a second pick takes an edge out)
-            subs = list(self.obj.Edges[1]) if self.obj.Edges and self.obj.Edges[0] is holder else []
-            if element in subs:
-                subs.remove(element)
-            else:
-                subs.append(element)
-            self.obj.Edges = (holder, subs) if subs else None
-            self.obj.Face = None
-        else:
-            self.obj.Edges = None
-            self.obj.Face = (holder, [element])
-        if old is not None and old is not holder and old.ViewObject is not None:
-            old.ViewObject.Visibility = True
-        doc.recompute()
-        self._show()
+        # more of the same kind on the same surface body add up, and a second pick takes one out; the other kind,
+        # or another surface body, starts afresh
+        faces, edges = _picks(self.obj) if _source(self.obj) is holder else ([], [])
+        subs = edges if element.startswith("Edge") else faces
+        self._put(holder, [x for x in subs if x != element] if element in subs else subs + [element])
 
-    def _clear_pick(self):
-        if self.obj.Face is None and self.obj.Edges is None:
-            return
+    def _put(self, holder, subs):
         self._begin()
-        old = _source(self.obj)
-        self.obj.Edges = None
-        self.obj.Face = None
-        if old is not None and old.ViewObject is not None:
-            old.ViewObject.Visibility = True
+        edges = bool(subs) and subs[0].startswith("Edge")
+        self.obj.Edges = (holder, subs) if edges else None
+        self.obj.Face = (holder, subs) if subs and not edges else None
         self.obj.Document.recompute()
         self._show()
+
+    def _drop(self, row):
+        faces, edges = _picks(self.obj)
+        subs = faces or edges
+        if 0 <= row < len(subs):
+            self._put(_source(self.obj), subs[:row] + subs[row + 1:])
+
+    def _clear_pick(self):
+        if self.obj.Face is not None or self.obj.Edges is not None:
+            self._put(None, [])
 
     def getStandardButtons(self):
         return QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
@@ -566,7 +594,7 @@ class Panel:
         obj = self.obj
         obj.Document.recompute()
         if obj.Shape.isNull() or "Invalid" in obj.State:
-            self.note.setText(obj.getStatusString() if "Invalid" in obj.State else "Pick the trimmed surface face, or edges of it.")
+            self.note.setText(obj.getStatusString() if "Invalid" in obj.State else WHAT)
             return False
         if obj.Document.HasPendingTransaction:
             obj.Document.commitTransaction()
@@ -575,22 +603,13 @@ class Panel:
 
     def reject(self):
         doc = self.obj.Document
-        name = self.obj.Name
-        source = _source(self.obj)
         try:
             Gui.Selection.removeObserver(self)
         except Exception as _fw_err:
             _fw_log("untrimsurface.py:524", _fw_err)
         if doc.HasPendingTransaction:
-            doc.abortTransaction()
+            doc.abortTransaction()      # what the page hid or showed goes back with it
         doc.recompute()
-        obj = doc.getObject(name)
-        if obj is None:
-            # a new one, gone again: its face's body shows as before
-            if source is not None and source.ViewObject is not None:
-                source.ViewObject.Visibility = True
-        elif _source(obj) is not None and _source(obj).ViewObject is not None:
-            _source(obj).ViewObject.Visibility = not obj.Merge
         Gui.ActiveDocument.resetEdit()
         Gui.Control.closeDialog()
         return True
@@ -598,7 +617,7 @@ class Panel:
 
 # --------------------------------------------------------------------------- making
 def make(doc=None, face=None, edit=True):
-    """face: (object, "Face1") or None."""
+    """face: (object, "Face1") or (object, ["Edge1", "Edge4"]), or None."""
     doc = doc or App.ActiveDocument
     if doc is None:
         return None
@@ -609,19 +628,20 @@ def make(doc=None, face=None, edit=True):
         View(obj.ViewObject)
     obj.Label = naming.next_label(doc, LABEL)
     if face is not None:
-        obj.Face = (face[0], [face[1]])
+        subs = [face[1]] if isinstance(face[1], str) else list(face[1])
+        setattr(obj, "Edges" if subs[0].startswith("Edge") else "Face", (face[0], subs))
     doc.recompute()
     if edit and App.GuiUp:
         Gui.Selection.clearSelection()
         Gui.ActiveDocument.setEdit(obj.Name)
     else:
-        if obj.Merge and face is not None and face[0].ViewObject is not None:
-            face[0].ViewObject.Visibility = False
         doc.commitTransaction()
     return obj
 
 
 def _preselected():
+    """The picked faces of one surface body, or its picked edges when no face is picked."""
+    picks = {}
     for sel in Gui.Selection.getSelectionEx("", 0):
         obj = sel.Object
         doc = obj.Document
@@ -632,9 +652,9 @@ def _preselected():
                 if found is not None:
                     holder = found
             element = sub.split(".")[-1]
-            if element.startswith("Face"):
-                return holder, element
-    return None
+            if element.startswith(("Face", "Edge")):
+                picks.setdefault((element[:4] != "Face", holder.Name), (holder, []))[1].append(element)
+    return next((picks[k] for k in sorted(picks, key=lambda k: k[0])), None)
 
 
 class Command:

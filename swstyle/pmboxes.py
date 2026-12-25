@@ -271,9 +271,12 @@ def sketch_entity(sketch, edge):
                  if type(g).__name__ != "Point" and not sketch.getConstruction(i) and names[i]]
         target = edges[edge - 1]
 
+        middle = lambda e: e.valueAt((e.FirstParameter + e.LastParameter) / 2.0)
+        place = sketch.Shape.Placement          # the shape stands where the sketch does, its geometry at the origin
+
         def same(i):
             e = geos[i].toShape()
-            return abs(e.Length - target.Length) < 1e-6 and e.Vertexes[0].Point.distanceToPoint(target.Vertexes[0].Point) < 1e-6
+            return abs(e.Length - target.Length) < 1e-6 and place.multVec(middle(e)).distanceToPoint(middle(target)) < 1e-6
 
         if edge <= len(shown) and same(shown[edge - 1]):
             return names[shown[edge - 1]]

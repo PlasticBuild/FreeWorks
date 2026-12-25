@@ -36,6 +36,8 @@ BODY = "PartDesign::Body"
 _held = {}          # document name -> [(document name, object name)] frozen for this recompute
 _observer = None
 _saving = {}        # document name -> objects thawed for a save, frozen again after it
+building = set()    # names of documents whose tree is being built from a file (swfiles.rebuild_api): nothing is held
+                    # there, and pmfields leaves its extrudes alone
 
 
 def _frozen(obj):
@@ -85,6 +87,8 @@ def _due(objs, doc):
     touched. A body counts for nothing here: moving the bar touches the body, not its features.
     Only these are held (reviewer 11-20: holding and later touching every feature under the bar made a
     roll back and Roll to End 5x slower, 0.17 s -> 0.92 s on 10 features)."""
+    if doc.Name in building:
+        return []       # a pattern being tried stands past the Tip: held, it never got a shape and counted as failed
     touched = set(o.Name for o in doc.Objects if o.TypeId != BODY and _pending(o))
     if not touched:
         return []
@@ -105,6 +109,11 @@ class _Observer:
     def slotBeforeRecomputeDocument(self, doc):
         try:
             if Gui is None or doc.Name in _held:
+                return
+            if doc.HasPendingTransaction:
+                # (0.5.5 reliable edits) a feature page is open. FreeCAD's freeze command ends the running undo step:
+                # Cancel on a new cut made at the bar then left the cut in the part. The features under the bar are
+                # rebuilt with the rest until the page closes.
                 return
             hold = []
             for body in [o for o in doc.Objects if o.TypeId == BODY]:

@@ -32,11 +32,14 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
-from . import asmcore as ac
+from . import asmcore as ac, viewpixel
 from . import selguard
 from . import asmcam
 from . import asmcoupler
+from . import asmmisalign
 from . import asmpath
+from . import asmpose
+from . import asmswap
 from . import paths
 from . import linkmat     # FreeCAD 26.3: a link's ShapeMaterial is ShapeAppearance
 
@@ -322,8 +325,18 @@ def follow_saved_assembly(doc, source, path):
     _refresh_saved_links(doc, path)
 
 
+def follow_recovered(doc, folder):
+    """A recovered document was opened from folder: FreeCAD writes its links from there. The next save corrects them,
+    also the first one under a new name when the document has no file yet."""
+    _watch_saves()
+    _SAVED_LINKS[doc.Name] = (doc, _file_key(doc.FileName) if doc.FileName else None, (folder,), ())
+
+
 def _refresh_saved_links(doc, path):
     record = _SAVED_LINKS.get(doc.Name)
+    if (record and record[0] is doc and record[1] is None and path and doc.FileName
+            and _file_key(path) == _file_key(doc.FileName)):
+        record = _SAVED_LINKS[doc.Name] = (doc, _file_key(path), *record[2:])     # a recovered document got its file
     if (not record or record[0] is not doc or id(doc) in _FIRST_SAVES or not path
             or _file_key(path) != record[1] or _file_key(doc.FileName) != record[1]):
         return
@@ -501,7 +514,7 @@ def save_held_as(doc, path, entry, with_refs):
             or (not retry and _file_key(source_path) != _file_key(old))
             or (same and not retry)):
         raise RuntimeError("The first assembly save is stale or already in progress.")
-    bound = False
+    bound, review = False, None
     _FIRST_SAVES.add(id(doc))
     try:
         refs = saveas.referenced_documents(doc)
@@ -548,12 +561,17 @@ def save_held_as(doc, path, entry, with_refs):
             bound = True
             stamp = asmpackgo._packed_stamp(path)
             gui = Gui.getDocument(name) if App.GuiUp else None
-            watch.finish(path)
+            try:
+                watch.finish(path)
+            except saveas._ReviewWrite as error:
+                # An edit came in between. It is reported once the links are right: the file just written still finds
+                # its components from the folder of the holding file.
+                review, rev = error, getattr(doc, "UndoCount", None)
 
         def current():
             if (not scratchdoc.is_open(doc) or HELD.get(name) is not entry
                     or not saveas._bound_to_file(doc, path) or getattr(doc, "UndoCount", None) != rev
-                    or (gui is not None and gui.Modified)
+                    or (review is None and gui is not None and gui.Modified)
                     or asmpackgo._packed_stamp(path) != stamp or filelock.held_by_other(path)):
                 raise OSError("The assembly changed during its first save. Check the files before retrying.")
 
@@ -595,7 +613,8 @@ def save_held_as(doc, path, entry, with_refs):
         _INTERRUPTED.pop(name, None)
         HELD.pop(name)
         CHILDREN.pop(name, None)
-        return True
+        if review is None:
+            return True
     except Exception as error:
         if scratchdoc.is_open(doc) and App.GuiUp:
             Gui.getDocument(name).Modified = True
@@ -608,6 +627,8 @@ def save_held_as(doc, path, entry, with_refs):
         raise
     finally:
         _FIRST_SAVES.discard(id(doc))
+    saveas._SmartSave.dirty.add(name)
+    raise review
 
 
 def hold(doc):
@@ -700,6 +721,33 @@ def _tree_rows_again():
         _fw_log("asmpm.py:tree rows again", _fw_err)
 
 
+def _no_pick(view):
+    """The click that places a component picks nothing, as in SOLIDWORKS: FreeCAD picks on the release, after the
+    component is down, and the face under the pointer was selected with its context bar. Its picking (a field of the
+    view's selection node, which sees the click before any callback) is off until the button is up."""
+    ON, OFF = 1, 2              # SoFCUnifiedSelection::SelectionModes
+    try:
+        root = view.getSceneGraph()
+        fields = [root.getChild(i).getField("selectionMode") for i in range(root.getNumChildren())]
+        field = next((f for f in fields if f is not None), None)
+        if field is None or field.getValue() != ON:
+            return
+        field.setValue(OFF)
+    except Exception as _fw_err:
+        _fw_log("asmpm.py:no pick", _fw_err)
+        return
+
+    def back(tries=0):
+        try:
+            if tries < 100 and QtWidgets.QApplication.mouseButtons() & QtCore.Qt.LeftButton:
+                QtCore.QTimer.singleShot(50, lambda: back(tries + 1))
+            else:
+                field.setValue(ON)
+        except Exception as _fw_err:
+            _fw_log("asmpm.py:pick again", _fw_err)
+    QtCore.QTimer.singleShot(50, back)
+
+
 class InsertComponentPanel:
     def __init__(self, asm, begin=False):
         _track(self)
@@ -766,8 +814,8 @@ class InsertComponentPanel:
         lay.addWidget(self.thumb)
 
         options, lay = _box("Options")
-        self.start = _check("Start command when creating new assembly", START_PARAM, True)
-        self.auto_browse = _check("Automatic Browse when creating new assembly", "AssemblyAutoBrowse", True)
+        self.start = _check("Start command when creating\nnew assembly", START_PARAM, True)
+        self.auto_browse = _check("Automatic Browse when creating\nnew assembly", "AssemblyAutoBrowse", True)
         self.auto_browse.setObjectName("FW_InsertAutoBrowse")
         self.graphics = _check("Graphics preview", PREVIEW_PARAM, True)
         lay.addWidget(self.start)
@@ -800,6 +848,7 @@ class InsertComponentPanel:
         self.bar = None
         self.turn = App.Rotation()
         self.pin = None
+        self.pin_in = False         # the pushpin's state: its button can be made again
         self.form = [message, parts, thumb, options]
         self.list.itemSelectionChanged.connect(self._selection_changed)
         for wait in (0, 300, 1000):     # the PropertyManager's header row comes once the panel shows
@@ -816,7 +865,8 @@ class InsertComponentPanel:
     def _header(self):
         """SolidWorks' Insert Component row: check, X and the pushpin (in: the PropertyManager
         stays open and the component can be placed again)."""
-        if self.pin is not None or self.closed:
+        from . import teardown
+        if teardown.alive(self.pin) or self.closed:
             return              # the page closed before its header came: no pushpin for the next page
         try:
             view = self.list.window().findChild(QtWidgets.QWidget, "SWStyle_PMHeader")
@@ -832,14 +882,15 @@ class InsertComponentPanel:
         self.pin = QtWidgets.QToolButton(view)
         self.pin.setObjectName("FW_InsertPin")
         self.pin.setCheckable(True)
-        self.pin.setChecked(False)
+        self.pin.setChecked(self.pin_in)
         self.pin.setToolTip("Keep Visible")
         try:
             from . import propertymanager as pmod
-            self.pin.setIcon(pmod._drawn("PIN_NORMAL"))
+            self.pin.setIcon(pmod._drawn("PIN_ACTIVE" if self.pin_in else "PIN_NORMAL"))
             self.pin.toggled.connect(lambda on: self.pin.setIcon(pmod._drawn("PIN_ACTIVE" if on else "PIN_NORMAL")))
         except Exception:
             self.pin.setText("pin")
+        self.pin.toggled.connect(lambda on: setattr(self, "pin_in", on))
         self.pin.setIconSize(QtCore.QSize(_px(16), _px(16)))
         t = _tokens()
         self.pin.setStyleSheet("QToolButton { border: 1px solid transparent; background: transparent; }"
@@ -849,7 +900,7 @@ class InsertComponentPanel:
         page_owned(view, self.pin)
 
     def pinned(self):
-        return self.pin is not None and self.pin.isChecked()
+        return self.pin_in
 
     # ------------------------------------------------------------ Rotate context toolbar
     def _bar(self, on):
@@ -962,7 +1013,8 @@ class InsertComponentPanel:
         self._update_config()
 
     def _browse(self):
-        start = os.path.dirname(self.asm.Document.FileName or "") or os.path.expanduser("~")
+        from . import asmcomp
+        start = asmcomp.browse_folder(self.asm.Document)
         path, _ = QtWidgets.QFileDialog.getOpenFileName(Gui.getMainWindow(), "Open", start,
                                                         "FreeCAD files (*.FCStd);;All files (*)")
         if not path:
@@ -982,6 +1034,9 @@ class InsertComponentPanel:
             if self.list.item(row).data(Qt.UserRole) == doc.Name:
                 self.list.setCurrentRow(row)
                 break
+        # while the file opened, its document was in front for a moment and took the pushpin off the header (page_owned)
+        for ms in (0, 400):
+            QtCore.QTimer.singleShot(ms, self._header)
 
     def _target(self):
         doc = App.listDocuments().get(self.queue[0]) if self.queue else None
@@ -1003,7 +1058,8 @@ class InsertComponentPanel:
                                         Gui.getMainWindow())
             if box.exec() != QtWidgets.QMessageBox.Save:
                 return False
-            if not Gui.getDocument(doc.Name).saveAs():
+            from . import savefirst
+            if not savefirst.save(doc):
                 return False
         return True
 
@@ -1011,6 +1067,9 @@ class InsertComponentPanel:
         target = self._target()
         self._drop_preview()
         self._thumbnail(target)
+        missing = ac.left_out_message(target) if target is not None else ""
+        self.error.setText(missing)
+        self.error.setVisible(bool(missing))
         if target is None:
             return
         if not self._saved(target):
@@ -1088,7 +1147,7 @@ class InsertComponentPanel:
         pos = cb.getEvent().getPosition().getValue()
         self.preview.Placement = App.Placement(self._point((int(pos[0]), int(pos[1]))), self.turn, self._centre_offset())
         if self.bar is not None and self.bar.isVisible():
-            self.bar.move(QtGui.QCursor.pos() + QtCore.QPoint(24, 24))
+            self.bar.follow()
 
     def _clicked(self, cb):
         event = cb.getEvent()
@@ -1104,6 +1163,7 @@ class InsertComponentPanel:
         if event.getState() != coin.SoMouseButtonEvent.DOWN:
             return
         pos = event.getPosition().getValue()
+        _no_pick(self.view)
         self.place(self._point((int(pos[0]), int(pos[1]))))
         cb.setHandled()
 
@@ -1152,17 +1212,17 @@ class InsertComponentPanel:
                 and (self.config.currentData() or self.config.currentText()) != asmcfginst.configuration(comp):
             asmcfginst.set_configuration(comp, self.config.currentData() or self.config.currentText(), recompute=False)
         if self.virtual.isChecked():
-            asminsert.make_virtual(self.asm, comp)
+            comp = asminsert.make_virtual(self.asm, comp)      # (a subassembly is a new component)
         if self.envelope.isChecked():
             asminsert.make_envelope(comp)
         apply_fix_mode(self.asm, comp, fix_mode())
+        return comp
 
     def _keep(self):
         doc = self.asm.Document
         ac.PREVIEWS.discard((doc.Name, self.preview.Name))
         _tree_rows_again()      # asmpkg365: the placed component gets its FeatureManager row
-        self.placed.append(self.preview)
-        self._options(self.preview)
+        self.placed.append(self._options(self.preview))
         self.preview = None
         self._unwatch()
         self._bar(False)
@@ -1203,7 +1263,7 @@ class InsertComponentPanel:
             assembly_doc.openTransaction("Insert Component")
             try:
                 comp = ac.insert(self.asm, target, App.Placement())
-                self._options(comp)
+                comp = self._options(comp)
                 assembly_doc.recompute()
             except BaseException:
                 try:
@@ -1219,7 +1279,7 @@ class InsertComponentPanel:
         self._unwatch()
         self._close_bar()
         Gui.Control.closeDialog()
-        Gui.SendMsgToActiveView("ViewFit")
+        viewpixel.fit_active()
         return True
 
     def _close_bar(self):
@@ -1265,7 +1325,6 @@ class InsertComponentPanel:
 # ============================================================================= Mate
 DISTANCE_KINDS = ("Center to Center", "Minimum Distance", "Maximum Distance", "Custom Distance")
 SIDE_KINDS = ("Center", "Minimum", "Maximum")
-SIDE_SIGN = {"Center": 0.0, "Minimum": 1.0, "Maximum": -1.0}
 MATE_BLUE = "#2b7ea8"      # the line colour of SolidWorks' mate glyphs
 STANDARD = ("Coincident", "Parallel", "Perpendicular", "Tangent", "Concentric", "Lock")
 # chosen on the Mechanical or Advanced tab before the picks: made of the two picks (SolidWorks)
@@ -1504,7 +1563,7 @@ class MatePopup(QtWidgets.QFrame):
         outer = QtWidgets.QVBoxLayout(self)
         outer.setContentsMargins(4, 4, 4, 4)
         outer.setSpacing(2)
-        lay = QtWidgets.QHBoxLayout()
+        lay = self._row = QtWidgets.QHBoxLayout()
         lay.setSpacing(2)
         outer.addLayout(lay)
         self.buttons = {}
@@ -1555,7 +1614,7 @@ class MatePopup(QtWidgets.QFrame):
         ok.setToolTip("Add/Finish Mate")
         ok.setStyleSheet(_square_qss(26))
         ok.setIconSize(QtCore.QSize(_px(20), _px(20)))
-        ok.clicked.connect(panel.keep)
+        ok.clicked.connect(self._keep)
         lay.addWidget(ok)
         outer.addWidget(self.lock)
         # SolidWorks' pop-up expands (the chevron at its end) to the Advanced and Mechanical
@@ -1611,11 +1670,15 @@ class MatePopup(QtWidgets.QFrame):
     def _value_for(self, kind):
         """The value box shows for Distance and Angle, with the PropertyManager's value."""
         field = self._field(kind)
+        chosen = kind != getattr(self, "kind", kind) and self.isActiveWindow()       # (its button was clicked in here)
         self.kind = kind
         if getattr(self, "lock", None) is not None:
-            self.lock.setVisible(kind == "Concentric" and getattr(self.panel, "lock_rotation", None) is not None)
+            self.lock.setVisible(getattr(self.panel, "lock_rotation", None) is not None and self.panel._can_lock(kind))
         if field is None:
             self.value.hide()
+            if self.isVisible():        # as narrow again as it opened
+                self._row.invalidate()
+                self.adjustSize()
             return
         self.value.blockSignals(True)
         self.value.setRange(field.minimum(), field.maximum())
@@ -1626,6 +1689,9 @@ class MatePopup(QtWidgets.QFrame):
         self._fit_value()
         self.value.show()
         self.adjustSize()
+        if chosen:          # the number can be typed at once; the keys went to the button before
+            self.value.setFocus(Qt.OtherFocusReason)
+            self.value.selectAll()
 
     def _fit_value(self, *_):
         """pkg300: wide enough for its number and unit (a fixed 80 px cut "209.47 mm" to "209.47 mr")."""
@@ -1635,6 +1701,12 @@ class MatePopup(QtWidgets.QFrame):
             self.value.setFixedWidth(max(_px(80), need))
             if self.isVisible():
                 self.adjustSize()
+
+    def _keep(self):
+        """The green check: with the number that is typed (a click on the check doesn't take the keyboard from its box)."""
+        if self.value.isVisible():
+            self.value.interpretText()
+        self.panel.keep()
 
     def _value_typed(self, v):
         field = self._field(getattr(self, "kind", None))
@@ -1842,6 +1914,27 @@ def _mark_active(box, on=True):
         App.Console.PrintLog("FreeCAD asmpm._mark_active: %s\n" % _fw_err)
 
 
+class _DeleteKey(QtCore.QObject):
+    """Delete in a pick box of the Mate page takes the highlighted picks out, as in the other pages' boxes (pmboxes).
+    FreeCAD's own Delete had it before: it deleted the picked face's feature in the part's file."""
+
+    def __init__(self, box, remove):
+        super().__init__(box)
+        self.remove = remove
+        box.installEventFilter(self)
+
+    def eventFilter(self, box, event):
+        if not isinstance(event, QtGui.QKeyEvent) or event.key() not in (Qt.Key_Delete, Qt.Key_Backspace) or \
+                event.modifiers() & (Qt.ControlModifier | Qt.AltModifier):
+            return False
+        if event.type() == QtCore.QEvent.KeyPress and not event.isAutoRepeat():
+            rows = [box.row(item) for item in box.selectedItems()]
+            if rows:
+                QtCore.QTimer.singleShot(0, lambda: self.remove(rows))
+        event.accept()
+        return True
+
+
 class MatePanel:
     def __init__(self, asm, joint=None):
         _track(self)
@@ -1851,6 +1944,8 @@ class MatePanel:
         self.mids = {}           # (component, element) of an edge picked by Select Midpoint -> its middle
         self.pending = None      # the mate shown as a preview, not kept yet
         self.editing = joint     # a kept mate opened for editing
+        self.original = None     # that mate, once its picks or its kind of joint change (_swap)
+        self.kept_values = None  # what the page showed for it then: (kind, values)
         self.before_names = {m.Name for m in ac.mates(asm)}     # the mates there before (Add to new folder)
         self.kept = []
         self.kept_batches = []  # committed batch sizes, parallel to kept
@@ -1887,6 +1982,7 @@ class MatePanel:
         self.list.setContextMenuPolicy(Qt.CustomContextMenu)
         self.list.customContextMenuRequested.connect(
             lambda pos: self._sel_menu(pos).popup(self.list.viewport().mapToGlobal(pos)))
+        _DeleteKey(self.list, self.delete_picks)
         row.addWidget(self.list, 1)
         lay.addLayout(row)
         # asmpkg362: Entities to Mate is the box the picks go into (pmboxes' active mark, own colours kept), so a
@@ -1913,6 +2009,10 @@ class MatePanel:
         self.multi_folder = QtWidgets.QCheckBox("Create multi-mate folder")
         self.multi_folder.setObjectName("FW_MultiFolder")
         mlay.addWidget(self.multi_folder)
+        self.multi_link = QtWidgets.QCheckBox("Link dimensions")
+        self.multi_link.setObjectName("FW_MultiLink")
+        self.multi_folder.toggled.connect(lambda *_: self._multi_link_row())
+        mlay.addWidget(self.multi_link)
         self.multi_box.hide()
         lay.addWidget(self.multi_box)
         # Angle: Reference Direction (the angle keeps its sense about it; Flip dimension turns it)
@@ -1928,6 +2028,7 @@ class MatePanel:
         self.angle_ref.setContextMenuPolicy(Qt.CustomContextMenu)
         self.angle_ref.customContextMenuRequested.connect(
             lambda pos: self._angle_ref_menu().popup(self.angle_ref.viewport().mapToGlobal(pos)))
+        _DeleteKey(self.angle_ref, lambda _rows: self._angle_ref_clear())
         alay.addWidget(self.angle_ref)
         self.angle_ref_box.hide()
         lay.addWidget(self.angle_ref_box)
@@ -2009,6 +2110,7 @@ class MatePanel:
                 self.lock_rotation.toggled.connect(self._lock_changed)
                 self.lock_rotation.hide()
                 _row(lay, self.lock_rotation, None, indent=28)
+                lay.addWidget(self._misalign_fields())
         self.distance_button = _square("Distance", "FW_Mate_Distance")
         self.distance_button.clicked.connect(lambda: self.choose("Distance"))
         group.addButton(self.distance_button)
@@ -2047,7 +2149,7 @@ class MatePanel:
         self.custom_rows = QtWidgets.QWidget()
         cf = QtWidgets.QFormLayout(self.custom_rows)
         cf.setContentsMargins(16, 0, 0, 0)
-        self.custom_sides = []
+        self.custom_sides, self.custom_labels = [], []
         for label in ("First selection:", "Second selection:"):
             c = QtWidgets.QComboBox()
             c.setObjectName("FW_DistanceCustom%d" % (len(self.custom_sides) + 1))
@@ -2055,6 +2157,7 @@ class MatePanel:
             c.currentTextChanged.connect(lambda *_: self._dist_kind_changed())
             cf.addRow(label, c)
             self.custom_sides.append(c)
+            self.custom_labels.append(cf.labelForField(c))
         dk.addWidget(self.custom_rows)
         self.dist_kinds.hide()
         lay.addWidget(self.dist_kinds)
@@ -2141,8 +2244,15 @@ class MatePanel:
                 label = QtWidgets.QLabel(name)
                 label.setEnabled(False)
                 _row(box_lay, b, label)
+        for view in (self.width_list, self.tab_list, self.sym_list, self.sym_plane_list, self.path_vertex_list,
+                     self.path_list, self.path_up_list, self.hinge_list, self.hinge_angle):
+            view.setContextMenuPolicy(Qt.CustomContextMenu)
+            view.customContextMenuRequested.connect(
+                lambda pos, v=view: self._own_menu(v, pos).popup(v.viewport().mapToGlobal(pos)))
         self.mech_box = mech
         self.adv_box = adv
+        from . import pmlayout
+        pmlayout._fit_boxes(adv)        # not on the page yet when that is laid out: it comes with its tab
 
         mlist, lay = _box("Mates")
         self.mates = QtWidgets.QListWidget()
@@ -2396,6 +2506,9 @@ class MatePanel:
             if getattr(self, "start", None):
                 UtilsAssembly.restoreAssemblyPartsPlacements(self.asm, self.start)
         self._slot_set("Free", 0.0)
+        if old is not None:
+            from . import asmhold
+            asmhold.new_slot(old)
         joint, problem = ac.make_slot(self.asm, refs, "Free", 0.0, joint=old)
         self.kind = "Slot"
         if joint is not None:
@@ -2534,26 +2647,30 @@ class MatePanel:
             return
         kind = "".join(ch for ch in ref[1].split(".")[-1] if ch.isalpha()) or "Face"
         self.counts[kind] = self.counts.get(kind, 0) + 1
-        text = "%s<%d>@%s" % (kind, self.counts[kind], _pick_name(ref[0].Label))
+        text = self.names[ref] = "%s<%d>@%s" % (kind, self.counts[kind], _pick_name(ref[0].Label))
         if len(self.sym_entities) < 2:
             if self.sym_entities and self.sym_entities[0][0] is ref[0]:
                 return      # two components
             self.sym_entities.append(ref)
             self.sym_list.addItem(text)
+            if len(self.sym_entities) < 2 or self.sym_plane is None:
+                return
+        elif self.sym_plane is None:
+            self.sym_plane = ref
+            self.sym_plane_list.addItem(text)
+        else:
             return
-        self.sym_plane = ref
-        self.sym_plane_list.addItem(text)
         if not ac.symmetric_ok(self.sym_plane, self.sym_entities):
             self._error_text("The entities must be flat faces parallel to the symmetry plane.")
             self.sym_plane = None
             self.sym_plane_list.clear()
             return
-        self.doc.openTransaction("Mate")
+        self._begin()
         try:
             self.pending, ok = ac.make_symmetric(self.asm, self.sym_plane, self.sym_entities)
         except BaseException:
             try:
-                self.doc.abortTransaction()
+                self._abort()
             except Exception:
                 pass
             raise
@@ -2616,6 +2733,19 @@ class MatePanel:
         self.width_value.blockSignals(False)
         self._width_changed()
 
+    def _width_set(self, mode, value, flip):
+        for w in (self.width_mode, self.width_value, self.width_flip):
+            w.blockSignals(True)
+        self.width_mode.setCurrentIndex(max(0, self.width_mode.findData(mode)))
+        self.width_value.setVisible(mode in ("dimension", "percent"))
+        self.width_flip.setVisible(mode in ("dimension", "percent"))
+        self.width_value.setSuffix("%" if mode == "percent" else "mm")
+        self.width_value.setRange(0.0, 100.0 if mode == "percent" else 1.0e6)
+        self.width_value.setValue(value)
+        self.width_flip.setChecked(flip)
+        for w in (self.width_mode, self.width_value, self.width_flip):
+            w.blockSignals(False)
+
     def _width_changed(self, *args):
         joint = self.pending or self.editing
         if self.kind != "Width" or joint is None or ac.mate_type(joint) != "Width":
@@ -2667,13 +2797,14 @@ class MatePanel:
             App.Console.PrintLog("FreeCAD: width tags: %s\n" % error)
         kind = "".join(ch for ch in ref[1].split(".")[-1] if ch.isalpha()) or "Face"
         self.counts[kind] = self.counts.get(kind, 0) + 1
-        view.addItem("%s<%d>@%s" % (kind, self.counts[kind], _pick_name(ref[0].Label)))
+        self.names[ref] = "%s<%d>@%s" % (kind, self.counts[kind], _pick_name(ref[0].Label))
+        view.addItem(self.names[ref])
         if len(self.tab_sel) == 2:
             if not ac.width_ok(self.width_sel, self.tab_sel):
                 self._error_text("The width faces must be flat and parallel, and the tab two faces "
                                  "parallel to them or one cylindrical face along them.")
                 return
-            self.doc.openTransaction("Mate")
+            self._begin()
             self.pending, ok = ac.make_width(self.asm, self.width_sel, self.tab_sel,
                                              self.width_mode.currentData() or "centered",
                                              self.width_value.value(), self.width_flip.isChecked())
@@ -2723,6 +2854,9 @@ class MatePanel:
             w.setObjectName("FW_LinearReference%d" % i)
             w.setStyleSheet(PICK_STYLE)
             w.setFixedHeight(_rows(w, 1))
+            w.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+            w.customContextMenuRequested.connect(
+                lambda pos, v=w: self._linear_ref_menu(v).popup(v.viewport().mapToGlobal(pos)))
             col.addWidget(w)
             self.linear_ref_lists.append(w)
         row = QtWidgets.QHBoxLayout()
@@ -2799,10 +2933,37 @@ class MatePanel:
         """With the coupler made, the next picks fill Reference component 1, then 2."""
         for i, w in enumerate(self.linear_ref_lists):
             if not self.linear_refs[i]:
+                if i < len(self.refs) and ref[0] is self.refs[i][0]:
+                    return      # another face of the component that travels: measured from itself it never would
                 self.linear_refs[i] = ref[0].Name
                 w.addItem(_pick_name(ref[0].Label))
                 self._linear_changed()
                 return
+
+    def _linear_ref_menu(self, view):
+        """A right-click in a Reference component box: Delete, Clear Selections. The box holds one component."""
+        i = next(k for k, w in enumerate(self.linear_ref_lists) if w is view)
+        menu = QtWidgets.QMenu(view)
+        menu.setObjectName("FW_MateBoxMenu")
+        for text in ("Delete", "Clear Selections"):
+            act = menu.addAction(text)
+            act.setEnabled(bool(self.linear_refs[i]))
+            act.triggered.connect(lambda *_: self._linear_unpick(i))
+        view._fw_menu = menu
+        return menu
+
+    def _linear_unpick(self, i):
+        """The travel is measured from the assembly again; the next pick fills the box. What was clicked for it is not
+        selected any more: FreeCAD does not report a second click on it otherwise."""
+        for sel in Gui.Selection.getSelectionEx(self.doc.Name, 0):
+            for sub in sel.SubElementNames:
+                ref = ac.reference(self.asm, sel.Object, sub)
+                if ref is not None and ref[0].Name == self.linear_refs[i] and ref not in self.refs:
+                    self._not_again(ref)
+                    Gui.Selection.removeSelection(sel.Object, sub)
+        self.linear_refs[i] = ""
+        self.linear_ref_lists[i].clear()
+        self._linear_changed()
 
     # ------------------------------------------------------------------------- Path Mate
     def _path_fields(self, lay):
@@ -3038,7 +3199,7 @@ class MatePanel:
         if self.path_vertex is None or not self.path_edges:
             return
         if self.pending is None:
-            self.doc.openTransaction("Mate")
+            self._begin()
         joint = self.pending if self.pending is not None and ac.mate_type(self.pending) == "Path Mate" else None
         self.pending, problem = asmpath.make(self.asm, self.path_vertex, self.path_edges, self._path_settings(),
                                              joint=joint, up=self.path_upref or ())
@@ -3182,6 +3343,77 @@ class MatePanel:
         for w in list(c["radios"].values()) + [c["value"], c["reverse"]]:
             w.blockSignals(False)
 
+    def _misalign_fields(self):
+        """A Concentric that is off another one (Allow creation of misaligned mates): which one takes the
+        offset, and how much of it is allowed."""
+        self.misalign_box = QtWidgets.QWidget()
+        self.misalign_box.setObjectName("FW_Misalignment")
+        form = QtWidgets.QFormLayout(self.misalign_box)
+        form.setContentsMargins(28, 0, 0, 0)
+        self.misalign_kind = QtWidgets.QComboBox()
+        self.misalign_kind.setObjectName("FW_MisalignmentKind")
+        self.misalign_kind.addItems(list(asmmisalign.ALIGN))
+        form.addRow("Misalignment:", self.misalign_kind)
+        self.misalign_doc = QtWidgets.QCheckBox("Use document property")
+        self.misalign_doc.setObjectName("FW_MisalignmentDocument")
+        self.misalign_doc.setToolTip("Maximum deviation from Document Properties > Mates")
+        form.addRow(self.misalign_doc)
+        self.misalign_most = QtWidgets.QDoubleSpinBox()
+        self.misalign_most.setObjectName("FW_MisalignmentMaximum")
+        self.misalign_most.setRange(0.01, 1.0e6)
+        self.misalign_most.setDecimals(2)
+        self.misalign_most.setSuffix("mm")
+        self.misalign_most.setKeyboardTracking(False)       # one solve for a typed number, not one a digit
+        form.addRow("Maximum deviation:", self.misalign_most)
+        self.misalign_most_label = form.labelForField(self.misalign_most)
+        self.misalign_kind.currentTextChanged.connect(self._misalign_changed)
+        self.misalign_doc.toggled.connect(self._misalign_changed)
+        self.misalign_most.valueChanged.connect(self._misalign_changed)
+        self.misalign_box.hide()
+        return self.misalign_box
+
+    def _misalign_show(self, joint):
+        """The pair's choice on the page; hidden for a Concentric that is not one of a pair."""
+        two, _one = asmmisalign.pair(self.asm, joint) if self.kind == "Concentric" and not self.multi else (None, None)
+        far = asmmisalign.apart(self.asm, joint) if two is None and self.kind == "Concentric" and not self.multi \
+            and joint is not None and ac.mate_error(joint) else None
+        if two is not None:
+            self._quietly(self.misalign_kind, asmmisalign.align(self.asm, joint))
+        elif far is not None and self.misalign_box.isHidden():
+            self._quietly(self.misalign_kind, asmmisalign.document_align(self.doc))
+        if two is not None or far is not None:
+            most, of_document = asmmisalign.maximum(two or joint)
+            self._quietly(self.misalign_doc, of_document)
+            self._quietly(self.misalign_most, most)
+        for w in (self.misalign_most, self.misalign_most_label):
+            w.setVisible(not self.misalign_doc.isChecked())
+        self.misalign_box.setVisible(two is not None or far is not None)
+        return far
+
+    def _misalign_changed(self, *args):
+        joint = self.pending or self.editing
+        if joint is None or self.kind != "Concentric":
+            return
+        how, most = self.misalign_kind.currentText(), None if self.misalign_doc.isChecked() else self.misalign_most.value()
+        two, _one = asmmisalign.pair(self.asm, joint)
+        ok, limit = True, most or asmmisalign.document_maximum(self.doc)
+        off = asmmisalign.deviation(self.asm, joint) if two is not None else asmmisalign.apart(self.asm, joint)
+        if two is None:
+            ac.change_mate(self.asm, joint, "Concentric", None, False, editing=joint is self.editing, misalign=(how, most))
+        else:
+            ok = asmmisalign.choose(self.asm, joint, how, most)
+        if joint is self.pending:
+            self._hold_back()
+        self._error(joint)
+        if off and off > limit + 1e-6:
+            self._error_text(self._too_far(off, limit))
+        elif not ok:
+            self._error_text("%s does not go with the other mates." % how)
+
+    @staticmethod
+    def _too_far(off, most):
+        return "The axes are %.2fmm apart, more than the Maximum deviation of %.2fmm." % (off, most)
+
     def _hinge_fields(self, lay):
         """SolidWorks' Hinge: Concentric Selections (the two round picks), Coincident Selections
         (a flat face on each component) and Specify angle limits with Maximum and Minimum."""
@@ -3238,7 +3470,8 @@ class MatePanel:
             return None
         return (self.hinge_min.value(), self.hinge_max.value())
 
-    def _hinge_limits_changed(self, *args):
+    def _hinge_limit_rows(self):
+        """Angle Selections, Maximum and Minimum show with Specify angle limits."""
         on = self.hinge_limits.isChecked()
         for box in (self.hinge_max, self.hinge_min):
             box.setVisible(on)
@@ -3250,6 +3483,10 @@ class MatePanel:
                 lab.setVisible(on)
         self.hinge_angle_label.setVisible(on)
         self.hinge_angle.setVisible(on)
+
+    def _hinge_limits_changed(self, *args):
+        on = self.hinge_limits.isChecked()
+        self._hinge_limit_rows()
         joint = self.pending or self.editing
         if on and 0 < len(self.hinge_angle_refs) < 2:
             return      # the limits are the angle between the Angle Selections: wait for the second face
@@ -3268,14 +3505,14 @@ class MatePanel:
                 or any(c is ref[0] for c, _e in self.hinge_angle_refs) or len(self.hinge_angle_refs) >= 2:
             return
         self.hinge_angle_refs.append(ref)
-        kind = "".join(ch for ch in ref[1].split(".")[-1] if ch.isalpha()) or "Face"
-        self.counts[kind] = self.counts.get(kind, 0) + 1
-        self.hinge_angle.addItem("%s<%d>@%s" % (kind, self.counts[kind], _pick_name(ref[0].Label)))
+        self._hinge_row(self.hinge_angle, ref)
         if len(self.hinge_angle_refs) == 2:
             self._hinge_limits_changed()
 
     def _hinge_pick(self, ref):
         """A flat face for Coincident Selections: one on each of the two components."""
+        if ref == getattr(self, "_just_unpicked", None):
+            return
         comps = [r[0] for r in self.refs]
         shape = ac.element(*ref)
         g = ac.geometry(shape)
@@ -3284,14 +3521,47 @@ class MatePanel:
             return
         if ref[0] not in comps or g is None or g[0] != "plane" or any(c is ref[0] for c, _e in self.hinge_planes):
             return
+        if not self.hinge_planes:
+            self.hinge_list.clear()     # "(Coincident faces of ...)": a Hinge that does not keep its faces
         self.hinge_planes.append(ref)
-        kind = "".join(ch for ch in ref[1].split(".")[-1] if ch.isalpha()) or "Face"
-        self.counts[kind] = self.counts.get(kind, 0) + 1
-        self.hinge_list.addItem("%s<%d>@%s" % (kind, self.counts[kind], _pick_name(ref[0].Label)))
+        self._hinge_row(self.hinge_list, ref)
         if len(self.hinge_planes) == 2:
             joint = self.pending or self.editing
             ac.make_hinge(self.asm, joint, self.hinge_planes, self._hinge_limit_values())
+            if self.hinge_limits.isChecked() and len(self.hinge_angle_refs) == 2:
+                self._hinge_limits_changed()    # the angle is counted between the Angle Selections
             self._show_kind()
+            self._error(joint)
+
+    def _hinge_row(self, view, ref):
+        name = self.names.get(ref)
+        if name is None:
+            kind = "".join(ch for ch in ref[1].split(".")[-1] if ch.isalpha()) or "Face"
+            self.counts[kind] = self.counts.get(kind, 0) + 1
+            name = self.names[ref] = "%s<%d>@%s" % (kind, self.counts[kind], _pick_name(ref[0].Label))
+        view.addItem(name)
+
+    def _hinge_unpick(self, *gone):
+        """These leave the Coincident Selections or the Angle Selections. With a Coincident Selection less the
+        two are held Concentric, as before both were picked, till the next one."""
+        joint = self.pending or self.editing
+        angles = [r for r in self.hinge_angle_refs if r not in gone]
+        if angles != self.hinge_angle_refs:
+            self.hinge_angle_refs = angles
+            self.hinge_angle.clear()
+            for r in angles:
+                self._hinge_row(self.hinge_angle, r)
+        planes = [r for r in self.hinge_planes if r not in gone]
+        if planes == self.hinge_planes:
+            return
+        self.hinge_planes = planes
+        self.hinge_list.clear()
+        for r in planes:
+            self._hinge_row(self.hinge_list, r)
+        if joint is not None and ac.mate_type(joint) == "Hinge":
+            label = joint.Label
+            ac.change_mate(self.asm, joint, "Concentric", None, False, editing=joint is self.editing)
+            joint.Label = label
             self._error(joint)
 
     def _type_tab(self, index):
@@ -3565,7 +3835,9 @@ class MatePanel:
 
     def _tab(self, index):
         """Mates / Analysis: the PropertyManager shows the tab's groups."""
-        self.analysis_tab = index == 1
+        was, self.analysis_tab = getattr(self, "analysis_tab", False), index == 1
+        if was != self.analysis_tab and (self.pending or self.editing) is not None:
+            self._light(not self.analysis_tab)
         current = self.type_boxes[self.type_tabs.currentIndex()] if getattr(self, "type_boxes", None) else None
         boxes = {}
         for w in self.mate_boxes:
@@ -3681,8 +3953,176 @@ class MatePanel:
         self.load_faces.addItem("%s@%s" % (ref[1].split(".")[-1], _pick_name(ref[0].Label)))
         self._analysis_changed()
 
+    # ------------------------------------------------------------ editing: other picks, another kind of joint
+    def _begin(self, name="Mate"):
+        """The new mate's step for Undo. While editing, all of it stays in the Edit Mate step."""
+        if self.original is None:
+            self.doc.openTransaction(name)
+
+    def _abort(self):
+        self.doc.abortTransaction()
+        if self.original is not None:       # the edited mate is back: still open, and still holding nothing
+            self.doc.openTransaction("Edit Mate")
+            asmswap.set_aside(self.asm, self.original)
+
+    def _swap(self):
+        """The edited mate's picks (or its kind of joint) change: from here the page works as for a new
+        mate. OK turns the edited mate into it (asmswap.take_over), Cancel leaves the edited one as it was."""
+        if self.editing is None:
+            return
+        self.kept_values = (self.kind, self._values_now(self.kind))
+        self.original, self.editing = self.editing, None
+        self._abort()
+
+    def _swap_picks(self, keep):
+        """Editing: the entities that stay in Mate Selections; the next ones are picked in the view. The
+        kind stays, with its values."""
+        if self.editing is not None:
+            self._swap()
+        elif self.kind:
+            self.kept_values = (self.kind, self._values_now(self.kind))
+        kind = self.kept_values[0]
+        self.drop()
+        self._start_as(kind, () if kind in asmswap.OWN_PICKS else keep)
+
+    def _start_as(self, kind, picks=()):
+        """The page as for a new mate of this kind, chosen before its picks, and then these picks."""
+        self.first_kind = None if kind in asmswap.OWN_PICKS else kind
+        if kind in asmswap.OWN_PICKS:
+            self.choose(kind)
+        if kind in asmswap.OWN_PICKS + ("Distance",):
+            self._values_back(kind)     # read from the page when the mate is made
+        b = self.type_buttons.get(kind)
+        if b is not None:
+            b.setChecked(True)
+        for name, sub in picks:
+            self._pick(self.doc.getObject(name), sub)
+
+    def _as_picked(self, ref):
+        """(object name, sub-element) that picks a mate's reference in the 3D view."""
+        comp, elem = ref
+        sub = "%s.%s" % (comp.Name, elem)
+        return (self.asm.Name, sub) if ac.reference(self.asm, self.asm, sub) == ref else (comp.Name, elem)
+
+    def _values_now(self, kind):
+        """What the page shows for the mate, to give to the one made in its place."""
+        joint = self.pending or self.editing
+        flip = self.flip_dimension.isChecked()
+        if kind == "Distance":
+            return self.distance.value(), flip, self.distance_kind(), [c.currentText() for c in self.custom_sides]
+        if kind == "Angle":
+            return self.angle.value(), flip, ac.angle_ref(self.asm, joint)
+        if kind == "Concentric":
+            return self.lock_rotation.isChecked(), asmmisalign.seen(self.asm, joint)
+        if kind in ac.LIMITS:
+            return self.limits[kind]["min"].value(), self.limits[kind]["max"].value()
+        if kind == "Screw":
+            return self._value(kind)
+        if kind == "Profile Center":
+            return self._value(kind)
+        if kind == "Slot":
+            return self.slot_mode.currentData(), self.slot_value.value()
+        if kind == "Width":
+            return self.width_mode.currentData(), self.width_value.value(), self.width_flip.isChecked()
+        if kind == "Path Mate":
+            return self._path_settings()
+        if kind == asmcoupler.KIND:
+            return self._linear_values()
+        if kind == "Universal Joint":
+            return self.uj_ref
+        if kind == "Hinge":
+            return list(self.hinge_planes), list(self.hinge_angle_refs)
+        return None
+
+    def _values_back(self, kind):
+        """The same values on the page (and on the mate made there) again."""
+        was, v = self.kept_values or (None, None)
+        if self.original is None or was != kind or v is None:
+            return
+        joint = self.pending
+        if kind == "Distance":
+            self._distance_set(*v)
+        elif kind == "Width":
+            self._width_set(*v)
+        elif kind == "Path Mate":
+            self._path_set(v)
+        elif kind == "Hinge":
+            comps = [r[0] for r in self.refs]
+            for r in v[1]:
+                if r[0] in comps and len(self.refs) == 2:
+                    self.hinge_angle_refs.append(r)
+                    self._hinge_row(self.hinge_angle, r)
+            for r in v[0]:
+                if joint is not None:
+                    self._hinge_pick(r)
+        elif joint is None or ac.mate_type(joint) != kind:
+            return
+        elif kind == "Angle":
+            self._quietly(self.angle, v[0])
+            self._quietly(self.flip_dimension, v[1])
+            self.choose(kind)
+            if v[2] is not None and v[2][0] in ac.components(self.asm):
+                self._angle_ref_pick(v[2])
+        elif kind == "Concentric":
+            if v[0]:
+                self._quietly(self.lock_rotation, True)
+                self.choose(kind)
+            if v[1] is not None and (asmmisalign.linked(joint) is not None or asmmisalign.apart(self.asm, joint)):
+                self._quietly(self.misalign_kind, v[1][0])
+                self._quietly(self.misalign_doc, not v[1][1])
+                if v[1][1]:
+                    self._quietly(self.misalign_most, v[1][1])
+                self._misalign_changed()
+        elif kind in ac.LIMITS:
+            self._limit_set(kind, *v)
+            self._limit_changed(kind)
+        elif kind == "Screw":
+            c = self.couplers[kind]
+            self._quietly(c["radios"][v[0]], True)
+            c["mode"] = v[0]
+            self._quietly(c["value"], v[1])
+            self._coupler_unit(kind)
+            self._quietly(c["reverse"], v[2])
+            self.choose(kind)
+        elif kind == "Profile Center":
+            self._profile_set(*v)
+            self.choose(kind)
+        elif kind == "Slot":
+            self._slot_set(*v)
+            self._slot_changed()
+        elif kind == asmcoupler.KIND:
+            self._linear_set(v["r1"], v["r2"], v["reverse"], v["references"])
+            self._linear_changed()
+        elif kind == "Universal Joint":
+            self._quietly(self.uj_define, True)
+            self.uj_list.setVisible(True)
+            self._ujoint_pick(v)
+
+    @staticmethod
+    def _quietly(widget, value):
+        widget.blockSignals(True)
+        if isinstance(widget, QtWidgets.QAbstractButton):
+            widget.setChecked(value)
+        elif isinstance(widget, QtWidgets.QComboBox):
+            widget.setCurrentText(value)
+        else:
+            widget.setValue(value)
+        widget.blockSignals(False)
+
+    def _as_opened(self):
+        """Undo while editing: the mate as it was when the page opened."""
+        joint = self.original or self.editing
+        self.pending = self.original = self.editing = None
+        self.doc.abortTransaction()
+        self._reset()
+        self.mates.clear()
+        self.editing = joint
+        self._load(joint)
+
     # ------------------------------------------------------------ picks
     def _preselected(self):
+        if self.editing is not None or self.original is not None:
+            return          # a mate opened for editing shows its own picks
         for sel in Gui.Selection.getSelectionEx("", 0):
             for sub in sel.SubElementNames:
                 self._pick(sel.Object, sub)
@@ -3760,44 +4200,137 @@ class MatePanel:
         self._unpick(self.doc.getObject(name), psub)
         return True
 
+    def _reclicked(self, root, sub):
+        """While editing, and in the Hinge's boxes: FreeCAD's plain click on one of the mate's own picks (clear, then
+        the same pick) takes it out. True when handled."""
+        import time
+        ref = ac.reference(self.asm, root, sub) if root is not None and sub else None
+        mine = [r for _w, picks in self._own_boxes() for r in picks] if self.kind in asmswap.OWN_PICKS else list(self.refs)
+        if self.kind == "Hinge":
+            mine += list(self.hinge_planes) + list(self.hinge_angle_refs)
+        if ref is None or not any(r == ref for r in mine):
+            return False
+        now, held = time.monotonic(), getattr(self, "_held", set())
+        own = {(root.Name, sub)} if (root.Name, sub) in held else set()
+        if now - getattr(self, "_held_at", -10.0) < 0.5:        # FreeCAD can write the same element another way
+            own |= {h for h in held if ac.reference(self.asm, self.doc.getObject(h[0]), h[1]) == ref}
+        if own:
+            held -= own         # our own re-add (_hold), not a click
+            return True
+        if now - getattr(self, "_cleared", -10.0) >= 0.3:
+            return False
+        self._cleared = -10.0
+        self._unpick(root, sub)
+        return True
+
+    def _own_boxes(self):
+        """The selection boxes of Width, Symmetric and Path Mate, with the picks in them."""
+        round_tab = len(self.tab_sel) == 2 and self.tab_sel[0] == self.tab_sel[1]       # one pick, one row
+        return {"Width": ((self.width_list, self.width_sel), (self.tab_list, self.tab_sel[:1] if round_tab else self.tab_sel)),
+                "Symmetric": ((self.sym_list, self.sym_entities), (self.sym_plane_list, [self.sym_plane] if self.sym_plane else [])),
+                "Path Mate": ((self.path_vertex_list, [self.path_vertex] if self.path_vertex else []),
+                              (self.path_list, self.path_edges),
+                              (self.path_up_list, [self.path_upref] if self.path_upref else []))}[self.kind]
+
+    def _unpick_own(self, *gone):
+        """Width, Symmetric, Path Mate: these picks leave their selection boxes, and the mate made of them
+        goes; the others stay. While editing too: the next picks complete the mate again."""
+        gone = [r for r in gone if r is not None and any(r in picks for _w, picks in self._own_boxes())]
+        if not gone:
+            return
+        if self.editing is not None:
+            self._swap()
+        elif self.pending is not None:
+            import UtilsAssembly
+            start = getattr(self, "start", None)
+            self.pending = None
+            self._abort()
+            if start and self.original is None:
+                UtilsAssembly.restoreAssemblyPartsPlacements(self.asm, start)
+        self._not_again(gone[0])
+
+        def left(picks):
+            return [r for r in picks if r not in gone]
+        if self.kind == "Width":
+            self.width_sel, self.tab_sel = left(self.width_sel), left(self.tab_sel)
+            try:
+                from . import asmwidthtags
+                asmwidthtags.show(self)
+            except Exception as _fw_err:
+                _fw_log("asmpm.py:3143", _fw_err)
+        elif self.kind == "Symmetric":
+            self.sym_entities, self.sym_plane = left(self.sym_entities), None if self.sym_plane in gone else self.sym_plane
+        else:
+            self.path_vertex = None if self.path_vertex in gone else self.path_vertex
+            self.path_edges = left(self.path_edges)
+            self.path_upref = None if self.path_upref in gone else self.path_upref
+        for view, picks in self._own_boxes():
+            view.clear()
+            for r in picks:
+                view.addItem(self.names.get(r) or "%s@%s" % (r[1].split(".")[-1], _pick_name(r[0].Label)))
+        self.refs, self.picked = [], []
+        self._list()
+        self._error(None)
+        if self.kind == "Path Mate":
+            self._path_make()       # an edge less, or no Up vector: still a mate
+
+    def _own_menu(self, view, pos):
+        """A right-click in one of those boxes, or in the Hinge's: Delete (the row), Clear Selections (the box)."""
+        out = self._unpick_own
+        if view in (self.hinge_list, self.hinge_angle):
+            picks, out = list(self.hinge_planes if view is self.hinge_list else self.hinge_angle_refs), self._hinge_unpick
+        else:
+            picks = next((p for w, p in self._own_boxes() if w is view), []) if self.kind in asmswap.OWN_PICKS else []
+        item = view.itemAt(pos)
+        row = view.row(item) if item is not None else -1
+        menu = QtWidgets.QMenu(view)
+        menu.setObjectName("FW_MateBoxMenu")
+        delete = menu.addAction("Delete")
+        delete.setEnabled(0 <= row < len(picks))
+        delete.triggered.connect(lambda *_: out(picks[row]))
+        clear = menu.addAction("Clear Selections")
+        clear.setEnabled(bool(picks))
+        clear.triggered.connect(lambda *_: out(*picks))
+        view._fw_menu = menu
+        return menu
+
+    def _not_again(self, ref):
+        """The click that takes a pick out also selects it again in FreeCAD: not a new pick."""
+        self._just_unpicked = ref
+        QtCore.QTimer.singleShot(250, lambda: setattr(self, "_just_unpicked", None))
+
     def _unpick(self, root, sub):
         """SolidWorks: an entity clicked again leaves Mate Selections (the mate it made goes with it)."""
-        if root is None or not sub or self.multi or self.editing is not None or getattr(self, "analysis_tab", False):
+        if root is None or not sub or self.multi or getattr(self, "analysis_tab", False):
             return
-        if self.kind == "Width":
+        if self.kind in asmswap.OWN_PICKS:
+            self._unpick_own(ac.reference(self.asm, root, sub))
+            return
+        if self.kind == "Hinge":
             ref = ac.reference(self.asm, root, sub)
-            if ref is not None and ref in self.width_sel + self.tab_sel:
-                if self.pending is not None:
-                    # the Width being shown goes with the entity (SW); the other picks stay
-                    import UtilsAssembly
-                    start = getattr(self, "start", None)
-                    self.pending = None
-                    self.doc.abortTransaction()
-                    if start:
-                        UtilsAssembly.restoreAssemblyPartsPlacements(self.asm, start)
-                self._just_unpicked = ref
-                QtCore.QTimer.singleShot(250, lambda: setattr(self, "_just_unpicked", None))
-                self.width_sel = [r for r in self.width_sel if r != ref]
-                self.tab_sel = [r for r in self.tab_sel if r != ref]
-                for sel, view in ((self.width_sel, self.width_list), (self.tab_sel, self.tab_list)):
-                    view.clear()
-                    for r in sel[:2 if sel is self.width_sel else (1 if len(sel) == 2 and sel[0] == sel[1] else 2)]:
-                        view.addItem("%s@%s" % (r[1].split(".")[-1], _pick_name(r[0].Label)))
-                try:
-                    from . import asmwidthtags
-                    asmwidthtags.show(self)
-                except Exception as _fw_err:
-                    _fw_log("asmpm.py:3143", _fw_err)
+            if ref in self.hinge_planes + self.hinge_angle_refs:
+                self._not_again(ref)
+                self._hinge_unpick(ref)
+                return
+        if self.editing is not None or self.original is not None:
+            ref = ac.reference(self.asm, root, sub)
+            if ref not in self.refs:
+                return
+            self._not_again(ref)
+            self._unpicking = True
+            try:
+                self._swap_picks([p for p, r in zip(self.picked, self.refs) if r != ref])
+            finally:
+                self._unpicking = False
             return
-        if self.kind in ("Width", "Path Mate", "Symmetric", "Universal Joint", asmcoupler.KIND) or len(self.refs) > 2:
+        if self.kind in ("Universal Joint", asmcoupler.KIND) or len(self.refs) > 2:
             return
         ref = ac.reference(self.asm, root, sub)
         if ref is None or not any(r == ref for r in self.refs):
             return
         gone = [(n, sb) for (n, sb), r in zip(self.picked, self.refs) if r == ref]
         keep = [(n, sb) for (n, sb), r in zip(self.picked, self.refs) if r != ref]
-        self._just_unpicked = ref
-        QtCore.QTimer.singleShot(250, lambda: setattr(self, "_just_unpicked", None))
+        self._not_again(ref)
         self._unpicking = True
         try:
             if self.pending is not None:
@@ -3821,9 +4354,11 @@ class MatePanel:
     def _pick(self, root, sub):
         if root is not None and sub and sub.endswith(".") and self._reclick_whole(root, sub):
             return
+        if (self.editing is not None or self.original is not None or self.kind == "Hinge") and self._reclicked(root, sub):
+            return
         if root is None or not sub or (self.editing is not None and not getattr(self, "analysis_tab", False)
                                        and not (self.kind == "Universal Joint" and self.uj_define.isChecked())
-                                       and self.kind != "Angle"):
+                                       and self.kind not in ("Angle", "Hinge", asmcoupler.KIND)):
             return
         ref = ac.reference(self.asm, root, sub)
         if ref is None:
@@ -3837,7 +4372,7 @@ class MatePanel:
         if self.kind == "Universal Joint" and self.uj_define.isChecked() and len(self.refs) == 2:
             self._ujoint_pick(ref)
             return
-        if self.kind == "Hinge" and len(self.refs) == 2 and self.pending is not None:
+        if self.kind == "Hinge" and len(self.refs) == 2 and (self.pending or self.editing) is not None:
             self._hinge_pick(ref)
             return
         if self.kind == "Width" and self.pending is None:
@@ -3851,13 +4386,14 @@ class MatePanel:
             self._width_pick(ref)
             return
         if self.kind == "Angle" and (self.pending or self.editing) is not None \
-                and (len(self.refs) >= 2 or self.editing is not None):
+                and (len(self.refs) >= 2 or self.editing is not None) and ref not in self.refs:
             self._angle_ref_pick(ref)      # past the two entities: the Reference Direction
             return
         if self.kind == "Path Mate" and (self.pending is None or ac.mate_type(self.pending) == "Path Mate"):
             self._path_pick(ref)
             return
-        if self.kind == asmcoupler.KIND and self.pending is not None and ac.mate_type(self.pending) == asmcoupler.KIND:
+        made = self.pending or (self.editing if len(self.refs) >= 2 else None)
+        if self.kind == asmcoupler.KIND and made is not None and ac.mate_type(made) == asmcoupler.KIND:
             if any(r == ref for r in self.refs):
                 # asmpkg364: one of the two mate entities selected again (the page keeps its picks lit): not a
                 # Reference component. It filled Reference component 1 with the first slider itself, so the
@@ -3925,7 +4461,7 @@ class MatePanel:
                     import UtilsAssembly
                     start = getattr(self, "start", None)
                     self.pending = None
-                    self.doc.abortTransaction()
+                    self._abort()
                     if start:                    # review N1: the parts go back first, as the Width path does
                         UtilsAssembly.restoreAssemblyPartsPlacements(self.asm, start)
                 self._preview()
@@ -3947,6 +4483,7 @@ class MatePanel:
             self.drop()
         self.multi = bool(on)
         self.multi_box.setVisible(self.multi)
+        self._multi_link_row()
         self.list.setVisible(not self.multi)
         self._multi_clear()
         _mark_active(self.list, not self.multi)
@@ -3986,13 +4523,14 @@ class MatePanel:
             self.doc.openTransaction("Multiple Mate")
         kind = self.kind if self.kind in kinds else (ac.first_choice(s1, s2) if ac.first_choice(s1, s2) in kinds else kinds[0])
         try:
-            joint = ac.add_mate(self.asm, kind, self.common, ref, self._value(kind))
+            joint = ac.add_mate(self.asm, kind, self.common, ref, self._value(kind, [self.common, ref]),
+                                lock_rotation=kind == "Concentric" and self.lock_rotation.isChecked())
+            self._multi_angle(joint, kind)
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: mate not made: %s\n" % error)
             return
         if self.kind is not None and kind != self.kind:     # the others follow the new pick's type
-            for j in self.multi_pending:
-                ac.change_mate(self.asm, j, kind, self._value(kind), self.lock_rotation.isChecked())
+            self._multi_change(kind)
         self.kind = kind
         self.multi_refs.append(ref)
         self.multi_pending.append(joint)
@@ -4004,9 +4542,27 @@ class MatePanel:
         self.pending = None
         self._show_kind()
         self._title("Multiple mate")
+        self._multi_error()
         self._hold()
         if self.show_popup.isChecked():
             self._popup(kinds)
+
+    def _multi_link_row(self):
+        """Link dimensions: for the mates of a multi-mate folder that have a dimension."""
+        self.multi_link.setVisible(self.multi_folder.isChecked() and self.kind in ("Distance", "Angle"))
+
+    def _multi_change(self, kind):
+        """Every mate being made becomes this kind, with the page's values."""
+        for j, ref in zip(self.multi_pending, self.multi_refs):
+            ac.change_mate(self.asm, j, kind, self._value(kind, [self.common, ref]), self.lock_rotation.isChecked())
+            self._multi_angle(j, kind)
+
+    def _multi_angle(self, joint, kind):
+        if kind == "Angle" and self.flip_dimension.isChecked() != bool(getattr(joint, ac.ANGLE_FLIP_PROP, False)):
+            ac.set_angle_flip(self.asm, joint, self.flip_dimension.isChecked())
+
+    def _multi_error(self):
+        self._error(next((j for j in self.multi_pending if ac.mate_error(j)), None))
 
     def _multi_keep(self):
         if not self.multi_pending:
@@ -4014,27 +4570,34 @@ class MatePanel:
         if not self.show_preview.isChecked():
             ac.solve(self.asm)
         self.doc.recompute()
-        self.doc.commitTransaction()
         made = list(self.multi_pending)
+        if self.multi_folder.isChecked():       # in the mates' own step: Undo takes both
+            from . import asmfolder, asmlink
+            folder = asmfolder.make_folder(self.asm, made)
+            labels = {o.Label for o in self.doc.Objects}
+            for kind in asmlink.KINDS:
+                labels.update(asmlink.names(self.asm, kind))
+            n = 1
+            while "MultiMate%d" % n in labels:
+                n += 1
+            folder.Label = "MultiMate%d" % n
+            if self.multi_link.isChecked() and self.kind in asmlink.KINDS:
+                asmlink.link(self.asm, made, folder.Label)
+        self.doc.commitTransaction()
+        if self.multi_folder.isChecked():
+            from . import asmmenu
+            asmmenu._refresh()
         for j in made:
             self.kept.append(j)
             self.mates.addItem(QtWidgets.QListWidgetItem(sw_icon(ac.mate_type(j)), ac.mate_text(j)))
         self.kept_batches.append(len(made))
-        if self.multi_folder.isChecked():
-            from . import asmfolder
-            folder = asmfolder.add_to_new_folder(made)
-            if folder is not None:
-                n = 1
-                labels = {o.Label for o in self.doc.Objects}
-                while "MultiMate%d" % n in labels:
-                    n += 1
-                folder.Label = "MultiMate%d" % n
         self.multi_refs, self.multi_pending = [], []
         self.multi_list.clear()
         return made
 
     def _hold(self):
         """SolidWorks keeps every pick of the pair lit; FreeCAD's plain click drops the first."""
+        import time
         lit = {(s.Object.Name, n) for s in Gui.Selection.getSelectionEx(self.doc.Name, 0)
                for n in s.SubElementNames}
         held = getattr(self, "_held", None)
@@ -4043,7 +4606,20 @@ class MatePanel:
         for name, sub in self.picked:
             if (name, sub) not in lit:
                 held.add((name, sub))       # our own re-add, not a click on it again
+                self._held_at = time.monotonic()
                 Gui.Selection.addSelection(self.doc.Name, name, sub)
+
+    def _light(self, on):
+        """The mate's picks lit in the view, or not: on the Analysis tab a click on one of them is a Load
+        Bearing Face, and FreeCAD does not report a click on what is lit already."""
+        if on:
+            self._hold()
+            return
+        self._unpicking = True
+        try:
+            Gui.Selection.clearSelection()
+        finally:
+            self._unpicking = False
 
     def _list(self):
         self.list.clear()
@@ -4076,8 +4652,10 @@ class MatePanel:
             material = App.Material()
             material.DiffuseColor = colour
             material.Transparency = FADE_LEVEL
-            linkmat.put(vobj, material)
-            vobj.OverrideMaterial = True
+            from . import cleanopen
+            with cleanopen.unchanged(comp.Document):        # a look for a while is no edit of the file
+                linkmat.put(vobj, material)
+                vobj.OverrideMaterial = True
             self.faded = (comp, old, self._solid_pick(comp, element, colour))
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: first selection not faded: %s\n" % error)
@@ -4136,9 +4714,11 @@ class MatePanel:
         if self.faded is not None:
             comp, (override, material), node = self.faded
             self.faded = None
+            from . import cleanopen
             try:
-                linkmat.put(comp.ViewObject, material)
-                comp.ViewObject.OverrideMaterial = override
+                with cleanopen.unchanged(comp.Document):
+                    linkmat.put(comp.ViewObject, material)
+                    comp.ViewObject.OverrideMaterial = override
             except Exception as _fw_err:
                 _fw_log("asmpm.py:3450", _fw_err)
             if node is not None:
@@ -4271,6 +4851,8 @@ class MatePanel:
         self._enable(kinds)
         first, self.first_kind = getattr(self, "first_kind", None), None
         later = first if first in PRE_PICK else None
+        if first == "Hinge":
+            first = None    # Concentric till its Coincident Selections are picked too (choose)
         miss = None
         if later is not None and later not in kinds:
             miss, later = later, None
@@ -4284,72 +4866,77 @@ class MatePanel:
             self._measured()        # SolidWorks fills the distance and angle boxes with the picks' measure
         import UtilsAssembly
         self.start = UtilsAssembly.saveAssemblyPartsPlacements(self.asm)    # before the suggested mate moved them
-        self.doc.openTransaction("Mate")
+        self._begin()
         try:
             m1, m2, extra = self._mate_refs()
             self.pending = ac.add_mate(self.asm, self.kind, m1, m2, self._value(self.kind),
                                        ball=self.kind == "Coincident" and self._ball(), **extra)
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: mate not made: %s\n" % error)
-            self.doc.abortTransaction()
+            self._abort()
             self.pending = None
             return
         self._hold_back()
         self._show_kind()
         self._error(self.pending)
-        if miss is not None:
-            self._error_text("%s cannot be made from these selections." % miss)
+        if miss is not None or self.original is not None and first is not None and first not in kinds:
+            self._error_text("%s cannot be made from these selections." % shown(miss or first))
         if later is not None:
             self.choose(later)      # pressed before the picks (Mechanical/Advanced tab): made of them
+        self._values_back(self.kind)
+        if later is not None:
             return
-        if self.show_popup.isChecked():
+        if self.show_popup.isChecked() and self.original is None:
             self._popup(kinds)
 
-    def _radius(self, ref):
-        """The radius of a cylindrical face picked (None for anything else)."""
-        try:
-            f = ac.element(*ref)
-            if f is not None and f.ShapeType == "Face" and f.Surface.TypeId == "Part::GeomCylinder":
-                return float(f.Surface.Radius)
-        except Exception as _fw_err:
-            _fw_log("asmpm.py:3509", _fw_err)
-        return None
-
-    def cylinders(self):
-        if len(self.refs) != 2:
+    def round_picks(self):
+        """The picks' radii where a Distance has SolidWorks' Center to Center, Minimum, Maximum and Custom:
+        a cylindrical face with another one, an axis, an edge or a point (None: no such choice)."""
+        if len(self.refs) != 2 or self._mid_mode() is not None:
             return None
-        r = [self._radius(x) for x in self.refs]
-        return r if all(v is not None for v in r) else None
+        return asmpose.round_radii(self.refs)
 
     def distance_kind(self):
-        return next((n for n, b in self.dist_kind.items() if b.isChecked()), "Center to Center")
+        return next((n for n, b in self.dist_kind.items() if b.isChecked()), asmpose.CENTRE)
 
     def _dist_kind_changed(self):
-        self.custom_rows.setVisible(self.distance_kind() == "Custom Distance")
+        self._custom_rows()
         if self.kind == "Distance":
             self.choose("Distance")
 
-    def centre_distance(self, v):
-        """The joint's distance for the value typed on two cylinders: Center to Center is between
-        their axes, Minimum Distance between the nearest sides, Maximum between the farthest,
-        Custom per selection (Center, Minimum or Maximum of each)."""
-        rs = self.cylinders()
-        kind = self.distance_kind()
-        if rs is None:
-            return v
-        if kind == "Custom Distance":
-            signs = [SIDE_SIGN[c.currentText()] for c in self.custom_sides]
-        elif kind == "Center to Center":
-            signs = [0.0, 0.0]
-        else:
-            signs = [SIDE_SIGN["Minimum" if kind == "Minimum Distance" else "Maximum"]] * 2
-        centre = v + signs[0] * rs[0] + signs[1] * rs[1]
-        return centre - rs[0] - rs[1]       # FreeCAD's Distance of two cylinders is between their sides
+    def _custom_rows(self):
+        """Custom Distance: Center, Minimum or Maximum for each round face picked."""
+        radii = self.round_picks() or [None, None]
+        for label, side, r in zip(self.custom_labels, self.custom_sides, radii):
+            label.setVisible(r is not None)
+            side.setVisible(r is not None)
+        self.custom_rows.setVisible(self.distance_kind() == asmpose.CUSTOM)
 
-    def _value(self, kind):
+    def _distance_set(self, value, flip, kind, sides):
+        """A Distance on the page: the value, Flip dimension and what it measures."""
+        radios = list(self.dist_kind.values())
+        for w in radios:
+            w.blockSignals(True)        # one checked unchecks another, which would answer too
+        self.dist_kind.get(kind, self.dist_kind[asmpose.CENTRE]).setChecked(True)
+        for w in radios:
+            w.blockSignals(False)
+        for w, side in zip(self.custom_sides, sides):
+            self._quietly(w, side)
+        self._quietly(self.distance, value)
+        self._quietly(self.flip_dimension, flip)
+
+    def _distance(self, refs=None):
+        """The value typed, with what it measures; negative with Flip dimension."""
+        refs = refs or self.refs
+        kind = asmpose.CENTRE
+        if asmpose.round_radii(refs) is not None:
+            kind = asmpose.rule(self.distance_kind(), [c.currentText() for c in self.custom_sides], refs)
+        v = self.distance.value()
+        return asmpose.of_kind(-v if self.flip_dimension.isChecked() else v, kind)
+
+    def _value(self, kind, refs=None):
         if kind == "Distance":
-            v = self.centre_distance(self.distance.value())
-            return -v if self.flip_dimension.isChecked() else v
+            return self._distance(refs)
         if kind == "Angle":
             return self.angle.value()
         if kind == "Gear":
@@ -4361,15 +4948,22 @@ class MatePanel:
             return (self.profile_offset.value(), self.profile_flip.isChecked(), self.profile_lock.isChecked())
         return None
 
+    def _can_lock(self, kind):
+        """Lock rotation: a Concentric with an axis (two spherical faces have none)."""
+        return kind == "Concentric" and (len(self.refs) != 2 or asmpose.joint_for(kind, *self.refs) is None)
+
     def _show_kind(self):
         b = self.type_buttons.get(self.kind)
         if b is not None:
             b.setChecked(True)
-        self.lock_rotation.setVisible(self.kind == "Concentric")
+        self.lock_rotation.setVisible(self._can_lock(self.kind))
+        if self.kind != "Concentric":
+            self.misalign_box.hide()
+        self._multi_link_row()
         self.flip_dimension.setVisible(self.kind in ("Distance", "Angle"))
         self.angle_ref_box.setVisible(self.kind == "Angle" and not self.multi)
-        self.dist_kinds.setVisible(self.kind == "Distance" and self.cylinders() is not None)
-        self.custom_rows.setVisible(self.distance_kind() == "Custom Distance")
+        self.dist_kinds.setVisible(self.kind == "Distance" and self.round_picks() is not None)
+        self._custom_rows()
         gear = self.kind == "Gear"
         self.gear_row.setVisible(gear)
         self.gear_reverse.setVisible(gear)
@@ -4486,15 +5080,16 @@ class MatePanel:
         if self.multi:
             if not self.multi_pending and kind in STANDARD + ("Distance", "Angle"):
                 self.kind = kind            # chosen before the picks: the mates are made of it
+                self._multi_link_row()
                 return
             if not self.multi_pending or kind not in STANDARD + ("Distance", "Angle"):
                 return
             self.kind = kind
-            for j in self.multi_pending:
-                ac.change_mate(self.asm, j, kind, self._value(kind), self.lock_rotation.isChecked())
+            self._multi_change(kind)
             self._hold_back()
             self._show_kind()
             self._title("Multiple mate")
+            self._multi_error()
             return
         joint = self.pending or self.editing
         if kind == "Tangent" and self._coaxial_round(joint):
@@ -4513,6 +5108,11 @@ class MatePanel:
             b = self.type_buttons.get(self.kind)
             if b is not None:
                 b.setChecked(True)
+            return
+        if joint is not None and kind != ac.mate_type(joint) and (
+                not asmswap.in_place(joint, kind) if joint is self.editing else kind in ("Width", "Symmetric")
+                or ac.mate_type(joint) in asmswap.OWN_PICKS):
+            self._made_as(kind)
             return
         if kind == "Width" and joint is None:
             self._width_start()
@@ -4616,6 +5216,14 @@ class MatePanel:
         self._show_kind()
         self._error(joint)
 
+    def _made_as(self, kind):
+        """A kind made with other picks, or on another kind of joint: the mate shown goes and the page starts
+        with this kind and the two entities, as when it is chosen before them."""
+        self._swap()
+        picks = list(self.picked) if len(self.picked) == 2 else [self._as_picked(r) for r in self.refs[:2]]
+        self.drop()
+        self._start_as(kind, () if kind == "Width" else picks)
+
     def _lock_changed(self, on):
         if self.kind == "Concentric":
             self.choose("Concentric")
@@ -4699,10 +5307,20 @@ class MatePanel:
             self.flip_alignment()
 
     def flip_alignment(self):
+        if self.multi and self.multi_pending:
+            for j in self.multi_pending:        # each to the other side; those the other way round already stay
+                if self._anti(j) in (None, getattr(self, "_anti_state", True)):
+                    ac.flip(self.asm, j)
+            self._hold_back()
+            self._multi_error()
         joint = self.pending or self.editing
         if joint is not None:
+            was = self._anti(joint)
             ac.flip(self.asm, joint)
             self._error(joint)
+            if was is not None and self._anti(joint) == was and not ac.mate_error(joint):
+                self.message.setText(ac.NO_FLIP_MESSAGE)
+                self.message.show()
         if not self._sync_alignment():
             self._anti_state = not getattr(self, "_anti_state", True)
             self._mark_alignment()
@@ -4740,7 +5358,10 @@ class MatePanel:
                 n = App.Vector(d1); n.normalize()
                 dist = abs((g2[1] - g1[1]).dot(n))
             else:
-                dist = s1.distToShape(s2)[0]
+                dist = asmpose.measured(self.refs, self.distance_kind(), [c.currentText() for c in self.custom_sides]) \
+                    if self.round_picks() is not None else None
+                if dist is None:
+                    dist = s1.distToShape(s2)[0]
             for box, value in ((self.distance, dist), (self.angle, angle)):
                 if value is not None:
                     box.blockSignals(True)
@@ -4749,21 +5370,25 @@ class MatePanel:
         except Exception as _fw_err:
             _fw_log("asmpm.py:_measured", _fw_err)
 
-    def _sync_alignment(self):
-        """Press in the alignment the mate holds now: the picks' normals (or axes) the same way
-        is Aligned, opposite is Anti-Aligned."""
-        if len(self.refs) != 2:
-            return False
+    def _anti(self, joint=None):
+        """True when the picks' normals (or axes) are opposite, Anti-Aligned; False: the same way, Aligned;
+        None for picks with no way of their own."""
         try:
-            g1, g2 = [ac.geometry(sh) for sh in self.shapes()]
+            shapes = self.shapes() if joint is None else [ac.element(c, e) for c, e in asmpose.picked(joint)]
+            g1, g2 = [ac.geometry(sh) for sh in shapes]
         except Exception:
-            return False
+            return None
         if g1 is None or g2 is None or g1[0] == "point" or g2[0] == "point":
-            return False
+            return None
         dot = g1[2].dot(g2[2])
-        if abs(dot) < 1e-6:
+        return None if abs(dot) < 1e-6 else dot < 0
+
+    def _sync_alignment(self):
+        """Press in the alignment the mate holds now."""
+        anti = self._anti() if len(self.refs) == 2 else None
+        if anti is None:
             return False
-        self._anti_state = dot < 0
+        self._anti_state = anti
         self._mark_alignment()
         return True
 
@@ -4778,19 +5403,30 @@ class MatePanel:
 
     def _error(self, joint):
         bad = joint is not None and ac.mate_error(joint)
-        off = ac.misalignment(joint) if joint is not None and not bad and ac.is_misaligned(joint) else 0.0
-        if bad:
+        off = 0.0
+        if joint is not None and not bad:
+            off = ac.misalignment(joint) if ac.is_misaligned(joint) else asmmisalign.deviation(self.asm, joint)
+        far = self._misalign_show(joint)
+        if far:
+            self.message.setText(self._too_far(far, self.misalign_most.value()))
+        elif bad:
             self.message.setText(ac.OVER_MESSAGE)
         elif off:
             self.message.setText("Misaligned: the axes are %.2fmm apart (Allow creation of misaligned mates)." % off)
         else:
-            self.message.setText("")
-        self.message.setVisible(bad or bool(off))
+            from . import asmlink
+            self.message.setText(asmlink.stuck_message(self.asm, joint))
+        self.message.setVisible(bool(self.message.text()))
 
     # ------------------------------------------------------------ keep / drop
     def keep(self):
         """The mate pop-up's check: the mate stays; the next pair can be picked. With Use for
         positioning only, the components stay where the mate put them and the mate goes."""
+        if self.original is not None:
+            self.accept()
+            return
+        if self._hinge_waits():
+            return
         if self.multi:
             self._multi_keep()
             self._close_popup()
@@ -4828,6 +5464,9 @@ class MatePanel:
 
     def undo(self):
         """The Undo beside check and X: the mate being shown, else the last one kept."""
+        if self.original is not None or self.editing is not None:
+            self._as_opened()
+            return
         if self.pending is not None:
             self.drop()
             return
@@ -4848,16 +5487,27 @@ class MatePanel:
         row = self.list.row(item) if item is not None else -1
         delete = menu.addAction("Delete")
         delete.setEnabled(0 <= row < len(self.picked))
-        delete.triggered.connect(lambda *_: self.delete_pick(row))
+        delete.triggered.connect(lambda *_: self.delete_picks([row]))
         clear = menu.addAction("Clear Selections")
         clear.setEnabled(bool(self.refs) or self.pending is not None)
-        clear.triggered.connect(lambda *_: (self.drop(), Gui.Selection.clearSelection()))
+        clear.triggered.connect(lambda *_: self.clear_picks())
         self.list._fw_menu = menu
         return menu
 
-    def delete_pick(self, row):
-        """Delete one entity: the mate being shown goes, the other picks stay picked."""
-        keep = [p for i, p in enumerate(self.picked) if i != row]
+    def clear_picks(self):
+        """Clear Selections: a mate opened for editing keeps its kind and values for the next picks."""
+        if self.original is not None or self.editing is not None:
+            self._swap_picks(())
+            return
+        self.drop()
+        Gui.Selection.clearSelection()
+
+    def delete_picks(self, rows):
+        """Delete these entities: the mate being shown goes, the other picks stay picked."""
+        keep = [p for i, p in enumerate(self.picked) if i not in rows]
+        if self.original is not None or self.editing is not None:
+            self._swap_picks(keep)
+            return
         self.drop()
         Gui.Selection.clearSelection()
         for root_name, sub in keep:
@@ -4871,7 +5521,7 @@ class MatePanel:
             self.doc.abortTransaction()
         if self.pending is not None:
             self.pending = None
-            self.doc.abortTransaction()
+            self._abort()
         self._multi_clear()
         self._reset()
 
@@ -4887,6 +5537,7 @@ class MatePanel:
         self._list()
         self._enable(())
         self.lock_rotation.hide()
+        self.misalign_box.hide()
         self.flip_dimension.blockSignals(True)
         self.flip_dimension.setChecked(False)
         self.flip_dimension.blockSignals(False)
@@ -4936,16 +5587,14 @@ class MatePanel:
 
     def _load(self, joint):
         self.kind = ac.mate_type(joint)
-        self.refs = [(joint.Reference1[0], joint.Reference1[1][0]), (joint.Reference2[0], joint.Reference2[1][0])]
+        self.refs = asmpose.picked(joint)
+        self.picked = [self._as_picked(r) for r in self.refs]
         self._list()
-        self._enable(ac.allowed(*self.shapes(), refs=self.refs))
+        kinds = ac.allowed(*self.shapes(), refs=self.refs)
+        self._enable(kinds if self.kind in kinds else tuple(kinds) + (self.kind,))      # one no longer offered stays as it is
         if self.kind == "Distance":
-            self.distance.blockSignals(True)
-            self.distance.setValue(abs(ac.distance_value(joint)))
-            self.distance.blockSignals(False)
-            self.flip_dimension.blockSignals(True)
-            self.flip_dimension.setChecked(ac.distance_value(joint) < 0)
-            self.flip_dimension.blockSignals(False)
+            value = ac.distance_value(joint)
+            self._distance_set(abs(value), value < 0, *asmpose.condition(joint))
         if self.kind == "Angle":
             self.angle.blockSignals(True)
             self.angle.setValue(joint.Angle.Value if hasattr(joint.Angle, "Value") else joint.Angle)
@@ -4968,6 +5617,8 @@ class MatePanel:
             self._profile_set(*ac._profile_values(joint))
         if self.kind == "Symmetric":
             first, _sign = ac.symmetric_first(joint)
+            self.sym_entities = [r for r in (first, self.refs[1]) if r is not None and r[0] is not None]
+            self.sym_plane = self.refs[0]
             self.sym_list.clear()
             self.sym_plane_list.clear()
             if first is not None and first[0] is not None:
@@ -5005,22 +5656,13 @@ class MatePanel:
             data = ac.width_values(joint)
             if data is not None:
                 width, tab, mode, value, flip = data
+                self.width_sel, self.tab_sel = list(width), list(tab)
                 self.width_list.clear()
                 self.tab_list.clear()
                 for picks, view in ((width, self.width_list), (tab[:1] if ac.round_tab(tab) else tab, self.tab_list)):
                     for comp, elem in picks:
                         view.addItem("%s@%s" % (elem, _pick_name(comp.Label)))
-                for w in (self.width_mode, self.width_value, self.width_flip):
-                    w.blockSignals(True)
-                self.width_mode.setCurrentIndex(max(0, self.width_mode.findData(mode)))
-                self.width_value.setVisible(mode in ("dimension", "percent"))
-                self.width_flip.setVisible(mode in ("dimension", "percent"))
-                self.width_value.setSuffix("%" if mode == "percent" else "mm")
-                self.width_value.setRange(0.0, 100.0 if mode == "percent" else 1.0e6)
-                self.width_value.setValue(value)
-                self.width_flip.setChecked(flip)
-                for w in (self.width_mode, self.width_value, self.width_flip):
-                    w.blockSignals(False)
+                self._width_set(mode, value, flip)
         if self.kind == "Hinge":
             on = bool(getattr(joint, "EnableAngleMax", False))
             for w, v in ((self.hinge_limits, on), (self.hinge_max, getattr(joint, "AngleMax", 90.0)),
@@ -5032,20 +5674,33 @@ class MatePanel:
                     w.setValue(float(getattr(v, "Value", v)))
                     w.setEnabled(on)
                 w.blockSignals(False)
-            self.hinge_list.addItem("(Coincident faces of %s)" % joint.Label)
+            rounds, self.hinge_planes = ac.hinge_picks(joint)
+            if rounds:
+                self.refs = rounds
+                self.picked = [self._as_picked(r) for r in rounds]
+                self._list()
+                for r in self.hinge_planes:
+                    self._hinge_row(self.hinge_list, r)
+            else:
+                self.hinge_list.addItem("(Coincident faces of %s)" % joint.Label)
             self.hinge_angle_refs = ac.hinge_angle_refs(joint)
             self.hinge_angle.clear()
-            for c, e in self.hinge_angle_refs:
-                self.hinge_angle.addItem("%s@%s" % (e, _pick_name(c.Label)))
-            self.hinge_angle_label.setVisible(on)
-            self.hinge_angle.setVisible(on)
+            for r in self.hinge_angle_refs:
+                self._hinge_row(self.hinge_angle, r)
+            self._hinge_limit_rows()
         self.lock_rotation.blockSignals(True)
         self.lock_rotation.setChecked(bool(getattr(joint, ac.LOCK_PROP, False)))
         self.lock_rotation.blockSignals(False)
         self._show_kind()
         self._error(joint)
         self.mates.addItem(QtWidgets.QListWidgetItem(sw_icon(self.kind), ac.mate_text(joint)))
+        for w in (self.multi_btn, self.position_only):      # for a new mate only
+            w.hide()
         self.doc.openTransaction("Edit Mate")
+        Gui.Selection.clearSelection()
+        if self.kind in asmswap.OWN_PICKS:
+            self.picked = [self._as_picked(r) for _w, picks in self._own_boxes() for r in picks]
+        self._hold()        # the mate's picks lit in the view, as while it was made
 
     def _finish(self):
         try:
@@ -5076,9 +5731,22 @@ class MatePanel:
                 widget.deleteLater()
 
     def accept(self):
-        if self.editing is not None:
+        if self.original is not None and self.pending is None:
+            self._error_text("Select the entities to mate first.")
+            return False
+        if self._hinge_waits():
+            return False
+        if self.original is not None or self.editing is not None:
+            if self.original is not None:
+                self._taken_over()
+            from . import asmlink
+            asmlink.edited(self.asm, self.editing)
             self.doc.recompute()
             self.doc.commitTransaction()
+            if self.add_folder.isChecked():
+                from . import asmfolder
+                asmfolder.add_to_new_folder([self.editing])
+            Gui.Selection.clearSelection()
         else:
             self.keep()
             if self.add_folder.isChecked():
@@ -5090,9 +5758,27 @@ class MatePanel:
         Gui.Control.closeDialog()
         return True
 
+    def _hinge_waits(self):
+        """A Hinge needs its two flat faces too: until then the two are only held Concentric."""
+        joint = self.pending or self.editing
+        if self.kind != "Hinge" or joint is None or ac.mate_type(joint) == "Hinge":
+            return False
+        self._error_text("Select a flat face on each component for Coincident Selections first.")
+        return True
+
+    def _taken_over(self):
+        """OK after the picks or the kind changed: the edited mate becomes the one made in its place."""
+        if not self.show_preview.isChecked():
+            ac.solve(self.asm)
+        made, joint = self.pending, self.original
+        self.pending = self.original = None
+        self.editing = asmswap.take_over(self.asm, joint, made)
+
     def reject(self):
-        if self.editing is not None:
+        if self.original is not None or self.editing is not None:
+            self.pending = self.original = None
             self.doc.abortTransaction()
+            Gui.Selection.clearSelection()
         else:
             self.drop()
         self._finish()
@@ -5693,18 +6379,22 @@ class MoveComponentPanel:
         last = st[2]
         centre = last.multVec(st[3])
         turn = App.Placement(App.Vector(), App.Rotation(axis, math.degrees(inc.Length / st[4])), centre)
+        places = ac._save_placements(self.asm)
         comp.Placement = turn.multiply(last)
         if ac.mates(self.asm):
             try:
-                ac.follow_cross(self.asm, comp)           # a Universal Joint's other shaft turns with it
+                went = ac.follow_mesh(self.asm, comp, last)
                 ac.solve(self.asm)
                 # the solver laid it back on its mates and let its centre slide: back under the pointer's
                 # turn as far as the mates allow (a second solve keeps only what they let it keep)
                 slip = centre - comp.Placement.multVec(st[3])
                 if slip.Length > 1e-6:
+                    there, way = ac._save_placements(self.asm), App.Rotation(comp.Placement.Rotation)
                     comp.Placement = App.Placement(comp.Placement.Base + slip, comp.Placement.Rotation)
                     ac.solve(self.asm)
-                ac.follow_mesh(self.asm, comp, last)      # a Gear / Rack Pinion partner turns as far as it turned
+                    if went and not comp.Placement.Rotation.isSame(way, 1e-6):
+                        ac._restore_placements(self.asm, there)     # its centre back would cost the turn
+                ac.follow_mesh(self.asm, comp, last, places, went=went)      # its partners turn as far as it turned
             except Exception as _fw_err:
                 _fw_log("asmpm.py:free turn", _fw_err)
         st[1] = App.Vector(d)
@@ -5888,7 +6578,7 @@ class MoveComponentPanel:
         from . import safe_later as _sl; _sl.later(0, self._from_selection, self, "list")
 
     def _movable(self):
-        fixed = ac.grounded(self.asm)
+        fixed = ac.locked_down(self.asm)
         return [c for c in self.comps if c not in fixed]
 
     def do_move(self):
@@ -5899,6 +6589,7 @@ class MoveComponentPanel:
         self.doc.openTransaction("Move Component")
         try:
             self.watch.snapshot()
+            places = ac._save_placements(self.asm)
             was = []
             for comp in comps:
                 plc = App.Placement(comp.Placement)
@@ -5908,10 +6599,7 @@ class MoveComponentPanel:
                     plc.Base = plc.Base + d
                 was.append((comp, App.Placement(comp.Placement)))
                 comp.Placement = plc
-                ac.follow_cross(self.asm, comp)           # a Universal Joint's other shaft turns with it
-            ac.solve(self.asm)
-            for comp, before in was:
-                ac.follow_mesh(self.asm, comp, before)    # a rack moved as far as its mates let it: its pinion turns
+            ac.solve_meshed(self.asm, was, places)        # a rack moved as far as its mates let it: its pinion turns
             if self.watch.tick() and self.option() == "Collision Detection" and self.stop_at.isChecked():
                 self._stop_at_touch(comps, d)
             self.doc.recompute()
@@ -5955,6 +6643,9 @@ class MoveComponentPanel:
         try:
             self.watch.snapshot()
             turn = App.Rotation(rz, ry, rx)
+            by = [(App.Vector(*[float(i == k) for k in range(3)]), math.radians(v)) for i, v in enumerate((rx, ry, rz)) if v]
+            by = by[0] if len(by) == 1 else None        # about one axis: how far is known, past half a turn too
+            places = ac._save_placements(self.asm)
             was = []
             for comp in comps:
                 plc = App.Placement(comp.Placement)
@@ -5962,10 +6653,7 @@ class MoveComponentPanel:
                 # about the component's own centre, along the assembly's axes
                 comp.Placement = App.Placement(App.Vector(), turn, centre) * plc
                 was.append((comp, plc))
-                ac.follow_cross(self.asm, comp)           # a Universal Joint's other shaft turns with it
-            ac.solve(self.asm)
-            for comp, before in was:
-                ac.follow_mesh(self.asm, comp, before)    # a Gear / Rack Pinion partner turns as far as it turned
+            ac.solve_meshed(self.asm, was, places, by)    # gears, racks and joined shafts turn as far as it turned
             self.watch.tick()
             self.doc.recompute()
         except BaseException:

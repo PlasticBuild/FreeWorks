@@ -253,7 +253,11 @@ class FilletRow(QtCore.QObject):
         cancel = _cancel_button(self.view)
         if cancel is None:
             return
+        from . import simplefeature
+        adopted = simplefeature._adopted.pop((self.doc, self.name), None)
         cancel.click()
+        if adopted:             # the body made around an imported solid stays for the new type: the picks are on it
+            simplefeature._adopted[self.doc] = adopted
 
         def start():
             if Gui.Control.activeDialog():

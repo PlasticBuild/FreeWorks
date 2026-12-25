@@ -30,6 +30,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+from . import viewpixel
 import time
 
 import FreeCAD as App
@@ -197,7 +198,7 @@ def _seen_parts(view, lines):
     after anything added to it, so the outline is drawn without depth and hidden parts are
     left out here)."""
     def screen(p):
-        x, y = view.getPointOnScreen(p)
+        x, y = viewpixel.on_screen(view, p)
         return x, y
     if not lines:
         return []
@@ -348,7 +349,7 @@ def _pointer(view, doc):
         pre = Gui.Selection.getPreselection()
         pts = list(getattr(pre, "PickedPoints", ()) or ())
         if pre is not None and pre.DocumentName == doc and pts:
-            x, y = view.getPointOnScreen(pts[0])
+            x, y = viewpixel.on_screen(view, pts[0])
             return float(x), float(y)
     except Exception as _fw_err:
         _fw_log("facehover.py:262", _fw_err)
@@ -443,7 +444,7 @@ def near_edge(doc, obj, sub, at=None, any_box=False):
         try:
             # vd108: the edge's box on screen first, so only edges by the pointer are walked (a plate
             # face with 150 holes had 2000 edges discretized and projected on every move)
-            box = [view.getPointOnScreen(c) for c in corners]
+            box = [viewpixel.on_screen(view, c) for c in corners]
             if px < min(c[0] for c in box) - best_d or px > max(c[0] for c in box) + best_d \
                     or py < min(c[1] for c in box) - best_d or py > max(c[1] for c in box) + best_d:
                 continue
@@ -459,7 +460,7 @@ def near_edge(doc, obj, sub, at=None, any_box=False):
                 points = line[3] = edge.discretize(Number=_count(edge))
             if len(points) < 2:
                 continue
-            scr = [view.getPointOnScreen(p) for p in points]
+            scr = [viewpixel.on_screen(view, p) for p in points]
         except Exception:
             continue
         for a, b in zip(scr, scr[1:]):
@@ -849,6 +850,17 @@ class PickedCorners:
 PICKED = PickedCorners()
 
 
+def _drawn_over(event):
+    """An Instant3D arrow or the value of a shown dimension is under the pointer: the press is for that, not for the
+    edge or face behind it."""
+    try:
+        from . import featuredrag
+        return featuredrag._on_handle(event)
+    except Exception as error:
+        _fw_log("facehover.py:drawn over", error)
+        return False
+
+
 class FaceHover(QtCore.QObject):
     def __init__(self, shell):
         super().__init__(shell.window)
@@ -981,6 +993,9 @@ class FaceHover(QtCore.QObject):
         hover goes to the spot a pixel or two away where FreeCAD's pick gives that edge. The release
         (and any move while the button is down) moves with it, so a click stays a click."""
         t = event.type()
+        if t == QtCore.QEvent.MouseButtonPress and self.pending is None and _drawn_over(event):
+            self.shift = None
+            return False
         if self.pending is not None or (t == QtCore.QEvent.MouseButtonPress and self.direct is not None):
             done = self._direct_click(widget, event)
             if done is not None:

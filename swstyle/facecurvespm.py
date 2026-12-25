@@ -152,7 +152,8 @@ class FaceCurvesPanel:
         fc.Direction1, fc.Direction2 = n1, n2
         fc.Mode = "Position" if self.position.isChecked() else "Mesh"
         if self.point is not None:
-            fc.PositionPoint = self.point
+            from . import ownframe
+            fc.PositionPoint = ownframe.from_document(fc, self.point)       # clicked in the view
         fc.IgnoreHoles = self.holes.isChecked()
         self.doc.recompute()
         self.note.setText("Click on the face where the curves go through." if self.position.isChecked() else "")

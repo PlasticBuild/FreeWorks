@@ -476,8 +476,8 @@ _swept = set()
 
 
 class _GuiObserver:
-    """Only the property's name is read here: FreeCAD also sends this while a view provider is still being built
-    (its Object not set yet; reading it there crashed FreeCAD 1.1.4), so the active document is swept a moment later."""
+    """Only the property's name is read here, and the active document is swept a moment later: FreeCAD can send this
+    while a view provider is still being built (its Object not set yet; reading it there crashed FreeCAD 1.1.4)."""
 
     def slotInEdit(self, vp):
         # speed-053t r2: the view is complete here, but only the document is read now; the scene a moment later
@@ -487,7 +487,7 @@ class _GuiObserver:
         if doc is not None:
             _defer(0, _edit_scan, doc.Name, doc)
 
-    def slotChangedObject(self, vp, prop):
+    def view_changed(self, vp, prop):
         if self is not _gui_observer or prop not in ("LineWidth", "DisplayMode"):
             return
         doc = App.ActiveDocument
@@ -606,6 +606,8 @@ def install():
         raise
     try:
         Gui.addDocumentObserver(_gui_observer)
+        from . import viewwatch
+        viewwatch.listen(_gui_observer.view_changed)
     except Exception as _fw_err:
         _fw_log("edgescale.py:gui-observer", _fw_err)
     try:
@@ -633,6 +635,8 @@ def remove():
     if gui_observer is not None:
         try:
             Gui.removeDocumentObserver(gui_observer)
+            from . import viewwatch
+            viewwatch.unlisten(gui_observer.view_changed)
         except Exception as _fw_err:
             _fw_log("edgescale.py:remove-gui", _fw_err)
     if restore_callback is not None:

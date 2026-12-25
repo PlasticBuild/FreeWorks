@@ -1102,8 +1102,12 @@ STEPS.update({
         "Pick the presets, then Slice. Preview, Export G-code and Send to Printer use that slice.",
         "Bambu Studio must be downloaded first: Slicer Updates on this tab does that.",
     ],
+    "SlicerPrusa": [
+        "Use Slicer Updates to download PrusaSlicer if needed. Enable previews for PrusaSlicer 3 while it is in beta.",
+        "Choose your printer, filament and print settings, then click Slice.",
+    ],
     "SlicerSlice": [
-        "Pick the presets in the Orca Slicer or Bambu Studio panel first, then click Slice.",
+        "Choose presets in Orca Slicer, Bambu Studio or PrusaSlicer, then click Slice.",
         "The part is sliced with that slicer's own engine; the print time and the filament used are shown.",
     ],
     "SlicerPreview": [
@@ -1153,13 +1157,13 @@ STEPS.update({
     ],
     # ScanRuler
     "SR_Open": [
-        "Click it: ScanRuler opens as a web page (it needs a connection; nothing is downloaded).",
+        "Click it to download ScanRuler once through FreeWorks. It opens locally after installation.",
         "Use Send Selection to ScanRuler to give it the part or mesh to inspect.",
     ],
     "SR_Send": [
         "Pick the part or mesh, then click it: it is saved as an STL for ScanRuler. Press Load there and it opens.",
     ],
-    "SR_Update": ["Click it: ScanRuler's releases page is read and you are told whether a new version is out."],
+    "SR_Update": ["Download ScanRuler or update the local copy through FreeWorks."],
     "SR_Notes": ["Click it to open ScanRuler's releases page."],
     # Markup (part and drawing)
     "MK_Draw": [

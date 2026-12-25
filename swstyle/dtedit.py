@@ -7,7 +7,8 @@ parameters (D1@Sketch1, D1@Boss-Extrude1, $STATE@Cut-Extrude1, $DESCRIPTION, $PR
 column A the configurations, one per row. A spare row and column take a new configuration or a
 new parameter; right-click a parameter cell for the part's dimensions and features. OK writes the
 table into the part (cmflows.apply_table) and names the configurations it made; Cancel leaves
-everything as it was. With Options > Enable cell drop-down lists on, the state cells pick from a
+everything as it was. Configurations emptied in the table are asked for: deleted, or kept in the part
+without a row. A parameter emptied in row 2 leaves the table; each configuration keeps its value. With Options > Enable cell drop-down lists on, the state cells pick from a
 list. FreeCAD's own sheet (double-click it in the tree) stays as it is.
 """
 
@@ -131,6 +132,7 @@ class Editor(QtWidgets.QDialog):
         self.grid.setContextMenuPolicy(Qt.CustomContextMenu)
         self.grid.customContextMenuRequested.connect(self._menu)
         self.grid.itemChanged.connect(self._grow)
+        self.grid.installEventFilter(self)
         lay.addWidget(self.grid)
         hint = QtWidgets.QLabel(HINT)
         hint.setWordWrap(True)
@@ -249,6 +251,17 @@ class Editor(QtWidgets.QDialog):
             out.pop()
         return out
 
+    def eventFilter(self, obj, event):
+        """Delete or Backspace empties the picked cells, as in a spreadsheet."""
+        if event.type() == QtCore.QEvent.KeyPress and event.key() in (Qt.Key_Delete, Qt.Key_Backspace) and \
+                not event.modifiers() & (Qt.ControlModifier | Qt.ShiftModifier | Qt.AltModifier) and \
+                self.grid.state() != QtWidgets.QAbstractItemView.EditingState:
+            for item in self.grid.selectedItems():
+                if item.text():
+                    item.setText("")
+            return True
+        return super().eventFilter(obj, event)
+
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key_Return, Qt.Key_Enter):
             i = self.grid.currentIndex()
@@ -258,6 +271,14 @@ class Editor(QtWidgets.QDialog):
         super().keyPressEvent(event)
 
     # ------------------------------------------------------------------ OK / Cancel
+    def ask_gone(self, names):
+        """SolidWorks asks when configurations are no longer in the table: delete them, or keep them in the part."""
+        box = QtWidgets.QMessageBox
+        return box.question(self, "Design Table",
+                            "These configurations are no longer in the design table:\n\n  " + "\n  ".join(names)
+                            + "\n\nDelete them from the part too? With No they stay in the part and the table does not "
+                            "list them.", box.Yes | box.No | box.Cancel, box.Yes)
+
     def accept(self):
         rows = self.rows()
         try:
@@ -272,10 +293,21 @@ class Editor(QtWidgets.QDialog):
                                           "These parameters do not match anything in the part and are left out:\n\n  "
                                           + "\n  ".join(bad))
             rows[HEAD] = [("" if h in bad else h) for h in heads]
+        names, params = cmflows.taken_out(self.doc, rows)
+        drop = {"columns": params}
+        if names:
+            if not any(r and str(r[0]).strip() for r in rows[cmflows.header_row(rows) + 1:]):
+                QtWidgets.QMessageBox.warning(self, "Design Table",
+                                              "The design table needs at least one configuration in column A.")
+                return
+            answer = self.ask_gone(names)
+            if answer == QtWidgets.QMessageBox.Cancel:
+                return
+            drop["delete" if answer == QtWidgets.QMessageBox.Yes else "keep"] = names
         from . import configmanager
         before = set(configmanager.table(self.doc).names()) if configmanager.table(self.doc) else set()
         try:
-            out = cmflows.apply_table(self.doc, rows)
+            out = cmflows.apply_table(self.doc, rows, drop)
         except Exception as error:
             QtWidgets.QMessageBox.warning(self, "Design Table", str(error))
             return

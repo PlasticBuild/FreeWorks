@@ -18,6 +18,7 @@ View transition (Off, Slow ... Fast) sets both: Fast is the measured 0.52 s (Sol
 our PC, 11-20: the slider sits at Fast there), Medium and Slow take longer, Off jumps.
 """
 
+from . import viewpixel
 _FW_SEEN = set()
 
 
@@ -228,7 +229,7 @@ def animate_to(view=None, rotation=None, fit=True):
             was = grp.GetBool("UseNavigationAnimations", True)
             try:
                 grp.SetBool("UseNavigationAnimations", False)
-                view.fitAll()
+                viewpixel.fit(view)
             finally:
                 grp.SetBool("UseNavigationAnimations", was)
             try:
@@ -262,7 +263,10 @@ def animate_command(name, view=None):
     grp = App.ParamGet(VIEW)
     try:
         grp.SetBool("UseNavigationAnimations", False)
-        Gui.runCommand(name, 0)
+        if name.startswith("Std_ViewFit"):
+            viewpixel.fit(view, lambda: Gui.runCommand(name, 0))
+        else:
+            Gui.runCommand(name, 0)
     except Exception as error:
         _fw_log("camanim.py:command", error)
         return False

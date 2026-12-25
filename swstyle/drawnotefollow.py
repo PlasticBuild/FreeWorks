@@ -12,7 +12,7 @@ finds the edge again, and for a note only the leader's end moves: the note is dr
 its $PRP links read again) with the same text place, format and jogs. A note without a leader is not attached to
 the model (as in SolidWorks) and is not linked. Balloons are TechDraw's own (they stay attached to their view).
 
-Off by default until the PC check passes: Preferences parameter "NoteEdgeFollow" (Mod/FreeWorks/Drawings) = True,
+On by default. Switch: Preferences parameter "NoteEdgeFollow" (Mod/FreeWorks/Drawings) = True,
 read live; following also needs drawedgefollow's "SymbolEdgeFollow". install() (drawannot calls it when it loads,
 after drawedgefollow) wraps NotePanel.place, adds "Note" to drawedgefollow.KINDS and has drawedgefollow.follow
 move only a note's leader end.
@@ -40,7 +40,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -48,15 +48,12 @@ def enabled():
 def follow_note(DA, EF, s):
     """The note's leader end back on its edge; the note drawn again. True when it moved."""
     from . import drawviews as DV
-    try:
-        d = json.loads(getattr(s, EF.LINK, "") or "{}")
-    except ValueError:
-        return False
+    d = EF.link_of(s)
     tip = getattr(s, "SWTip", None)
     view = s.Document.getObject(d.get("view", ""))
     if view is None or not d.get("kind") or tip is None or tip.z < 0:
         return False
-    nd = EF.match(d, DA.edges(view))
+    nd = EF.now_on(DA, view, d, s)
     if nd is None:
         return False
     k = DV.view_scale(view) or 1.0
@@ -64,9 +61,10 @@ def follow_note(DA, EF, s):
     p0, p1 = EF.point_of(d), EF.point_of(nd)
     dx, dy = p1[0] * k - p0[0] * k0, p1[1] * k - p0[1] * k0
     nd.update({"view": view.Name, "k": k})
-    setattr(s, EF.LINK, json.dumps(nd))
     if abs(dx) < 1e-6 and abs(dy) < 1e-6:
+        EF.keep(s, d, nd)
         return False
+    setattr(s, EF.LINK, json.dumps(nd))
     s.SWTip = App.Vector(tip.x + dx, tip.y + dy, 0)       # the text, its place and jogs stay; the leader follows
     DA.redraw_note(s)
     return True

@@ -20,9 +20,13 @@ import math
 
 import FreeCAD as App
 import Part
+from . import arcfillet, bodynames, offsetjoin
 
+from . import ownframe
 from . import simplefeature as sf
 from .simplefeature import Field
+from . import bodyrefs, bodyspeed, keepover, surejoin
+from .facemerge import tidy
 
 V = App.Vector
 
@@ -30,7 +34,7 @@ V = App.Vector
 def _fuse(base, tool):
     if base is None or base.isNull():
         return tool
-    return base.fuse(tool, 1e-6)
+    return surejoin.join(base, tool)
 
 
 def _grow(solid, distance):
@@ -38,17 +42,20 @@ def _grow(solid, distance):
     if len(getattr(solid, "Solids", [])) > 1:
         return Part.makeCompound([_grow(s, distance) for s in solid.Solids])
     try:
-        grown = solid.makeOffsetShape(distance, 1e-6, False, False, 0, 0, False)
+        grown = offsetjoin.tried(solid, distance, 1e-6, False, False, 0, 0, False)
+    except offsetjoin.Endless:
+        raise
     except Exception:
         # OCC fails to offset some placed solids (a Part Sphere moved by its Placement): offset it where
         # it was made, then put it back
         moved = solid.copy()
         place = moved.Placement
         moved.Placement = App.Placement()
-        grown = moved.makeOffsetShape(distance, 1e-6, False, False, 0, 0, False)
+        grown = offsetjoin.tried(moved, distance, 1e-6, False, False, 0, 0, False)
         grown.Placement = place.multiply(grown.Placement)
     if grown.ShapeType != "Solid" and not grown.Solids:
-        grown = Part.Solid(grown.Shells[0] if grown.Shells else Part.Shell(grown.Faces))
+        from . import safesolid
+        grown = safesolid.solid(grown.Shells[0] if grown.Shells else Part.Shell(grown.Faces))
     return grown
 
 
@@ -76,6 +83,26 @@ def _normal(face, point):
 
 # --------------------------------------------------------------------------- Scale
 def _scale(obj, base):
+    base, back_in = bodyrefs.part_of(obj, base)
+    result = _scaled(obj, base)
+    return (back_in(result) if back_in else result), None
+
+
+def _centroid(obj, base):
+    """The centre of mass of all the bodies scaled. Files from before kept the middle of their box for several."""
+    solids = base.Solids
+    if len(solids) == 1:
+        return solids[0].CenterOfMass
+    if not getattr(obj, "MassCentre", False):
+        return base.BoundBox.Center
+    total = V()
+    for s in solids:
+        total += s.CenterOfMass * s.Volume
+    return total * (1.0 / sum(s.Volume for s in solids))
+
+
+def _scale_about(obj, base):
+    """(the coordinate system of the scale, the point that stays where it is)"""
     frame = App.Placement()
     if obj.About == "Origin":
         center = V(0, 0, 0)
@@ -89,7 +116,16 @@ def _scale(obj, base):
             frame = body.getGlobalPlacement().inverse().multiply(frame)
         center = frame.Base
     else:
-        center = base.Solids[0].CenterOfMass if len(base.Solids) == 1 else base.BoundBox.Center
+        center = _centroid(obj, base)
+    return frame, center
+
+
+def scale_center(obj, base):
+    return _scale_about(obj, bodyrefs.part_of(obj, base, False)[0])[1]
+
+
+def _scaled(obj, base):
+    frame, center = _scale_about(obj, base)
     if obj.Uniform:
         factors = (obj.Factor,) * 3
     else:
@@ -115,13 +151,17 @@ def _scale(obj, base):
         result.scale(obj.Factor, center)
     else:
         result = base.transformGeometry(matrix)
-    return result, None
+    return result
 
 
 SCALE = sf.Spec(
     "SWStyle_Scale", "Scale", "Scale", "Scales the part about its centroid, the origin or a coordinate system.", "FEATURES_SCALE",
     "Part_Scale",
-    [Field("About", "enum", "Scale about", "Centroid", values=["Centroid", "Origin", "Coordinate System"], box="Scale Parameters"),
+    [Field("Bodies", "pick", "Bodies to Scale", tip="Pick a face of each body to scale; empty: all bodies",
+           what=("Face", "Edge", "Vertex"), many=True, optional=True, shown=bodyrefs.several, box="Scale Parameters"),
+     Field("About", "enum", "Scale about", "Centroid", values=["Centroid", "Origin", "Coordinate System"], box="Scale Parameters"),
+     Field("MassCentre", "bool", "Centre of mass", bodyrefs.on("ScaleMassCentre"), legacy=False, shown=lambda o: False,
+           box="Scale Parameters"),
      Field("CoordinateSystem", "pick", "Coordinate system", what="Feature", optional=True,
            shown=lambda o: o.About == "Coordinate System", box="Scale Parameters"),
      Field("Uniform", "bool", "Uniform scaling", True, box="Scale Parameters"),
@@ -129,7 +169,7 @@ SCALE = sf.Spec(
      Field("FactorX", "float", "X", 1.0, low=0.001, shown=lambda o: not o.Uniform, box="Scale Parameters"),
      Field("FactorY", "float", "Y", 1.0, low=0.001, shown=lambda o: not o.Uniform, box="Scale Parameters"),
      Field("FactorZ", "float", "Z", 1.0, low=0.001, shown=lambda o: not o.Uniform, box="Scale Parameters")],
-    _scale)
+    _scale, panel=bodyspeed.QuickPanel)
 
 
 # --------------------------------------------------------------------------- Dome
@@ -146,6 +186,17 @@ def _pick_direction(obj):
         if d.Length > 1e-9:
             return d.normalize()
     return None
+
+
+def _constraint_points(obj):
+    """The points a dome goes through: the vertex picked, or the points of the sketch picked (its lines'
+    ends when it has no point of its own)."""
+    out = []
+    for _, shape in sf.elements(obj, "Constraint") if "Constraint" in obj.PropertiesList else []:
+        ends = [v for e in shape.Edges for v in e.Vertexes]
+        loose = [v for v in shape.Vertexes if not any(v.isSame(e) for e in ends)]
+        out += [v.Point for v in loose or shape.Vertexes]
+    return out
 
 
 def _constraint_point(obj):
@@ -227,14 +278,75 @@ def _half_ellipsoid(r, h):
     return Part.Face(wire).revolve(V(0, 0, 0), V(0, 0, 1), 360)
 
 
+def _round_edge(face):
+    """The circle around a flat round face, or None."""
+    if not isinstance(face.Surface, Part.Plane):
+        return None
+    edges = face.OuterWire.Edges
+    first = edges[0].Curve
+    if not isinstance(first, Part.Circle) or not face.OuterWire.isClosed():
+        return None
+    same = all(isinstance(e.Curve, Part.Circle) and abs(e.Curve.Radius - first.Radius) < 1e-6
+               and e.Curve.Center.isEqual(first.Center, 1e-6) for e in edges)
+    return first if same else None
+
+
+def _tangent_height(face, direction, base):
+    """Distance 0 on a round face: the height of the dome that meets the cylinder or cone beside the face at a
+    tangent (a half sphere on a cylinder)."""
+    circle = _round_edge(face)
+    if circle is None:
+        raise RuntimeError("A Distance of 0 is for round faces: the dome gets the radius of the face. Set a Distance")
+    rim = Part.Vertex(face.OuterWire.Edges[0].Vertexes[0].Point)
+    for side in base.Faces:
+        if not isinstance(side.Surface, Part.Cone) or abs(abs(side.Surface.Axis.dot(direction)) - 1) > 1e-6 \
+                or (side.CenterOfMass - circle.Center).dot(direction) > 0 or rim.distToShape(side)[0] > 1e-6:
+            continue
+        far = max((v.Point - circle.Center).cross(direction).Length for v in side.Vertexes)
+        half = abs(side.Surface.SemiAngle) * (1 if far > circle.Radius + 1e-6 else -1)     # it narrows to the face, or widens
+        return circle.Radius * (1 - math.sin(half)) / math.cos(half)
+    return circle.Radius
+
+
+def name_dome(obj, face, cap):
+    """The dome's solid with names that stay: the picked face, the dome over it, and the wall over each of its lines
+    (skinnames), so that a Fillet on the dome's rim outlives a change of its kind or of the part below."""
+    from . import skinnames
+
+    def labels():
+        tag = skinnames.element_name(face, "Face1") or "face"
+        lines = [(skinnames.element_name(face, "Edge%d" % (i + 1)), Part.Vertex(e.valueAt(e.getParameterByLength(e.Length / 2.0))))
+                 for i, e in enumerate(face.Edges)]
+        out, tops = {}, []
+        for i, part in enumerate(cap.Faces):
+            middle = Part.Vertex(skinnames.inner_point(part))
+            if middle.distToShape(face)[0] < 1e-6 and part.CenterOfMass.isEqual(face.CenterOfMass, 1e-5):
+                out[i] = tag + "|under"
+                continue
+            on = [name for name, line in lines if line.distToShape(part)[0] < 1e-6]
+            if len(on) == 1 and len(lines) > 1:
+                out[i] = "%s|side|%s" % (tag, on[0]) if on[0] else ""
+            else:
+                tops.append(i)
+        if len(tops) == 1:
+            out[tops[0]] = tag + "|dome"
+        return out
+    return skinnames.put_faces(obj, cap, labels)
+
+
 def _dome(obj, base):
-    picked = sf.elements(obj, "Faces")
+    return dome_on(obj, base, sf.elements(obj, "Faces"))
+
+
+def dome_on(obj, base, picked):
+    """obj's domes on these faces of base: [(source, face)]. (varydress: on a feature made again with other dimensions)"""
     if not picked:
         return None, None
     height = float(obj.Distance)
     point = _constraint_point(obj)
+    points = _constraint_points(obj) if getattr(obj, "ThroughPoints", False) else []
     chosen = _pick_direction(obj)
-    adds, cuts = [], []
+    adds, cuts, domes, bent = [], [], [], False
     for _, face in picked:
         if not isinstance(face.Surface, Part.Plane):
             raise RuntimeError("Dome needs a flat face")
@@ -249,6 +361,13 @@ def _dome(obj, base):
             signed = (point - center).dot(direction)
             height = abs(signed)
             reverse = signed < 0
+        shape = None
+        if points:
+            from . import domecurved
+            shape = domecurved.Constrained(obj, face, points, direction)
+            height, reverse, center = shape.height, shape.sign < 0, shape.c0
+        elif height <= 0 and point is None:
+            height = _tangent_height(face, direction, base)
         if height <= 0:
             raise RuntimeError("Dome height must be more than 0")
         if reverse:
@@ -258,7 +377,9 @@ def _dome(obj, base):
             radius = max(radius, max(edge.valueAt(edge.FirstParameter + i * (edge.LastParameter - edge.FirstParameter) / 16)
                                      .distanceToPoint(center) for i in range(17)))
         cap = None
-        if getattr(obj, "Continuous", False):
+        if shape is not None and shape.free:
+            cap, bent = shape.solid(), True
+        elif getattr(obj, "Continuous", False):
             cap = _continuous(face, direction, height)
         if cap is None:
             if obj.Elliptical:
@@ -266,10 +387,23 @@ def _dome(obj, base):
                 ball.Placement = App.Placement(center, App.Rotation(V(0, 0, 1), direction))
             else:
                 big = (radius * radius + height * height) / (2 * height)
-                ball = Part.makeSphere(big, center + direction * (height - big))
+                middle = center + direction * (height - big)
+                ball = Part.makeSphere(big, middle)
+                if getattr(obj, "SeamAway", False) and height < radius and _round_edge(face) is None:
+                    # the ball's seam and poles on its far side: a seam in the dome splits a line of the rim in two
+                    ball = Part.makeSphere(big)
+                    ball.Placement = App.Placement(middle, App.Rotation(-direction, V(), V(), "XZY"))
             prism = face.extrude(direction * height * 1.001)
+            if height > radius and not obj.Distance and point is None:
+                # tangent to a cone that widens towards the face: the dome is wider than the face too
+                rim = Part.Face(Part.Wire(Part.makeCircle(big * 2, center, direction)))
+                prism = rim.extrude(direction * height * 1.001)
             cap = ball.common(prism, 1e-6)
+        cap = name_dome(obj, face, cap)
         (cuts if reverse else adds).append(cap)
+        domes.append((face, cap, -1 if reverse else 1))
+    if bent:
+        return domecurved.joined(base, domes), Part.makeCompound(adds + cuts)
     result = base
     if adds:
         result = result.fuse(adds, 1e-6)
@@ -278,20 +412,45 @@ def _dome(obj, base):
     return result, Part.makeCompound(adds + cuts)
 
 
+def _dome_faces(obj):
+    return [face for _, face in sf.elements(obj, "Faces")]
+
+
+def _round_dome(obj):
+    """Elliptical dome is for round models (every face when none is picked yet)."""
+    if getattr(obj, "Elliptical", False):
+        return True
+    return all(_round_edge(f) is not None or not isinstance(f.Surface, Part.Plane) for f in _dome_faces(obj))
+
+
+def _polygon_dome(obj):
+    """Continuous dome is for polygon faces, and goes without a constraint or a direction."""
+    if getattr(obj, "Continuous", False):
+        return True
+    return not obj.Constraint and not obj.Direction and all(_round_edge(f) is None for f in _dome_faces(obj))
+
+
 DOME_BOX = "Parameters"
 DOME = sf.Spec(
     "SWStyle_Dome", "Dome", "Dome", "Adds a dome to a flat face.", "FEATURES_DOME", "Part_Sphere_Parametric",
     [Field("Faces", "pick", "Faces to dome", tip="Flat faces to put a dome on", what=("Face",), many=True, box=DOME_BOX),
-     Field("Distance", "length", "Distance", 5.0, tip="Height of the dome", box=DOME_BOX),
+     Field("Distance", "length", "Distance", 5.0, shown=lambda o: not o.Constraint, box=DOME_BOX,
+           tip="Height of the dome. 0 on a round face: a dome with the radius of the face, tangent to its side"),
      Field("Reverse", "bool", "Reverse Direction", False, flip=True,
            tip="Reverse Direction: a concave dome (cut into the face)", box=DOME_BOX),
-     Field("Constraint", "pick", "Constraint Point or Sketch", what=("Vertex",), optional=True,
-           tip="A point the dome rises to: its height over the face sets the Distance", box=DOME_BOX),
+     Field("Constraint", "pick", "Constraint Point or Sketch", what=("Vertex", ""), optional=True,
+           tip="A point the dome goes through, or a sketch with points it goes through (instead of a Distance)", box=DOME_BOX),
+     # off in domes from before: a point beside the middle of the face gave the height in the middle
+     Field("ThroughPoints", "bool", "Goes through the constraint points", True, shown=lambda o: False,
+           legacy=lambda o: not getattr(o, "Constraint", None), box=DOME_BOX),
      Field("Direction", "pick", "Direction", what=("Edge", "Face"), optional=True,
            tip="An edge or a flat face giving the direction the dome rises in (the face's normal when empty)", box=DOME_BOX),
-     Field("Elliptical", "bool", "Elliptical dome", False, box=DOME_BOX),
-     Field("Continuous", "bool", "Continuous dome", False,
+     Field("Elliptical", "bool", "Elliptical dome", False, shown=_round_dome,
+           tip="Half an ellipsoid instead of a part of a sphere (for round models)", box=DOME_BOX),
+     Field("Continuous", "bool", "Continuous dome", False, shown=_polygon_dome,
            tip="A dome that rises evenly from every edge of the face (for polygon faces)", box=DOME_BOX),
+     # off in domes from before: their rim has one line more, and a Fillet can stand on it
+     Field("SeamAway", "bool", "Rim in one piece", True, shown=lambda o: False, legacy=False, box=DOME_BOX),
      Field("ShowPreview", "bool", "Show preview", True, box=DOME_BOX)],
     _dome, cache=True)
 
@@ -325,7 +484,7 @@ def _knife(source, shape, base):
     if face is None:
         raise RuntimeError("Pick a plane, a flat face or a surface")
     try:
-        whole = Part.getShape(source)
+        whole = ownframe.shape(source)
     except Exception:
         whole = None
     if whole is None or whole.isNull() or whole.Solids or len(whole.Faces) < 2:
@@ -363,21 +522,53 @@ def _side(point, faces):
     return (point - foot).dot(normal)
 
 
-def _cut_surface(obj, base):
-    picked = sf.elements(obj, "Surface")
-    if not picked:
-        return None, None
-    source, shape = picked[0]
-    knife, faces = _knife(source, shape, base)
-    from BOPTools import SplitAPI
-    pieces = SplitAPI.slice(base, [knife], "Split", 1e-6).Solids
+def knife_of(obj, base):
+    """_knife of the surface or plane picked for a Cut with Surface."""
+    return _knife(*sf.elements(obj, "Surface")[0], base)
+
+
+def divided(obj, base):
+    """(the pieces of base that a Cut with Surface keeps, those it takes away); none at all when it doesn't cut base."""
+    knife, faces = knife_of(obj, base)
+    pieces = bodynames.split(base, [knife], 1e-6)
     if len(pieces) < 2:
+        return [], []
+    if not getattr(obj, "SideAtCut", False):        # a file from before keeps its shape, where it had one
+        keep, removed = _sorted(obj, pieces, [_side(piece.CenterOfMass, faces) for piece in pieces])
+        if keep and removed:
+            return keep, removed
+    return _sorted(obj, pieces, [_side_at_cut(piece, knife, faces) for piece in pieces])
+
+
+def _sorted(obj, pieces, sides):
+    keep, removed = [], []
+    for piece, side in zip(pieces, sides):
+        (removed if (side > 0) != obj.Flip else keep).append(piece)
+    return keep, removed
+
+
+def _side_at_cut(piece, knife, faces):
+    """> 0 when piece is on the normal side of the surface that cut it: looked at where they touch. The middle of a
+    piece says nothing about a round surface: the middle of a block with a round hole is in the hole."""
+    from .surfacefeatures import _points_inside
+    total = 0.0
+    for face in piece.Faces:
+        points = _points_inside(face)
+        if not points or any(knife.distToShape(Part.Vertex(p))[0] > 1e-5 for p in points[:3]):
+            continue
+        at = points[0]
+        side = _side(at - _normal(face, at) * 1e-3, faces)
+        total += face.Area if side > 0 else -face.Area
+    return total if total else _side(piece.CenterOfMass, faces)
+
+
+def _cut_surface(obj, base):
+    if not sf.elements(obj, "Surface"):
+        return None, None
+    keep, removed = divided(obj, base)
+    if not keep and not removed:
         # the surface lies wholly outside the part (or only touches it): flipping would not help
         raise RuntimeError("The surface does not cut the part")
-    keep, removed = [], []
-    for piece in pieces:
-        side = _side(piece.CenterOfMass, faces)
-        (removed if (side > 0) != obj.Flip else keep).append(piece)
     if not keep:
         raise RuntimeError("Cut with Surface would remove the whole part: flip the side")
     if not removed:
@@ -390,12 +581,26 @@ def _cut_surface(obj, base):
     return result, Part.makeCompound(removed)
 
 
+class _CutSurfacePanel(sf.Panel):
+    def _changed(self, *args):
+        """A cut from before that is changed on its page tells the sides apart as a new one does, and shows it at once."""
+        box = self.widgets["SideAtCut"]
+        if not self.busy and not box.isChecked():
+            box.blockSignals(True)
+            box.setChecked(True)
+            box.blockSignals(False)
+        super()._changed(*args)
+
+
 CUT_SURFACE = sf.Spec(
     "SWStyle_CutWithSurface", "Cut with Surface", "Surface-Cut", "Cuts the part with a plane or a surface.",
     "FEATURES_CUT_WITH_SURFACE", "Part_Slice",
     [Field("Surface", "pick", "Surface or plane to cut with", what=("Face", ""), many=False, box="Surface Cut Parameters"),
-     Field("Flip", "bool", "Flip cut", False, box="Surface Cut Parameters")],
-    _cut_surface, subtractive=True)
+     Field("Flip", "bool", "Flip cut", False, box="Surface Cut Parameters"),
+     # off in cuts from before: they told the sides apart by the middle of each piece
+     Field("SideAtCut", "bool", "Side at the cut", True, shown=lambda o: False, legacy=False, box="Surface Cut Parameters")],
+    _cut_surface, subtractive=True, panel=_CutSurfacePanel)
+CUT_SURFACE.fields[0].fits = sf.plane_or_surface_pick
 
 
 # --------------------------------------------------------------------------- Thicken / Thickened Cut
@@ -409,7 +614,7 @@ def _surfaces(picked):
 
             # Knit does (drawings-land277: a knit of a trim and its fill thickened only the trim before)
             try:
-                whole = Part.getShape(src)
+                whole = ownframe.shape(src)
                 if not whole.Solids and len(whole.Faces) > 1 and any(
                         shape.isSame(g) or (abs(shape.Area - g.Area) < 1e-6 and
                                             (shape.CenterOfMass - g.CenterOfMass).Length < 1e-6)
@@ -424,15 +629,16 @@ def _surfaces(picked):
         return [faces[0]]
     try:
         sewn = Part.Shell([f.copy() for f in faces])
-        sewn.sewShape(1e-6)
+        from . import sewtol
+        sewn = sewtol.sew(sewn, 1e-6, of=faces)
         shells = [s for s in (sewn.Shells or [sewn]) if s.Faces]
         if shells and sum(len(s.Faces) for s in shells) == len(faces):
             return shells
     except Exception as _fw_err:
         _fw_log("directfeatures.py:339", _fw_err)
     try:
-        comp = Part.Compound([f.copy() for f in faces])
-        comp.sewShape(1e-6)
+        from . import sewtol
+        comp = sewtol.joined(faces, 1e-6)
         if comp.Shells:
             return list(comp.Shells)
     except Exception as _fw_err:
@@ -441,17 +647,20 @@ def _surfaces(picked):
 
 
 def _solid_of(shell):
-    solid = Part.Solid(shell)
+    from . import safesolid
+    solid = safesolid.solid(shell)
     if solid.Volume < 0:
         solid.reverse()
     return solid
 
 
-def _closed_wall(surface, side, thickness):
+def _closed_wall(surface, side, thickness, sharp=True):
     ""
 
 
 
+    if sharp and surface.ShapeType == "Face":
+        surface = Part.Shell([surface])         # a whole ball or ring is one closed face
     shells = [surface] if surface.ShapeType == "Shell" else list(getattr(surface, "Shells", []) or [])
     if len(shells) != 1 or not shells[0].isClosed():
         return None
@@ -460,7 +669,9 @@ def _closed_wall(surface, side, thickness):
     def at(d):
         if abs(d) < 1e-12:
             return _solid_of(shell)
-        off = shell.makeOffsetShape(d, 1e-6, False, False, 0, 0, False)
+        off = offsetjoin.offset(shell, d, sharp)
+        if offsetjoin.loose(off, shell, d):
+            raise RuntimeError("FreeCAD leaves the corners of this wall open. Try another thickness or the other side")
         offs = off.Shells if off.ShapeType != "Shell" else [off]
         return _solid_of(offs[0])
     if side == "Both sides":
@@ -474,16 +685,114 @@ def _closed_wall(surface, side, thickness):
     return outer.cut(inner)
 
 
-def _thick_offset(surface, distance):
-    ""
+def _wall(surface, side, thickness, sharp=True):
+    """The wall on one side of an open surface, or half on each side."""
+    if side != "Both sides":
+        return offsetjoin.slab(surface, -thickness if side == "Side 2" else thickness, sharp)
+    if sharp:
+        try:        # one slab, from half the thickness below: no line round the middle of its sides
+            start = offsetjoin.offset(surface, -thickness / 2, sharp)
+            if len(start.Faces) == len(surface.Faces) and not offsetjoin.loose(start, surface, thickness / 2):
+                return offsetjoin.slab(start, thickness, sharp)
+        except Exception as _fw_err:
+            _fw_log("directfeatures.py:_wall", _fw_err)
+    one, two = offsetjoin.slab(surface, thickness / 2, sharp), offsetjoin.slab(surface, -thickness / 2, sharp)
+    return surejoin.join(one, two, 0.0)
 
+
+def one_way(pairs):
+    """What a direction box keeps of its picks: two points, or the last thing picked."""
+    points = [p for p in pairs if p[1].split(".")[-1].startswith("Vertex")]
+    return points[-2:] if points and pairs[-1] in points else pairs[-1:]
+
+
+def _thick_way(obj):
+    """The direction picked for Thicken (unit vector), or None: square to the surface."""
+    picked = [s for _, s in sf.elements(obj, "Direction")] if "Direction" in obj.PropertiesList else []
+    if not picked:
+        return None
+    if picked[-1].ShapeType == "Vertex":
+        if len(picked) < 2:
+            raise RuntimeError("Pick a second point for the direction")
+        way = picked[1].Point - picked[0].Point
+    else:
+        shape = picked[-1]
+        edge, face = (shape.Edges or [None])[0], (shape.Faces or [None])[0]
+        if face is None and len(shape.Edges) == 1 and type(edge.Curve).__name__ in ("Line", "LineSegment"):
+            way = edge.valueAt(edge.LastParameter) - edge.valueAt(edge.FirstParameter)
+        elif len(shape.Faces) == 1 and isinstance(face.Surface, Part.Plane):
+            way = V(face.Surface.Axis)
+        elif len(shape.Faces) == 1 and isinstance(face.Surface, (Part.Cylinder, Part.Cone)):
+            way = V(face.Surface.Axis)
+        else:
+            raise RuntimeError("Direction: pick a straight line, an axis, a flat or cylindrical face, a plane or two points")
+    if way.Length < 1e-9:
+        raise RuntimeError("Direction: the two points are at the same place")
+    return way.normalize()
+
+
+def _leans(face, way, n=7):
+    """The smallest and largest cosine between the face's normal and way."""
+    u0, u1, v0, v1 = face.ParameterRange
+    found = []
+    for i in range(n):
+        for j in range(n):
+            u, v = u0 + (u1 - u0) * (i + 0.5) / n, v0 + (v1 - v0) * (j + 0.5) / n
+            if face.isPartOfDomain(u, v):
+                found.append(face.normalAt(u, v).dot(way))
+    for e in face.Edges:
+        for k in (0.0, 0.25, 0.5, 0.75):
+            try:
+                p = e.valueAt(e.FirstParameter + (e.LastParameter - e.FirstParameter) * k)
+                found.append(face.normalAt(*face.Surface.parameter(p)).dot(way))
+            except Exception:
+                continue
+    return (min(found), max(found)) if found else (0.0, 0.0)
+
+
+def _along(surface, way, side, thickness):
+    """The surface carried along way: a solid as thick as asked, measured along way. Side 1 is the side the surface
+    faces, as without a direction."""
+    leans = [_leans(f, way) for f in surface.Faces]
+    low, high = min(a for a, _ in leans), max(b for _, b in leans)
+    if low < -1e-3 and high > 1e-3:
+        raise RuntimeError("The surface folds back along this direction. Pick a direction that goes through it from one side")
+    if max(abs(low), abs(high)) < 1e-3:
+        raise RuntimeError("The direction lies in the surface. Pick one that leaves it")
+    step = way * (thickness if high > 1e-3 else -thickness)
+    start = V(0, 0, 0)
+    if side == "Side 2":
+        step = step * -1
+    elif side == "Both sides":
+        start = step * -0.5
+    low, top = surface.copy(), surface.copy()
+    low.translate(start)
+    top.translate(start + step)
+    faces = low.Faces
+    free = [e for i, f in enumerate(faces) for e in f.Edges if not e.Degenerated and not e.isSeam(f)
+            and not any(e.isSame(x) for k, g in enumerate(faces) if k != i for x in g.Edges)]
+    from . import sewtol
+    sewn = sewtol.sewn(faces + top.Faces + [e.extrude(step) for e in free], 1e-5)
+    solids = []
+    for shell in sewn.Shells:
+        if shell.isClosed():
+            solids.append(_solid_of(shell))
+    if len(solids) != 1 or not solids[0].isValid():
+        raise RuntimeError("The surface cannot be thickened along this direction")
+    return solids[0]
+
+
+def _runs_into_itself(wall, surface):
+    """The kernel makes a wall that folds through itself without a word: thicker than the radius of a bend, or two ends
+    of a sheet that meet. A free-form surface is left out: the check takes a second there (0.05 s on 40 plain faces)."""
+    plain = (Part.Plane, Part.Cylinder, Part.Cone, Part.Sphere, Part.Toroid)
+    if len(wall.Faces) > 400 or not all(isinstance(f.Surface, plain) for f in surface.Faces):
+        return False
     try:
-        return surface.makeOffsetShape(distance, 1e-6, False, False, 0, 0, True)
-    except Exception as first:
-        try:
-            return surface.makeOffsetShape(distance, 1e-6, False, False, 0, 2, True)
-        except Exception:
-            raise first
+        wall.check(True)
+    except Exception as error:
+        return "SelfIntersect" in str(error)
+    return False
 
 
 def _slab(obj, base):
@@ -494,17 +803,23 @@ def _slab(obj, base):
     if thickness <= 0:
         raise RuntimeError("Thickness must be more than 0")
     tools = []
+    way = _thick_way(obj)
+    sharp = bool(getattr(obj, "SharpCorners", True))
     for surface in _surfaces(picked):
-        wall = _closed_wall(surface, obj.Side, thickness)
-        if wall is not None:
-            tools.append(wall)
+        if way is not None:
+            tools.append(_along(surface, way, obj.Side, thickness))
             continue
-        if obj.Side == "Both sides":
-            tools.append(_thick_offset(surface, thickness / 2))
-            tools.append(_thick_offset(surface, -thickness / 2))
-        else:
-            sign = -1 if obj.Side == "Side 2" else 1
-            tools.append(_thick_offset(surface, sign * thickness))
+        reach = {"Side 1": (thickness,), "Side 2": (-thickness,)}.get(obj.Side, (thickness / 2, -thickness / 2))
+        if sharp and any(offsetjoin.folds(f, d) for f in surface.Faces for d in reach):
+            raise RuntimeError("The thickness is more than the radius of a round face. Try a smaller thickness or the "
+                               "other side")
+        wall = _closed_wall(surface, obj.Side, thickness, sharp)
+        if wall is None:
+            wall = _wall(surface, obj.Side, thickness, sharp)
+        if sharp and _runs_into_itself(wall, surface):       # an older file's feature keeps the wall it has
+            raise RuntimeError("The surface cannot be thickened by this much: it would run into itself. Try a smaller "
+                               "thickness or the other side")
+        tools.append(wall)
     tool = tools[0] if len(tools) == 1 else tools[0].fuse(tools[1:])
     return tool
 
@@ -553,7 +868,7 @@ def _thicken(obj, base):
         return tool, tool
     if not getattr(obj, "Merge", True):
         # Merge result off: the thickened body stays a body of its own
-        return Part.makeCompound(list(base.Solids) + list(tool.Solids)), tool
+        return bodynames.compound(list(base.Solids) + list(tool.Solids)), tool
     return _fuse(base, tool), tool
 
 
@@ -561,7 +876,7 @@ def _thick_cut(obj, base):
     tool = _slab(obj, base)
     if tool is None:
         return None, None
-    return base.cut(tool, 1e-6), tool
+    return surejoin.cut(base, tool), tool
 
 
 _SIDE_ICONS = {}
@@ -596,16 +911,37 @@ def _side_icon(side):
     return icon
 
 
-_THICK_FIELDS = lambda what: [
-    Field("Surface", "pick", "Surface to thicken", tip="A surface body or faces", what=("Face", ""), many=True,
-          box="Thicken Parameters"),
+def _direction():
+    field = Field("Direction", "pick", "Direction Vector", what=("Edge", "Face", "Vertex", ""), many=True, optional=True,
+                  tip="A line, axis, plane, flat or cylindrical face, or two points. Leave it empty to thicken square to "
+                      "the surface", shown=lambda o: not getattr(o, "EnclosedSolid", False), box="Thicken Parameters")
+    field.trim = one_way
+    return field
 
+
+def _surface_box(field, fits=sf.surface_pick):
+    field.fits = fits
+    return field
+
+
+def _thickened(obj):
+    """The surface bodies a Thicken uses up."""
+    from . import surfacebodies
+    return [source for source, _ in sf.elements(obj, "Surface") if surfacebodies.is_surface_body(source)]
+
+
+_THICK_FIELDS = lambda what: [
+    _surface_box(Field("Surface", "pick", "Surface to thicken", tip="A surface body or faces", what=("Face", ""), many=True,
+                       box="Thicken Parameters")),
+    _direction(),
     Field("Side", "icons", "Thicken side", "Side 1", values=["Side 1", "Both sides", "Side 2"],
           icons={"Side 1": lambda: _side_icon("Side 1"), "Both sides": lambda: _side_icon("Both sides"),
                  "Side 2": lambda: _side_icon("Side 2")},
           shown=lambda o: not getattr(o, "EnclosedSolid", False), box="Thicken Parameters"),
     Field("Thickness", "length", "Thickness", 2.0, shown=lambda o: not getattr(o, "EnclosedSolid", False),
-          box="Thicken Parameters")] + ([
+          box="Thicken Parameters"),
+    # not on the page: outer corners stay sharp; a feature from an older file keeps its round ones
+    Field("SharpCorners", "bool", "Sharp corners", True, legacy=False, shown=lambda o: False)] + ([
     Field("EnclosedSolid", "bool", "Create solid from enclosed volume", False, box="Thicken Parameters"),
     Field("Merge", "bool", "Merge result", True, box="Thicken Parameters")] if what == "add" else [])
 
@@ -617,6 +953,7 @@ THICK_CUT = sf.Spec(
     "SWStyle_ThickenedCut", "Thickened Cut", "Thicken-Cut", "Cuts the part with a thickened surface.",
     "FEATURES_THICKENED_CUT", "Part_Thickness", _THICK_FIELDS("cut"), _thick_cut, subtractive=True)
 THICKEN.whole_surfaces = THICK_CUT.whole_surfaces = ("Surface",)    # a click on a surface takes the whole surface body
+THICKEN.hides, THICKEN.taken_in = True, _thickened      # the surface goes on in the solid; a cut keeps it
 try:
     from . import surfacescope      # surfacescope-050: Feature Scope at the end of both surface cuts (multibody, switch on)
     CUT_SURFACE.tail_box = THICK_CUT.tail_box = surfacescope.scope_box
@@ -630,7 +967,7 @@ def indent_regions(obj, solids=None):
     picked face belongs to (all of them with none picked), with Remove Selections all the others."""
     tool_body = obj.ToolBody
     if solids is None:
-        solids = list(tool_body.Shape.Solids) if tool_body is not None else []
+        solids = list(ownframe.shape(tool_body, obj).Solids) if tool_body is not None else []
     picked = []
     for _o, face in sf.elements(obj, "ToolRegions") if "ToolRegions" in obj.PropertiesList else []:
         for i, sol in enumerate(solids):
@@ -655,7 +992,7 @@ def _indent_same_body(obj, base):
     targets = [sol for sol in solids if not any(sol.isSame(t) for t in tools)]
     if not targets:
         raise RuntimeError("Pick a face of the tool body (Tool body region)")
-    target = targets[0] if len(targets) == 1 else Part.makeCompound(targets)
+    target = targets[0] if len(targets) == 1 else bodynames.compound(targets)
     tool_shape = tools[0] if len(tools) == 1 else Part.makeCompound(tools)
     clearance = float(obj.Clearance)
     signed = -clearance if getattr(obj, "ReverseClearance", False) else clearance
@@ -676,7 +1013,7 @@ def _indent_same_body(obj, base):
             limit = Part.makeBox(box.XLength, box.YLength, box.ZLength, V(box.XMin, box.YMin, box.ZMin))
             result = result.fuse(wall.common(limit, 1e-6), 1e-6)
         result = result.cut(tool, 1e-6)
-    return Part.makeCompound(list(result.Solids) + [t for t in tools]), tool
+    return bodynames.compound(list(result.Solids) + [t for t in tools]), tool
 
 
 def _indent(obj, base):
@@ -691,7 +1028,7 @@ def _indent(obj, base):
         if "TargetBody" in obj.PropertiesList and obj.TargetBody != label:
             obj.TargetBody = label
         return _indent_same_body(obj, base)
-    shape = tool_body.Shape
+    shape = ownframe.shape(tool_body, obj)
     if shape.isNull() or not shape.Solids:
         raise RuntimeError("The tool body has no solid")
     if "TargetBody" in obj.PropertiesList:
@@ -775,6 +1112,11 @@ def _indent_fix_loop(obj):
 
 
 INDENT.route = _indent_route
+try:
+    from . import indentpress       # the wall follows the tool on one side of the target body
+    indentpress.install(INDENT)
+except ImportError as _fw_err:
+    _fw_log("directfeatures.py:indentpress", _fw_err)
 
 
 # --------------------------------------------------------------------------- Intersect
@@ -816,12 +1158,115 @@ def _own_solid(base, shape):
     return None
 
 
-def _intersect(obj, base):
+# the ticked numbers, the planes that cut, each region's sides of them | those of regions that are away now, the regions (the
+# ones away last: without them a region that comes back would pass for a piece of a ticked one beside it)
+KNOWN_REGIONS = "KnownRegions"
+
+
+def _region_numbers(text):
+    return {int(word) for word in text.replace(",", " ").split() if word.isdigit()}
+
+
+def _region_text(numbers):
+    return " ".join(str(n) for n in sorted(numbers))
+
+
+def _sides(planes, regions, before=""):
+    """(the directions of the planes that cut, the sides of them each region is on): a region that is gone is not taken
+    for the one across the plane. A plane that comes back facing the other way keeps the direction it had before."""
+    was = [V(*(float(x) for x in part.split(","))) for part in before.split(";") if part]
+    ways = [way for _at, way in planes]
+    if len(was) == len(ways):
+        ways = [way * -1 if way.dot(old) < 0 else way for way, old in zip(ways, was)]
+    return (";".join("%.6g,%.6g,%.6g" % tuple(way) for way in ways),
+            ",".join("".join("+" if (r.CenterOfMass - at).dot(way) > 0 else "-" for (at, _w), way in zip(planes, ways))
+                     for r in regions))
+
+
+def _side_lists(sides):
+    live, _bar, away = sides.partition("|")
+    return live.split(","), away.split(",") if away else []
+
+
+def _away(known, sides):
+    """[(sides, region)] of the regions known before on sides of the planes where there is none now."""
+    before, now = sum(_side_lists(known[2]), []) if known else [], sides.split(",")
+    if len(before) != len(known[3:]) or not before or len(before[0]) != len(now[0]):
+        return []
+    return [(side, region) for side, region in zip(before, known[3:]) if side not in now]
+
+
+def _region_moves(known, sides, regions, now):
+    """bodyrefs.moves among the regions on the same sides of the planes (all of them, when the planes are not the same)."""
+    live, away = _side_lists(sides)
+    sides, now = live + away, now.split(",")
+    if len(sides) != len(known) or len(sides[0]) != len(now[0]):
+        return bodyrefs.moves(known[:len(live)], regions)
+    table, new = {}, {}
+    for side in sorted(set(sides + now)):
+        old = [k for k, s in enumerate(sides) if s == side]
+        here = [i for i, s in enumerate(now) if s == side]
+        if not old:         # a side with no region before: each goes with the one it was cut from
+            new.update({i: bodyrefs.nearest(known, regions[i]) for i in here})
+            continue
+        found, free = bodyrefs.moves([known[k] for k in old], [regions[i] for i in here])
+        table.update({old[k]: None if i is None else here[i] for k, i in found.items()})
+        new.update({here[i]: old[k] for i, k in free.items()})
+    return table, new
+
+
+def _ticked_regions(obj, regions, planes):
+    """(the numbers of the ticked regions, whether one of them is gone). The biggest region is number 1, so an earlier
+    feature that changes the sizes gives the numbers to other regions: a tick belongs to its region, not to the number."""
+    ticked = _region_numbers(obj.Exclude)
+    if not bodyrefs.on("BodyPicksTracked"):
+        return ticked, False
+    if KNOWN_REGIONS not in obj.PropertiesList:
+        if not ticked:
+            return ticked, False
+        obj.addProperty("App::PropertyStringList", KNOWN_REGIONS, "Intersect", "The regions the numbers were given to")
+        obj.setEditorMode(KNOWN_REGIONS, 2)
+    known = list(getattr(obj, KNOWN_REGIONS))
+    ways, sides = _sides(planes, regions, known[1] if known else "")
+    if ticked and known and known[0] == _region_text(ticked):   # (other numbers: ticked on the page, for the regions as they are)
+        was, new = _region_moves(known[3:], known[2], regions, sides)
+        ticked = {n for n in ticked if n <= len(_side_lists(known[2])[0])}
+        now = {was[n - 1] for n in ticked}
+        if None in now:         # nothing is written: it is found again when it comes back
+            return {i + 1 for i in now if i is not None} | \
+                {i + 1 for i, k in new.items() if k + 1 in ticked and was[k] is not None}, True
+        ticked = {i + 1 for i in now} | {i + 1 for i, k in new.items() if k + 1 in ticked}
+        if _region_numbers(obj.Exclude) != ticked:
+            obj.Exclude = _region_text(ticked)
+    away = _away(known, sides)
+    if away:
+        sides += "|" + ",".join(side for side, _region in away)
+    state = [_region_text(ticked), ways, sides] + bodyrefs.states(regions) + [region for _side, region in away] if ticked else []
+    if known[:3] != state[:3] or bodyrefs.short(known[3:]) != bodyrefs.short(state[3:]):
+        setattr(obj, KNOWN_REGIONS, state)
+    return ticked, False
+
+
+def _regions_as_shown(obj):
+    """The page opens: the ticks are those of the regions in its list, also when a ticked region is gone."""
+    lines = (getattr(obj, "Regions", "") or "").splitlines()
+    out = {i for i, line in enumerate(lines, 1) if line.endswith("(excluded)")}
+    if not getattr(obj, "ExcludeSelected", True):
+        out = set(range(1, len(lines) + 1)) - out
+    if not lines or _region_numbers(obj.Exclude) == out:
+        return False
+    obj.Exclude = _region_text(out)
+    return True
+
+
+def _find_regions(obj, base):
+    """(the regions the selections make, biggest first; the bodies picked; Internal regions; the selections; the planes
+    among them, each a point and a direction)."""
     picked = sf.elements(obj, "Tools")
     if not picked:
-        obj.Regions = ""
-        return None, None
+        return [], [], False, [], []
     tools = []
+    planes = []
     own = []
     for source, shape in picked:
         body = _own_solid(base, shape)
@@ -830,6 +1275,7 @@ def _intersect(obj, base):
                 own.append(body)
             continue
         if shape.ShapeType == "Face" and isinstance(shape.Surface, Part.Plane):
+            planes.append((V(shape.Surface.Position), V(shape.Surface.Axis)))
             shape = _big_face(shape, base)
         elif getattr(obj, "CapPlanar", False) and not shape.Solids and shape.Faces:
             shape = _capped(shape)
@@ -857,19 +1303,25 @@ def _intersect(obj, base):
     else:
         fused, _ = base.generalFuse(tools, 1e-6)
         regions = sorted(fused.Solids, key=lambda solid: -solid.Volume)
+    return regions, own, internal, picked, planes
+
+
+def _intersect(obj, base):
+    regions, own, internal, tools, planes = _find_regions(obj, base)
+    if not tools:
+        obj.Regions = ""
+        return None, None
     if not regions:
         raise RuntimeError("Intersect found no regions")
-    picked = set()
-    for word in obj.Exclude.replace(",", " ").split():
-        if word.isdigit():
-            picked.add(int(word))
-
+    ticked, lost = _ticked_regions(obj, regions, planes)
     if getattr(obj, "ExcludeSelected", True):
-        excluded = picked
+        excluded, lost = ticked, False      # a region to leave out that is gone is no fault
     else:
-        excluded = set(range(1, len(regions) + 1)) - picked
+        excluded = set(range(1, len(regions) + 1)) - ticked
     obj.Regions = "\n".join("%d: %.1f mm\u00b3%s" % (i + 1, r.Volume, " (excluded)" if i + 1 in excluded else "")
                             for i, r in enumerate(regions))
+    if lost:
+        raise RuntimeError("A region to keep is gone. Edit the feature and tick the regions again.")
     keep = [r for i, r in enumerate(regions) if i + 1 not in excluded]
     if not keep:
         raise RuntimeError("Every region is excluded" if getattr(obj, "ExcludeSelected", True)
@@ -877,14 +1329,13 @@ def _intersect(obj, base):
     if obj.Merge and len(keep) > 1:
         result = keep[0].fuse(keep[1:], 1e-6)
     else:
-        result = keep[0] if len(keep) == 1 else Part.makeCompound(keep)
+        result = keep[0] if len(keep) == 1 else bodynames.compound(keep)
     if own and not internal:
         rest = [b for b in base.Solids if not any(b.isSame(o) for o in own)]
         if rest:
-            result = Part.makeCompound(list(result.Solids) + rest)
+            result = bodynames.compound(list(result.Solids) + rest)
     if getattr(obj, "Consume", False):
-
-        for source, shape in picked:
+        for source, shape in tools:
             if not shape.Solids and getattr(source, "ViewObject", None) is not None:
                 try:
                     source.ViewObject.Visibility = False
@@ -910,6 +1361,18 @@ INTERSECT = sf.Spec(
     _intersect, panel=lambda obj, *a, **k: _intersect_panel()(obj, *a, **k))
 
 
+def _learn_regions(obj):
+    """A file from before is opened: its ticks belong to the regions as they were saved."""
+    ticked, base = _region_numbers(obj.Exclude), obj.BaseFeature
+    if not ticked or KNOWN_REGIONS in obj.PropertiesList or base is None or not bodyrefs.on("BodyPicksTracked"):
+        return
+    regions, _own, _internal, _tools, planes = _find_regions(obj, base.Shape)
+    if [line.split(" (")[0] for line in obj.Regions.splitlines()] == ["%d: %.1f mm\u00b3" % (i, r.Volume) for i, r in enumerate(regions, 1)]:
+        _ticked_regions(obj, regions, planes)
+
+
+INTERSECT.restored = _learn_regions
+INTERSECT.renew = _regions_as_shown
 _INTERSECT_PANEL = []
 
 
@@ -976,21 +1439,23 @@ def _intersect_panel():
                 self.list.addItem(item)
             self.list.blockSignals(False)
 
+        def _show(self):
+            super()._show()
+            box = self.widgets["Exclude"]       # hidden, but the page writes it back on every change
+            box.blockSignals(True)
+            box.setPlainText(self.obj.Exclude)  # (after a change the regions can have other numbers)
+            box.blockSignals(False)
+            if hasattr(self, "list"):
+                self.fill()
+
         def intersect(self):
             self.obj.touch()
             self.obj.Document.recompute()
-            self.fill()
             self._show()
 
         def set_ticked(self, numbers):
-            text = " ".join(str(n) for n in sorted(numbers))
-            box = self.widgets["Exclude"]       # hidden, but the page writes it back on every change
-            box.blockSignals(True)
-            box.setPlainText(text)
-            box.blockSignals(False)
-            self.obj.Exclude = text
+            self.obj.Exclude = _region_text(numbers)
             self.obj.Document.recompute()
-            self.fill()
             self._show()
 
         def _ticked(self, _item):
@@ -1116,17 +1581,17 @@ def _split_line(obj, base):
     surface = base is None
     if surface:
         # a surface body (no PartDesign solid): its faces are split, the result is a new surface body
-        base = Part.getShape(picked[0][0])
+        base = ownframe.shape(picked[0][0], obj)
     cutters = []
     if kind == "Projection":
         sketch = obj.Sketch
         if sketch is None:
             return None, None
-        placement = sketch.getGlobalPlacement() if hasattr(sketch, "getGlobalPlacement") else sketch.Placement
+        placement = ownframe.placement(sketch, obj)
         direction = placement.Rotation.multVec(V(0, 0, 1))
         if obj.Reverse:
             direction = -direction
-        curves = [e for e in sketch.Shape.Edges]
+        curves = list(ownframe.shape(sketch, obj).Edges)
         if not curves:
             raise RuntimeError("The sketch has no lines")
         single = getattr(obj, "SingleDirection", False)
@@ -1182,7 +1647,7 @@ def _split_line(obj, base):
     solids = fused.Solids
     if not solids:
         raise RuntimeError("Split Line could not split the faces")
-    result = solids[0] if len(solids) == 1 else Part.makeCompound(solids)
+    result = solids[0] if len(solids) == 1 else bodynames.compound(solids)
     if len(result.Faces) <= len(base.Faces):
         raise RuntimeError("The split line does not cross the picked faces")
     return result, None
@@ -1248,6 +1713,9 @@ sf.SPECS["SplitLine"] = SPLIT_LINE
 SPLIT_LINE_SURFACE.route = _split_route
 
 
+_PLANES = ("App::Plane", "PartDesign::Plane", "Part::DatumPlane")
+
+
 class SplitLineCommand(sf.Command):
     """Split Line works on the solid when there is one, and on surface bodies when there is none."""
 
@@ -1255,6 +1723,19 @@ class SplitLineCommand(sf.Command):
     def _surfaces(doc):
         from . import deleteface
         return [o for o in doc.Objects if deleteface.free_source(o) is not None]
+
+    @staticmethod
+    def _import(doc):
+        """An imported solid that the split goes on, in a part of its own: the picked one, or the only one when no
+        surface is picked."""
+        import FreeCADGui as Gui
+        from . import deleteface, solidbody
+        solid = solidbody.loose_solid(doc)
+        if solid is None:
+            return False
+        picked = [deleteface.free_source(s.Object) for s in Gui.Selection.getSelectionEx(doc.Name)
+                  if s.Object.TypeId not in _PLANES]        # a reference plane cuts, it is no surface to split
+        return all(o is None or o is solid for o in picked)
 
     def IsActive(self):
         import FreeCADGui as Gui
@@ -1267,15 +1748,15 @@ class SplitLineCommand(sf.Command):
         import FreeCADGui as Gui
         doc = App.ActiveDocument
         body = sf.body_of(doc)
-        if body is not None and sf.has_solid(body):
-            return super().Activated()
+        if body is not None and sf.has_solid(body) or body is None and self._import(doc):
+            return self._on_part()
         from . import surfacefeatures as surf
         # each pick in its own box: planes split (Intersection), a sketch projects, faces are split
         planes, sketches, faces = [], [], []
         for sel in Gui.Selection.getSelectionEx():         # resolved: an origin plane is itself
             o = sel.Object
             subs = [x for x in (sel.SubElementNames or []) if x] or [""]
-            if o.TypeId in ("App::Plane", "PartDesign::Plane", "Part::DatumPlane"):
+            if o.TypeId in _PLANES:
                 planes.append((o, ""))
             elif o.TypeId.startswith("Sketcher::"):
                 sketches.append(o)
@@ -1289,6 +1770,18 @@ class SplitLineCommand(sf.Command):
         if faces:
             picks["Faces"] = faces
         surf.make(SPLIT_LINE_SURFACE, picks=picks, **values)
+
+    def _on_part(self):
+        """A plane picked before the command splits the faces it crosses (Intersection): it has no lines to project."""
+        import FreeCADGui as Gui
+        picked = [s.Object for s in Gui.Selection.getSelectionEx()]
+        planes = [(o, "") for o in picked if o.TypeId in _PLANES]
+        if not planes or any(o.TypeId.startswith("Sketcher::") for o in picked):
+            return super().Activated()
+        picks = sf.preselected(self.spec)
+        picks.pop("Sketch", None)
+        picks["Tools"] = planes
+        sf.make(self.spec, picks=picks, Type="Intersection")
 
 
 # --------------------------------------------------------------------------- Variable Size Fillet
@@ -1357,6 +1850,7 @@ def _starts_at_end(edge, point):
     return (edge.Vertexes[-1].Point - point).Length < 1e-6 < (edge.Vertexes[0].Point - point).Length
 
 
+@keepover.on
 def _variable_fillet(obj, base):
     picked_pairs = _picked_edges(obj)
     if not picked_pairs:
@@ -1364,33 +1858,166 @@ def _variable_fillet(obj, base):
     edges = [e for _src, e in picked_pairs]
     starts = start_points(obj, picked_pairs)
     # Elements of the earlier feature are the same edges in base: find them by geometry
-    own = []
+    own, kept = [], []
     v1 = {}
-    for edge, start in zip(edges, starts):
+    for k, (edge, start) in enumerate(zip(edges, starts)):
         match = [e for e in base.Edges if e.isSame(edge)] or \
             [e for e in base.Edges if abs(e.Length - edge.Length) < 1e-6 and
              e.CenterOfMass.distanceToPoint(edge.CenterOfMass) < 1e-6]
         if match:
             own.append(match[0])
+            kept.append(k)
             v1[len(own) - 1] = start
     if not own:
         raise RuntimeError("The picked edges are not on the part")
     start, end = float(obj.StartRadius), float(obj.EndRadius)
-    if start <= 0 or end <= 0:
+    points = [v1.get(k) for k in range(len(own))]
+    table = edge_radii(obj, len(edges))
+    if table is not None:
+        table = [table[k] for k in kept]
+    if min([start, end] if table is None else [r for row in table for r in (row[0], row[3])]) <= 0:
+        from . import pickwait
+        if pickwait._in_pm(obj):
+            return None, None       # the page says so on OK (variablefilletpm.missing)
         raise RuntimeError("Radii must be more than 0")
+    asymmetric = getattr(obj, "Method", "Symmetric") == "Asymmetric"
+
+    def fillet(shape, along, who):
+        starts = [None if k is None else points[k] for k in who]
+        radii = table and [table[k or 0] for k in who]
+        if asymmetric or getattr(obj, "Profile", "Circular") != "Circular":
+            return _other_section(obj, shape, along, starts, asymmetric, radii)
+        return _round_section(obj, shape, along, starts, radii)
+    from . import conicfillet, setbackfillet
+    size = max([start, end] + _numbers(getattr(obj, "PointRadii", "")))
+    if asymmetric:
+        size = max([size, obj.StartRadius2.Value, obj.EndRadius2.Value] + _numbers(obj.PointRadii2))
+    for start1, radii, _where, end1, start2, radii2, end2 in table or ():
+        size = max([size, start1, end1] + radii + ([start2, end2] + radii2 if asymmetric else []))
+    keep = getattr(obj, "KeepFeatures", True)
+
+    def which(along):
+        """The place in own of each edge of the part without its bosses and cuts."""
+        middles = [Part.Vertex(e.valueAt((e.FirstParameter + e.LastParameter) / 2.0)) for e in own]
+        return [next((k for k, m in enumerate(middles) if m.distToShape(e)[0] < 1e-6), None) for e in along]
+
+    def make(_some):
+        failed = None
+        if keepover.active():
+            try:
+                far = size if asymmetric else keepover.reach(base, own, size)
+                return keepover.over_edges(base, own, far, lambda part, on: fillet(part, on, which(on)), keep)
+            except keepover.Refused:
+                raise
+            except Exception as error:
+                failed = error
+        if keep:
+            try:
+                out = fillet(base, own, range(len(own)))
+                if out.isValid():
+                    return out
+            except Exception as error:
+                failed = error
+        clean, along = conicfillet._without_features(base, own, size)
+        if clean is base:
+            if failed is not None:
+                raise failed
+            return out if keep else fillet(base, own, range(len(own)))
+        return conicfillet._put_back(base, clean, fillet(clean, along, which(along)), keep=keep)
+    out = setbackfillet.with_partial(obj, base, base, [], {base.findSubShape(e)[1]: size for e in own}, make,
+                                     stop=not getattr(obj, "TangentPropagation", True))
+    return _set_back(obj, base, edges, out), None
+
+
+def setback_table(obj):
+    """[(vertex, {number of the picked edge: distance or None})] of the setback corners."""
+    import json
+    corners = [v for _src, v in sf.elements(obj, "SetbackVertices")] if hasattr(obj, "SetbackVertices") else []
+    rows = json.loads(obj.SetbackDistances or "[]") if corners else []
+    return [(v, {int(k): d for k, d in (rows[i] if i < len(rows) else {}).items()}) for i, v in enumerate(corners)]
+
+
+def _set_back(obj, base, picked, out):
+    """out with its setback corners cut back and blended; a corner without all its distances waits for them."""
+    from . import setbackfillet
+    for vertex, row in setback_table(obj):
+        corner = next((v for v in base.Vertexes if (v.Point - vertex.Point).Length < 1e-6), None)
+        if corner is None:
+            raise RuntimeError("A setback vertex is gone. Pick it again.")
+        dirs, dists = [], []
+        for e in setbackfillet.vertex_edges(base, corner):
+            k = next((k for k, p in enumerate(picked) if p.isSame(e) or setbackfillet._same(p, e)), None)
+            if k is None:
+                raise RuntimeError("A setback vertex needs all its edges in Items To Fillet.")
+            if not row.get(k):
+                break
+            if row[k] <= corner_size(obj, picked, k, corner.Point) + 1e-9:
+                raise RuntimeError("Setback distances must be larger than the fillet radius.")
+            if row[k] >= e.Length - 1e-9:
+                raise RuntimeError("A setback distance is as long as an edge at the vertex.")
+            dirs.append(setbackfillet._away(e, corner))
+            dists.append(row[k])
+        else:
+            out = setbackfillet.setback_corner(out, corner, dirs, dists)
+    return out
+
+
+def corner_size(obj, picked, k, point):
+    """The radius (the larger distance, Asymmetric) picked edge k has at its end at point."""
+    own = edge_radii(obj, len(picked))
+    if own is not None:
+        start, _radii, _where, end, start2, _radii2, end2 = own[k]
+    else:
+        start, end, start2, end2 = (getattr(obj, n).Value for n in ("StartRadius", "EndRadius", "StartRadius2", "EndRadius2"))
+    if str(obj.Method) == "Asymmetric":
+        start, end = max(start, start2), max(end, end2)
+    edge, first = picked[k], start_points(obj)[k]
+    first = edge.valueAt(edge.FirstParameter) if first is None else first
+    return start if (first - point).Length < 1e-6 else end
+
+
+def setbacks_missing(obj):
+    if any(not row or not all(row.values()) for _v, row in setback_table(obj)):
+        return "Set the setback distances: Set Unassigned or Set All."
+    return None
+
+
+def _other_section(obj, base, own, points, asymmetric, radii=None):
+    """Asymmetric, conic and curvature continuous (variableprofile)."""
+    from . import variableprofile
+    if obj.ContinuousBlend and len(own) > 1:
+        raise RuntimeError("Continuous edge blend works with a symmetric, circular fillet.")
+    start, end = obj.StartRadius.Value, obj.EndRadius.Value
+    laws = [control_law(obj, start, end) or [(0.0, start), (1.0, end)]]
+    start, end = obj.StartRadius2.Value or start, obj.EndRadius2.Value or end
+    laws.append(control_law(obj, start, end, "PointRadii2") or [(0.0, start), (1.0, end)])
+    one, two = [laws[0]] * len(own), [laws[1]] * len(own)
+    if radii:
+        one = [_own_law(a, r, p, b) for a, r, p, b, _a2, _r2, _b2 in radii]
+        two = [_own_law(a2 or a, r2, p, b2 or b) for a, _r, p, b, a2, r2, b2 in radii]
+    return variableprofile.fillet(base, own, points, one, two if asymmetric else None,
+                                  str(obj.Transition) == "Smooth transition", str(obj.Profile), obj.Rho,
+                                  obj.ConicRadius.Value, asymmetric and obj.ReverseDirection, obj.TangentPropagation)
+
+
+def _round_section(obj, base, own, points, radii=None):
+    start, end = float(obj.StartRadius), float(obj.EndRadius)
     law = control_law(obj, start, end)
     continuous = bool(getattr(obj, "ContinuousBlend", False))
     straight = str(getattr(obj, "Transition", "Straight transition")) != "Smooth transition"
-    turned = any(_starts_at_end(e, v1.get(k)) for k, e in enumerate(own))
+    if radii:
+        laws = [(straight_law if straight else smooth_law)(_own_law(a, r, p, b)) for a, r, p, b, *_two in radii]
+        return variable_fillet(base, own, None, False, points, getattr(obj, "OneFace", True), laws)
+    turned = any(_starts_at_end(e, p) for e, p in zip(own, points))
     if law is None and not turned and not (continuous and len(own) > 1) and not (straight and abs(start - end) > 1e-9):
-        return base.makeFillet(start, end, own), None
+        return arcfillet.make(base, start, own, end)
     if law is None:
         law = [(0.0, start), (1.0, end)]
     if straight:
         law = straight_law(law)
     else:
         law = smooth_law(law)
-    return variable_fillet(base, own, law, continuous, [v1.get(k) for k in range(len(own))]), None
+    return variable_fillet(base, own, law, continuous, points, getattr(obj, "OneFace", True))
 
 
 def straight_law(law, step=0.125):
@@ -1492,11 +2119,27 @@ def _numbers(text):
     return out
 
 
-def control_law(obj, start, end):
+def edge_radii(obj, count):
+    """[[start, radii, positions, end, start 2, radii 2, end 2]] of each of count picked edges; None where they
+    all have the feature's own (StartRadius ... EndRadius2)."""
+    text = getattr(obj, "EdgeRadii", "")
+    if not text or getattr(obj, "ContinuousBlend", False):
+        return None
+    import json
+    own = json.loads(text)
+    return [own[min(k, len(own) - 1)] for k in range(count)]
+
+
+def _own_law(start, radii, where, end):
+    points = sorted((min(max(p / 100.0, 0.001), 0.999), r) for r, p in zip(radii, where) if r > 0)
+    return [(0.0, start)] + points + [(1.0, end)]
+
+
+def control_law(obj, start, end, between="PointRadii"):
     ""
 
     count = int(getattr(obj, "ControlPoints", 0) or 0)
-    radii = _numbers(getattr(obj, "PointRadii", ""))
+    radii = _numbers(getattr(obj, between, ""))
     if count <= 0 or not radii:
         return None
     where = [p / 100.0 for p in _numbers(getattr(obj, "PointPositions", ""))]
@@ -1524,6 +2167,9 @@ def _fraction(edge, point):
     """How far along edge (0 at its start, 1 at its end) the point is."""
     param = edge.Curve.parameter(point)
     lo, hi = edge.FirstParameter, edge.LastParameter
+    if edge.Curve.isPeriodic():         # an arc that ends at 360 degrees: its end reads as 0
+        turn = edge.Curve.period()
+        param += turn if param < lo - 1e-9 else -turn if param > hi + 1e-9 and param - turn > lo - 1e-9 else 0.0
     param = min(max(param, lo), hi)
     try:
         return Part.Edge(edge.Curve, lo, param).Length / edge.Length if param > lo else 0.0
@@ -1531,16 +2177,18 @@ def _fraction(edge, point):
         return (param - lo) / (hi - lo)
 
 
-def variable_fillet(base, edges, law, continuous=False, starts=None):
-    """A variable size fillet through control points: the part is split square to each edge at
-    its control points, every piece of the edge gets the radii of its two ends (OpenCascade's
-    start-to-end fillet), and the cut lines on the flat faces are taken away again. With
+def variable_fillet(base, edges, law, continuous=False, starts=None, one_face=True, laws=None):
+    """A variable size fillet through control points: each edge is divided at its control points and
+    every piece of it gets the radii of its two ends (OpenCascade's start-to-end fillet). An older
+    feature (one_face False) keeps the faces it was saved with: the whole part was split square to the
+    edge there, which left the fillet in strips and could hang on tangent edges. With
     continuous (Continuous edge blend) a chain of tangent edges is one edge: the radii run from
-    the chain's start to its end and the control points are spread along all of it."""
-    from BOPTools import SplitAPI
+    the chain's start to its end and the control points are spread along all of it. laws: a law for
+    each edge in place of the one for all."""
     from . import multiradius
     size = base.BoundBox.DiagonalLength * 2 + 10
     chains = tangent_chains(edges) if continuous else [[(e, False)] for e in edges]
+    law_of = {id(e): of for e, of in zip(edges, laws or [law] * len(edges))}
     # V1 (starts, a point per edge) sets which way the radii run: a chain whose V1 is at its far end
     # is turned round
     v1 = {}
@@ -1563,35 +2211,51 @@ def variable_fillet(base, edges, law, continuous=False, starts=None):
         for e, rev in chain:
             paths.append((e, rev, before, total))
             before += e.Length
-    planes = []
+
+    def where(e, rev, before, total, point):
+        f = _fraction(e, point)
+        return (before + (1.0 - f if rev else f) * e.Length) / max(total, 1e-12)
+    own = {id(path[0]): path for path in paths}
+    for chain in ([] if continuous else tangent_chains(edges)):
+        for (e, rev), (g, _rev) in zip(chain, chain[1:]):
+            meet = e.valueAt(e.FirstParameter if rev else e.LastParameter)
+            one, two = (_radius_at(law_of[id(x)], where(*own[id(x)], meet)) for x in (e, g))
+            if abs(one - two) > 1e-6:           # OpenCascade can hang on a jump there
+                raise RuntimeError("Two of the edges run into each other with different radii. Turn on Continuous "
+                                   "edge blend, or give V1 and V2 the same radius.")
+        one_face = one_face or len(chain) > 1
+    planes, points = [], []
     for e, rev, before, total in paths:
-        for f, _r in law[1:-1]:
+        for f, _r in law_of[id(e)][1:-1]:
             at = f * total - before
             if not -1e-9 < at < e.Length + 1e-9:
                 continue
             at = min(max(at, 0.0), e.Length)
             param = e.getParameterByLength(e.Length - at if rev else at)
             p, t = e.valueAt(param), App.Vector(e.tangentAt(param))
+            if one_face or continuous:
+                if 1e-6 < at < e.Length - 1e-6:
+                    points.append(Part.Vertex(p))
+                continue
             planes.append(Part.makePlane(size, size, App.Vector(0, 0, 0), t).translated(
                 p - _plane_corner_offset(size, t)))
-    if planes:
-        pieces = SplitAPI.slice(base, planes, "Split")
-        solids = pieces.Solids
+    if points:
+        solids = base.generalFuse(points)[0].Solids
+        split = solids[0] if len(solids) == 1 else bodynames.compound(solids)
+    elif planes:
+        solids = bodynames.split(base, planes)
         split = solids[0].multiFuse(solids[1:]) if len(solids) > 1 else solids[0]
         if len(split.Solids) == 1:
             split = split.Solids[0]
     else:
         split = base
-
-    def where(e, rev, before, total, point):
-        f = _fraction(e, point)
-        return (before + (1.0 - f if rev else f) * e.Length) / max(total, 1e-12)
     rows, order = [], []
     for i, piece in enumerate(split.Edges, 1):
         mid = piece.valueAt(0.5 * (piece.FirstParameter + piece.LastParameter))
         for e, rev, before, total in paths:
             if e.distToShape(Part.Vertex(mid))[0] > 1e-6 or piece.Length > e.Length + 1e-6:
                 continue
+            law = law_of[id(e)]
             a = where(e, rev, before, total, piece.valueAt(piece.FirstParameter))
             b = where(e, rev, before, total, piece.valueAt(piece.LastParameter))
             if continuous:
@@ -1610,7 +2274,7 @@ def variable_fillet(base, edges, law, continuous=False, starts=None):
         raise RuntimeError("The edges could not be split at the control points")
     out = multiradius.per_edge(split, "Fillet", rows)
     try:
-        clean = out.removeSplitter()
+        clean = tidy(out)
         if clean.isValid():
             out = clean
     except Exception as _fw_err:
@@ -1625,13 +2289,17 @@ def _plane_corner_offset(size, normal):
 
 
 BOX_ITEMS = "Items To Fillet"
+BOX_RADII = "Variable Radius Parameters"
+PROFILES = ["Circular", "Conic Rho", "Conic Radius", "Curvature Continuous"]
 VARIABLE_FILLET = sf.Spec(
     "SWStyle_VariableFillet", "Variable Size Fillet", "VarFillet",
     "Rounds edges with a radius that changes from the start to the end of each edge.",
     "FEATURES_VARIABLE_FILLET", "PartDesign_Fillet",
     [Field("Edges", "pick", "Edges to fillet", what=("Edge",), many=True, box=BOX_ITEMS),
-     Field("StartRadius", "length", "Start radius", 2.0, box=BOX_ITEMS),
-     Field("EndRadius", "length", "End radius", 5.0, box=BOX_ITEMS),
+     Field("TangentPropagation", "bool", "Tangent propagation", True, legacy=True, box=BOX_ITEMS,
+           tip="The fillet runs on along the edges that are tangent to the picked ones"),
+     Field("StartRadius", "length", "Start radius", 0.0, low=0.0, box=BOX_ITEMS, tip="0: unassigned"),
+     Field("EndRadius", "length", "End radius", 0.0, low=0.0, box=BOX_ITEMS, tip="0: unassigned"),
      Field("ControlPoints", "int", "Number of control points", 3, box=BOX_ITEMS,
            tip="Points along each edge between its start and end"),
      Field("PointRadii", "text", "Control point radii", "", box=BOX_ITEMS,
@@ -1642,11 +2310,32 @@ VARIABLE_FILLET = sf.Spec(
            values=["Smooth transition", "Straight transition"], legacy="Straight transition",
            tip="Smooth: the radius blends through the control points; Straight: it changes in straight lines"),
      Field("ContinuousBlend", "bool", "Continuous edge blend", False, legacy=False, box=BOX_ITEMS,
-           tip="Tangent edges are filleted as one edge: the radius runs from the start of the chain to its end")],
+           tip="Tangent edges are filleted as one edge: the radius runs from the start of the chain to its end"),
+     Field("Method", "enum", "Fillet Method", "Symmetric", values=["Symmetric", "Asymmetric"], legacy="Symmetric", box=BOX_RADII,
+           tip="Symmetric: one radius at each point; Asymmetric: a distance on each face"),
+     Field("StartRadius2", "length", "Start distance 2", 0.0, low=0.0, box=BOX_RADII, tip="0: the same as the start radius"),
+     Field("EndRadius2", "length", "End distance 2", 0.0, low=0.0, box=BOX_RADII, tip="0: the same as the end radius"),
+     Field("PointRadii2", "text", "Control point distances 2", "", box=BOX_RADII),
+     Field("ReverseDirection", "bool", "Reverse direction", False, box=BOX_RADII, tip="Swap the faces of the two distances",
+           shown=lambda o: str(getattr(o, "Method", "")) == "Asymmetric"),
+     Field("Profile", "enum", "Profile", "Circular", values=PROFILES, legacy="Circular", box=BOX_RADII),
+     Field("Rho", "float", "Rho", 0.5, low=0.01, high=0.99, box=BOX_RADII,
+           shown=lambda o: str(getattr(o, "Profile", "")) == "Conic Rho"),
+     Field("ConicRadius", "length", "Conic radius", 2.0, box=BOX_RADII,
+           shown=lambda o: str(getattr(o, "Profile", "")) == "Conic Radius"),
+     Field("SetbackVertices", "pick", "Setback vertices", what=("Vertex",), many=True, optional=True, box="Setback Parameters",
+           tip="Corners where the filleted edges meet: the fillets end before the corner and run into one blend"),
+     Field("SetbackDistances", "text", "Setback distances", "", box="Setback Parameters"),
+     Field("KeepFeatures", "bool", "Keep features", True, legacy=True, box="Fillet Options",
+           tip="A boss or cut inside the fillet stays (off: the fillet rolls over it and it goes)"),
+     Field("OneFace", "bool", "One face", True, legacy=False, box=BOX_ITEMS),
+     keepover.field(Field, "Fillet Options"),
+     Field("EdgeRadii", "text", "Radii of each edge", "", box=BOX_ITEMS)],
     _variable_fillet, cache=True)
 try:
     from . import variablefilletpm as _vfpm
     VARIABLE_FILLET.panel = _vfpm.Panel
+    VARIABLE_FILLET.need = _vfpm.missing
 except Exception as _fw_err:
     _fw_log("directfeatures.py:1355", _fw_err)
 

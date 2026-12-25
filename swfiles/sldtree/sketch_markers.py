@@ -21,6 +21,7 @@ import struct
 from typing import Any
 
 from .model import NameRecord, SketchRecord, error as diagnostic
+from .unused_segments import mark_unused
 
 __all__ = ["read_marker_sketches"]
 
@@ -1304,7 +1305,7 @@ def _emit_framed(
         resolved = by_offset.get(offset)
         if resolved is None and curve.layout == "framed-ellipse":
             resolved = _ellipse_point(payload, curve, index, role)
-        if resolved is None and curve.layout in ("framed-line", "framed-arc", "framed-circle"):
+        if resolved is None and curve.layout in ("framed-line", "framed-arc", "framed-circle", "framed-ellipse"):
             resolved = _roster_point(payload, offset)
         return resolved if resolved is not None else f"{role} point record {index} at {offset} is unread"
 
@@ -1547,6 +1548,8 @@ def read_marker_sketches(
                 continue
             if segment is not None:
                 segment["index"] = len(sketch.segments)
+                segment["native_id"] = _u32(payload, item.offset - 8)
+                mark_unused(segment, payload, item.offset)
                 sketch.segments.append(segment)
                 if decoded_ellipses is not None and segment["kind"] == "ellipse":
                     decoded_ellipses.add(item.offset)

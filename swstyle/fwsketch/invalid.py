@@ -60,12 +60,13 @@ def bad_name(name):
 
 
 LINKED_NAME_TEXT = ("FreeCAD can lose this dimension's formula links when the file reopens. "
-                    "Use a name such as WallGap or Wall_Gap.")
+                    "Use a name such as WallGap or Wall_Gap, not one that is also a unit (W, H, T, min).")
 
 
 def unsafe_linked_name(sketch, index, name, pending=False):
     """Renaming rewrites both named and indexed paths in saved expressions."""
-    if not name or name.isidentifier() or getattr(sketch, "TypeId", "") != "Sketcher::SketchObject":
+    from .. import formulanames
+    if not name or getattr(sketch, "TypeId", "") != "Sketcher::SketchObject" or formulanames.fits(sketch, name):
         return False
     old = sketch.Constraints[index].Name
     if old == name:
@@ -127,6 +128,12 @@ def _tiny(session, px=None):
     return max(1e-7, px if px else getattr(session, "_fw_px", 0.0) or 0.0)
 
 
+def flat(session):
+    """The lines and arcs of the dragged sketch that have no size on the screen."""
+    x, y = session.pixel()
+    return degenerate(session.sketch, _tiny(session, session.pixel_size(x, y)))
+
+
 def drag_moved(session, global_point):
     """After each move of a point drag (dragwatch.DragSession.moved_to): the tooltip while the
     point sits on its own curve's other end."""
@@ -147,6 +154,18 @@ def drag_moved(session, global_point):
         return
     on_own_end = (App.Vector(p[0], p[1], 0) - App.Vector(end.x, end.y, 0)).Length < _tiny(session, px)
     show_tip(session, on_own_end, global_point)
+
+
+def note_before(session):
+    """The lines and arcs that had no size before the drag of a whole curve (drag_moved does it for a point's drag)."""
+    x, y = session.pixel()
+    session._fw_px = session.pixel_size(x, y)
+    session._fw_base = degenerate(session.sketch, _tiny(session))
+
+
+def clash(sketch):
+    """True when the solver reports relations that contradict each other or are spare."""
+    return bool(list(sketch.ConflictingConstraints) or list(sketch.RedundantConstraints))
 
 
 def show_tip(session, invalid, global_point):
@@ -172,7 +191,11 @@ def drop_invalid(session):
         code = sketch.solve()
     except Exception:
         return False
-    return code not in (0, -2, -3) and not list(sketch.ConflictingConstraints)
+    if code in (0, -2, -3) or list(sketch.ConflictingConstraints):
+        # A drag adds nothing to a sketch that was right, so relations that clash after it mean a shape the solver can't
+        # work with (a rounded corner dragged over the other end of its side): every later drag would fail
+        return clash(sketch) and not session.clash_before and sketch.ConstraintCount == session.relations_before
+    return True
 
 
 def restore(session):

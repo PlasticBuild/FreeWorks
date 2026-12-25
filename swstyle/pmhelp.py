@@ -85,7 +85,7 @@ HELP = {
                         "Direction 2: a second direction; Pattern seed only repeats the seed, not Direction 1.",
                         "Features and Faces / Bodies: what is repeated.",
                         "Instances to Skip: click the instances in the view to leave out. Instances to Vary: "
-                        "increments per instance."]),
+                        "increments per instance for the spacing, the depth, the size and any dimension of the features."]),
     "Circular Pattern": ("Repeats features, faces or bodies round an axis.",
                          ["Direction 1: the axis (an edge, a cylindrical face, an axis), Equal spacing over "
                           "the total angle or a spacing per instance, and the number of instances.",
@@ -196,9 +196,11 @@ MORE = {
                              ["Coordinate system: the origin of the table; Points: the X, Y of each instance "
                               "(Browse to load, Save to keep). Geometry pattern; Features / Bodies to Copy."]),
     "Fill Pattern": ("Fills a face or sketch region with instances.",
-                     ["Fill Boundary: the face or sketch region. Pattern Layout: Perforation, Circular, Square or "
-                      "Polygon with its spacing, margins and angle. Features and Faces / Seed Cut: the seed, or a "
-                      "generated circle, square, diamond or polygon with its size."]),
+                     ["Fill Boundary: a flat face, faces in one plane, a closed sketch or the edges of a closed outline. "
+                      "Pattern Layout: Perforation, Circular, Square or Polygon with its spacing, angle and margin (less "
+                      "than 0: instances may sit past the boundary); Instance count shows how many there are. Features and "
+                      "Faces: the seed. Create seed cut: a circle, square, diamond or polygon with its size; Flip shape "
+                      "direction cuts the other way."]),
     "Variable Pattern": ("Repeats a feature with dimensions that change per instance.",
                          ["Features to Pattern: the feature. Create Pattern Table: a row per instance, a column per "
                           "dimension; type the values, Update Preview to see them. Instances to Skip."]),

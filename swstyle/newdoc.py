@@ -1011,7 +1011,16 @@ def sheet_template():
                 _fw_log("newdoc.py:660", _fw_err)
                 return path
     try:
-        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/TechDraw/Files").GetString("TemplateFile", "") \
+        from . import drawsheet          # FreeCAD 27.1 has its sheets in other folders
+        moved = drawsheet._found(os.path.join(drawsheet.template_root(), *_sheet_format()))
+        own = drawsheet.own_format(moved) or (moved if os.path.isfile(moved) else "")
+        if own:
+            return own
+    except Exception as _fw_err:
+        _fw_log("newdoc.py:own sheet", _fw_err)
+    try:
+        from swfiles import fcsheets
+        return fcsheets.moved(App.ParamGet("User parameter:BaseApp/Preferences/Mod/TechDraw/Files").GetString("TemplateFile", "")) \
             or None
     except Exception as _fw_err:
         _fw_log("newdoc.py:666", _fw_err)

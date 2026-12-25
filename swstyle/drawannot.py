@@ -24,6 +24,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import html
 import math
 import re
 
@@ -31,8 +32,13 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
+from . import cosmeticsafe
+from . import drawballoonfollow
 from . import drawings as D
+from . import drawleaderstay
+from . import drawlinefollow
 from . import drawviews as DV
+from . import symbolbox
 from . import drawlive as DL
 
 V = App.Vector
@@ -48,12 +54,29 @@ def _fw_xs(v):
     from . import drawviews as DV
     return DV.xsource(v)
 
+def straight(e):
+    """e as a line where it is one. FreeCAD gives straight edges of a section as splines, all of them in an offset one: no
+    tool that asks for a line took them."""
+    if type(e.Curve).__name__ != "BSplineCurve" or len(e.Vertexes) < 2:
+        return e
+    a, b = e.Vertexes[0].Point, e.Vertexes[-1].Point
+    if (b - a).Length < 1e-7 or any(q.distanceToLine(a, b - a) > 1e-6 for q in e.Curve.getPoles()):
+        return e
+    import Part
+    return Part.makeLine(a, b)
+
+
+def edge(view, i):
+    """The view's edge i, a straight one as a line."""
+    return straight(view.getEdgeByIndex(i))
+
+
 def edges(view):
     out = []
     i = 0
     while True:
         try:
-            out.append((i, view.getEdgeByIndex(i)))
+            out.append((i, edge(view, i)))
         except Exception:
             return out
         i += 1
@@ -79,6 +102,37 @@ def circles(view):
         if type(c).__name__ == "Circle":
             out.append((i, V(c.Center.x, c.Center.y, 0), c.Radius))
     return out
+
+
+def _drawn_edge(view, i):
+    """Edge i of the view is a line drawn on it (cosmetic), not one of the model's."""
+    try:
+        return view.getCosmeticEdgeBySelection("Edge%d" % i) is not None
+    except Exception:                   # FreeCAD: ValueError for a model edge
+        return False
+
+
+def hole_rims(view, rims=None):
+    """The circles that can be a hole's: circles drawn on the view (a cosmetic thread, a bolt circle) left out."""
+    rims = circles(view) if rims is None else rims
+    if not getattr(view, "CosmeticEdges", None):
+        return rims
+    return [rim for rim in rims if not _drawn_edge(view, rim[0])]
+
+
+def hole_rim(view, hit):
+    """(edge index, centre, radius) of the hole when hit is its cosmetic thread's circle, else hit as it is."""
+    i, centre, radius = hit
+    if not _drawn_edge(view, i):
+        return hit
+    middle = _shown_centre(view)
+    for _o, t in shown_threads(view):
+        if t.get("internal") and abs(float(t["other"]) - radius) < 1e-3 and \
+                (shown_point(view, V(*t["centre"]), middle) - centre).Length < 1e-3:
+            for rim in hole_rims(view):
+                if abs(rim[2] - float(t["radius"])) < 1e-3 and (rim[1] - centre).Length < 1e-3:
+                    return rim
+    return hit
 
 
 def round_edges(view):
@@ -121,7 +175,7 @@ def round_edges(view):
 def circle_under(page, p, reach):
     """(view, (index, centre, radius)) of the circle within reach (sheet mm) of sheet point p, looking through
     every view under p (view boxes can overlap); (first view or None, None) when none is hit."""
-    vs = DV.views_at(page, p)
+    vs = DV.views_at(page, p, details=True)
     for v in vs:
         k = DV.view_scale(v) or 1.0
         hit = circle_at(v, DV.to_geometry(v, p), reach / k)
@@ -212,6 +266,8 @@ class quiet_view:
         if self.vo is not None:
             try:
                 self.vo.Visibility = True
+                from . import drawprint
+                drawprint.widths_on_screen(self.view)
             except Exception as _fw_err:
                 _fw_log("drawannot.py:quiet_view show", _fw_err)
         return False
@@ -229,6 +285,16 @@ def _model_centre(view):
     key = view.Name
     if key not in _CENTRES:
         _CENTRES[key] = DV.model_centre(view)
+    return V(_CENTRES[key])
+
+
+def _shown_middle(view):
+    """_shown_centre, kept as _model_centre is."""
+    if not _BATCH[0]:
+        return _shown_centre(view)
+    key = view.Name, "shown"
+    if key not in _CENTRES:
+        _CENTRES[key] = _shown_centre(view)
     return V(_CENTRES[key])
 
 
@@ -274,27 +340,106 @@ def center_mark(view, centre, radius, size=2.5, extended=None, gap=1.5, angle=0.
         return _center_mark(view, centre, radius, size, extended, gap, angle, font)
 
 
-def _center_mark(view, centre, radius, size, extended, gap, angle, font):
+def _mark_lines(view, centre, radius, size, extended, gap, angle):
+    """[(end, end)] of a center mark's lines in view geometry: the cross, then the extended lines."""
     k = DV.view_scale(view)
     s = size / k
-    tags = []
+    lines = []
     ca, sa = math.cos(math.radians(angle)), math.sin(math.radians(angle))
-    style = CENTER_STYLE if font else SOLID_STYLE
     out = radius + gap / k
     split = extended and out > 2 * s + 1e-6
     arm = max(s, out) if extended and not split else s      # a small hole: the cross itself runs past the rim
     for dx, dy in ((ca, sa), (-sa, ca)):
         a = V(centre.x - dx * arm, centre.y - dy * arm, 0)
         b = V(centre.x + dx * arm, centre.y + dy * arm, 0)
-        tags.append(_styled(view, view.makeCosmeticLine(a, b), style))
+        lines.append((a, b))
         if split:
             for sgn in (1, -1):         # past the gap, out beyond the circle
                 a = V(centre.x + sgn * dx * 2 * s, centre.y + sgn * dy * 2 * s, 0)
                 b = V(centre.x + sgn * dx * out, centre.y + sgn * dy * out, 0)
-                tags.append(_styled(view, view.makeCosmeticLine(a, b), style))
+                lines.append((a, b))
+    return lines
+
+
+def relined(view, tags, lines):
+    """A center mark's lines drawn again as lines (_mark_lines) says, each the line it was: it keeps its look, its layer
+    and the dimensions on it, and Undo of an earlier step still finds it. The four past the circle come and go with
+    the room for them. The tags in the order of lines, None when one of its lines is gone."""
+    edges = [view.getCosmeticEdge(t) for t in tags]
+    if len(tags) not in (2, 6) or len(lines) not in (2, 6) or None in edges:
+        return None
+    cross, now = ((0, len(n) // 2) for n in (tags, lines))
+    keep = zip(range(len(tags)), range(len(lines))) if len(tags) == len(lines) else zip(cross, now)
+    out = [None] * len(lines)
+    with cosmeticsafe.editing(view):
+        for i, j in keep:
+            cosmeticsafe.set_ends(edges[i], *lines[j])
+            out[j] = tags[i]
+        for j in [j for j, t in enumerate(out) if t is None]:
+            out[j] = view.makeCosmeticLine(*lines[j])
+            view.getCosmeticEdge(out[j]).Format = dict(edges[cross[j // 3]].Format)
+    gone = [t for t in tags if t not in out]
+    cosmeticsafe.drop_edges(view, gone)
+    _tags(view, "SWCenterMarks")
+    view.SWCenterMarks = [t for t in view.SWCenterMarks if t not in gone] + [t for t in out if t not in tags]
+    view.touch()
+    return out
+
+
+def _center_mark(view, centre, radius, size, extended, gap, angle, font):
+    style = CENTER_STYLE if font else SOLID_STYLE
+    tags = [_styled(view, view.makeCosmeticLine(a, b), style)
+            for a, b in _mark_lines(view, cosmeticsafe.flat(view, centre), radius, size, extended, gap, angle)]
     _keep(view, "SWCenterMarks", tags)
     _remember_mark(view, tags, centre, radius, size, extended, gap, angle, font)
     return tags
+
+
+_OLD_ROWS = {}      # (document, view) -> (SWCenterMarkAnchors as stored, the same from the view's own middle)
+
+
+def mark_rows(view):
+    """SWCenterMarkAnchors, [row]. FreeWorks 0.5.4 measured them from the middle of the model, though FreeCAD 26.3 draws a section
+    or detail view around a middle of its own. Such rows get the model point that their mark is drawn on; the file keeps them as
+    they are until a mark changes. (A drawing that FreeCAD 1.1 saved has the right points.)"""
+    rows = list(getattr(view, "SWCenterMarkAnchors", []) or [])
+    if not rows or hasattr(view, "SWMarksFromOrigin") or not DV.has_own_middle(view) or not view.getVisibleEdges():
+        return rows                             # (not drawn yet: its model may still be on its way)
+    saved = re.match(r"(\d+)\.(\d+)", view.Document.getProgramVersion() or "")
+    if saved is None or (int(saved[1]), int(saved[2])) < (26, 3):
+        return rows
+    key = view.Document.Name, view.Name
+    if _OLD_ROWS.get(key, (None,))[0] != rows:
+        from . import drawviewbodies
+        middle, (_d, x, y), out = _model_centre(view), D.view_frame(view), []
+        lines = {line.Tag: line for line in list(view.CosmeticEdges) + list(getattr(view, drawviewbodies.AWAY, []) or [])}
+        for row in rows:
+            parts = row.split("|")
+            line = lines.get(parts[0].split(",")[0])
+            if line is not None:
+                g = _as_parent(view, (line.Start + line.End) * 0.5, -1)
+                p = middle + x * g.x + y * g.y
+                parts[1] = "%.6g,%.6g,%.6g" % (p.x, p.y, p.z)
+            out.append("|".join(parts))
+        _OLD_ROWS[key] = rows, out
+    return list(_OLD_ROWS[key][1])
+
+
+def _set_mark_rows(view, rows):
+    if "SWCenterMarkAnchors" not in view.PropertiesList:
+        view.addProperty("App::PropertyStringList", "SWCenterMarkAnchors", "FreeCAD", "center marks' model points")
+        view.setPropertyStatus("SWCenterMarkAnchors", ["Hidden"])
+    if DV.has_own_middle(view) and not hasattr(view, "SWMarksFromOrigin"):
+        view.addProperty("App::PropertyBool", "SWMarksFromOrigin", "FreeCAD", "center marks' points are from the view's own middle")
+        view.setPropertyStatus("SWMarksFromOrigin", ["Hidden"])
+    view.SWCenterMarkAnchors = rows
+
+
+def _anchor(view, g):
+    """The point of the model, as SWCenterMarkAnchors has it, behind g (view geometry)."""
+    _d, x, y = D.view_frame(view)
+    g = _as_parent(view, cosmeticsafe.flat(view, g), -1)
+    return _model_centre(view) + x * g.x + y * g.y
 
 
 def _remember_mark(view, tags, centre, radius, size, extended, gap, angle, font):
@@ -302,16 +447,22 @@ def _remember_mark(view, tags, centre, radius, size, extended, gap, angle, font)
     model changes (follow_center_marks)."""
     try:
         d, x, y = D.view_frame(view)
+        centre = _as_parent(view, cosmeticsafe.flat(view, centre), -1)
         p = _model_centre(view) + x * centre.x + y * centre.y
-        rows = list(getattr(view, "SWCenterMarkAnchors", []) or [])
-        rows.append("%s|%.6g,%.6g,%.6g|%.6g|%.6g|%d|%.6g|%.6g|%d" % (
+        rows = mark_rows(view)
+        rows.append("%s|%.9g,%.9g,%.9g|%.6g|%.6g|%d|%.6g|%.6g|%d" % (
             ",".join(tags), p.x, p.y, p.z, radius, size, bool(extended), gap, angle, bool(font)))
-        if "SWCenterMarkAnchors" not in view.PropertiesList:
-            view.addProperty("App::PropertyStringList", "SWCenterMarkAnchors", "FreeCAD", "center marks' model points")
-            view.setPropertyStatus("SWCenterMarkAnchors", ["Hidden"])
-        view.SWCenterMarkAnchors = rows
+        _set_mark_rows(view, rows)
+        from . import drawmarkscale, drawnames
+        drawnames.remember_mark(view, rows[-1])
+        drawmarkscale.remember_marks(view)
     except Exception as error:
         App.Console.PrintLog("FreeCAD: center mark anchor: %s\n" % error)
+
+
+def same_anchor(q, p):
+    """A mark's remembered point q is p. It was written with six digits before 0.5.5: 0.0005 beside it at 100 mm."""
+    return (q - p).Length < 1e-4 + 1e-5 * max(abs(p.x), abs(p.y), abs(p.z))
 
 
 def has_center_mark(view, centre):
@@ -319,14 +470,15 @@ def has_center_mark(view, centre):
     puts one mark on a hole, a second click does not add another (drawings-land281)."""
     try:
         d, x, y = D.view_frame(view)
+        centre = _as_parent(view, cosmeticsafe.flat(view, centre), -1)
         p = _model_centre(view) + x * centre.x + y * centre.y
         live = set(getattr(view, "SWCenterMarks", []) or [])
-        for row in list(getattr(view, "SWCenterMarkAnchors", []) or []):
+        for row in mark_rows(view):
             parts = row.split("|")
             if len(parts) < 2 or not any(t in live for t in parts[0].split(",") if t):
                 continue
             q = V(*[float(t) for t in parts[1].split(",")])
-            if (q - p).Length < 1e-4:
+            if same_anchor(q, p):
                 return True
     except Exception as _fw_err:
         _fw_log("drawannot.py:has_center_mark", _fw_err)
@@ -339,23 +491,20 @@ def drop_center_mark(view, centre):
     second (drawings-land282). True when one was removed."""
     try:
         d, x, y = D.view_frame(view)
+        centre = _as_parent(view, cosmeticsafe.flat(view, centre), -1)
         p = _model_centre(view) + x * centre.x + y * centre.y
         live = list(getattr(view, "SWCenterMarks", []) or [])
-        rows = list(getattr(view, "SWCenterMarkAnchors", []) or [])
+        rows = mark_rows(view)
         for row in rows:
             parts = row.split("|")
             tags = [t for t in parts[0].split(",") if t] if parts else []
             if len(parts) < 2 or not any(t in live for t in tags):
                 continue
-            if (V(*[float(t) for t in parts[1].split(",")]) - p).Length >= 1e-4:
+            if not same_anchor(V(*[float(t) for t in parts[1].split(",")]), p):
                 continue
-            for t in tags:
-                try:
-                    view.removeCosmeticEdge(t)
-                except Exception as _fw_err:
-                    _fw_log("drawannot.py:drop_center_mark", _fw_err)
+            cosmeticsafe.drop_edges(view, tags)
             view.SWCenterMarks = [t for t in live if t not in tags]
-            view.SWCenterMarkAnchors = [r for r in rows if r is not row]
+            _set_mark_rows(view, [r for r in rows if r is not row])
             return True
     except Exception as _fw_err:
         _fw_log("drawannot.py:drop_center_mark", _fw_err)
@@ -365,49 +514,260 @@ def drop_center_mark(view, centre):
 def follow_center_marks(view):
     """Center marks follow their holes after a model change (SolidWorks): each mark's model point is projected
     again, onto the circle of its radius nearest it; a mark that moved is drawn again there."""
+    if not view.getVisibleEdges():       # while a drawing is opened its model is not there yet
+        return False
+    touched = "Touched" in view.State
     _BATCH[0] += 1                       # the model centre found once for all the marks (35 ms each on a big view)
     try:
-        return _follow_center_marks(view)
+        changed = _follow_center_marks(view)
+        if changed:
+            _measure_marks(view)
+        return changed
     finally:
+        if not touched:
+            view.purgeTouched()
         _BATCH[0] -= 1
         if _BATCH[0] <= 0:
             _BATCH[0] = 0
             _CENTRES.clear()
 
 
+def _measure_marks(view):
+    """The dimensions on center marks measured again: FreeCAD does that when their view is worked out, and the marks went to
+    their holes after it."""
+    for dim in cosmeticsafe.dimensions_on(view, {t for row in mark_rows(view) for t in row.split("|")[0].split(",")}):
+        dim.recompute()
+
+
+def lost_lines(view):
+    """The tags of the view's center marks and centerlines that are shown as lost."""
+    lost = _lost_marks(view)
+    out = {row.split("|")[0] for row in getattr(view, "SWLostLines", None) or ()}
+    return out | {t for row in lost and mark_rows(view) for t in row.split("|")[0].split(",") if row.split("|")[1] in lost}
+
+
+def _line_of_mark(view, tag):
+    try:
+        return view.getCosmeticEdge(tag) if tag else None
+    except ValueError:                  # "edge ... not found"
+        return None
+
+
+def marks_drawn(view):
+    """The lines of the view's center marks are in its picture. After opening a drawing FreeCAD draws the model first, and
+    puts the added lines on it a moment later."""
+    tags = [row.split("|")[0].split(",")[0] for row in getattr(view, "SWCenterMarkAnchors", None) or []]
+    return all(_line_of_mark(view, t) is not None for t in tags if t)
+
+
+def _middle_of_mark(view, tag):
+    line = _line_of_mark(view, tag)
+    return None if line is None else cosmeticsafe.shown(view, V((line.Start.x + line.End.x) / 2, (line.Start.y + line.End.y) / 2, 0))
+
+
+def _new_circles(view, circs):
+    """[(centre, radius)] of those circles that were not there before the last change of the model."""
+    from . import drawmaint
+    known = drawmaint._looked(view)
+    if not known or known["prev"] is None:
+        return []
+    now, before = known["cur"].edges, known["prev"]
+    return [(c, r) for i, c, r in circs if i < len(now) and now[i] not in before]
+
+
+def _circle_of_mark(g, radius, circs, new, marked):
+    """(centre, radius) of the circle that the center mark at g is on now, None when there is none. new: _new_circles, marked:
+    where the view's marks are."""
+    away = lambda c: math.dist((c.x, c.y), (g.x, g.y))
+    same = [c for _i, c, r in circs if abs(r - radius) < 1e-3]
+    near = min(same, key=away, default=None)
+    if near is not None and away(near) < 1e-4:
+        return near, radius
+    unmarked = lambda c: all(math.dist((c.x, c.y), (m.x, m.y)) > 1e-3 for m in marked)
+    free = [c for c, r in new if abs(r - radius) < 1e-3 and unmarked(c)]
+    moved = min(free, key=away, default=None)
+    if moved is not None and (away(moved) < 20.0 or all((c - moved).Length < 1e-3 for c in free)):
+        return moved, radius                    # further than that when it can only be this one
+    sizes = [r for c, r in new if away(c) < 1e-3] or [r for _i, c, r in circs if away(c) < 1e-4]    # (seen before, as after Undo)
+    if sizes:
+        return g, min(sizes, key=lambda r: abs(r - radius))     # the hole has another size
+    near = min(filter(unmarked, same), key=away, default=None)
+    return (near, radius) if near is not None and away(near) < 20.0 else None
+
+
+def _places_of_marks(view, rows, hold):
+    """{number of a row: where in the view its mark belongs}"""
+    out = {}
+    for i, row in enumerate(rows):
+        try:
+            tags, p = row.split("|")[:2]
+            mid = _middle_of_mark(view, tags.split(",")[0])
+            if mid is not None:
+                out[i] = mid if hold else _project_own(view, V(*[float(v) for v in p.split(",")]))
+        except Exception as error:
+            App.Console.PrintLog("FreeCAD: center mark place: %s\n" % error)
+    return out
+
+
+def _circles_of_marks(view, rows, circs, new, marked, hold, lost, but=()):
+    """{number of a row: its _circle_of_mark}. The mark that is nearest to a circle chooses first and one that has lost its own
+    last, or the mark of a hole that is gone takes the hole of another one that has moved. A mark whose hole has a name of
+    FreeCAD's (drawnames.py) goes by that."""
+    from . import drawnames
+    todo, out, by_number = [], {}, {i: (c, r) for i, c, r in circs}
+    for i, row in enumerate(rows):
+        if i in but:
+            continue
+        try:
+            tags, p, radius = row.split("|")[:3]
+            mid, radius = _middle_of_mark(view, tags.split(",")[0]), float(radius)
+            if mid is None or radius <= 0:
+                continue
+            g = mid if hold else _project_own(view, V(*[float(v) for v in p.split(",")]))
+            away = min((math.dist((c.x, c.y), (g.x, g.y)) for _i, c, r in circs if abs(r - radius) < 1e-3), default=1e9)
+            there = drawnames.circle_of_mark(view, row)
+            if there in by_number or there == drawnames.GONE and away > 1e-4:
+                out[i] = by_number.get(there)
+                if out[i] is not None:
+                    marked.append(out[i][0])
+                continue
+            todo.append((p in lost, away, i, g, radius))
+        except Exception as error:
+            App.Console.PrintLog("FreeCAD: center mark follow: %s\n" % error)
+    for _lost, _away, i, g, radius in sorted(todo, key=lambda t: t[:3]):
+        out[i] = _circle_of_mark(g, radius, circs, new, marked)
+        if out[i] is not None:
+            marked.append(out[i][0])
+    if any(hit is None for hit in out.values()):
+        _whole_patterns(view, rows, circs, out, _places_of_marks(view, rows, hold))
+    return out
+
+
+def _whole_patterns(view, rows, circs, out, places):
+    """FreeCAD gives the holes of a pattern one name. When all of them had a mark, and there are as many as before, the marks that
+    found no hole by place and size belong to the holes that have none: the pattern moved and its holes got another size at once."""
+    from . import drawnames
+    of = lambda keys: frozenset((k.split("|")[0], k.split("|")[-1]) for k in keys)       # (feature, line of its sketch)
+    same = lambda a, b: math.dist((a.x, a.y), (b.x, b.y)) < 1e-3
+    marks, holes = {}, {}
+    for i in out:
+        marks.setdefault(of(drawnames.keys_of_mark(view, rows[i])), []).append(i)
+    if not any(name and len(group) > 1 and any(out[i] is None for i in group) for name, group in marks.items()):
+        return
+    for n, c, r in circs:
+        there = holes.setdefault(of(drawnames.keys_of_circle(view, n)), [])
+        if not any(same(c, other) for other, _r in there):          # (the two circles of a countersink are one hole)
+            there.append((c, r))
+    for name, group in marks.items():
+        there = holes.get(name, [])
+        left = [i for i in group if out[i] is None]
+        free = [h for h in there if not any(out[i] is not None and same(out[i][0], h[0]) for i in out)]
+        if not name or not left or len(group) < 2 or len(group) != len(there) or len(left) != len(free):
+            continue
+        at = {i: places[i] for i in left}
+        middle = lambda points: V(sum(p.x for p in points) / len(points), sum(p.y for p in points) / len(points), 0)
+        shift = middle([c for c, _r in free]) - middle(list(at.values()))
+        for _away, i, k in sorted((math.dist((at[i].x + shift.x, at[i].y + shift.y), (c.x, c.y)), i, k)
+                                  for i in left for k, (c, _r) in enumerate(free)):
+            if out[i] is None and free[k] is not None:
+                out[i], free[k] = free[k], None
+
+
+_ON_HOLE = set()        # (document, view, first line of the mark): center marks that were on their circle in this session
+
+
+def _lost_marks(view):
+    """{model point of a center mark, as in its row: the colour it had before its circle went away}"""
+    return dict(row.split("|") for row in getattr(view, "SWLostMarks", []) or [])
+
+
+def _show_lost(view, tags, point, lost, gone):
+    """The mark at point in the colour of a lost dimension (gone), or in its own again."""
+    from . import drawcosmeticfmt, drawmaint
+    if gone == (point in lost):
+        return False
+    colour = drawmaint.dangling_color() if gone else tuple(float(c) for c in lost.pop(point).split(","))
+    with cosmeticsafe.editing(view):
+        for tag in tags:
+            style, weight, own = drawcosmeticfmt.get_format(view, tag)
+            if gone:
+                lost.setdefault(point, "%g,%g,%g" % own)
+            drawcosmeticfmt.set_format(view, tag, (style, weight, colour))
+    return True
+
+
+def _keep_lost(view, lost):
+    rows = sorted("|".join(row) for row in lost.items())
+    if rows != list(getattr(view, "SWLostMarks", []) or []):
+        if "SWLostMarks" not in view.PropertiesList:
+            view.addProperty("App::PropertyStringList", "SWLostMarks", "FreeCAD", "center marks whose circle is gone, and their colour")
+            view.setPropertyStatus("SWLostMarks", ["Hidden"])
+        view.SWLostMarks = rows
+
+
 def _follow_center_marks(view):
-    rows = list(getattr(view, "SWCenterMarkAnchors", []) or [])
+    from . import drawmaint, drawnames, drawslotmark, drawstay
+    rows = mark_rows(view)
     if not rows:
         return False
     circs = circles(view)
-    out, changed = [], False
-    for row in rows:
+    new = _new_circles(view, circs)
+    hold = drawstay.lines_hold(view)
+    marked = [m for m in (_middle_of_mark(view, row.split(",")[0].split("|")[0]) for row in rows) if m is not None]
+    out, changed, lost, names, went = [], False, _lost_marks(view), {}, {}
+    with drawmaint.one_look():                  # (read before a mark is drawn anew: that takes the view's lines away for a moment)
+        slots = drawslotmark.follow(view, rows, circs, _places_of_marks(view, rows, hold))
+        turns = {i: drawslotmark.turned(view, rows[i], s) for i, s in slots.items()}
+        hits = _circles_of_marks(view, rows, circs, new, marked, hold, lost, slots)
+        hits.update({i: s and s[1:3] for i, s in slots.items()})
+        for i, hit in hits.items():
+            edge = slots[i][0][0] if slots.get(i) else next((n for n, c, r in circs if hit is not None and abs(r - hit[1]) < 1e-3 and
+                         math.dist((c.x, c.y), (hit[0].x, hit[0].y)) < 1e-3), None)
+            names[i] = edge is not None and drawnames.keys_of_circle(view, edge) or drawnames.keys_of_mark(view, rows[i])
+        gone = {i for i, row in enumerate(rows) if hits.get(i) is None and drawnames.circle_of_mark(view, row) == drawnames.GONE}
+    for i, row in enumerate(rows):
         try:
             tags, p, radius, size, ext, gap, angle, font = row.split("|")
             tags = [t for t in tags.split(",") if t]
+            point, key = p, (view.Document.Name, view.Name, tags[0] if tags else "")
             p = V(*[float(v) for v in p.split(",")])
-            radius = float(radius)
-            g = _project(view, p)
-            best = min((c for _i, c, r in circs if abs(r - radius) < 1e-3),
-                       key=lambda c: (c - g).Length, default=None) if radius > 0 else None
-            if best is not None and (best - g).Length < 20.0:
-                g = best
-            old = view.getCosmeticEdge(tags[0]) if tags else None
-            if old is None:
+            radius = was = float(radius)
+            turn = turns.get(i, 0.0)
+            if turn:
+                angle = "%.6g" % (float(angle) + turn)
+                row = "|".join(row.split("|")[:6] + [angle, font])
+            mid = _middle_of_mark(view, tags[0] if tags else "")
+            if mid is None:
                 out.append(row)
                 continue
-            mid = V((old.Start.x + old.End.x) / 2, (old.Start.y + old.End.y) / 2, 0)
-            if (mid - g).Length < 1e-4:
+            stored = _project_own(view, p)
+            g = mid if hold else stored
+            hit = hits.get(i)
+            if hit is not None:
+                g, radius = hit
+                _ON_HOLE.add(key)
+            if hit is not None or key in _ON_HOLE or i in gone:
+                changed |= _show_lost(view, tags, point, lost, hit is None)
+            at = p + _anchor(view, g) - _anchor(view, stored)       # (how deep it lies counts when the view shows another side)
+            if not same_anchor(p, at) or radius != was:
+                row = "|".join([",".join(tags), "%.9g,%.9g,%.9g" % (at.x, at.y, at.z), "%.6g" % radius] + row.split("|")[3:])
+                if point in lost:
+                    lost[row.split("|")[1]] = lost.pop(point)
+            if i in slots:
+                went[i] = mid, V(g.x, g.y, 0)
+            if (mid - g).Length < 1e-4 and radius == was and not turn:
                 out.append(row)
                 continue
-            for t in tags:
-                try:
-                    view.removeCosmeticEdge(t)
-                except Exception as _fw_err:
-                    _fw_log("drawannot.py:262", _fw_err)
+            lines = _mark_lines(view, cosmeticsafe.flat(view, g), radius, float(size), bool(int(ext)), float(gap), float(angle))
+            now = relined(view, tags, lines)
+            if now is not None:
+                out.append("|".join([",".join(now)] + row.split("|")[1:]))
+                changed = True
+                continue
+            cosmeticsafe.drop_edges(view, tags)
             kept = [t for t in (getattr(view, "SWCenterMarks", []) or []) if t not in tags]
             view.SWCenterMarks = kept
-            view.SWCenterMarkAnchors = out + rows[rows.index(row) + 1:]
+            _set_mark_rows(view, out + rows[i + 1:])
             center_mark(view, V(g.x, g.y, 0), radius, float(size), bool(int(ext)), float(gap), float(angle), bool(int(font)))
             new_rows = list(view.SWCenterMarkAnchors)
             out.append(new_rows[-1])
@@ -415,13 +775,18 @@ def _follow_center_marks(view):
         except Exception as error:
             App.Console.PrintLog("FreeCAD: center mark follow: %s\n" % error)
             out.append(row)
-    if changed:
-        view.SWCenterMarkAnchors = out
+    if changed or out != rows:
+        _set_mark_rows(view, out)
+    for i, keys in names.items():
+        drawnames.remember_mark(view, out[i], keys)
+    drawslotmark.keep(view, {i: (rows[i], out[i]) for i in slots}, slots, went)
+    _keep_lost(view, lost)
+    drawstay.lines_are_right(view)
     return changed
 
 
 def connection_line(view, a, b):
-    tag = _styled(view, view.makeCosmeticLine(V(a.x, a.y, 0), V(b.x, b.y, 0)))
+    tag = _styled(view, cosmeticsafe.line(view, V(a.x, a.y, 0), V(b.x, b.y, 0)))
     _keep(view, "SWCenterMarks", [tag])
     return tag
 
@@ -433,7 +798,7 @@ def pattern_circle(view, centres):
     found = _circle_through(centres)
     if found is None:
         return None
-    tag = _styled(view, view.makeCosmeticCircle(*found))
+    tag = _styled(view, cosmeticsafe.circle(view, *found))
     _keep(view, "SWCenterMarks", [tag])
     return found
 
@@ -447,6 +812,24 @@ def _circle_through(centres):
         return None
     x, y = centre
     return V(x, y, 0), math.hypot(a[0] - x, a[1] - y)
+
+
+def mark_picked(view, picked, circular=False):
+    """Center marks on the circles [(index, centre, radius)] of view; circular: joined as the Circular set of the Center Mark
+    page, with the circle through them, a radial line to each and a mark in the middle. False when they lie on no circle."""
+    through = _circle_through([c for _i, c, _r in picked]) if circular else None
+    if circular and through is None:
+        return False
+    for _i, centre, radius in picked:
+        if not has_center_mark(view, centre):
+            center_mark(view, centre, radius)
+    if circular:
+        pattern_circle(view, [c for _i, c, _r in picked])
+        if not has_center_mark(view, through[0]):
+            center_mark(view, through[0], 0.0, extended=False)
+        for _i, centre, _r in picked:
+            connection_line(view, through[0], centre)
+    return True
 
 
 def marked(view, centre):
@@ -614,7 +997,7 @@ class CenterMarkPanel(D._Panel):
                 return
             mid, r = got
             if self.circ_lines.isChecked():
-                tag = _styled(view, view.makeCosmeticCircle(V(mid.x, mid.y, 0), r))
+                tag = _styled(view, cosmeticsafe.circle(view, V(mid.x, mid.y, 0), r))
                 _keep(view, "SWCenterMarks", [tag])
             if self.base_mark.isChecked():
                 center_mark(view, mid, 0.0, self.size.value(), False, angle=self.angle.value(), font=self.font.isChecked())
@@ -674,7 +1057,8 @@ def centerline(view, a1, b1, a2, b2, over=None):
     mid = (a1 + b1 + a2 + b2) * 0.25
     ts = [d.dot(p - mid) for p in (a1, b1, a2, b2)]
     t0, t1 = min(ts) - over / k, max(ts) + over / k
-    tag = _styled(view, view.makeCosmeticLine(mid + d * t0, mid + d * t1))
+    tag = _styled(view, cosmeticsafe.line(view, mid + d * t0, mid + d * t1))
+    drawlinefollow.picked(tag)
     _keep(view, "SWCenterlines", [tag])
     return tag
 
@@ -695,7 +1079,7 @@ def _auto_centerlines(view, over=None):
     axes = []          # [direction, point on it, lo, hi] of each axis line in the view
     for o in DV.source_shapes(view):
         try:
-            faces = o.Shape.Faces
+            faces = shown_shape(o).Faces
         except Exception:
             continue
         for f in faces:
@@ -736,14 +1120,30 @@ def _auto_centerlines(view, over=None):
             else:
                 merged.append([lo, hi])
         for lo, hi in merged:
-            a, b = p0 + d * (lo - over / k), p0 + d * (hi + over / k)
+            within = _to_its_circle(view, p0, d, lo - over / k, hi + over / k)
+            if within is None:
+                continue
+            a, b = (p0 + d * t for t in within)
             if (round(a.x, 3), round(a.y, 3), round(b.x, 3), round(b.y, 3)) in have or \
                     (round(b.x, 3), round(b.y, 3), round(a.x, 3), round(a.y, 3)) in have:
                 continue
-            tag = _styled(view, view.makeCosmeticLine(a, b))
+            tag = _styled(view, cosmeticsafe.line(view, a, b))
             _keep(view, "SWCenterlines", [tag])
             tags.append(tag)
     return tags
+
+
+def _to_its_circle(view, p, d, lo, hi):
+    """(from, to) of the line p + d * t that a detail view shows: up to its circle. None when it runs beside the circle. As it is
+    in any other view."""
+    if view.TypeId != "TechDraw::DrawViewDetail":
+        return lo, hi
+    middle = -(p.x * d.x + p.y * d.y)                   # (the view's zero is the middle of the circle)
+    half = float(view.Radius) ** 2 - (p.x * d.y - p.y * d.x) ** 2
+    if half <= 0:
+        return None
+    lo, hi = max(lo, middle - half ** 0.5), min(hi, middle + half ** 0.5)
+    return (lo, hi) if hi - lo > 1e-3 else None
 
 
 def _centerline_ends(view):
@@ -751,7 +1151,7 @@ def _centerline_ends(view):
     for t in list(getattr(view, "SWCenterlines", []) or []):
         try:
             ce = view.getCosmeticEdge(t)
-            out.append((ce.Start, ce.End))
+            out.append((cosmeticsafe.shown(view, ce.Start), cosmeticsafe.shown(view, ce.End)))
         except Exception as _fw_err:
             _fw_log("drawannot.py:600", _fw_err)
     return out
@@ -776,7 +1176,7 @@ class CenterlinePanel(D._Panel):
         self.first = None
 
     def sheet_click(self, p):
-        view = DV.view_at(self.page, p)
+        view = DV.any_view_at(self.page, p)
         if view is not None and self.auto.isChecked():
             tags = auto_centerlines(view)
             self.doc.recompute()
@@ -841,14 +1241,20 @@ def dimension(page, view, kind, refs, at=None, fmt=None, *, refs3d=()):
     return dim
 
 
+def _project_own(view, p):
+    """_project for a point as a source's own Shape has it, without the place of the group that stands in."""
+    return cosmeticsafe.shown(view, _as_parent(view, view.projectPoint(p) - view.projectPoint(_model_centre(view))))
+
+
 def _project0(view, p):
     return _project(view, p)
 
 
 def _project(view, p):
-    """3D model point -> view geometry (unscaled, centred)."""
-    q = view.projectPoint(p) - view.projectPoint(_model_centre(view))
-    return V(q.x, q.y, 0)
+    """A 3D point of the document -> view geometry (unscaled, centred, turned with the view as its edges are)."""
+    from . import breakkeep
+    q = view.projectPoint(p) - view.projectPoint(_shown_middle(view))
+    return breakkeep.broken(view, cosmeticsafe.shown(view, _as_parent(view, q)))
 
 
 def _vertex_near(view, q, verts, tol=1e-3):
@@ -911,6 +1317,9 @@ def model_sketches(view, hidden=True):
     return out
 
 
+HOLE_OWNERS = []        # f(view, centre, radius) -> what another hole feature calls the hole behind that circle
+
+
 def part_of_hole(view, c, r, others, *, measurements=None):
     """True for a circle that is the counterbore / countersink rim of a hole whose drill circle (a smaller
     circle on its centre, of the same hole feature) is among others: SolidWorks calls such a hole out once."""
@@ -920,10 +1329,17 @@ def part_of_hole(view, c, r, others, *, measurements=None):
     try:
         lookup = measurements.owner if measurements is not None else lambda c, r: wizard_hole(view, c, r)
         h = lookup(c, r)
+        if h is None:
+            for owner in HOLE_OWNERS:
+                a = owner(view, c, r)
+                if a is not None:
+                    return any(owner(view, c, rr) == a for rr in smaller)
         if h is None:       # extapps109: the rim of a hole an assembly feature made
             from . import asmholecallout as AH
-            a = AH.owner(view, c, r, D, DV)
-            return a is not None and any(AH.owner(view, c, rr, D, DV) is a for rr in smaller)
+            line = measurements.line(c) if measurements is not None else _hole_axis(view, c)
+            made = measurements.made() if measurements is not None else AH.Holes(view)
+            a = AH.owner(view, *line, r, made)
+            return a is not None and any(AH.owner(view, *line, rr, made) is a for rr in smaller)
         return h is not None and any(lookup(c, rr) is h for rr in smaller)
     except Exception as _fw_err:
         _fw_log("drawannot.py:754", _fw_err)
@@ -931,23 +1347,24 @@ def part_of_hole(view, c, r, others, *, measurements=None):
 
 
 def hole_callouts(page, views, eliminate_duplicates=True):
-    """Model Items' Hole callouts: a callout on each hole size seen end on in a view (SolidWorks: once per
-    hole size with Eliminate duplicates on)."""
+    """Model Items' Hole callouts: a callout on each hole seen end on in a view (SolidWorks: once per kind of
+    hole with Eliminate duplicates on; two holes of one drill with another head or depth are two kinds)."""
     made, seen = [], set()
     for view in views:
         k = DV.view_scale(view)
-        done = []
-        every = [(c, r) for _i, c, r in circles(view)]
-        for i, c, r in circles(view):
-            key = round(r, 4)
-            if part_of_hole(view, c, r, every):
+        done, found = [], HoleMeasurements(view)
+        rims = hole_rims(view)
+        every = [(c, r) for _i, c, r in rims]
+        for i, c, r in rims:
+            if part_of_hole(view, c, r, every, measurements=found):
                 continue
             if any(abs(c.x - q.x) < 1e-6 and abs(c.y - q.y) < 1e-6 and abs(rr - r) < 1e-6 for q, rr in done):
                 continue
             done.append((c, r))
+            text = hole_text(view, c, r, measurements=found)
+            key = (round(r, 4), re.sub(r"^\d+X ", "", text))
             if eliminate_duplicates and key in seen:
                 continue
-            text = hole_text(view, c, r)
             if text == "\u2300%.2w" and not _is_hole_circle(view, c, r):
                 continue
             if text == "\u2300%.2w" and _not_hole(view, c, r):
@@ -971,11 +1388,10 @@ def _is_hole_circle(view, c, r):
 
 def _not_hole(view, c, r):
     """The circle is the rim of an outer cylinder (a boss or a shaft), not of a hole."""
-    d, x, y = D.view_frame(view)
-    c3 = DV.model_centre(view) + x * c.x + y * c.y
+    c3, d = _hole_axis(view, c)
     for o in DV.source_shapes(view):
         try:
-            faces = o.Shape.Faces
+            faces = shown_shape(o).Faces
         except Exception:
             continue
         for f in faces:
@@ -995,7 +1411,7 @@ def origin_marks(page, views):
     for view in views:
         try:
             g = _project(view, V(0, 0, 0))
-            tag = view.makeCosmeticVertex(V(g.x, g.y, 0))
+            tag = cosmeticsafe.point(view, V(g.x, g.y, 0))
             made.append((view, tag))
         except Exception:
             continue
@@ -1026,13 +1442,15 @@ def _standard(page):
 # SolidWorks section views show a cosmetic thread as the cut leaves it: a thread the cut opens is drawn with solid
 # thin lines (the hatch already stops at the modelled minor diameter), a thread wholly in the removed part is gone,
 # and a hole thread wholly behind the cut, which is hidden, is not shown (section views show no hidden lines).
-# Off (as shipped): a section view draws its threads as any other view does.
-SECTION_THREADS = False
+# Off: a section view draws its threads as any other view does.
+SECTION_THREADS = True
 
 
 def section_plane(view):
     """(origin, normal) of a plain section view's cutting plane (the kept material lies opposite the normal), or
-    None for any other view (aligned and offset sections included)."""
+    None for any other view (aligned and offset sections included). A detail view shows its parent's cut."""
+    if getattr(view, "TypeId", "") == "TechDraw::DrawViewDetail":
+        view = view.BaseView
     if getattr(view, "TypeId", "") != "TechDraw::DrawViewSection":
         return None
     try:
@@ -1064,20 +1482,80 @@ def section_thread(view, c, ax, R, L, inside):
     return 1                                    # the cut opens it
 
 
+def thread_places(view):
+    """{thread: the placements the view shows its body at} of the cosmetic threads of the view's model."""
+    from . import asmthreads, drawviewbodies, holespec, holethreads
+    bodies, cut, places, looked = {}, {}, {}, {}
+    for source in DV.whole_shapes(view):
+        if source.TypeId.startswith("PartDesign::"):
+            body = source if source.TypeId == "PartDesign::Body" else source.getParentGeoFeatureGroup()
+            if body is not None:
+                bodies.setdefault(body, []).append(holespec._plane(drawviewbodies.whole(body)))
+        else:
+            whole, some, _assemblies = _shown_parts(source, view)
+            for part, at in whole.items():
+                bodies.setdefault(part, []).extend(at)
+            for comp, at in some.items():
+                cut.setdefault(comp, []).extend(at)
+    for body, at in bodies.items():
+        for o in holethreads.every(body.Group):
+            places[o] = at if drawviewbodies.shows_thread(body, o, at) else []
+    for comp, at in cut.items():        # a part that a hole of its assembly cuts: its own threads and those of that hole
+        for _name, _line, o in asmthreads.in_component(comp, looked=looked):
+            places[o] = places.get(o, []) + at
+    if not bodies and not cut:
+        # A shape made for the view (a cut, a slice): its model is the document it comes from.
+        for o in holethreads.every(_model_objects(view)):
+            body = o.getParentGeoFeatureGroup()
+            places[o] = [holespec._plane(body) if body is not None else App.Placement()]
+    return places
+
+
+def shown_threads(view, only=None):
+    """(cosmetic thread, its ThreadInfo) for each place the view shows it at, in the document's coordinates.
+    (ThreadInfo itself is in its body's.)"""
+    import json
+    mirrors = DV.mirrors_of(view)
+    for o, places in thread_places(view).items():
+        if only is not None and o not in only:
+            continue
+        for at in places:
+            try:
+                t = json.loads(o.ThreadInfo)
+                centre = at.multVec(V(*t["centre"]))
+                end = DV.across(mirrors, centre + at.Rotation.multVec(V(*t["direction"])))
+                centre = DV.across(mirrors, centre)
+                t["centre"], t["direction"] = list(centre), list(end - centre)
+            except Exception as _fw_err:
+                _fw_log("drawannot.py:shown_threads", _fw_err)
+                continue
+            yield o, t
+
+
+def _in_detail(view, a, b):
+    """The part of the line from a to b (view geometry) that detail view view shows: inside its circle, None when nothing is."""
+    r, way = float(view.Radius), b - a
+    k, half = way.dot(way), way.dot(a)
+    root = half * half - k * (a.dot(a) - r * r)
+    if root <= 0 or k < 1e-12:
+        return None
+    t0, t1 = (max(0.0, min(1.0, (-half + s * math.sqrt(root)) / k)) for s in (-1, 1))
+    return (a + way * t0, a + way * t1) if (t1 - t0) * math.sqrt(k) > 1e-6 else None
+
+
 def cosmetic_threads(page, views, only=None):
     """Model Items' Cosmetic threads: each cosmetic thread of the model in the views. Seen end on, a thin circle
     at the thread's other diameter (minor on a shaft, major in a hole); seen from the side, the two thread lines
     along its length and the line where it ends (dashed for a hole, which is hidden)."""
-    import json
     made = []
     for view in views:
         d, x, y = D.view_frame(view)
-        for o in _model_objects(view):
-            info = getattr(o, "ThreadInfo", "")
-            if not info or (only is not None and o not in only):
-                continue
+        middle = _shown_centre(view)
+        sheet = lambda p: shown_point(view, p, middle)
+        rings = set()              # taps from both sides of a hole are one circle end on
+        detail = view.TypeId == "TechDraw::DrawViewDetail"
+        for o, t in shown_threads(view, only):
             try:
-                t = json.loads(info)
                 c = V(*t["centre"])
                 ax = V(*t["direction"])
                 ro, R, L = float(t["other"]), float(t["radius"]), float(t["length"])
@@ -1094,25 +1572,30 @@ def cosmetic_threads(page, views, only=None):
                     style = seen
             try:
                 if abs(abs(ax.dot(d)) - 1) < 1e-6:
-                    g = _project(view, c)
+                    g = sheet(c)
+                    ring = (round(g.x, 3), round(g.y, 3), round(ro, 3))
+                    if ring in rings or detail and g.Length > float(view.Radius):
+                        continue
+                    rings.add(ring)
                     tag = None
                     if _standard(page) != "ANSI":
                         # ISO 6410, as SolidWorks draws it for ISO, DIN, JIS, BSI, GOST and GB: a thin 3/4 circle,
                         # its open quarter at the upper right (drawings-land275)
-                        tag = view.makeCosmeticCircleArc(V(g.x, g.y, 0), ro, 90.0, 360.0)
+                        tag = cosmeticsafe.arc(view, g, ro, 90.0, 360.0)
                     if not tag:
-                        tag = view.makeCosmeticCircle(V(g.x, g.y, 0), ro)
+                        tag = cosmeticsafe.circle(view, g, ro)
                     tags.append(_styled(view, tag, 1))
                 elif abs(ax.dot(d)) < 1e-6:
                     side = d.cross(ax)
                     side.normalize()
-                    for sgn in (1, -1):
-                        a = _project(view, c + side * (sgn * ro))
-                        b = _project(view, c + side * (sgn * ro) + ax * L)
-                        tags.append(_styled(view, view.makeCosmeticLine(V(a.x, a.y, 0), V(b.x, b.y, 0)), style))
-                    a = _project(view, c + ax * L + side * R)
-                    b = _project(view, c + ax * L - side * R)
-                    tags.append(_styled(view, view.makeCosmeticLine(V(a.x, a.y, 0), V(b.x, b.y, 0)), style))
+                    far = c + ax * L
+                    for a, b in ((c + side * ro, far + side * ro), (c - side * ro, far - side * ro),
+                                 (far + side * R, far - side * R)):
+                        ends = (sheet(a), sheet(b))
+                        if detail:
+                            ends = _in_detail(view, *ends)
+                        if ends:
+                            tags.append(_styled(view, cosmeticsafe.line(view, *ends), style))
             except Exception:
                 continue
             if tags:
@@ -1144,7 +1627,7 @@ def plane_traces(page, views):
                 continue
             u = u * (1.0 / u.Length)
             try:
-                tag = _styled(view, view.makeCosmeticLine(g0 - u * half, g0 + u * half), PHANTOM_STYLE)
+                tag = _styled(view, cosmeticsafe.line(view, g0 - u * half, g0 + u * half), PHANTOM_STYLE)
             except Exception:
                 continue
             _keep(view, "SWPlaneTraces", [tag])
@@ -1157,7 +1640,7 @@ def datum_points(page, views):
     made = []
     for view in views:
         for o in _model_objects(view):
-            if o.TypeId not in ("PartDesign::Point", "Part::DatumPoint"):
+            if o.TypeId not in ("PartDesign::Point", "Part::DatumPoint") or o.Name.startswith("HoleAnchor"):
                 continue
             pl = o.getGlobalPlacement() if hasattr(o, "getGlobalPlacement") else o.Placement
             g = _project(view, pl.Base)
@@ -1172,24 +1655,25 @@ def instance_counts(page, views):
         x0, y0 = D.view_position(view)
         k = DV.view_scale(view)
         for o in _model_objects(view):
-            if o.TypeId not in ("PartDesign::LinearPattern", "PartDesign::PolarPattern", "PartDesign::MultiTransform"):
+            own = getattr(o, "SWStyleKind", "") in ("LinearPattern", "CircularPattern", "CurveDrivenPattern")
+            if not own and o.TypeId not in ("PartDesign::LinearPattern", "PartDesign::PolarPattern", "PartDesign::MultiTransform"):
                 continue
-            n = int(getattr(o, "Occurrences", 0) or 0)
+            n = int(getattr(o, ("Count1" if hasattr(o, "Count1") else "Count") if own else "Occurrences", 0) or 0)
             if o.TypeId == "PartDesign::MultiTransform":
                 n = 1
                 for t in getattr(o, "Transformations", []) or []:
                     n *= max(1, int(getattr(t, "Occurrences", 1) or 1))
             if n < 2:
                 continue
-            src = (getattr(o, "Originals", None) or [None])[0]
+            src = (getattr(o, "Features" if own else "Originals", None) or [None])[0]
             try:
                 bb = (src.AddSubShape if src is not None else o.Shape).BoundBox
-                g = _project(view, bb.Center)
+                g = _project(view, _above(o).multVec(bb.Center))
             except Exception:
                 g = V(0, 0, 0)
             at = (x0 + g.x * k + 6.0, y0 + g.y * k + 6.0)
             text = "%dX" % n
-            body, reach = note_svg(text, at)
+            body, reach = note_svg(text, at, doc=page.Document)
             s = svg_symbol(page, "Note", body, reach, at, "Note%d" % _count(page.Document, "Note"), "Note")
             s.addProperty("App::PropertyString", "SWText", "FreeCAD", "note text")
             s.SWText = text
@@ -1222,7 +1706,8 @@ def _pmi_elements(o):
     for obj, subs in getattr(o, "References", None) or []:
         for s in (subs if isinstance(subs, (list, tuple)) else [subs]):
             try:
-                out.append(obj.Shape.getElement(s.split(".")[-1]) if s else obj.Shape)
+                shape = shown_shape(obj)
+                out.append(shape.getElement(s.split(".")[-1]) if s else shape)
             except Exception as _fw_err:
                 _fw_log("drawannot.py:960", _fw_err)
     return out
@@ -1438,7 +1923,7 @@ def pmi_items(page, views, kinds, eliminate_duplicates=True):
             s.addProperty("App::PropertyStringList", "SWCells", "FreeCAD", "feature control frame cells")
             s.SWCells = cells
         else:
-            body, reach = note_svg(text, at, tip, border="Box" if kind.startswith("Basic") else "None")
+            body, reach = note_svg(text, at, tip, border="Box" if kind.startswith("Basic") else "None", doc=page.Document)
             s = svg_symbol(page, "Note", body, reach, at, "Note%d" % _count(page.Document, "Note"), "Note")
             s.addProperty("App::PropertyString", "SWText", "FreeCAD", "note text")
             s.SWText = text
@@ -1531,7 +2016,7 @@ def model_notes(page, views, eliminate_duplicates=True):
             continue
         view = next(v for v in views if o in _model_objects(v))
         at = _sheet(view, src[1])
-        body, reach = note_svg(src[0], at)
+        body, reach = note_svg(src[0], at, doc=page.Document)
         s = svg_symbol(page, "Note", body, reach, at, "Note%d" % _count(page.Document, "Note"), "Note")
         s.addProperty("App::PropertyString", "SWText", "FreeCAD", "note text")
         s.SWText = src[0]
@@ -1612,7 +2097,7 @@ def model_welds(page, views, eliminate_duplicates=True):
         if key in seen:
             continue
         try:
-            centre = o.Shape.BoundBox.Center if not o.Shape.isNull() else None
+            centre = shown_shape(o).BoundBox.Center if not o.Shape.isNull() else None
         except Exception:
             centre = None
         if centre is None:
@@ -1623,7 +2108,7 @@ def model_welds(page, views, eliminate_duplicates=True):
         text = o.SymbolText or "Weld"
         body, reach = model_weld_svg(o, at, tip)
         if not body:
-            body, reach = note_svg(text, at, tip)
+            body, reach = note_svg(text, at, tip, doc=page.Document)
         s = svg_symbol(page, "WeldSymbol", body, reach, at, "Weld Symbol%d" % _count(page.Document, "WeldSymbol"),
                        "WeldSymbol")
         s.addProperty("App::PropertyString", "SWModelItemKey", "FreeCAD", "model item it came from")
@@ -1641,7 +2126,8 @@ def model_welds(page, views, eliminate_duplicates=True):
 
 def drop_lost_weld_symbols(doc):
     """SolidWorks: a weld symbol that came from the model (Model Items > Welds) goes when its weld bead is deleted.
-    Only when the bead's part is open (a closed part says nothing). Returns the symbols taken away."""
+    Only when the bead's part is open whole (a closed part says nothing). Returns the symbols taken away."""
+    from . import drawmodeldocs
     gone = []
     syms = [o for o in doc.Objects if str(getattr(o, "SWModelItemKey", "")).startswith("weld:")]
     if not syms:
@@ -1657,7 +2143,7 @@ def drop_lost_weld_symbols(doc):
                         docs.append(o.Document)
             except Exception as _fw_err:
                 _fw_log("drawannot.py:1142", _fw_err)
-    if not docs:
+    if not docs or any(drawmodeldocs.in_part(d) for d in docs):
         return gone
     for s in syms:
         name = s.SWModelItemKey[len("weld:"):]
@@ -1716,12 +2202,7 @@ def _wizard_radii(view):
                 _fw_log("drawannot.py:1199", _fw_err)
     try:        # extapps109: the holes of assembly features too
         from . import asmholecallout
-        docs = []
-        for o in DV.source_shapes(view):
-            if o.Document not in docs:
-                docs.append(o.Document)
-        for doc in docs:
-            out += asmholecallout.radii(doc)
+        out += asmholecallout.radii(view)
     except Exception as _fw_err:
         _fw_log("drawannot.py:asmholes", _fw_err)
     return out
@@ -1776,7 +2257,7 @@ def hole_locations(page, views, eliminate_duplicates=True):
         for o in _model_objects(view):
             if o.TypeId == "PartDesign::Hole":
                 try:
-                    own += [_project(view, x.Point) for x in o.Shape.Vertexes]
+                    own += [_project(view, x.Point) for x in shown_shape(o).Vertexes]
                 except Exception as _fw_err:
                     _fw_log("drawannot.py:1254", _fw_err)
         if own:
@@ -1820,7 +2301,7 @@ def _trace(view, shape, style=1):
         g = [_project(view, p) for p in pts]
         for a, b in zip(g, g[1:]):
             if (b - a).Length > 1e-6:
-                tags.append(_styled(view, view.makeCosmeticLine(V(a.x, a.y, 0), V(b.x, b.y, 0)), style))
+                tags.append(_styled(view, cosmeticsafe.line(view, V(a.x, a.y, 0), V(b.x, b.y, 0)), style))
     return tags
 
 
@@ -1834,7 +2315,7 @@ def model_curves(page, views, kind="Curves"):
             if o.TypeId in SKIP_CURVE_TYPES or not getattr(o, "Visibility", True):
                 continue
             try:
-                shape = o.Shape
+                shape = shown_shape(o)
             except Exception:
                 continue
             if shape is None or shape.isNull():
@@ -1954,7 +2435,7 @@ def model_items(page, views=None, eliminate_duplicates=True, marked=True, not_ma
                 continue
             unmarked = set(getattr(sk, "FWNotForDrawing", []) or [])
             for ci, c in enumerate(sk.Constraints):
-                if c.Type not in ("Distance", "DistanceX", "DistanceY", "Radius", "Diameter"):
+                if c.Type not in ("Distance", "DistanceX", "DistanceY", "Radius", "Diameter") or getattr(c, "InVirtualSpace", False):     # hidden: not a model item
                     continue
                 # a driving dimension whose Mark For Drawing was unticked comes in as not marked (reviewer 11-19)
                 is_marked = c.Driving and (c.Name or "#%d" % ci) not in unmarked
@@ -2057,7 +2538,11 @@ def _sketch_display(sk, ci, c, dim):
         if key + ":ShowParentheses" in flags:
             f = dim.FormatSpec or "%.2f"
             if not (f.startswith("(") and f.endswith(")")):
-                dim.FormatSpec = "(%s)" % f
+                from . import drawdimpm
+                if drawdimpm.ours(dim):
+                    drawdimpm.edit_options(dim, {"parens": True})
+                else:
+                    dim.FormatSpec = "(%s)" % f
         if key + ":ShowAsInspection" in flags:
             if not hasattr(dim, "FWInspection"):
                 dim.addProperty("App::PropertyBool", "FWInspection", "FreeCAD", "Show as Inspection")
@@ -2071,8 +2556,8 @@ DEPTH_FEATURES = ("PartDesign::Pad", "PartDesign::Pocket")
 
 # Model Items, Source = Selected feature: the edge clicked in a view picks the model feature that made it, and only
 # that feature's dimensions come into the view (its sketch's, its depth, its pattern spacing, its fillet radius), as
-# SolidWorks does. Off (as shipped): a click in a view brings in the whole model's dimensions there, as before.
-FEATURE_PICK = False
+# SolidWorks does. Off: a click in a view brings in the whole model's dimensions there, as before.
+FEATURE_PICK = True
 
 _ONLY_FEATURES = []         # while a picked feature's items come in: [the set of features]
 
@@ -2369,8 +2854,8 @@ def _size_items(page, views, seen, eliminate_duplicates):
             dim = None
             try:
                 for q in (a, b):
-                    tags.append(view.makeCosmeticVertex(V(q.x, q.y, 0)))
-                view.Document.recompute([view])
+                    tags.append(cosmeticsafe.point(view, V(q.x, q.y, 0)))
+                cosmeticsafe.redrawn(view)
                 verts = vertices(view)
                 ra, rb = _vertex_near(view, a, verts, 1e-4), _vertex_near(view, b, verts, 1e-4)
                 if ra and rb and ra != rb:
@@ -2384,15 +2869,12 @@ def _size_items(page, views, seen, eliminate_duplicates):
                 _fw_log("drawannot.py:size item", _fw_err)
                 dim = None
             if dim is None:
-                for t in tags:
-                    try:
-                        view.removeCosmeticVertex(t)
-                    except Exception as _fw_err:
-                        _fw_log("drawannot.py:size item drop", _fw_err)
+                cosmeticsafe.drop_vertices(view, tags)
                 continue
             if prefix:
                 try:
-                    dim.FormatSpec = prefix + (dim.FormatSpec or "%.2f")
+                    from . import drawdimpm
+                    drawdimpm.retext(dim, lambda text: prefix + text)
                 except Exception as _fw_err:
                     _fw_log("drawannot.py:size prefix", _fw_err)
             seen.add(key)
@@ -2530,7 +3012,7 @@ def _depth_item(page, view, f, sk, L, second, verts, d, x, y):
     if abs(n.dot(d)) > 1e-6:
         return None                     # seen along the extrusion: no depth to show
     try:
-        pts = [vx.Point for vx in sk.Shape.Vertexes]
+        pts = [vx.Point for vx in shown_shape(getattr(sk, "_sk", sk)).Vertexes]
     except Exception:
         pts = []
     pl = getattr(sk, "_pl", None)
@@ -2636,18 +3118,14 @@ def _one_item(page, view, sk, c, verts, x, y):
         # view, so a point of ours marks it there, as SolidWorks shows the dimension to the centreline
         q = q1 if r1 is None else q2
         try:
-            tags.append(view.makeCosmeticVertex(V(q.x, q.y, 0)))
-            view.Document.recompute([view])
+            tags.append(cosmeticsafe.point(view, V(q.x, q.y, 0)))
+            cosmeticsafe.redrawn(view)
             ref = _vertex_near(view, q, vertices(view), 1e-4)
             r1, r2 = (ref, r2) if r1 is None else (r1, ref)
         except Exception as _fw_err:
             _fw_log("drawannot.py:axis point", _fw_err)
     if r1 is None or r2 is None or r1 == r2:
-        for t in tags:
-            try:
-                view.removeCosmeticVertex(t)
-            except Exception as _fw_err:
-                _fw_log("drawannot.py:axis point drop", _fw_err)
+        cosmeticsafe.drop_vertices(view, tags)
         return None
     mx, my = (q1.x + q2.x) / 2 * k, (q1.y + q2.y) / 2 * k
     off = 8.0
@@ -2699,9 +3177,11 @@ def move_dimension(dim, target, at=None, copy=False):
                    ((src.Direction, target.Direction), (src.XDirection, target.XDirection)))
         if same:
             new = dimension(page, target, dim.Type, [r for _v, r in refs])
+            from . import breakkeep
+            own = dict(zip(("FormatSpec", "Arbitrary"), breakkeep.own_text(dim)))
             for prop in ("FormatSpec", "Arbitrary", "OverTolerance", "UnderTolerance", "EqualTolerance"):
                 try:
-                    setattr(new, prop, getattr(dim, prop))
+                    setattr(new, prop, own.get(prop, getattr(dim, prop)))
                 except Exception as _fw_err:
                     _fw_log("drawannot.py:1726", _fw_err)
     if new is None:
@@ -2762,6 +3242,8 @@ class ModelItemsPanel(D._Panel):
                  ("Curves", "SWModelItemsCurves"))
 
     def build(self):
+        from . import drawmodeldocs
+        drawmodeldocs.load_whole(self.doc)          # a reopened drawing has its parts without threads, beads, notes
         self.say("Please select the type of model item you want to insert from the Dimensions, Annotations, or "
                  "Reference Geometry group boxes. Then graphically select a feature in the drawing view you wish to "
                  "insert model items into.")
@@ -3033,98 +3515,305 @@ def part_styled(made):
 
 
 # --------------------------------------------------------------------------- Hole Callout
+def shown_shape(o):
+    """o's shape where a view shows it, in the document's coordinates.
+
+    o.Shape is in the coordinates of the body or the group o stands in. TechDraw puts their placements on it too,
+    but shows a link, a group or an assembly at its own placement only (_above)."""
+    shape = o.Shape
+    above = _above(o)
+    if above.isIdentity(1e-12):
+        return shape
+    shape = shape.copy()
+    shape.Placement = above.multiply(shape.Placement)
+    return shape
+
+
+def _above(o):
+    """The placement of what o stands in (a body, groups), in the document, as far as TechDraw puts it on o's shape: a
+    link and a group (App::Part, assembly) in another group are shown without the other one's."""
+    from . import holespec
+    from . import drawviewbodies
+    if o.hasExtension("App::LinkBaseExtension") or \
+            o.hasExtension("App::GeoFeatureGroupExtension") and not o.isDerivedFrom("Part::BodyBase"):
+        return App.Placement()
+    return holespec._plane(drawviewbodies.whole(o)).multiply(o.Placement.inverse())
+
+
+MIDDLES = {}                    # {view: its _shown_centre} while drawthreadfollow draws many threads in it
+
+
+def _shown_centre(view):
+    """The model point at the middle of the view, in the document's coordinates.
+
+    Not view.getGeometricCenter(): that is a new, looser box, 0.002 mm beside the one the view was drawn with on
+    some parts, which is enough to miss a hole."""
+    if view in MIDDLES:
+        return MIDDLES[view]
+    own = DV.own_middle(view, _shown_centre)
+    if own is not None:
+        return own
+    sources = [o for o in DV.source_shapes(view) if hasattr(o, "Shape")]
+    if all(_above(o).isIdentity(1e-12) for o in sources):
+        return DV.model_centre(view)
+    shapes = [shown_shape(o) for o in sources]
+    if view.TypeId == "TechDraw::DrawViewSection":
+        kept = DV._section_kept(view, shapes)       # FreeCAD before 26.3 centres a section on the half it keeps
+        shapes = shapes if kept is None else [kept]
+    return DV._tight_centre(view, shapes)
+
+
+def _turned(view, p, way=1):
+    """A point of the view as it shows once the view is turned on the sheet (Rotate View); way=-1: back again.
+    FreeCAD gives a turned view's edges as they show, but takes cosmetic lines as they lie before the turn."""
+    a = math.radians(float(getattr(view, "Rotation", 0.0) or 0.0)) * way
+    c, s = math.cos(a), math.sin(a)
+    return V(p.x * c - p.y * s, p.x * s + p.y * c, 0)
+
+
+def _as_parent(view, p, way=1):
+    """p (view geometry) as the view that detail view view is of is turned; any other view: p. way=-1: back again."""
+    return _turned(view.BaseView, p, way) if view.TypeId == "TechDraw::DrawViewDetail" else p
+
+
+def shown_turn(view):
+    """How far a view's lines are turned on the sheet, in degrees: a detail view's also as the view it is of."""
+    turn = float(getattr(view, "Rotation", 0.0) or 0.0)
+    return turn + float(view.BaseView.Rotation) if view.TypeId == "TechDraw::DrawViewDetail" else turn
+
+
+def turned_frame(view, turn):
+    """drawings.view_frame of a view turned on the sheet by turn degrees: (direction to the viewer, sheet right, sheet up)."""
+    d, x, y = D.view_frame(view)
+    c, s = math.cos(math.radians(turn)), math.sin(math.radians(turn))
+    return d, x * c - y * s, x * s + y * c
+
+
+def shown_frame(view):
+    """(direction to the viewer, sheet right, sheet up) of a part view in the document, its turn on the sheet
+    included: the point behind an edge's centre g is _shown_centre(view) + right * g.x + up * g.y."""
+    return turned_frame(view, shown_turn(view))
+
+
+def shown_point(view, p, middle=None):
+    """A point of the document -> view geometry as the view's edges have it (unscaled, centred, turned with the
+    view). middle: _shown_centre(view), when known."""
+    q = view.projectPoint(p) - view.projectPoint(_shown_centre(view) if middle is None else middle)
+    return _turned(view, _as_parent(view, q))
+
+
+def shown_sheet(view, p):
+    """A point of the document -> sheet point."""
+    x0, y0 = D.view_position(view)
+    k = DV.view_scale(view)
+    g = shown_point(view, p)
+    return (x0 + g.x * k, y0 + g.y * k)
+
+
+def _shown_bodies(source, view=None):
+    """{body: the placements source shows it at}, as _shown_parts. A part that a hole of its assembly cuts too."""
+    return _shown_parts(source, view, True)[0]
+
+
+def _shown_parts(source, view=None, as_parts=False):
+    """(bodies, cut, assemblies) a group, a link or an assembly (its view model too) shows, each {object: the
+    placements it stands at} (none: it is hidden). A component stands where its link is, not where the body stands in
+    its own file. cut: the components that a hole of their assembly cuts (as_parts: they count as their part's body).
+    view: the view of the assembly; it can hide some of the components and show others where an exploded view has them."""
+    from . import asmdrawing, asmfeature
+    bodies, cut, assemblies = {}, {}, {}
+
+    def stands(found, o, at, shown):
+        found.setdefault(o, []).extend([at] if shown else [])
+
+    def inside(o, base, shown):
+        if o.TypeId == "PartDesign::Body":
+            return stands(bodies, o, base, shown)
+        assembly = o.TypeId.startswith("Assembly::")
+        if assembly:
+            stands(assemblies, getattr(o, "LinkedObject", None) or o, base, shown)
+        for child in getattr(o, "Group", None) or ():
+            if hasattr(child, "Placement"):
+                walk(child, base, shown and (not assembly or child.Visibility))
+        return None
+
+    def walk(o, above, shown=True):
+        base = above.multiply(o.Placement)
+        if not o.hasExtension("App::LinkBaseExtension"):
+            return inside(o, base, shown)
+        target = o.getLinkedObject(True)
+        if target is None or target is o or not hasattr(target, "Placement"):
+            return None
+        copies = [base]
+        if getattr(o, "ElementCount", 0):
+            copies = [base.multiply(p) for p in (list(getattr(o, "PlacementList", None) or [])
+                                                 or [e.Placement for e in getattr(o, "ElementList", None) or []])]
+        for at in copies:
+            if not asmfeature.is_body(target):
+                inside(target, at.multiply(target.Placement) if getattr(o, "LinkTransform", False) else at, shown)
+            elif as_parts:
+                inside(asmfeature.source(target), at, shown)
+            else:
+                stands(cut, o, at, shown)
+        return None
+
+    try:
+        model = source if asmdrawing.is_model(source) else asmdrawing.model_of(view) if view is not None else None
+        top = asmdrawing.assembly_of_model(model) if source is model else source
+        if model is not None and top is not None and top is asmdrawing.assembly_of_model(model):
+            base = _above(top).multiply(top.Placement)
+            for comp, move in asmdrawing.moves(model).items():
+                at = base if move is None else move.multiply(base)
+                walk(comp, at, move is not None)
+                if move is not None and not any(at.isSame(p, 1e-7) for p in assemblies.get(top, ())):
+                    stands(assemblies, top, at, True)
+        elif top is not None:
+            walk(top, App.Placement() if top.hasExtension("App::LinkBaseExtension") else _above(top))
+    except Exception as _fw_err:
+        _fw_log("drawannot.py:shown_parts", _fw_err)
+    return bodies, cut, assemblies
+
+
 def _hole_features(view):
-    """Walk only the material represented by the view, starting at its tip.
+    """(source, feature, placements) of the material represented by the view, starting at its tip. placements: where
+    the view shows the feature's body, in the document (a body can stand in an assembly more than once).
 
     Two bodies can have identical rims at the origin but different depths.
     The document's first matching feature need not even be on this sheet.
     """
+    from . import drawviewbodies, holespec
     seen = set()
     for source in DV.source_shapes(view):
         if source.TypeId.startswith("PartDesign::"):
+            body = drawviewbodies.whole(source) if source.TypeId == "PartDesign::Body" else source.getParentGeoFeatureGroup()
+            at = [holespec._plane(body) if body is not None else App.Placement()]
             obj = source.Tip if source.TypeId == "PartDesign::Body" else source
             while obj is not None and obj not in seen:
                 seen.add(obj)
-                yield source, obj
+                yield source, obj, at
                 obj = getattr(obj, "BaseFeature", None)
         else:
             # A Boolean, group, link or compound can contain several bodies.
+            bodies = _shown_bodies(source, view)
             for obj in (source, *getattr(source, "OutListRecursive", ())):
                 if obj not in seen:
                     seen.add(obj)
-                    yield source, obj
+                    if not obj.TypeId.startswith("PartDesign::"):
+                        yield source, obj, []
+                        continue
+                    body = obj.getParentGeoFeatureGroup()
+                    yield source, obj, bodies[body] if body in bodies else [
+                        holespec._plane(body) if body is not None else App.Placement()]
 
 
 def _hole_axis(view, centre):
-    d, x, y = D.view_frame(view)
-    if view.TypeId == "TechDraw::DrawViewPart" and hasattr(view, "getGeometricCenter"):
-        # TechDraw includes placements above a body or feature, even if
-        # that feature's own Shape is still expressed in body coordinates.
-        origin = view.getGeometricCenter()
-    else:
-        origin = DV.model_centre(view)
-    return origin + x * centre.x + y * centre.y, d
+    d, x, y = shown_frame(view)
+    return _shown_centre(view) + x * centre.x + y * centre.y, d
 
 
-def _hole_tool(obj, source, patterned=False, side=False):
-    tool = _pattern_new_faces(obj) if patterned else obj.AddSubShape
-    owner = obj.getParentGeoFeatureGroup()
-    if owner is None:
-        return tool
-    if side:
-        # The comparison face comes directly from source.Shape. A
-        # feature's shape is local, a body's already includes its placement.
-        if source.TypeId.startswith("PartDesign::") and source.TypeId != "PartDesign::Body":
-            return tool
-        placement = owner.Placement
-    else:
-        from . import holespec
-        placement = holespec._plane(owner)
-    if placement.isIdentity():
-        return tool
-    moved = tool.copy()
-    moved.transformShape(placement.toMatrix())
-    return moved
+def _in_body(frame, at, way):
+    """A line of the document in the coordinates of the body that stands at frame."""
+    back = frame.inverse()
+    return back.multVec(at), back.Rotation.multVec(way)
+
+
+def _hole_tool(obj):
+    """What the hole obj cuts, in its body's coordinates."""
+    tool = obj.AddSubShape
+    # AddSubShape is in the feature's own coordinates, and a Hole takes its base feature's placement:
+    # a body that starts on the Front or the Right Plane is turned.
+    if not obj.Placement.isIdentity():
+        tool = tool.copy()
+        tool.transformShape(obj.Placement.toMatrix())
+    return tool
+
+
+def _bores(tool):
+    """(radii, a point of the axis, the axis, a cone?) of the round walls of what a hole cuts."""
+    found = []
+    for f in tool.Faces:
+        s = f.Surface
+        kind = type(s).__name__
+        if kind == "Cylinder":
+            found.append(((s.Radius,), s.Center, D._unit(s.Axis), False))
+        elif kind == "Cone":
+            radii = tuple(e.Curve.Radius for e in f.Edges if type(e.Curve).__name__ == "Circle")
+            found.append((radii, s.Apex, D._unit(s.Axis), True))
+    return found
+
+
+def _bore_on(bores, at, way, radius, cones=True):
+    """True when one of the _bores is a cylinder of that radius on the line through at along way (or a cone with an
+    end of that radius: a tapered tap's circle in the view is one end of its cone)."""
+    for radii, centre, ax, cone in bores:
+        if cone and not cones or not any(abs(r - radius) < 1e-4 for r in radii):
+            continue
+        off = (centre - at) - ax * (centre - at).dot(ax)
+        if abs(abs(ax.dot(way)) - 1) < 1e-4 and off.Length < 1e-3:
+            return True
+    return False
+
+
+def _holes(view):
+    """(hole, the placements the view shows its body at, [(the matrix back from there to the hole, its _bores)]) of the Hole
+    Wizard's and PartDesign's holes, each with its copies: SolidWorks calls them out with it, "2X"."""
+    from . import patterns
+    for source, o, frames in _hole_features(view):
+        # PartDesign Holes, and the Hole Wizard's own features (slots, legacy holes) that keep its choices
+        if o.TypeId != "PartDesign::Hole" and not getattr(o, "HoleWizardSpec", ""):
+            continue
+        yield o, frames, _hole_copies(source, o, patterns)
+
+
+def _hole_copies(source, hole, patterns):
+    """[(the matrix back to the hole, its _bores in its own place)] of a hole and its copies that are in source."""
+    from . import drawviewbodies
+    out, unknown = [], []
+    try:
+        tool = _hole_tool(hole)
+        out.append((App.Matrix(), _bores(drawviewbodies.cut_in(source, tool))))
+        for move in patterns.copies_of(hole, unknown):
+            bores, back = out[0][1], move.inverse()
+            if isinstance(source, drawviewbodies.Shown):        # only some of the bodies: is this copy in one of them?
+                bores = _bores(drawviewbodies.cut_in(source, tool.transformed(move)))
+                bores = [(radii, back.multVec(at), _way(back, ax), cone) for radii, at, ax, cone in bores]
+            out.append((back, bores))
+        for f in unknown:                                       # by the faces of this hole's sizes that the pattern made
+            sizes = {round(r, 4) for radii, _at, _ax, _cone in out[0][1] for r in radii}
+            made = _bores(drawviewbodies.cut_in(source, _pattern_new_faces(f)))
+            out.append((App.Matrix(), [bore for bore in made if sizes.issuperset(round(r, 4) for r in bore[0])]))
+    except Exception as _fw_err:
+        _fw_log("drawannot.py:hole copies", _fw_err)
+    return out
+
+
+def _way(matrix, way):
+    return matrix.multVec(way) - matrix.multVec(App.Vector())
+
+
+def _hole_on(view, at, way, radius, cones=True, holes=None):
+    """(hole, the line in its body's coordinates, for a copy where it is on the hole itself) of the hole of that radius on a
+    line of the document, else None. holes: the view's _holes, when they are known."""
+    for hole, frames, copies in _holes(view) if holes is None else holes:
+        for frame in frames:
+            at0, way0 = _in_body(frame, at, way)
+            for back, bores in copies:
+                line = back.multVec(at0), _way(back, way0)
+                if _bore_on(bores, *line, radius, cones):
+                    return hole, line
+    return None
+
+
+def _hole_behind(view, centre, radius):
+    """_hole_on for a circle of the view."""
+    return _hole_on(view, *_hole_axis(view, centre), radius)
 
 
 def wizard_hole(view, centre, radius):
     """The PartDesign::Hole behind a view circle: its own cut (AddSubShape) has a cylinder of that radius on
     the circle's axis."""
-    c3, d = _hole_axis(view, centre)
-    for source, o in _hole_features(view):
-        # PartDesign Holes, and the Hole Wizard's own features (slots, legacy holes) that keep its choices;
-        # a pattern / mirror of a hole: its copies are that hole (SolidWorks calls them out with it, "2X")
-        src = o
-        if o.TypeId in PATTERNS:
-            src = next((h for h in getattr(o, "Originals", []) or []
-                        if h.TypeId == "PartDesign::Hole" or getattr(h, "HoleWizardSpec", "")), None)
-            if src is None:
-                continue
-        elif o.TypeId != "PartDesign::Hole" and not getattr(o, "HoleWizardSpec", ""):
-            continue
-        try:
-            tool = _hole_tool(o, source, patterned=o is not src)
-        except Exception:
-            continue
-        for f in tool.Faces:
-            s = f.Surface
-            kind = type(s).__name__
-            if kind == "Cylinder":
-                if abs(s.Radius - radius) > 1e-4:
-                    continue
-                centre = s.Center
-            elif kind == "Cone":        # a tapered tap: its circle in the view is one end of the cone
-                rs = [e.Curve.Radius for e in f.Edges if type(e.Curve).__name__ == "Circle"]
-                if not any(abs(r - radius) < 1e-4 for r in rs):
-                    continue
-                centre = s.Apex
-            else:
-                continue
-            ax = D._unit(s.Axis)
-            off = (centre - c3) - ax * (centre - c3).dot(ax)
-            if abs(abs(ax.dot(d)) - 1) < 1e-4 and off.Length < 1e-3:
-                return src
-    return None
+    hit = _hole_behind(view, centre, radius)
+    return hit[0] if hit else None
 
 
 def _pattern_new_faces(o):
@@ -3135,29 +3824,31 @@ def _pattern_new_faces(o):
                                                               (f.CenterOfMass - g.CenterOfMass).Length < 1e-6)
                                                for g in old)]
     import Part
-    return Part.Compound(new)        # body coordinates, as AddSubShape (wizard_hole moves it to the part's)
+    return Part.Compound(new)        # body coordinates
 
 
-PATTERNS = ("PartDesign::LinearPattern", "PartDesign::PolarPattern", "PartDesign::Mirrored",
-            "PartDesign::MultiTransform")
-
-
-def pattern_copies(hole):
-    """How many times the patterns and mirrors of hole repeat it (1 when none): LinearPattern / PolarPattern
-    Occurrences, Mirrored 2, MultiTransform its transformations multiplied."""
-    n = 1
-    for o in {x.Name: x for x in (getattr(hole, "InList", []) or [])}.values():
-        if o.TypeId not in PATTERNS or hole not in (getattr(o, "Originals", []) or []):
-            continue
-        if o.TypeId == "PartDesign::MultiTransform":
-            m = 1
-            for t in getattr(o, "Transformations", []) or []:
-                m *= 2 if t.TypeId == "PartDesign::Mirrored" else max(1, int(getattr(t, "Occurrences", 1)))
-        elif o.TypeId == "PartDesign::Mirrored":
-            m = 2
-        else:
-            m = max(1, int(getattr(o, "Occurrences", 1)))
-        n *= m
+def hole_count(hole, spots):
+    """How many holes the part has from hole: at spots (its positions, in the body's coordinates) and where patterns and
+    mirrors, FreeCAD's and FreeWorks' own, copy them. Two at one place are one: a hole can lie on the mirror plane. One that
+    hangs beside the part, or that a later cut took away, doesn't count."""
+    from . import holesthere, patterns
+    moves, unknown = [], []
+    try:
+        moves = patterns.copies_of(hole, unknown) if hasattr(hole, "TypeId") else []
+    except Exception as _fw_err:
+        _fw_log("drawannot.py:hole count", _fw_err)
+    # the shift keeps round numbers off the edge between two roundings
+    pairs = [(move, p) for move in [App.Matrix()] + moves for p in spots]
+    try:
+        if pairs:
+            pairs = holesthere.places(hole, _hole_tool(hole), spots, [App.Matrix()] + moves)
+    except Exception as _fw_err:
+        _fw_log("drawannot.py:holes there", _fw_err)
+    places = {tuple(round(x + 0.00012345, 3) for x in move.multVec(p)) for move, p in pairs}
+    n = len(places) or 1 + len(moves)
+    for f in unknown:
+        n += max(1, len(spots)) * (max(1, int(getattr(f, "Occurrences", 1))) * max(1, int(getattr(f, "Occurrences2", 1) or 1)) - 1
+                                   - len(getattr(f, "SuppressedIndices", ())))
     return n
 
 
@@ -3167,11 +3858,18 @@ def _drawing_factor(doc):
     return {"mm": 1., "cm": 10., "m": 1000., "in": 25.4}[drawdocprops.units(doc)]
 
 
-def _wizard_text(hole, view, digits):
+def _wizard_position(hole, line):
+    """The number of the hole's position on a line in its body's coordinates (0 unless its positions have depths of
+    their own)."""
+    from . import holespec
+    return holespec.position_at(hole, *line) if holespec.own_depths(hole) else 0
+
+
+def _wizard_text(hole, view, digits, at=0):
     from . import holespec
     # Keep the model-space interface for callers such as older tables.
     options = {} if digits is None else dict(factor=_drawing_factor(view.Document), digits=digits)
-    return (holespec.callout_text(hole, **options) or thread_callout(hole, **options)
+    return (holespec.callout_text(hole, at=at, **options) or thread_callout(hole, **options)
             or legacy_callout(hole, **options))
 
 
@@ -3179,16 +3877,18 @@ def wizard_callout(view, centre, radius, digits=None, *, measurements=None):
     """The Hole Wizard's own callout ("4X ⌀6.60 THRU ALL", "⌴ ⌀11.00 ↧ 6.40", "M6x1 - 6H ↧ 12.00") from
     features' holespec, as dimension text; None for a hole the Hole Wizard did not make."""
     try:
-        from . import holespec
-        hole = measurements.owner(centre, radius) if measurements is not None else wizard_hole(view, centre, radius)
-        if hole is None:        # extapps109: a hole an assembly feature made (Hole Wizard, Simple Hole, Hole Series)
+        hit = measurements.behind(centre, radius) if measurements is not None else _hole_behind(view, centre, radius)
+        if hit is None:         # extapps109: a hole an assembly feature made (Hole Wizard, Simple Hole, Hole Series)
             from . import asmholecallout
-            text = asmholecallout.callout(view, centre, radius, D, DV)
-            return text
+            if measurements is not None:
+                return asmholecallout.callout(view, *measurements.line(centre), radius, digits, measurements.made())
+            return asmholecallout.callout(view, *_hole_axis(view, centre), radius, digits)
+        hole, line = hit
         if measurements is not None:
-            return measurements.note(hole, digits)
-        text = _wizard_text(hole, view, digits)
-    except Exception:
+            return measurements.note(hole, digits, _wizard_position(hole, line))
+        text = _wizard_text(hole, view, digits, _wizard_position(hole, line))
+    except Exception as _fw_err:
+        _fw_log("drawannot.py:wizard_callout", _fw_err)
         return None
     return text.replace("%", "%%") if text else None
 
@@ -3228,7 +3928,6 @@ def thread_callout(hole, *, factor=1., digits=2):
         count = holespec.instances(hole)
     except Exception:
         count = 1
-    count *= pattern_copies(hole)
     if count > 1:
         lines[0] = "%dX %s" % (count, lines[0])
     return "\n".join(lines)
@@ -3291,47 +3990,73 @@ class HoleMeasurements:
     def __init__(self, view):
         self.view = view
         self.faces = None
+        self.origin = None
+        self.holes = None
         self.spans = {}
         self.lengths = {}
         self.owners = {}
         self.notes = {}
+        self.assembly = None
 
-    def owner(self, centre, radius):
+    def line(self, centre):
+        """(point, direction) of the hole behind a circle of the view, in the document's coordinates."""
+        return self._point(centre), self.d
+
+    def made(self):
+        """The holes that assemblies in the view make (asmholecallout.Holes)."""
+        if self.assembly is None:
+            from . import asmholecallout
+            self.assembly = asmholecallout.Holes(self.view)
+        return self.assembly
+
+    def behind(self, centre, radius):
         key = (centre.x, centre.y, radius)
         if key not in self.owners:
-            self.owners[key] = wizard_hole(self.view, centre, radius)
+            if self.holes is None:
+                self.holes = list(_holes(self.view))
+            self.owners[key] = _hole_on(self.view, self._point(centre), self.d, radius, holes=self.holes)
         return self.owners[key]
 
-    def note(self, hole, digits):
-        key = (hole, digits)
+    def _point(self, centre):
+        if self.origin is None:
+            self.d, self.x, self.y = shown_frame(self.view)
+            self.origin = _shown_centre(self.view)
+        from . import breakkeep
+        centre = breakkeep.whole(self.view, centre)
+        return self.origin + self.x * centre.x + self.y * centre.y
+
+    def owner(self, centre, radius):
+        hit = self.behind(centre, radius)
+        return hit[0] if hit else None
+
+    def note(self, hole, digits, at=0):
+        key = (hole, digits, at)
         if key not in self.notes:
-            text = _wizard_text(hole, self.view, digits)
+            text = _wizard_text(hole, self.view, digits, at)
             self.notes[key] = text.replace("%", "%%") if text else None
         return self.notes[key]
 
     def _collect(self):
-        d, self.x, self.y = D.view_frame(self.view)
-        self.origin = DV.model_centre(self.view)
         self.faces = []
         for idx, obj in enumerate(DV.source_shapes(self.view)):
             try:
-                shape = obj.Shape
+                shape = shown_shape(obj)
             except Exception:
                 continue
             for f in shape.Faces:
                 s = f.Surface
                 if type(s).__name__ == "Cylinder":
                     ax = D._unit(s.Axis)
-                    if abs(abs(ax.dot(d)) - 1) <= 1e-4:
+                    if abs(abs(ax.dot(self.d)) - 1) <= 1e-4:
                         self.faces.append((idx, shape, f, s, ax))
 
     def measure(self, centre, radius):
         key = (centre.x, centre.y, radius)
         if key in self.lengths:
             return self.lengths[key]
+        c3 = self._point(centre)
         if self.faces is None:
             self._collect()
-        c3 = self.origin + self.x * centre.x + self.y * centre.y
         best = None
         for idx, shape, f, s, ax in self.faces:
             if abs(s.Radius - radius) > 1e-4:
@@ -3415,31 +4140,22 @@ class SideHole:
         """The Hole Wizard callout of the hole this side face belongs to (its cut has a cylinder of the same
         radius on the same axis line), else None."""
         s0 = self.face.Surface
-        a0 = D._unit(s0.Axis)
-        for source, o in _hole_features(view):
-            src = o
-            if o.TypeId in PATTERNS:
-                continue                       # a pattern's copies: the original hole's line is checked itself
-            if o.TypeId != "PartDesign::Hole" and not getattr(o, "HoleWizardSpec", ""):
-                continue
+        at, way = s0.Center, D._unit(s0.Axis)
+        hit = _hole_on(view, at, way, self.radius, cones=False)
+        text = None
+        if hit is not None:
             try:
-                tool = _hole_tool(o, source, side=True)
-            except Exception:
-                continue
-            for f in tool.Faces:
-                s = f.Surface
-                if type(s).__name__ != "Cylinder" or abs(s.Radius - s0.Radius) > 1e-4:
-                    continue
-                ax = D._unit(s.Axis)
-                off = (s.Center - s0.Center) - a0 * (s.Center - s0.Center).dot(a0)
-                if abs(abs(ax.dot(a0)) - 1) < 1e-4 and off.Length < 1e-3:
-                    try:
-                        from . import holespec
-                        text = _wizard_text(src, view, digits)
-                    except Exception:
-                        text = None
-                    return text.replace("%", "%%") if text else None
-        return None
+                text = _wizard_text(hit[0], view, digits, _wizard_position(*hit))
+            except Exception as _fw_err:
+                _fw_log("drawannot.py:side_text", _fw_err)
+        else:
+            from . import asmholecallout
+            for more in (*SIDE_CALLOUTS, asmholecallout.callout):
+                text = text or more(view, at, way, self.radius, digits)
+        return text.replace("%", "%%") if text else None
+
+
+SIDE_CALLOUTS = []      # f(view, point, direction, radius, digits) -> text: other hole features' own callouts
 
 
 def _is_hole(face):
@@ -3459,12 +4175,13 @@ def _is_hole(face):
 def side_hole_at(view, g, tol):
     """The hole whose side silhouette line is at geometry point g (within tol): a SideHole with the two lines'
     edge indices, else None. The hole's axis lies in the view plane; its two lines are parallel to the axis and
-    one diameter apart (a section's centre may differ from the model's, so the pair is found by its spacing)."""
+    one diameter apart. Lines of two holes can be that far apart too: a hole midway between the lines comes first
+    (a section's centre may differ from the model's, so the spacing alone does when none is there)."""
     hit = line_at(view, g, tol)
     if hit is None:
         return None
     i, a, b = hit
-    d, x, y = D.view_frame(view)
+    d, x, y = shown_frame(view)
     ux, uy = b.x - a.x, b.y - a.y
     L = math.hypot(ux, uy) or 1.0
     ux, uy = ux / L, uy / L
@@ -3477,7 +4194,7 @@ def side_hole_at(view, g, tol):
         lv = math.hypot(vx, vy) or 1.0
         if abs(vx / lv * uy - vy / lv * ux) > 1e-3:
             continue                                   # not parallel
-        gap = abs((p.x - a.x) * uy - (p.y - a.y) * ux)
+        gap = (p.x - a.x) * uy - (p.y - a.y) * ux
         t = sorted(((p.x - a.x) * ux + (p.y - a.y) * uy, (q.x - a.x) * ux + (q.y - a.y) * uy))
         if t[1] < -1e-6 or t[0] > L + 1e-6:
             continue                                   # side by side lines only
@@ -3487,10 +4204,15 @@ def side_hole_at(view, g, tol):
         k = float(DV_.view_scale(view)) or 1.0
     except Exception:
         k = 1.0
+    try:
+        middle = _shown_centre(view)
+    except Exception as _fw_err:
+        _fw_log("drawannot.py:side_middle", _fw_err)
+        middle = None
     best = None
     for o in DV.source_shapes(view):
         try:
-            shape = o.Shape
+            shape = shown_shape(o)
         except Exception:
             continue
         for f in shape.Faces:
@@ -3508,12 +4230,17 @@ def side_hole_at(view, g, tol):
             room = (max(ts) - min(ts)) * k + max(tol, 1e-3)    # a hole's side lines are no longer than the hole
             if L > room:
                 continue                               # (the outline of the part beside a hole is not one)
+            aside = None                               # how far the hole's axis is from the picked line
+            if middle is not None:
+                at = shown_point(view, srf.Center, middle) * k
+                aside = (at.x - a.x) * uy - (at.y - a.y) * ux
             for gap, j, lj in lines:
-                err = abs(gap - 2 * srf.Radius * k)          # the view's lines are drawn at its scale
+                err = abs(abs(gap) - 2 * srf.Radius * k)     # the view's lines are drawn at its scale
                 if lj > room:
                     continue
-                if err < max(1e-3, srf.Radius * k * 1e-3) and (best is None or err < best[0]):
-                    best = (err, SideHole(f, shape, srf.Radius, (i, j)))
+                away = aside is None or abs(aside - gap / 2) > max(0.01, srf.Radius * k * 1e-2)
+                if err < max(1e-3, srf.Radius * k * 1e-3) and (best is None or (away, err) < best[0]):
+                    best = ((away, err), SideHole(f, shape, srf.Radius, (i, j)))
     return best[1] if best else None
 
 
@@ -3544,7 +4271,8 @@ def apply_tolerance(dim, kind, upper=0.0, lower=0.0):
 
 def callout_text(view, centre, radius, digits=2, count=False):
     """A hole callout's text: the hole's own (hole_text) at digits decimals, "nX" in front for count."""
-    own = hole_text(view, centre, radius, digits)
+    measurements = HoleMeasurements(view)
+    own = hole_text(view, centre, radius, digits, measurements=measurements)
     text = own.replace("%.2w", "%%.%dw" % digits)
     if "%.2w" in own:
         # a plain hole's depth at the callout's precision, as its diameter (SolidWorks: "⌀8.00 ↧ 10.00")
@@ -3552,12 +4280,17 @@ def callout_text(view, centre, radius, digits=2, count=False):
     if not count:
         return re.sub(r"^\d+X ", "", text)  # Wizard notes already include the pattern size
     if not re.match(r"\d+X ", text):
-        same = []
+        same, once = [], set()
         for i, cc, rr in circles(view):
             if abs(rr - radius) < 1e-6 and not any((cc - q).Length < 1e-6 for q in same):
                 # the same hole only: a counterbore's or a countersink's drill circle is not one of them
-                if (cc - centre).Length < 1e-6 or hole_text(view, cc, rr, digits) == own:
-                    same.append(cc)
+                if (cc - centre).Length < 1e-6 or \
+                        hole_text(view, cc, rr, digits, measurements=measurements) == own:
+                    # one hole through parts that an exploded view moved apart is one hole
+                    which = measurements.made().which(*measurements.line(cc), rr)
+                    if which is None or which not in once:
+                        same.append(cc)
+                        once.add(which)
         if len(same) > 1:
             text = "%dX %s" % (len(same), text)
     return text
@@ -3708,6 +4441,7 @@ _CALLOUT_SIG = {}
 def refresh_hole_callouts(doc):
     """SolidWorks: a placed hole callout follows its hole (M8 made M10 updates the callout). A callout whose text
     the user typed over is left alone. Returns the callouts changed."""
+    from . import drawmaint
     settings = None
     changed = []
     for dim in doc.Objects:
@@ -3739,6 +4473,9 @@ def refresh_hole_callouts(doc):
                    settings, dim.SWCalloutDigits, dim.SWCalloutCount, fmt, view.Name, sub)
             key = (doc.Name, dim.Name)
             if _CALLOUT_SIG.get(key) == sig:
+                continue
+            if not drawmaint.on_its_line(dim):
+                _CALLOUT_SIG.pop(key, None)     # its hole is gone: it keeps its text. The one it is on by number is another hole
                 continue
             _CALLOUT_SIG[key] = sig
             c0 = V(cv.Center.x, cv.Center.y, 0)
@@ -3915,6 +4652,8 @@ class HoleCalloutPanel(D._Panel):
     def sheet_click(self, p):
         if self.hole is None:
             view, hit = circle_under(self.page, p, 2.0)
+            if hit is not None:
+                hit = hole_rim(view, hit)
             if view is None:
                 self.say("Click the edge of a hole inside a drawing view.")
                 return True
@@ -4000,7 +4739,7 @@ def with_font(svg, font):
     characters it lacks; text with a font of its own is left as it is."""
     want = 'font-family="osifont, Arial"' if not font or font == "osifont" else \
         'font-family="%s, osifont, Arial"' % _esc(str(font)).replace('"', "")
-    return _DOC_FONT.sub(want, svg or "")
+    return symbolbox.one_font(_DOC_FONT.sub(want, symbolbox.font_lists(svg)))
 
 
 def doc_font(doc):
@@ -4032,19 +4771,28 @@ def restyle_datum(sym, frame, leader):
     body, reach = datum_svg(getattr(sym, "SWDatum", "A"), at, (tip.x, tip.y) if tip.z >= 0 else None, frame, leader,
                             getattr(sym, "SWDatumText", ""))
     R = max(5.0, reach + 5.0)
-    sym.Symbol = with_font('<svg xmlns="http://www.w3.org/2000/svg" width="%gmm" height="%gmm" '
-                           'viewBox="%g %g %g %g">%s</svg>' % (2 * R, 2 * R, -R, -R, 2 * R, 2 * R, body),
-                           doc_font(sym.Document))
+    sym.Symbol = with_font(symbolbox.square(body, R), doc_font(sym.Document))
     sym.SWDatumStyle = "%s|%s" % (frame, leader)
     return True
 
 
-def svg_symbol(page, name, body, reach, at, label, kind):
-    """A TechDraw symbol of SVG body, centred on sheet point at (TechDraw centres a symbol on its X, Y)."""
+def svg_symbol(page, name, body, reach, at, label, kind, into=None):
+    """A TechDraw symbol of SVG body, centred on sheet point at (TechDraw centres a symbol on its X, Y). into: a symbol
+    that gets the new lines and place instead."""
     font = doc_font(page.Document)
     if font:
         body = with_font(body, font)
     svg = symbol_svg(body, reach)
+    if into is not None:
+        if symbolbox.whole(into.Symbol) != svg:         # (an older drawing's own is left as it is until it changes)
+            into.Symbol = svg
+        tied = [p for p, _text in into.ExpressionEngine]
+        for prop, value in zip(("X", "Y"), at):
+            if prop not in tied and abs(float(getattr(into, prop)) - value) > 1e-9:
+                setattr(into, prop, value)
+        if into.Label != label:
+            into.Label = label
+        return into
     doc = page.Document
     s = doc.addObject("TechDraw::DrawViewSymbol", name)
     s.Symbol = svg
@@ -4077,8 +4825,8 @@ def symbol_half(reach):
 
 def symbol_svg(body, reach):
     hx, hy = symbol_half(reach)
-    return ('<svg xmlns="http://www.w3.org/2000/svg" width="%gmm" height="%gmm" viewBox="%g %g %g %g">%s</svg>'
-            % (2 * hx, 2 * hy, -hx, -hy, 2 * hx, 2 * hy, body))
+    return symbolbox.whole('<svg xmlns="http://www.w3.org/2000/svg" width="%gmm" height="%gmm" viewBox="%g %g %g %g">%s</svg>'
+                           % (2 * hx, 2 * hy, -hx, -hy, 2 * hx, 2 * hy, body))
 
 
 def _reach(at, tip):
@@ -4090,7 +4838,12 @@ def _rel(at, tip):
     return tip[0] - at[0], -(tip[1] - at[1])
 
 
-def _text_width(text, size=TEXT_SIZE):
+def _text_width(text, size=TEXT_SIZE, font=None, look=""):
+    """How wide the longest line of text is. font: the fonts it is drawn in, to measure it; else 0.6 of the height a letter."""
+    if font:
+        wide = [symbolbox.text_width(line, size, font, look) for line in text.split("\n")]
+        if None not in wide:
+            return max(wide)
     return 0.6 * size * max([len(line) for line in text.split("\n")] or [1])
 
 
@@ -4111,21 +4864,21 @@ def _pieces(line):
     return out
 
 
-def _cell_width(c, size):
-    return max(size * 1.4, _text_width(c, size) + 2 * CELL_PAD)
+def _cell_width(c, size, font=None, look=""):
+    return max(size * 1.4, _text_width(c, size, font, look) + 2 * CELL_PAD)
 
 
-def _line_width(line, size=TEXT_SIZE):
+def _line_width(line, size=TEXT_SIZE, font=None, look=""):
     """A note line's width with its frame cells (a Geometric Tolerance or Datum Feature inserted in the note)."""
     if "|" not in line:
-        return _text_width(line, size)
+        return _text_width(line, size, font, look)
     w = 0.0
     for kind, v in _pieces(line):
-        w += sum(_cell_width(c, size) for c in v) if kind == "frame" else _text_width(v, size)
+        w += sum(_cell_width(c, size, font, look) for c in v) if kind == "frame" else _text_width(v, size, font, look)
     return w
 
 
-def _framed_line(line, x, y, size, font, look):
+def _framed_line(line, x, y, size, font, look, drawn=None):
     """SVG of a note line starting at x (baseline y) with its |cell|cell| runs drawn as feature control frame /
     datum feature boxes, as SolidWorks draws a symbol inserted in a note."""
     out = []
@@ -4133,11 +4886,11 @@ def _framed_line(line, x, y, size, font, look):
         if kind == "text":
             out.append('<text x="%g" y="%g" font-family="%s" font-size="%g"%s xml:space="preserve">%s</text>'
                        % (x, y, _esc(font), size, look, _esc(v)))
-            x += _text_width(v, size)
+            x += _text_width(v, size, drawn, look)
             continue
         top, h = y - size * 1.05, size * 1.4
         for c in v:
-            cw = _cell_width(c, size)
+            cw = _cell_width(c, size, drawn, look)
             out.append('<rect x="%g" y="%g" width="%g" height="%g" fill="none" stroke="#000" stroke-width="%g"/>'
                        % (x, top, cw, h, STROKE))
             out.append('<text x="%g" y="%g" font-family="%s" font-size="%g" text-anchor="middle"%s>%s</text>'
@@ -4272,15 +5025,35 @@ BORDER_SIZES = ("Tight Fit", "1 Character", "2 Characters", "3 Characters", "4 C
                 "User Defined")
 
 
-def _wrap(text, width, size):
+def _wrap(text, width, size, font=None, look=""):
     import textwrap
     if not width:
         return text.split("\n") or [""]
+    if font and symbolbox.text_width("0", size, font, look) is not None:
+        return [row for line in text.split("\n") for row in _rows(line, width, size, font, look)]
     chars = max(1, int(width / (0.6 * size)))
     out = []
     for line in text.split("\n"):
         out.extend(textwrap.wrap(line, chars) or [""])
     return out
+
+
+def _rows(line, width, size, font, look):
+    """A line of a note broken between words where it gets wider than width, and in a word that is too long by itself."""
+    out, row = [], ""
+    for word in line.split():
+        longer = row + " " + word if row else word
+        if _text_width(longer, size, font, look) <= width:
+            row = longer
+            continue
+        if row:
+            out.append(row)
+        while len(word) > 1 and _text_width(word, size, font, look) > width:
+            n = next((n for n in range(len(word) - 1, 1, -1) if _text_width(word[:n], size, font, look) <= width), 1)
+            out.append(word[:n])
+            word = word[n:]
+        row = word
+    return out + [row] if row or not out else out
 
 
 def _spline_leader(tx, ty, sx, sy, arrow="Filled arrow"):
@@ -4302,24 +5075,130 @@ def _spline_leader(tx, ty, sx, sy, arrow="Filled arrow"):
 NOTE_LEADERS = ("Auto Leader", "Leader", "Multi-jog Leader", "No Leader", "Spline Leader")
 
 
+def drawn_font(font, doc):
+    """The fonts a note's text is drawn in: its own, else those of the drawing's Document Properties."""
+    its = doc_font(doc) if doc is not None and font == "osifont, Arial" else ""
+    return _esc("%s, osifont, Arial" % its).replace('"', "") if its and its != "osifont" else font
+
+
+def note_lines(text, size, wrap, align, drawn, look):
+    """(lines, width) of a note's text, measured in the font it is drawn in."""
+    lines = _wrap(text, wrap, size, drawn, look)
+    w = max([_line_width(line, size, drawn, look) for line in lines] + [size * 0.6])
+    return lines, (wrap if wrap and align == "Fit text" else w)
+
+
+def frame_size(w, h, size, border, border_size, border_user):
+    """What a note's border goes round: its text, or the size that was picked for it."""
+    if border == "None" or border_size == "Tight Fit":
+        return w, h
+    side = border_user if border_size == "User Defined" else _text_width("0" * int(border_size[0]), size)
+    return max(w, side), max(h, side if border in ("Circular", "Hexagon", "Diamond", "Triangle") else h)
+
+
+def _spun(x, y, angle):
+    """A point of a note with the note turned by angle (svg: y down)."""
+    a = math.radians(angle or 0.0)
+    return x * math.cos(a) + y * math.sin(a), y * math.cos(a) - x * math.sin(a)
+
+
+def at_left(attach, tx, ty, angle):
+    """Whether a leader to (tx, ty) begins at the note's left end, where its lines begin."""
+    return attach == "Left" or attach == "Nearest" and _spun(tx, ty, -(angle or 0.0))[0] < 0
+
+
+def _frame_side(shape, w, h, pad, y):
+    """How far a border (_frame) is from the middle of the note at height y."""
+    r = max(w, h) / 2 + pad
+    if shape == "Circular":
+        return math.sqrt(max(r * r - y * y, 0.0))
+    if shape == "Triangle":
+        return max(1.4 * (y + 1.6 * r) / 2.5, 0.0)
+    if shape == "Hexagon":
+        return max(1.1 * r - abs(y) / math.sqrt(3), 0.0)
+    if shape == "Diamond":
+        return max(1.4 * r - abs(y), 0.0)
+    return w / 2 + pad
+
+
+def leader_begin(left, w, h, size, angle, border, fw, fh, pad):
+    """(where a leader begins, the end of its 3 mm shoulder): beside the note's first line, or on its border."""
+    y, side = -h / 2 + size * 0.7, -1 if left else 1
+    x = w / 2 + 1 if border == "None" else _frame_side(border, fw, fh, pad, y)
+    return _spun(side * x, y, angle), _spun(side * (x + 3), y, angle)
+
+
+_FIRST_LINE = re.compile(r'<(text|rect) x="(-?[\d.]+)" y="(-?[\d.]+)"[^>]*')
+
+
+def _half_width(svg):
+    """Half the width of the lines of a centered note's svg."""
+    half = 0.0
+    for m in re.finditer(r'<rect x="(-?[\d.]+)"[^>]*/>(?=<text)|<text x="(-?[\d.]+)"([^>]*)>([^<]*)', svg):     # (not its border)
+        size, font = (re.search(r'\b%s="([^"]*)"' % name, m.group(3) or "") for name in ("font-size", "font-family"))
+        if 'text-anchor="middle"' not in (m.group(3) or ""):               # a line with a frame in it: its first piece
+            half = max(half, -float(m.group(1) or m.group(2)))
+        elif size and font:
+            half = max(half, _text_width(html.unescape(m.group(4)), float(size.group(1)), font.group(1), m.group(3)) / 2)
+    return half
+
+
+def _first_line(svg, align):
+    """(start, end, top) of a note's text from the middle of the note, as it is drawn; None when that can't be told."""
+    svg = symbolbox.plain(svg or "")
+    m, size = _FIRST_LINE.search(svg), re.search(r'font-size="([\d.]+)"', svg)
+    if m is None or size is None or align not in ("Left", "Center", "Right"):
+        return None
+    k, x, y = float(size.group(1)), float(m.group(2)), float(m.group(3))
+    top = y - 0.05 * k if m.group(1) == "rect" else y - 1.1 * k           # (a cell of a frame begins above its text)
+    if align == "Center":
+        x = -_half_width(svg)
+    elif 'text-anchor="' not in m.group(0):         # a frame in it: a right-aligned line begins with its first piece too
+        ends = [float(v) for v in re.findall(r'<text x="(-?[\d.]+)"[^>]*text-anchor="end"', svg)]
+        x = -abs(ends[0]) if ends else x
+        align = "Left"
+    return (-x, x, top) if align == "Right" else (x, -x, top)
+
+
+def note_place(o, text, tip, f, was=None):
+    """Where the middle of note o goes so that its text begins where it did when it gets another text or format: the side
+    its leader is on stays, without one the side it is aligned to. (x, y). was: the note to count from, (its symbol, (x, y),
+    how it was aligned), when that is not o as it is now."""
+    align = f.get("align", "Left")
+    svg, at, aligned = was or (o.Symbol, (float(o.X), float(o.Y)), aligned_as(o, align))
+    first = _first_line(svg, aligned)
+    now = _first_line(note_svg(text, at, None, **{k: v for k, v in f.items() if k not in ("tips", "jogs")})[0], align)
+    if first is None or now is None or any(p in ("X", "Y") for p, _text in o.ExpressionEngine):
+        return at
+    side = {"Left": 0, "Right": 1}.get(align)
+    if tip is not None and not align == aligned == "Center":
+        side = 0 if at_left(f.get("attach", "Nearest"), *_rel(at, tip), f.get("angle")) else 1
+    dx, dy = first[side] - now[side] if side is not None else 0.0, now[2] - first[2]
+    a = math.radians(f.get("angle") or 0.0)
+    return (at[0] + dx * math.cos(a) - dy * math.sin(a), at[1] + dx * math.sin(a) + dy * math.cos(a))
+
+
+def aligned_as(o, align="Left"):
+    """How the text of note o is aligned (Left, Center, Right, Fit text)."""
+    return (getattr(o, "SWNoteFormat", "") or "").split("|")[0] or align
+
+
 def note_svg(text, at, tip=None, arrow="Filled arrow", size=TEXT_SIZE, align="Left", angle=0.0, border="None",
              font="osifont, Arial", upper=False, wrap=0.0, leader_style="Bent", attach="Nearest", pad=1.5,
              border_size="Tight Fit", border_user=10.0, link=False, leader_dash="", leader_width=0.0, look="",
-             jogs=()):
+             jogs=(), doc=None):
     """A note: SolidWorks' Text Format (Left/Center/Right/Fit text, angle, font, All uppercase, Wordwrap width),
     Border (shape, size, padding), Leader (Straight/Bent/Underlined, attached left, right or nearest; line style
-    and thickness) and a hyperlink look (blue, underlined)."""
+    and thickness) and a hyperlink look (blue, underlined). doc: the drawing it is for, whose font it gets."""
     if upper:
         try:
             from . import drawdocprops
-            doc = App.ActiveDocument
-            text = drawdocprops.upper_text(text, doc if doc is not None and drawdocprops.stored(doc) else None)
+            its = doc if doc is not None else App.ActiveDocument
+            text = drawdocprops.upper_text(text, its if its is not None and drawdocprops.stored(its) else None)
         except Exception:
             text = text.upper()
-    lines = _wrap(text, wrap, size)
-    w = max([_line_width(line, size) for line in lines] or [size])
-    if wrap and align == "Fit text":
-        w = wrap
+    drawn = drawn_font(font, doc)
+    lines, w = note_lines(text, size, wrap, align, drawn, "" if link else look or "")
     h = size * 1.4 * len(lines)
     x, anchor = {"Left": (-w / 2, "start"), "Center": (0, "middle"), "Right": (w / 2, "end")}.get(align, (-w / 2, "start"))
     look = (' fill="#0000ee" text-decoration="underline"' if link else "") + \
@@ -4328,20 +5207,17 @@ def note_svg(text, at, tip=None, arrow="Filled arrow", size=TEXT_SIZE, align="Le
     for n, line in enumerate(lines):
         y = -h / 2 + size * (1.1 + 1.4 * n)
         if align == "Fit text":
-            lw = max(_text_width(line, size), 1e-6)
+            lw = max(_text_width(line, size, drawn, look), 1e-6)
             body.append('<g transform="translate(%g 0) scale(%g 1)"><text x="0" y="%g" font-family="%s" '
                         'font-size="%g"%s>%s</text></g>' % (-w / 2, w / lw, y, _esc(font), size, look, _esc(line)))
         elif FRAME_RUN.search(line):
-            lw = _line_width(line, size)
+            lw = _line_width(line, size, drawn, look)
             x0 = {"middle": x - lw / 2, "end": x - lw}.get(anchor, x)
-            body.append(_framed_line(line, x0, y, size, font, look))
+            body.append(_framed_line(line, x0, y, size, font, look, drawn))
         else:
             body.append('<text x="%g" y="%g" font-family="%s" font-size="%g" text-anchor="%s"%s>%s</text>'
                         % (x, y, _esc(font), size, anchor, look, _esc(line)))
-    fw, fh = w, h
-    if border != "None" and border_size != "Tight Fit":
-        side = border_user if border_size == "User Defined" else _text_width("0" * int(border_size[0]), size)
-        fw, fh = max(w, side), max(h, side if border in ("Circular", "Hexagon", "Diamond", "Triangle") else h)
+    fw, fh = frame_size(w, h, size, border, border_size, border_user)
     body.append(_frame(border, fw, fh, pad))
     inner = "".join(body)
     if angle:
@@ -4349,34 +5225,31 @@ def note_svg(text, at, tip=None, arrow="Filled arrow", size=TEXT_SIZE, align="Le
     body = [inner]
     if tip is not None:
         tx, ty = _rel(at, tip)
-        left = attach == "Left" or attach == "Nearest" and tx < 0
-        sx = -w / 2 - 1 if left else w / 2 + 1
-        ly = -h / 2 + size * 0.7
+        (sx, ly), shoulder = leader_begin(at_left(attach, tx, ty, angle), w, h, size, angle, border, fw, fh, pad)
         lead = []
         if jogs:
             # Multi-jog Leader: the arrow at the tip, then straight segments through each jog point to the note
             pts = [_rel(at, j) for j in jogs]
             lead.append(_arrow(tx, ty, pts[0][0], pts[0][1], arrow))
-            end = (sx + (-3 if left else 3), ly) if leader_style == "Bent" else (sx, ly)
+            end = shoulder if leader_style == "Bent" else (sx, ly)
             for (x1, y1), (x2, y2) in zip(pts, pts[1:] + [end]):
                 lead.append('<line x1="%g" y1="%g" x2="%g" y2="%g" stroke="#000" stroke-width="%g"/>'
                             % (x1, y1, x2, y2, STROKE))
             if leader_style == "Bent":
                 lead.append('<line x1="%g" y1="%g" x2="%g" y2="%g" stroke="#000" stroke-width="%g"/>'
-                            % (sx, ly, end[0], ly, STROKE))
+                            % (sx, ly, end[0], end[1], STROKE))
         elif leader_style == "Straight":
             lead.append(_arrow(tx, ty, sx, ly, arrow))
         elif leader_style == "Spline":
             lead.append(_spline_leader(tx, ty, sx, ly, arrow))
         elif leader_style == "Underlined":
-            uy = h / 2 + 0.6
-            lead.append('<line x1="%g" y1="%g" x2="%g" y2="%g" stroke="#000" stroke-width="%g"/>'
-                        % (-w / 2 - 1, uy, w / 2 + 1, uy, STROKE))
-            lead.append(_arrow(tx, ty, sx, uy, arrow))
+            ends = [_spun(x, h / 2 + 0.6, angle) for x in (-w / 2 - 1, w / 2 + 1)]
+            lead.append('<line x1="%g" y1="%g" x2="%g" y2="%g" stroke="#000" stroke-width="%g"/>' % (ends[0] + ends[1] + (STROKE,)))
+            lead.append(_arrow(tx, ty, *ends[0 if at_left(attach, tx, ty, angle) else 1], arrow))
         else:
             lead.append('<line x1="%g" y1="%g" x2="%g" y2="%g" stroke="#000" stroke-width="%g"/>'
-                        % (sx, ly, sx + (-3 if left else 3), ly, STROKE))
-            lead.append(_arrow(tx, ty, sx + (-3 if left else 3), ly, arrow))
+                        % (sx, ly, shoulder[0], shoulder[1], STROKE))
+            lead.append(_arrow(tx, ty, shoulder[0], shoulder[1], arrow))
         lead = "".join(lead)
         if leader_width:
             lead = lead.replace('stroke-width="%g"' % STROKE, 'stroke-width="%g"' % leader_width)
@@ -4396,6 +5269,8 @@ def note_svg(text, at, tip=None, arrow="Filled arrow", size=TEXT_SIZE, align="Le
         tx, ty = _rel(at, tip)
         pts.append((abs(tx) + 2.0, abs(ty) + 2.0))
         pts.append((w / 2 + 5.0, hy))
+        for left in (True, False):
+            pts += [(abs(x) + 1.0, abs(y) + 1.0) for x, y in leader_begin(left, w, h, size, angle, border, fw, fh, pad)]
         for j in jogs or ():
             jx, jy = _rel(at, j)
             pts.append((abs(jx) + 1.0, abs(jy) + 1.0))
@@ -4410,7 +5285,7 @@ def attached_documents(page, tip):
     the annotation is attached"."""
     if tip is None:
         return None, None
-    view = DV.view_at(page, tip)
+    view = DV.any_view_at(page, tip)
     if view is None:
         return None, None
     vdoc = None
@@ -4466,6 +5341,18 @@ def _date(text, long=False):
     return "%d/%d/%d" % (t.month, t.day, t.year)
 
 
+SAVING_AS = {}          # document name -> the file a Save As is about to write
+
+
+def name_and_title(doc):
+    """(file, title) as a document's title block and notes show them: during a Save As those it is about to get."""
+    path = SAVING_AS.get(doc.Name)
+    if path:
+        import os as _os
+        return path, _os.path.splitext(_os.path.basename(path))[0]
+    return getattr(doc, "FileName", "") or "", doc.Label
+
+
 def system_properties(doc):
     """SolidWorks' system properties of a document ($PRP:"SW-Author" ...): File > Properties' Summary, the file's
     name and folder, its dates, and today's date (SW-Short Date / SW-Long Date)."""
@@ -4479,11 +5366,11 @@ def system_properties(doc):
         sm = {"Author": getattr(doc, "CreatedBy", ""), "Comments": getattr(doc, "Comment", ""),
               "Created": getattr(doc, "CreationDate", ""), "Last saved": getattr(doc, "LastModifiedDate", ""),
               "Last saved by": getattr(doc, "LastModifiedBy", "")}
-    fn = getattr(doc, "FileName", "") or ""
+    fn, title = name_and_title(doc)
     out = {"SW-Author": str(sm.get("Author", "") or ""), "SW-Comments": str(sm.get("Comments", "") or ""),
            "SW-Keywords": str(sm.get("Keywords", "") or ""), "SW-Subject": str(sm.get("Subject", "") or ""),
-           "SW-Title": str(sm.get("Title", "") or "") or doc.Label,
-           "SW-File Name": _os.path.splitext(_os.path.basename(fn))[0] if fn else doc.Label,
+           "SW-Title": str(sm.get("Title", "") or "") or title,
+           "SW-File Name": _os.path.splitext(_os.path.basename(fn))[0] if fn else title,
            "SW-Folder Name": (_os.path.dirname(fn).replace("/", _os.sep) + _os.sep) if fn else "",
            "SW-Created Date": _date(sm.get("Created")) if sm.get("Created") else "",
            "SW-Last Saved Date": _date(sm.get("Last saved")) if sm.get("Last saved") else "",
@@ -4717,9 +5604,9 @@ def sheet_properties(page):
     except Exception:
         out["SW-Sheet Scale"] = "%g" % float(page.Scale)
     import os as _os
-    fn = page.Document.FileName or ""
-    out["SW-File Name"] = _os.path.splitext(_os.path.basename(fn))[0] if fn else page.Document.Label
-    out["SW-Title"] = page.Document.Label
+    fn, title = name_and_title(page.Document)
+    out["SW-File Name"] = _os.path.splitext(_os.path.basename(fn))[0] if fn else title
+    out["SW-Title"] = title
     try:
         out["SW-Title"] = system_properties(page.Document)["SW-Title"]
     except Exception as _fw_err:
@@ -4791,7 +5678,7 @@ def model_document(page):
     try:
         from . import asmdrawing        # an assembly view drawn from its view model (exploded, configuration...)
         for v in ([pv] if pv is not None else []) + list(page.Views):
-            asm = asmdrawing.assembly_of_view(v)
+            asm = asmdrawing.behind(v)[1]
             if asm is not None and asm.Document is not page.Document:
                 return asm.Document
     except Exception as _fw_err:
@@ -5271,7 +6158,7 @@ def item_number(view, p):
     if not comps:
         return "1", None
     import Part
-    d, x, y = D.view_frame(view)
+    d = D.view_frame(view)[0]
     q = DV.to_model(view, p)
     ray = Part.makeLine(q - d * 1e5, q + d * 1e5)
     names = []
@@ -5386,7 +6273,7 @@ class _AnnotPanel(D._Panel):
         b = self.leader_shape.checkedButton()
         if b is None or b.text() != "Perpendicular" or tip is None:
             return None
-        view = DV.view_at(self.page, tip)
+        view = DV.any_view_at(self.page, tip)
         if view is None:
             return None
         hit = edge_at(view, DV.to_geometry(view, tip), 2.0 / DV.view_scale(view))
@@ -5514,7 +6401,7 @@ def note_ghost(panel, p):
     f = panel.fmt()
     f["jogs"] = [list(j) for j in jogs[1:]]
     panel._attach_tip = tip
-    body, reach = note_svg(panel.note_text(), p, tip, panel.arrow.currentText(), **f)
+    body, reach = note_svg(panel.note_text(), p, tip, panel.arrow.currentText(), doc=panel.page.Document, **f)
     font = doc_font(panel.page.Document)
     if font:
         body = with_font(body, font)
@@ -6049,7 +6936,7 @@ class NotePanel(_AnnotPanel):
         self._jogs = []
         if self.leader_type() == "Auto Leader" and self.tip is None:
             # Auto Leader: a leader when the note is started on the model (a view), none on the empty sheet
-            if DV.view_at(self.page, p) is None:
+            if DV.any_view_at(self.page, p) is None:
                 obj = self.place(p, None)
                 if obj is not None:
                     self.made.append(obj)
@@ -6254,7 +7141,7 @@ class NotePanel(_AnnotPanel):
             _fw_log("drawannot.py:note ghost off", _fw_err)
         self._attach_tip = tip
         text = self.note_text()
-        body, reach = note_svg(text, p, tip, self.arrow.currentText(), **self.fmt())
+        body, reach = note_svg(text, p, tip, self.arrow.currentText(), doc=self.doc, **self.fmt())
         s = svg_symbol(self.page, "Note", body, reach, p, "Note%d" % (1 + len(
             [o for o in self.doc.Objects if getattr(o, "SWAnnotation", "") == "Note"])), "Note")
         s.addProperty("App::PropertyString", "SWText", "FreeCAD", "note text")
@@ -6314,6 +7201,8 @@ class NotePanel(_AnnotPanel):
             return
         dx, dy = self.px.value() - float(s.X), self.py.value() - float(s.Y)
         s.X, s.Y = self.px.value(), self.py.value()
+        if s.SWTip.z >= 0 and drawleaderstay.enabled():
+            return self.retext()                # SolidWorks: the text goes there, its leader's end stays
         if s.SWTip.z >= 0:
             s.SWTip = V(s.SWTip.x + dx, s.SWTip.y + dy, 0)
         self.doc.recompute()
@@ -6380,10 +7269,18 @@ class NotePanel(_AnnotPanel):
             return
         tip = (s.SWTip.x, s.SWTip.y) if s.SWTip.z >= 0 else None
         self._attach_tip = tip
-        text = self.note_text()
-        body, reach = note_svg(text, (float(s.X), float(s.Y)), tip, self.arrow.currentText(), **self.fmt())
+        text, f = self.note_text(), dict(self.fmt(), doc=self.doc)
+        # counted from the note as it was when the page got it (or as it was moved to since): letter by letter, a shorter
+        # text would bring its middle to the other side of the leader's tip, and the note would go on from there
+        if getattr(self, "_put_at", None) != (s.Name, float(s.X), float(s.Y)):
+            self._was = (s.Symbol, (float(s.X), float(s.Y)), aligned_as(s, f["align"]))
+        at = note_place(s, text, tip, f, self._was)
+        body, reach = note_svg(text, at, tip, self.arrow.currentText(), **f)
         self._store(s)
-        s.Symbol = symbol_svg(body, reach)
+        s.Symbol = with_font(symbol_svg(body, reach), doc_font(self.doc))
+        _put_note(s, at)
+        self._put_at = (s.Name, float(s.X), float(s.Y))
+        self._show_xy()
         s.SWText = self.text.toPlainText() or "Note"
         if self.text.toPlainText().strip():
             self._empty[s.Name] = False
@@ -6418,8 +7315,7 @@ def edit_note(s, page=None):
     if page is None:
         return None
     pn = NotePanel(page)
-    pn.editing = s
-    pn.last = s
+    pn.editing = s                  # pn.last stays None until the page shows the note: nothing is drawn again
     pn.text.blockSignals(True)
     pn.text.setPlainText(str(getattr(s, "SWText", "") or ""))
     pn.text.blockSignals(False)
@@ -6429,9 +7325,10 @@ def edit_note(s, page=None):
         f = {}
     if f:
         pn.load_format(f)
+    pn.last = s
     pn._show_xy()
     pn.say("Edit the note's text and options, then OK.")
-    D._show(pn)
+    D.show_picked(pn, s)
     NOTE_EDIT[:] = [pn]
     return pn
 
@@ -6585,7 +7482,7 @@ class BalloonPanel(_AnnotPanel):
 
     def sheet_click(self, p):
         if self.tip is None:
-            view = DV.view_at(self.page, p)
+            view = DV.any_view_at(self.page, p)
             if view is None:
                 self.say("Click on the part inside a drawing view.")
                 return True
@@ -6634,9 +7531,12 @@ def _balloon_flags(doc):
 
 
 def quantity(view, item):
-    """How many of balloon item number item the view's assembly has (the BOM's QTY.)."""
+    """How many of balloon item number item the view's assembly has (the BOM's QTY.), or its weldment (the cut list's)."""
     try:
-        from . import drawtables
+        from . import drawmemberballoon, drawtables
+        members = drawmemberballoon.count(view, item)
+        if members:
+            return members
         for row in drawtables.bom_rows(view)[1:]:
             if str(row[0]) == str(item):
                 return str(row[3])
@@ -6651,7 +7551,7 @@ def _component_object(view, comp):
         return comp
     try:
         from . import asmdrawing as AD
-        asm = AD.assembly_of_view(view)
+        asm = AD.behind(view)[1]
         return asm.Document.getObject(comp) if asm is not None else None
     except Exception as _fw_err:
         _fw_log("drawannot.py:_component_object", _fw_err)
@@ -6728,33 +7628,12 @@ def cut_list_number(page, view, p):
     if not shapes:
         return None
     try:
-        from . import wecutlist
-        entries = wecutlist.entries(shapes[0].Document)
+        from . import drawmemberballoon
+        rows = drawmemberballoon.members(view)      # (kept while the shapes are the same: working them out takes long)
+        return drawmemberballoon._at(view, p, rows)[0][1] if rows else None
     except Exception as _fw_err:
         _fw_log("drawannot.py:4848", _fw_err)
         return None
-    if not entries:
-        return None
-    import Part
-    keys = []
-    for key, _props, _o in entries:
-        if key not in keys:
-            keys.append(key)
-    d, x, y = D.view_frame(view)
-    q = DV.to_model(view, p)
-    ray = Part.makeLine(q - d * 1e5, q + d * 1e5)
-    hits = []
-    for n, (key, _props, o) in enumerate(entries):
-        try:
-            hits.append((o.Shape.distToShape(ray)[0], n, o.Shape))
-        except Exception as _fw_err:
-            _fw_log("drawannot.py:4865", _fw_err)
-            continue
-    dn = App.Vector(d)
-    if dn.Length > 1e-12:
-        dn.normalize()
-    j = _front_of(dn, q, ray, hits)        # bodies one behind another: the one in front, as seen
-    return str(keys.index(entries[j][0]) + 1) if j is not None else None
 
 
 def make_balloon(page, view, tip, at, shape="Circular", text=None, fit="2 Characters", kind="Item Number",
@@ -6764,6 +7643,7 @@ def make_balloon(page, view, tip, at, shape="Circular", text=None, fit="2 Charac
     assembly component's name the balloon is for (Auto Balloon): it keeps that component's item number, as
     SolidWorks' balloons stay attached to their component, wherever its leader ends."""
     own = item_of_component(view, component) if component else None
+    by_hand = component is None and text is None
     if own:
         item, comp = own, component
     else:
@@ -6814,13 +7694,14 @@ def make_balloon(page, view, tip, at, shape="Circular", text=None, fit="2 Charac
             b.setPropertyStatus(prop, ["Hidden"])
             setattr(b, prop, str(value))
     join_magnetic(line, b)
+    drawballoonfollow.made(b, comp if by_hand else None, tip)
     return b
 
 
 # Balloon texts that come from the BOM (upper or split-line lower text: Quantity, Part Number (BOM), Custom
 # Property, File Name; the quantity beside the balloon) made again when the BOM or the assembly changes, as
 # SOLIDWORKS keeps them. Off: only Item Number balloons follow (refresh_balloons).
-BALLOON_TEXT_REFRESH = False
+BALLOON_TEXT_REFRESH = True
 _TEXT_RE = re.compile(r"(<text\b[^>]*>)(.*?)(</text>)", re.S)
 LIVE_KINDS = ("Item Number", "Quantity", "Part Number (BOM)", "Custom Property", "Custom Properties", "File Name")
 
@@ -6897,7 +7778,7 @@ def refresh_balloon_texts(doc, page=None):
         tip = balloon_tip(b)
         if view is None or tip is None:
             continue
-        cname = getattr(b, "SWBalloonComponent", "") or ""
+        cname = drawballoonfollow.named(b, view)
         if cname and _component_gone(view, cname):
             continue                        # drawmaint paints it; its texts stay as they were
         try:
@@ -6939,7 +7820,7 @@ def item_of_component(view, name):
         return None
     try:
         from . import asmdrawing as AD
-        asm = AD.assembly_of_view(view)
+        asm = AD.behind(view)[1]
         if asm is not None:
             comp = asm.Document.getObject(name)
             if comp is None:
@@ -6999,14 +7880,14 @@ def refresh_balloons(doc, page=None):
         tip = balloon_tip(b)
         if view is None or tip is None:
             continue
-        cname = getattr(b, "SWBalloonComponent", "") or ""
+        cname = drawballoonfollow.named(b, view)
         if cname and _component_gone(view, cname):
             gone.append(cname)              # SolidWorks: a deleted component's balloon dangles with its item
             continue                        # number (drawmaint paints it); it never takes another part's
         try:
             own = item_of_component(view, cname)
             if own:                         # attached to its component: no pick needed
-                item, comp = own, b.SWBalloonComponent
+                item, comp = own, cname
             else:
                 item, comp = item_number(view, tip)
         except Exception as _fw_err:
@@ -7106,10 +7987,11 @@ def auto_balloon(page, view, layout="Square", shape="Circular", ignore_multiple=
         if ignore_multiple and key in seen:
             continue
         seen.add(key)
-        q = _project(view, comp.Shape.BoundBox.Center)
+        drawn = shown_shape(comp)               # not "shape": that is the balloons' (Circular...)
+        q = _project(view, drawn.BoundBox.Center)
         if attach == "Edges":
             best = None
-            for ed in comp.Shape.Edges:
+            for ed in drawn.Edges:
                 try:
                     m = _project(view, ed.valueAt((ed.FirstParameter + ed.LastParameter) / 2))
                 except Exception as _fw_err:
@@ -7133,11 +8015,11 @@ def auto_balloon(page, view, layout="Square", shape="Circular", ignore_multiple=
             got = cut_list_number(page, view, tip)
             if got is None:
                 own = None                  # no Weldment Cut List table: balloons number as without one
-            elif got != own:
+            elif got != own or not _meets(view, drawn, tip):        # (the middle of a bent member is beside it)
                 for pt in sorted(_tip_points(comp), key=lambda pt: -pt.dot(d))[:12]:
                     m = _project(view, pt)
                     t2 = (x0 + m.x * k, y0 + m.y * k)
-                    if cut_list_number(page, view, t2) == own:
+                    if cut_list_number(page, view, t2) == own and _meets(view, drawn, t2):
                         tip = t2
                         break
         tips.append(tip)
@@ -7184,14 +8066,14 @@ def _view_bom(view):
     """The BOM table the view's balloons are numbered by (as asmdrawing.bom_numbers picks it), else None."""
     try:
         from . import asmdrawing as AD
-        asm = AD.assembly_of_view(view)
+        asm = AD.behind(view)[1]
         page = AD._page_of(view)
         if asm is None or page is None:
             return None
         mine = []
         for t in AD._bom_tables(page):
             src = view.Document.getObject(getattr(t, "SWBomView", "") or "")
-            if src is not None and AD.assembly_of_view(src) is asm:
+            if src is not None and AD.behind(src)[1] is asm:
                 mine.append((src is view or view in AD._family(src), t))
         mine.sort(key=lambda it: not it[0])
         return mine[0][1] if mine else None
@@ -7231,7 +8113,7 @@ def number_items(page, view, balloons, places, layout, start=None, step=None, se
     import json
     from . import asmdrawing as AD
     from . import drawtables as DT
-    asm = AD.assembly_of_view(view)
+    asm = AD.behind(view)[1]
     if asm is None or not balloons:
         return {}
     doc = page.Document
@@ -7428,6 +8310,12 @@ def _tip_points(comp, most=48):
     except Exception as _fw_err:
         _fw_log("drawannot.py:5128", _fw_err)
     return pts
+
+
+def _meets(view, shape, tip):
+    """The line of sight through sheet point tip goes through shape, not past it."""
+    from . import drawballoonfollow
+    return shape.distToShape(drawballoonfollow._sight(view, tip)[0])[0] < 1e-6
 
 
 def _visible_tip(view, comp, tip, others):
@@ -7816,7 +8704,7 @@ class SurfaceFinishPanel(_AnnotPanel):
 
     def sheet_click(self, p):
         b = self.leader_kind.checkedButton()
-        if b is not None and b.text() == "Auto Leader" and self.tip is None and DV.view_at(self.page, p) is None:
+        if b is not None and b.text() == "Auto Leader" and self.tip is None and DV.any_view_at(self.page, p) is None:
             obj = self.place(p, None)            # Auto Leader: no leader when placed on the empty sheet
             if obj is not None:
                 self.made.append(obj)
@@ -7847,7 +8735,7 @@ class SurfaceFinishPanel(_AnnotPanel):
 
     def edge_angle(self, tip):
         """Perpendicular: the symbol stood on the model edge at the leader point."""
-        view = DV.view_at(self.page, tip)
+        view = DV.any_view_at(self.page, tip)
         if view is None:
             return None
         k = DV.view_scale(view)
@@ -8041,7 +8929,7 @@ class GeometricTolerancePanel(_AnnotPanel):
 
     def sheet_click(self, p):
         b = self.leader_kind.checkedButton()
-        if b is not None and b.text() == "Auto Leader" and self.tip is None and DV.view_at(self.page, p) is None:
+        if b is not None and b.text() == "Auto Leader" and self.tip is None and DV.any_view_at(self.page, p) is None:
             obj = self.place(p, None)            # Auto Leader: no leader when placed on the empty sheet
             if obj is not None:
                 self.made.append(obj)
@@ -8329,7 +9217,7 @@ class DatumTargetPanel(_AnnotPanel):
             else:
                 # the target area on the part, at the view's scale, in phantom line
                 k = 1.0
-                v = DV.view_at(self.page, tip)
+                v = DV.any_view_at(self.page, tip)
                 if v is not None:
                     k = DV.view_scale(v)
 
@@ -8557,7 +9445,8 @@ class WeldSymbolPanel(_AnnotPanel):
         # the box goes with the command however it ends (another command closing the task pane too)
         self._watch = QtCore.QTimer(self.props)
         self._watch.setInterval(500)
-        self._watch.timeout.connect(lambda: None if Gui.Control.activeDialog() else self._close_props())
+        self._watch.timeout.connect(lambda: None if Gui.Control.activeDialog() or D.page_is_open(self) else
+                                    self._close_props())
         self._watch.start()
 
     def _close_props(self):
@@ -8809,6 +9698,9 @@ class WeldSymbolPanel(_AnnotPanel):
                         self.arrow_finish.currentText(), self.other_finish.currentText()]
         s.addProperty("App::PropertyBool", "SWWeldInTable", "FreeCAD", "Include this symbol in weld table")
         s.SWWeldInTable = bool(self.in_table.isChecked())
+        from . import drawweldedit
+        s.addProperty("App::PropertyStringList", "SWWeldLook", "FreeCAD", "leader style and text font, as picked")
+        s.SWWeldLook = drawweldedit.look_of(self)
         return s
 
 
@@ -8901,7 +9793,7 @@ class StackedBalloonPanel(D._Panel):
             return "1"
 
     def sheet_click(self, p):
-        view = DV.view_at(self.page, p)
+        view = DV.any_view_at(self.page, p)
         if self.stack is not None and self.tip is None and view is not None:
             sym, tip, at, items = self.stack
             n = self._number(view, p)
@@ -9185,8 +10077,7 @@ class MultiJogLeaderPanel(D._Panel):
                                                                            self.arrow.currentText())]
         reach = max(math.hypot(x, y) for x, y in rel)
         R = max(5.0, reach + 5.0)
-        svg = ('<svg xmlns="http://www.w3.org/2000/svg" width="%gmm" height="%gmm" viewBox="%g %g %g %g">%s</svg>'
-               % (2 * R, 2 * R, -R, -R, 2 * R, 2 * R, "".join(body)))
+        svg = symbolbox.square("".join(body), R)
         if self.symbol is None:
             self.symbol = svg_symbol(self.page, "MultiJogLeader", "".join(body), reach, (cx, cy), "Multi-jog Leader%d" % (
                 1 + len([o for o in self.doc.Objects if getattr(o, "SWAnnotation", "") == "MultiJogLeader"])),
@@ -9201,38 +10092,64 @@ class MultiJogLeaderPanel(D._Panel):
 
 
 # --------------------------------------------------------------------------- Area Hatch/Fill
-def region_at(view, g):
-    """The closed area of the view's lines around geometry point g, as a Part face (islands cut out), else None.
-    A plane over the view is split by every visible line; the piece that holds g is the area."""
+def before_turn(view, shape):
+    """A copy of a shape of view geometry as it lies before the view is turned on the sheet: a hatch is drawn on that and turned
+    with the view."""
+    out = shape.copy()
+    if float(getattr(view, "Rotation", 0.0) or 0.0):
+        out.rotate(V(0, 0, 0), V(0, 0, 1), -float(view.Rotation))
+    return out
+
+
+def closed_areas(view):
+    """([closed area of the view's lines, as a Part face with its islands cut out], {hash: [(edge, number of the line of the view that
+    it is a piece of)]}). They lie as before the view is turned. A plane over the view is split by every visible line, but not by
+    center marks and centerlines: the piece outside the part is left out."""
     import Part
-    es = []
+    es, numbers = [], []
+    notes = {t for row in mark_rows(view) for t in row.split("|")[0].split(",")} | set(getattr(view, "SWCenterlines", None) or ())
     for i, e in edges(view):
         try:
-            es.append(e.copy())
+            if notes and cosmeticsafe.tag_of(view, "Edge%d" % i) in notes:
+                continue
+            es.append(before_turn(view, e))
+            numbers.append(i)
         except Exception as _fw_err:
             _fw_log("drawannot.py:6497", _fw_err)
     if not es:
-        return None
+        return [], {}
     bb = Part.Compound(es).BoundBox
     m = 1.0 + 0.1 * max(bb.XLength, bb.YLength)
     plane = Part.makePlane(bb.XLength + 2 * m, bb.YLength + 2 * m, V(bb.XMin - m, bb.YMin - m, 0))
     try:
-        res, _ = plane.generalFuse(es, 1e-5)
+        res, pieces = plane.generalFuse(es, 1e-5)
     except Exception:
-        return None
-    pt = V(g[0], g[1], 0)
-    inside = [f for f in res.Faces if f.isInside(pt, 1e-6, True)]
-    if not inside:
-        return None
-    face = min(inside, key=lambda f: f.Area).copy()      # a copy of its own, with every edge given a 3D curve:
-    try:                                                  # discretizing a fuse piece's bare edge crashed OpenCASCADE
+        return [], {}
+    made = {}
+    for i, those in zip(numbers, pieces[1:]):
+        for piece in those:
+            for e in piece.Edges:
+                made.setdefault(e.hashCode(), []).append((e, i))
+    out = lambda b: b.XMin <= bb.XMin - m / 2 or b.YMin <= bb.YMin - m / 2      # it reaches the plane's own border
+    return [f for f in res.Faces if not out(f.BoundBox)], made
+
+
+def own_face(face):
+    """A copy of a piece of a fuse, with every edge given a 3D curve: discretizing its bare edge crashed OpenCASCADE."""
+    face = face.copy()
+    try:
         face.fix(1e-7, 1e-7, 1e-7)
     except Exception as _fw_err:
         _fw_log("drawannot.py:region fix", _fw_err)
-    fb = face.BoundBox
-    if fb.XMin <= bb.XMin - m / 2 or fb.YMin <= bb.YMin - m / 2:
-        return None                     # outside the part: the piece reaches the plane's own border
     return face
+
+
+def region_at(view, g):
+    """The closed area of the view's lines around geometry point g, as a Part face (islands cut out), else None. Both lie as
+    before the view is turned."""
+    pt = V(g[0], g[1], 0)
+    inside = [f for f in closed_areas(view)[0] if f.isInside(pt, 1e-6, True)]
+    return own_face(min(inside, key=lambda f: f.Area)) if inside else None
 
 
 HATCHES = ("ANSI31 (Iron BrickStone)", "ANSI32 (Steel)", "ANSI33 (Bronze Brass)", "ANSI34 (Plastic Rubber)",
@@ -9328,8 +10245,14 @@ def hatch_svg(face, view, spacing=2.5, angle=45.0, pattern="ANSI31 (Iron BrickSt
             segs += DV.hatch_segments(polys, angle + 90.0, gap)
         fill = '<path d="%s" stroke="%s" stroke-width="0.18" fill="none"/>' % (" ".join(
             "M%g %g L%g %g" % (a0[0], -a0[1], a1[0], -a1[1]) for a0, a1 in segs), color)
+    return fill, R, on_sheet(view, (cx * k, cy * k))
+
+
+def on_sheet(view, p):
+    """Sheet place of p (sheet mm from the view's centre, before the view is turned)."""
+    from .drawrotfollow import turn
     x0, y0 = D.view_position(view)
-    return fill, R, (x0 + cx * k, y0 + cy * k)
+    return turn((x0 + p[0], y0 + p[1]), (x0, y0), float(getattr(view, "Rotation", 0.0)))
 
 
 class AreaHatchPanel(D._Panel):
@@ -9442,10 +10365,10 @@ class AreaHatchPanel(D._Panel):
             self.say("%d edges picked. Click the next edge of the boundary." % len(self.boundary))
             return True
         self.boundary = []
-        return self.hatch(view, face)
+        return self.hatch(view, before_turn(view, face))
 
     def sheet_click(self, p):
-        view = DV.view_at(self.page, p)
+        view = DV.any_view_at(self.page, p)
         if view is None:
             self.say("Click inside a closed area of a drawing view.")
             return True
@@ -9460,10 +10383,10 @@ class AreaHatchPanel(D._Panel):
         if face is not None:
             self.sketch_area = True
             try:                # extapps88: the flag never outlives this hatch
-                return self.hatch(view, face)
+                return self.hatch(view, before_turn(view, face))
             finally:
                 self.sketch_area = False
-        face = region_at(view, DV.to_geometry(view, p))
+        face = region_at(view, cosmeticsafe.flat(view, V(*DV.to_geometry(view, p), 0)))
         if face is None:
             self.say("That is not inside a closed area. Click inside one.")
             return True
@@ -9496,6 +10419,8 @@ class AreaHatchPanel(D._Panel):
         s.SWHatchPattern = "Solid" if k == "Solid" else self.pattern.currentText()
         s.addProperty("App::PropertyString", "SWHatchView", "FreeCAD", "the hatched view")
         s.SWHatchView = view.Name
+        if float(view.Rotation):
+            s.Rotation = view.Rotation          # a turned view: the hatch lies in it as its lines do
         s.addProperty("App::PropertyVector", "SWHatchCentre", "FreeCAD", "the hatched area's center (view geometry)")
         s.SWHatchCentre = c
         if getattr(self, "sketch_area", False):        # extapps85: a sketch hatch, behind or over the view's lines
@@ -9594,14 +10519,21 @@ def redraw_note(o, text=None):
             f = dict(align=fmt[0], angle=float(fmt[1]), size=float(fmt[2]), border=fmt[3])
     names = set(inspect.signature(note_svg).parameters)
     f = {k: v for k, v in f.items() if k in names and k not in ("text", "at", "tip")}
+    f["doc"] = o.Document
     if text is None:
         text = resolve_properties(page, raw, tip) if page is not None and "$PRP" in raw else raw
-    body, reach = note_svg(text or " ", (float(o.X), float(o.Y)), tip, **f)
-    font = doc_font(o.Document)
-    if font:
-        body = with_font(body, font)
-    o.Symbol = symbol_svg(body, reach)
+    at = note_place(o, text or " ", tip, f)
+    body, reach = note_svg(text or " ", at, tip, **f)
+    o.Symbol = with_font(symbol_svg(body, reach), doc_font(o.Document))
+    _put_note(o, at)
     return True
+
+
+def _put_note(o, at):
+    """The middle of note o on the sheet, written when it is another one."""
+    for prop, value in zip(("X", "Y"), at):
+        if abs(float(getattr(o, prop)) - value) > 1e-6:
+            setattr(o, prop, value)
 
 
 def magnetic_line(page, a, b, equal=True, catch=10.0):
@@ -9768,7 +10700,7 @@ def _bead_size(bead):
 def bead_edges(view, bead, tol=1.0):
     """The visible edges of view along weld bead (inside the bead's outline in the view, the longest first)."""
     try:
-        sh = bead.Shape
+        sh = shown_shape(bead)
         if sh.isNull():
             return []
         pts = [_project(view, q.Point) for q in sh.Vertexes]
@@ -9826,7 +10758,7 @@ def model_end_treatments(page, views, eliminate_duplicates=True):
             e = es[0][1]
             a, b = e.Vertexes[0].Point, e.Vertexes[-1].Point
             try:
-                c = _project(v, bead.Shape.BoundBox.Center)
+                c = _project(v, shown_shape(bead).BoundBox.Center)
                 side = (c.x, c.y)
             except Exception:
                 side = ((a.x + b.x) / 2 + 1, (a.y + b.y) / 2 + 1)
@@ -9873,7 +10805,7 @@ class CaterpillarPanel(D._Panel):
         self.lay.addWidget(box)
 
     def sheet_click(self, p):
-        view = DV.view_at(self.page, p)
+        view = DV.any_view_at(self.page, p)
         if view is None:
             self.say("Click an edge inside a drawing view.")
             return True
@@ -9916,7 +10848,7 @@ class EndTreatmentPanel(D._Panel):
         self.lay.addWidget(box)
 
     def sheet_click(self, p):
-        view = DV.view_at(self.page, p)
+        view = DV.any_view_at(self.page, p)
         if view is None:
             self.say("Click a weld edge inside a drawing view.")
             return True
@@ -10021,8 +10953,7 @@ def location_text(view):
     if base is not None and page is not None:
         bx, by = D.view_position(base)
         if view.TypeId == "TechDraw::DrawViewDetail":
-            bk = DV.view_scale(base)
-            bx, by = bx + view.AnchorPoint.x * bk, by + view.AnchorPoint.y * bk
+            bx, by = DV.detail_circle_on_sheet(view)[0]
         lines.append("LOCATION %s" % sheet_zone(page, bx, by))
     return lines
 
@@ -10117,8 +11048,7 @@ def location_bubble_texts(view):
     if base is not None and bpage is not None:
         bx, by = D.view_position(base)
         if view.TypeId == "TechDraw::DrawViewDetail":
-            bk = DV.view_scale(base)
-            bx, by = bx + view.AnchorPoint.x * bk, by + view.AnchorPoint.y * bk
+            bx, by = DV.detail_circle_on_sheet(view)[0]
         zone = sheet_zone(bpage, bx, by)
         sheets = _sheets(doc)
         sheet = str(sheets.index(bpage) + 1) if bpage in sheets else ""
@@ -10365,7 +11295,7 @@ def register():
             Gui.addCommand(name, _Command(name))
 
 
-# SolidWorks: a picked surface finish, tolerance or weld symbol opens its PM on it (drawannotedit, off by default); the panels
+# SolidWorks: a picked surface finish, tolerance or weld symbol opens its PM on it (drawannotedit, on by default); the panels
 # keep their settings on what they place so that PM can show them
 try:
     from . import drawannotedit as _fw_annotedit
@@ -10379,49 +11309,49 @@ try:
     _fw_hatchedit.install(AreaHatchPanel)
 except Exception as _fw_err:
     _fw_log("drawannot.py:hatchedit install", _fw_err)
-try:    # SolidWorks: the Auto Balloon PM's settings act on the views already ballooned (drawautoballoonlive, off by default)
+try:    # SolidWorks: the Auto Balloon PM's settings act on the views already ballooned (drawautoballoonlive, on by default)
     from . import drawautoballoonlive as _fw_balloonlive
     _fw_balloonlive.install(AutoBalloonPanel)
 except Exception as _fw_err:
     _fw_log("drawannot.py:balloonlive install", _fw_err)
-try:    # SolidWorks: the Auxiliary View follows the pointer in line with its parent (drawauxghost, off by default)
+try:    # SolidWorks: the Auxiliary View follows the pointer in line with its parent (drawauxghost, on by default)
     from . import drawauxghost as _fw_auxghost
     _fw_auxghost.install(D.AuxiliaryViewPanel)
 except Exception as _fw_err:
     _fw_log("drawannot.py:auxghost install", _fw_err)
-try:    # SolidWorks: the Layer toolbar acts on a picked center mark or centerline, not its whole view (drawlayerpick, off by default)
+try:    # SolidWorks: the Layer toolbar acts on a picked center mark or centerline, not its whole view (drawlayerpick, on by default)
     from . import drawlayerpick as _fw_layerpick, drawpmparts as _fw_pp
     _fw_layerpick.install(_fw_pp)
 except Exception as _fw_err:
     _fw_log("drawannot.py:layerpick install", _fw_err)
-try:    # SolidWorks: Hide/Show Edges keeps hidden edges faint on the sheet, a click shows one again (drawhidetoggle, off by default)
+try:    # SolidWorks: Hide/Show Edges keeps hidden edges faint on the sheet, a click shows one again (drawhidetoggle, on by default)
     from . import drawhidetoggle as _fw_hidetoggle, drawviewcmds as _fw_vc
     _fw_hidetoggle.install(_fw_vc.HideShowEdgesPanel)
 except Exception as _fw_err:
     _fw_log("drawannot.py:hidetoggle install", _fw_err)
-try:    # SolidWorks: Shift+click a circle in Smart Dimension gives its Min / Max (drawdimshift, off by default)
+try:    # SolidWorks: Shift+click a circle in Smart Dimension gives its Min / Max (drawdimshift, on by default)
     from . import drawdimshift as _fw_dimshift, drawdimtools as _fw_dt
     _fw_dimshift.install(_fw_dt)
 except Exception as _fw_err:
     _fw_log("drawannot.py:dimshift install", _fw_err)
-try:    # SolidWorks: Ctrl+click in the Note PM gives a note more leaders (drawnoteleaders, off by default)
+try:    # SolidWorks: Ctrl+click in the Note PM gives a note more leaders (drawnoteleaders, on by default)
     from . import drawnoteleaders as _fw_noteleaders
     import sys as _fw_sys
     _fw_noteleaders.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:noteleaders install", _fw_err)
-try:    # SolidWorks: the Centerline PM takes a single cylindrical or conical face (drawclface, off by default)
+try:    # SolidWorks: the Centerline PM takes a single cylindrical or conical face (drawclface, on by default)
     from . import drawclface as _fw_clface
     _fw_clface.install(CenterlinePanel)
 except Exception as _fw_err:
     _fw_log("drawannot.py:clface install", _fw_err)
-try:    # SolidWorks: the note Formatting toolbar and the full note Border list (drawnoteformat, off by default)
+try:    # SolidWorks: the note Formatting toolbar and the full note Border list (drawnoteformat, on by default)
     from . import drawnoteformat as _fw_noteformat
     import sys as _fw_sys
     _fw_noteformat.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:noteformat install", _fw_err)
-try:    # SolidWorks: the feature control frame's full composite / stacked second row (drawgtoledit, off by default)
+try:    # SolidWorks: the feature control frame's full composite / stacked second row (drawgtoledit, on by default)
     from . import drawgtoledit as _fw_gtoledit
     import sys as _fw_sys
     _fw_gtoledit.install(_fw_sys.modules[__name__])
@@ -10444,203 +11374,203 @@ try:    # SolidWorks: a picked revision symbol or stacked balloon opens its PM; 
     _install_with_tables(_fw_symedit.install)
 except Exception as _fw_err:
     _fw_log("drawannot.py:symedit install", _fw_err)
-try:    # SolidWorks: a picked caterpillar or end treatment opens its PM to edit it (drawbeadedit, off by default)
+try:    # SolidWorks: a picked caterpillar or end treatment opens its PM to edit it (drawbeadedit, on by default)
     from . import drawbeadedit as _fw_beadedit
     import sys as _fw_sys
     _fw_beadedit.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:beadedit install", _fw_err)
-try:    # SolidWorks: Model Items' Cosmetic thread callouts (drawthreadcallout, off by default)
+try:    # SolidWorks: Model Items' Cosmetic thread callouts (drawthreadcallout, on by default)
     from . import drawthreadcallout as _fw_threadcallout
     import sys as _fw_sys
     _fw_threadcallout.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:threadcallout install", _fw_err)
-try:    # SolidWorks: a picked chamfer dimension opens its PM to edit it (drawchamferedit, off by default)
+try:    # SolidWorks: a picked chamfer dimension opens its PM to edit it (drawchamferedit, on by default)
     from . import drawchamferedit as _fw_chamferedit
     import sys as _fw_sys
     _fw_chamferedit.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:chamferedit install", _fw_err)
-try:    # SolidWorks: a picked arc length or angular running dimension opens its PM (drawarcrunedit, off by default)
+try:    # SolidWorks: a picked arc length or angular running dimension opens its PM (drawarcrunedit, on by default)
     from . import drawarcrunedit as _fw_arcrunedit
     import sys as _fw_sys
     _fw_arcrunedit.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:arcrunedit install", _fw_err)
-try:    # SolidWorks: a picked ordinate dimension set opens its PM (drawordedit, off by default)
+try:    # SolidWorks: a picked ordinate dimension set opens its PM (drawordedit, on by default)
     from . import drawordedit as _fw_ordedit
     import sys as _fw_sys
     _fw_ordedit.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:ordedit install", _fw_err)
-try:    # SolidWorks: Center Mark PM's slot center marks, at the ends or the slot centre (drawslotmark, off by default)
+try:    # SolidWorks: Center Mark PM's slot center marks, at the ends or the slot centre (drawslotmark, on by default)
     from . import drawslotmark as _fw_slotmark
     import sys as _fw_sys
     _fw_slotmark.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:slotmark install", _fw_err)
-try:    # SolidWorks: cosmetic thread lines in views follow their threads (drawthreadfollow, off by default)
+try:    # SolidWorks: cosmetic thread lines in views follow their threads (drawthreadfollow, on by default)
     from . import drawthreadfollow as _fw_threadfollow
     import sys as _fw_sys
     _fw_threadfollow.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:threadfollow install", _fw_err)
-try:    # SolidWorks: a surface finish or weld symbol on a model edge stays on it (drawedgefollow, off by default)
+try:    # SolidWorks: a surface finish or weld symbol on a model edge stays on it (drawedgefollow, on by default)
     from . import drawedgefollow as _fw_edgefollow
     import sys as _fw_sys
     _fw_edgefollow.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:edgefollow install", _fw_err)
-try:    # SolidWorks: datum feature square on its edge; datum symbols stay on their edge (drawdatumedge, off by default)
+try:    # SolidWorks: datum feature square on its edge; datum symbols stay on their edge (drawdatumedge, on by default)
     from . import drawdatumedge as _fw_datumedge
     import sys as _fw_sys
     _fw_datumedge.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:datumedge install", _fw_err)
-try:    # SolidWorks: a note's leader attached to a model edge stays on it (drawnotefollow, off by default)
+try:    # SolidWorks: a note's leader attached to a model edge stays on it (drawnotefollow, on by default)
     from . import drawnotefollow as _fw_notefollow
     import sys as _fw_sys
     _fw_notefollow.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:notefollow install", _fw_err)
-try:    # SolidWorks: an annotation whose edge is gone goes dangling, and can be attached again (drawedgedangle, off by default)
+try:    # SolidWorks: an annotation whose edge is gone goes dangling, and can be attached again (drawedgedangle, on by default)
     from . import drawedgedangle as _fw_edgedangle
     import sys as _fw_sys
     _fw_edgedangle.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:edgedangle install", _fw_err)
-try:    # SolidWorks: drag a note's leader end on the sheet; dropped on an edge it attaches (drawleaderdrag, off by default)
+try:    # SolidWorks: drag a note's leader end on the sheet; dropped on an edge it attaches (drawleaderdrag, on by default)
     from . import drawleaderdrag as _fw_leaderdrag
     import sys as _fw_sys
     _fw_leaderdrag.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:leaderdrag install", _fw_err)
-try:    # SolidWorks: a stacked balloon's balloons follow the BOM (drawstackfollow, off by default)
+try:    # SolidWorks: a stacked balloon's balloons follow the BOM (drawstackfollow, on by default)
     from . import drawstackfollow as _fw_stackfollow
     import sys as _fw_sys
     _fw_stackfollow.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:stackfollow install", _fw_err)
-try:    # SolidWorks: dimensions stay linked to their Style; updating the style updates them (drawstylelink, off by default)
+try:    # SolidWorks: dimensions stay linked to their Style; updating the style updates them (drawstylelink, on by default)
     from . import drawstylelink as _fw_stylelink
     import sys as _fw_sys
     _fw_stylelink.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:stylelink install", _fw_err)
-try:    # SolidWorks: the Dimension PM's DimXpert mode dimensions a picked feature (drawdimxpert, off by default)
+try:    # SolidWorks: the Dimension PM's DimXpert mode dimensions a picked feature (drawdimxpert, on by default)
     from . import drawdimxpert as _fw_dimxpert
     import sys as _fw_sys
     _fw_dimxpert.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:dimxpert install", _fw_err)
-try:    # SolidWorks: a revision cloud in a view follows the view's scale (drawcloudscale, off by default)
+try:    # SolidWorks: a revision cloud in a view follows the view's scale (drawcloudscale, on by default)
     from . import drawcloudscale as _fw_cloudscale
     import sys as _fw_sys
     _fw_cloudscale.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:cloudscale install", _fw_err)
-try:    # SolidWorks: center marks and centerlines keep their sheet size when the view's scale changes (drawmarkscale, off by default)
+try:    # SolidWorks: center marks and centerlines keep their sheet size when the view's scale changes (drawmarkscale, on by default)
     from . import drawmarkscale as _fw_markscale
     import sys as _fw_sys
     _fw_markscale.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:markscale install", _fw_err)
-try:    # SolidWorks: annotations attached to a view turn with it when the view is rotated (drawrotfollow, off by default)
+try:    # SolidWorks: annotations attached to a view turn with it when the view is rotated (drawrotfollow, on by default)
     from . import drawrotfollow as _fw_rotfollow
     import sys as _fw_sys
     _fw_rotfollow.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:rotfollow install", _fw_err)
-try:    # SolidWorks: ordinate sets, angular running and dimensions stay right after Rotate View or a scale change (drawdimfollow, off by default)
+try:    # SolidWorks: ordinate sets, angular running and dimensions stay right after Rotate View or a scale change (drawdimfollow, on by default)
     from . import drawdimfollow as _fw_dimfollow
     import sys as _fw_sys
     _fw_dimfollow.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:dimfollow install", _fw_err)
-try:    # SolidWorks: a hole callout on a plain hole with a cosmetic thread calls out the thread too (drawholethread, off by default)
+try:    # SolidWorks: a hole callout on a plain hole with a cosmetic thread calls out the thread too (drawholethread, on by default)
     from . import drawholethread as _fw_holethread
     import sys as _fw_sys
     _fw_holethread.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:holethread install", _fw_err)
-try:    # SolidWorks: a feature control frame attached to a dimension, under its text (drawgtoldim, off by default)
+try:    # SolidWorks: a feature control frame attached to a dimension, under its text (drawgtoldim, on by default)
     from . import drawgtoldim as _fw_gtoldim
     import sys as _fw_sys
     _fw_gtoldim.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:gtoldim install", _fw_err)
-try:    # SolidWorks: the feature control frame's All around / All over, Between and Unequally disposed (drawgtolmods, off by default)
+try:    # SolidWorks: the feature control frame's All around / All over, Between and Unequally disposed (drawgtolmods, on by default)
     from . import drawgtolmods as _fw_gtolmods
     import sys as _fw_sys
     _fw_gtolmods.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:gtolmods install", _fw_err)
-try:    # SolidWorks: a weld symbol from the model stays linked to its weld bead (drawweldfollow, off by default)
+try:    # SolidWorks: a weld symbol from the model stays linked to its weld bead (drawweldfollow, on by default)
     from . import drawweldfollow as _fw_weldfollow
     import sys as _fw_sys
     _fw_weldfollow.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:weldfollow install", _fw_err)
-try:    # SolidWorks: far-side datum targets get a dashed leader; target areas keep to the view's scale (drawtargetside, off by default)
+try:    # SolidWorks: far-side datum targets get a dashed leader; target areas keep to the view's scale (drawtargetside, on by default)
     from . import drawtargetside as _fw_targetside
     import sys as _fw_sys
     _fw_targetside.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:targetside install", _fw_err)
-try:    # SolidWorks: bold / italic / underlined words in a note (drawnoterich, off by default)
+try:    # SolidWorks: bold / italic / underlined words in a note (drawnoterich, on by default)
     from . import drawnoterich as _fw_noterich
     import sys as _fw_sys
     _fw_noterich.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:noterich install", _fw_err)
-try:    # SolidWorks: Model Items brings in the sketches' angles (drawmiangle, off by default)
+try:    # SolidWorks: Model Items brings in the sketches' angles (drawmiangle, on by default)
     from . import drawmiangle as _fw_miangle
     import sys as _fw_sys
     _fw_miangle.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:miangle install", _fw_err)
-try:    # SolidWorks: Hole Tables list holes and slots, not fillets (drawholeslots, off by default)
+try:    # SolidWorks: Hole Tables list holes and slots, not fillets (drawholeslots, on by default)
     from . import drawholeslots as _fw_holeslots
     _install_with_tables(_fw_holeslots.install)
 except Exception as _fw_err:
     _fw_log("drawannot.py:holeslots install", _fw_err)
-try:    # SolidWorks: the revision table's ZONE follows the revision symbols (drawrevzone, off by default)
+try:    # SolidWorks: the revision table's ZONE follows the revision symbols (drawrevzone, on by default)
     from . import drawrevzone as _fw_revzone
     import sys as _fw_sys
     _fw_revzone.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:revzone install", _fw_err)
-try:    # SolidWorks: equations in table cells (drawtableeq, off by default)
+try:    # SolidWorks: equations in table cells (drawtableeq, on by default)
     from . import drawtableeq as _fw_tableeq
     import sys as _fw_sys
     _fw_tableeq.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:tableeq install", _fw_err)
-try:    # SolidWorks: table cells linked to properties (drawtablelink, off by default)
+try:    # SolidWorks: table cells linked to properties (drawtablelink, on by default)
     from . import drawtablelink as _fw_tablelink
     import sys as _fw_sys
     _fw_tablelink.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:tablelink install", _fw_err)
-try:    # SolidWorks: Child component display when used as subassembly (drawbomchild, off by default)
+try:    # SolidWorks: Child component display when used as subassembly (drawbomchild, on by default)
     from . import drawbomchild as _fw_bomchild
     _install_with_tables(_fw_bomchild.install)
 except Exception as _fw_err:
     _fw_log("drawannot.py:bomchild install", _fw_err)
-try:    # SolidWorks: table equations and links follow Insert / Delete / Move / Sort (drawtableshift, off by default)
+try:    # SolidWorks: table equations and links follow Insert / Delete / Move / Sort (drawtableshift, on by default)
     from . import drawtableshift as _fw_tableshift
     import sys as _fw_sys
     _fw_tableshift.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:tableshift install", _fw_err)
-try:    # SolidWorks: a hole callout on a slot (drawslotcallout, off by default)
+try:    # SolidWorks: a hole callout on a slot (drawslotcallout, on by default)
     from . import drawslotcallout as _fw_slotcallout
     import sys as _fw_sys
     _fw_slotcallout.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:slotcallout install", _fw_err)
-try:    # SolidWorks: an Equation column in a Bill of Materials (drawbomeqcol, off by default)
+try:    # SolidWorks: an Equation column in a Bill of Materials (drawbomeqcol, on by default)
     from . import drawbomeqcol as _fw_bomeqcol
     _install_with_tables(_fw_bomeqcol.install)
 except Exception as _fw_err:

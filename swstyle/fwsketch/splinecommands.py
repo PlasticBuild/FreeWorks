@@ -138,7 +138,7 @@ ADD_CONTROLS = "FwSplineAddControls"
 
 def add_controls_on():
     """2D Add Tangency Control / Add Curvature Control (SolidWorks): a spline point with a driving
-    handle where you click, the shape kept. Off by default (the buttons run Insert Spline Point as
+    handle where you click, the shape kept. On by default (the buttons run Insert Spline Point as
     before): User parameter .../Sketcher/General, FwSplineAddControls."""
     try:
         return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General").GetBool(ADD_CONTROLS, False)

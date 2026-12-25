@@ -388,7 +388,8 @@ def capture_view(width=480):
     try:
         w, h = view.getSize()
         height = max(1, int(width * h / float(max(w, 1))))
-        view.saveImage(path, width, height, "Current")
+        from . import viewpicture
+        viewpicture.save(view, path, width, height, "Current")
         data = QtCore.QFile(path)
         if not data.open(QtCore.QIODevice.ReadOnly):
             return None

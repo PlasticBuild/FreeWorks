@@ -14,13 +14,14 @@ drawdimlines' pass (the same one as Hide Dimension Line, line styles and Break L
 drawdimlines.SHAPERS entry). They follow on change, recompute, selection and the slow timer, as those do. A file
 opened in FreeCAD without FreeWorks shows the dimension as TechDraw draws it.
 
-How the bend is found: the leader sub-path is the one that starts at the arrow tip. Its last point is where it
-meets the text. The circle's centre is one radius past the tip along the leader (the arrows are outside, which is
+How the bend is found: the leader sub-path is the one that starts at the arrow tip, or (a radius in FreeCAD 26.3)
+runs from the circle's centre through the tip: it then starts at the tip, as SolidWorks draws it. Its last point is
+where it meets the text. The circle's centre is one radius past the tip along the leader (the arrows are outside, which is
 when a bent leader is drawn). The shoulder runs from the bend point to the text end; the bend point is put "bend
 length" before the text end, and the tip moves round the arc so the leader still points at the centre (the
 arrowhead turns with it). A leader inside the circle, or one too short for the length, is left as drawn.
 
-Off by default until the PC check passes: Preferences parameter "DimensionRadialLeaders" (Mod/FreeWorks/Drawings)
+On by default. Switch: Preferences parameter "DimensionRadialLeaders" (Mod/FreeWorks/Drawings)
 = True, read live (off: the controls are not shown and nothing is redrawn). install() (drawdimpm calls it when it
 loads) adds the controls to DimensionPanel.leaders_tab and registers the shaper with drawdimlines.
 """
@@ -35,7 +36,7 @@ BEND, FORESHORT, SECOND = "SWBendLength", "SWForeshortened", "SWSecondArrow"
 TAG = "fw_second_arrow"            # our second arrowhead item (data 0)
 ZIG_MM = 1.5                       # the Foreshortened zigzag's height, sheet mm
 REZ = 10.0
-_ORIG = {}                         # dimension name -> TechDraw's arrow places [(x, y, rotation)]
+_ORIG = {}                         # drawdimlines.key(dimension) -> TechDraw's arrow places [(x, y, rotation)]
 
 _FW_SEEN = set()
 
@@ -51,7 +52,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -107,7 +108,8 @@ def _straight(seg):
 
 
 def leader_of(segs, tip, near=1.5):
-    """Index of the straight sub-path that starts or ends at the arrow tip (turned to start there), else None."""
+    """(index of the straight sub-path that starts or ends at the arrow tip or runs through it, its points from the
+    tip out to the text), else None."""
     for i, seg in enumerate(segs):
         if len(seg) < 2 or not _straight(seg):
             continue
@@ -116,6 +118,17 @@ def leader_of(segs, tip, near=1.5):
             return i, [(p[1], p[2]) for p in seg]
         if math.hypot(b[0] - tip[0], b[1] - tip[1]) < near:
             return i, [(p[1], p[2]) for p in reversed(seg)]
+    for i, seg in enumerate(segs):             # from the circle's centre (the item's origin) through the tip
+        if len(seg) != 2 or not _straight(seg):
+            continue
+        a, b = (seg[0][1], seg[0][2]), (seg[1][1], seg[1][2])
+        if math.hypot(*a) > math.hypot(*b):
+            a, b = b, a
+        n, t = math.hypot(b[0] - a[0], b[1] - a[1]), math.hypot(tip[0] - a[0], tip[1] - a[1])
+        ux, uy = _unit(b[0] - a[0], b[1] - a[1])
+        if math.hypot(*a) < near and near < t < n - near and math.hypot(
+                a[0] + ux * t - tip[0], a[1] + uy * t - tip[1]) < near:
+            return i, [tip, b]
     return None
 
 
@@ -177,7 +190,8 @@ def _radius(dim):
 
 
 def _visible(arrows):
-    return [a for a in arrows if a.isVisible()]
+    """The arrowheads that show: a dimension with one keeps its other item with an empty path (FreeCAD 26.3)."""
+    return [a for a in arrows if a.isVisible() and not (hasattr(a, "path") and a.path().isEmpty())]
 
 
 class Shaper:
@@ -185,9 +199,12 @@ class Shaper:
         return enabled() and dim.Type in ("Radius", "Diameter") and (
             bend_length(dim) is not None or foreshortened(dim) or second_arrow(dim))
 
+    def clear(self, dim):
+        clear(dim)
+
     def shape(self, dim, item, path_item, segs, arrows):
         from . import drawdimlines as L
-        name = dim.Name
+        name = L.key(dim)
         fresh = L._RAW.get(name, (None, None))[1] is None
         if fresh or name not in _ORIG or len(_ORIG[name]) != len(arrows):
             _ORIG[name] = [(a.pos().x(), a.pos().y(), a.rotation()) for a in arrows]
@@ -274,7 +291,7 @@ def clear(dim):
     """Our second arrowhead taken off this dimension, wherever it is drawn."""
     try:
         from . import drawdimlines as L
-        for sc in L._scenes():
+        for sc in L._scenes(dim.Document):
             for it in sc.items():
                 if it.data(1) == dim.Name:
                     clear_item(it)

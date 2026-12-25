@@ -122,6 +122,9 @@ class _Filter(QtCore.QObject):
             text = key_text(event)
             if not text:
                 return False
+            from . import sheetkeys
+            if sheetkeys.types_text(event) and sheetkeys.in_sheet(focus):
+                return False            # typed into a cell (a spreadsheet is shown in a graphics view, as a drawing page is)
             cmd = table().get(text)
             in_view = obj is focus and (_view_widget(obj) or _view_pick(obj, cmd))
             elsewhere = (isinstance(obj, QtWidgets.QWidget) and not isinstance(obj, TEXT) and

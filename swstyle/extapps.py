@@ -1,11 +1,8 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 """Two outside apps as CommandManager tabs, the way SolidWorks add-ins bring theirs: ScanRuler and Diotopo.
 
-ScanRuler (CNC Kitchen, AGPL-3.0, github.com/CNCKitchen/ScanRuler): scan inspection in a browser page. It is not
-shipped and not changed: the tab opens the author's own hosted copy (scanruler.com) in a FreeCAD tab, sends the
-selected part to it as a mesh, and brings its exports (STEP, STL, ...) back into FreeCAD. Its releases carry notes only,
-so "update" means: the tab checks the releases page and tells you when a new version is out (the hosted copy is
-already that version).
+ScanRuler by CNC Kitchen (AGPL-3.0-only) is a separate FreeWorks download with source.
+The built web application runs locally on loopback.
 
 Diotopo (github.com/Diotopo/diotopo, topology optimisation, no licence file in the repo): nothing of it is shipped.
 It is an optional download, not part of the release: Tools > Add-Ins > Download Diotopo fetches the author's
@@ -13,7 +10,7 @@ repository to this computer, and its tab (browser version, run from a local page
 makes no releases).
 
 Both tabs, and the automatic check, can be switched off in Tools > Add-Ins (and from the Tabs right-click menu).
-Network: only api.github.com, codeload.github.com, the release download hosts and scanruler.com; nothing of the
+Network: only api.github.com, codeload.github.com, the release download hosts; nothing of the
 user's data leaves the computer except what they load into ScanRuler themselves.
 """
 
@@ -60,10 +57,10 @@ CHECK_EVERY = 24 * 3600
 FIRST_CHECK_MS = 25000
 
 APPS = {
-    "ScanRuler": {"repo": "CNCKitchen/ScanRuler", "url": "https://scanruler.com/", "mode": "web",
+    "ScanRuler": {"repo": "CNCKitchen/ScanRuler", "mode": "local",
                   "tip": "Inspects a 3D scan against its CAD part, fits spheres, cylinders and planes, maps wall "
                          "thickness and models the scan into a solid. By CNC Kitchen (AGPL).",
-                  "download": r"(?!)"},
+                  "download": r"^FreeWorks-ScanRuler-.*[.]zip$"},
     "Diotopo": {"repo": "Diotopo/diotopo", "mode": "local",
                 "tip": "Free topology optimization for 3D printing, by Diotopo. Optional: not part of this "
                        "download; get it from Tools > Add-Ins. Kept up to date once downloaded.",
@@ -90,12 +87,12 @@ def tab_on(app):
 
 
 def installed(app):
-    """True for an app that needs no download (ScanRuler) or whose download is in the add-on's folder (Diotopo)."""
+    """Whether a usable app is available."""
     return APPS[app]["mode"] != "local" or extupdate.current(_root(), APPS[app]["repo"]) is not None
 
 
 def ask_download(app):
-    """Diotopo is not part of this download: say what it is and fetch it only on Yes. Returns True when a download started."""
+    """The app is a separate download: say what it is and fetch it only on Yes. Returns True when a download started."""
     if installed(app):
         return False
     if app in _busy:        # extapps136: it is downloading: no second question
@@ -104,13 +101,13 @@ def ask_download(app):
     box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Question, app,
                                 # extapps163: Add-Ins buttons, no tabs of their own
                                 "%s is a separate program by its author and is not part of this download.\n\n"
-                                "Download it now from the author's GitHub? It is kept in this add-on's own folder "
+                                "Download it now from GitHub? It is kept in your FreeWorks app folder "
                                 "and kept up to date; Tools > Add-Ins switches its Add-Ins button off." % app,
                                 QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, Gui.getMainWindow())
     box.setDefaultButton(QtWidgets.QMessageBox.No)
     if box.exec() != QtWidgets.QMessageBox.Yes:
         return False
-    _status("%s: downloading it from the author's GitHub, it opens when done" % app)
+    _status("%s: downloading it from GitHub, it opens when done" % app)
     _open_when_installed.add(app)
     _downloading.add(app)
     _show_progress(app)
@@ -162,7 +159,7 @@ _dialogs = {}               # extapps136: the progress box of a download, with i
 def _show_progress(app):
     """extapps136: a download shows a box with its progress and a Cancel button (it was only a status-bar line)."""
     try:
-        box = QtWidgets.QProgressDialog("Downloading %s from the author's GitHub..." % app, "Cancel", 0, 0, Gui.getMainWindow())
+        box = QtWidgets.QProgressDialog("Downloading %s from GitHub..." % app, "Cancel", 0, 0, Gui.getMainWindow())
         box.setWindowTitle(app)
         box.setWindowModality(QtCore.Qt.NonModal)
         box.setMinimumDuration(0)
@@ -237,7 +234,7 @@ def _progressed(app, done, total):
             if total:
                 box.setMaximum(100)
                 box.setValue(min(99, done * 100 // total))
-            box.setLabelText("Downloading %s from the author's GitHub... %d %s" % (
+            box.setLabelText("Downloading %s from GitHub... %d %s" % (
                 app, done * 100 // total if total else done >> 20, "%" if total else "MB"))
         except Exception as _fw_err:
             _fw_log("extapps.py:136c", _fw_err)
@@ -250,6 +247,10 @@ def check(app, install=None, quiet=False):
     if app in _busy:
         if not quiet:
             _status("%s: %s is already in progress" % (app, "the download" if app in _downloading else "the check"))
+        return
+    if app == "ScanRuler" and not installed(app) and app not in _downloading:
+        if not quiet:
+            ask_download(app)
         return
     spec = APPS[app]
     if _bridge is None:
@@ -267,7 +268,7 @@ def check(app, install=None, quiet=False):
 
     def work():
         try:
-            info = extupdate.latest(spec["repo"])
+            info = extupdate.scanruler_release() if app == "ScanRuler" else extupdate.latest(spec["repo"])
             result = {"info": info, "installed": None, "quiet": quiet_flag}
             have = extupdate.current(_root(), spec["repo"])
             result["had"] = have[0] if have else None
@@ -383,6 +384,10 @@ def startup_check():
 
 # ---------------------------------------------------------------- the local page for Diotopo
 class _Quiet(http.server.SimpleHTTPRequestHandler):
+    extensions_map = dict(http.server.SimpleHTTPRequestHandler.extensions_map,
+                          **{".js": "text/javascript", ".mjs": "text/javascript",
+                             ".css": "text/css", ".wasm": "application/wasm"})
+
     def log_message(self, *a):
         pass
 
@@ -530,7 +535,7 @@ class AppPanel(QtWidgets.QWidget):
         site = find_site(have[1]) if have else None
         if not site:
             self.view.setHtml("<body style='font-family:sans-serif;padding:2em'><h3>%s</h3><p>%s</p></body>" % (
-                self.app, "Downloading it from the author's GitHub..." if not have else
+                self.app, "Downloading it from GitHub..." if not have else
                 "Downloaded, but no browser version (index.html) was found in it. Use Open Folder to look."))
             return
         if self.server:
@@ -588,7 +593,7 @@ _browser_servers = {}
 
 
 def _open_in_browser(app):
-    """No embedded web view in this FreeCAD (stock 1.1.4 has none): ScanRuler opens at its address, Diotopo is served
+    """No embedded web view in this FreeCAD (stock 1.1.4 has none): each local app is served
     from its downloaded folder on 127.0.0.1 and opened there (downloading it first when it is not there yet)."""
     spec = APPS[app]
     if spec["mode"] == "web":
@@ -926,7 +931,7 @@ class HubPanel(QtWidgets.QTextBrowser):
         except Exception as _fw_err:
             _fw_log("extapps.py:144", _fw_err)
         self.setViewportMargins(0, top, 0, 0)
-        about = spec["tip"] if not have else spec["tip"].split(" Optional:")[0].rstrip(".") + ". Kept up to date from the author's GitHub."
+        about = spec["tip"] if not have else spec["tip"].split(" Optional:")[0].rstrip(".") + ". Kept up to date from GitHub."
         recent = "".join('<li><a href="fw:open?%s">%s</a>%s</li>' % (_quote(p), H.escape(os.path.basename(p)),
                          (' &nbsp;<a href="fw:sketch?%s">as a sketch</a>' % _quote(p)) if os.path.splitext(p)[1].lower() in (".dxf", ".svg") else "")
                          for p in _recent_results()) or "<li>Nothing saved lately. Save or export in the page and it shows here.</li>"
@@ -1080,8 +1085,8 @@ def open_app(app):
     sub.setWindowIcon(_v2(_icon(app.lower())))
     sub.showMaximized()
     panel.open_home()
-    if APPS[app]["mode"] == "local" and extupdate.current(_root(), APPS[app]["repo"]) is None:
-        check(app, install=True)
+    if APPS[app]["mode"] == "local" and not installed(app):
+        ask_download(app)
     return panel
 
 
@@ -1092,11 +1097,19 @@ def _safe_name(text):
 def send_selection():
     """The selection handed to ScanRuler's next Load. extapps100: a CAD part goes as a STEP file (ScanRuler's reference part
     "straight from CAD": exact faces, millimetres, no units question); a mesh, or a mix, as an STL in millimetres."""
+    if not installed("ScanRuler"):
+        ask_download("ScanRuler")
+        return
     import Mesh
-    import MeshPart
+    from . import meshsafe
     objs = [o for o in Gui.Selection.getSelection() if hasattr(o, "Shape") or hasattr(o, "Mesh")]
     if not objs:
         _status("Select a part or a mesh first")
+        return
+    from . import exportguard
+    why = exportguard.reason(objs)
+    if why:
+        _status(why)
         return
     folder = tempfile.mkdtemp(prefix="freecad-scanruler-")     # extapps/74: shown in the status bar
     name = _safe_name(objs[0].Label if len(objs) == 1 else "selection")
@@ -1104,15 +1117,18 @@ def send_selection():
     path = os.path.join(folder, name + (".step" if cad else ".stl"))
     try:
         if cad:
+            import Import
             import Part
-            Part.export([o for o in objs], path)
+            from . import saveas, stepdomes
+            saveas._keep_placement(lambda: Import.export(objs, path))       # Part.export wrote an assembly empty
+            stepdomes.try_mend(path, [Part.getShape(o) for o in objs])
         elif all(hasattr(o, "Mesh") for o in objs):
             Mesh.export(objs, path)
         else:
             mesh = Mesh.Mesh()
             for o in objs:
                 if hasattr(o, "Shape"):
-                    mesh.addMesh(MeshPart.meshFromShape(Shape=o.Shape, LinearDeflection=0.05, AngularDeflection=0.3))
+                    mesh.addMesh(meshsafe.mesh(o.Shape, 0.05, 0.3, name=o.Label))
                 else:
                     mesh.addMesh(o.Mesh)
             mesh.write(path)
@@ -1187,13 +1203,13 @@ COMMANDS = {
     "FW_SR_Open": _Cmd("ScanRuler (3D Scan Inspection)", APPS["ScanRuler"]["tip"], "scanruler", lambda: open_app("ScanRuler")),
     "FW_SR_Send": _Cmd("Send Selection to ScanRuler", "Sends the selected part (as a STEP file) or mesh (as an STL, in millimetres) to ScanRuler: press Load, or "
                        "Reference > Load for the nominal part, and it opens at once.", "send", send_selection),
-    "FW_SR_Update": _Cmd("ScanRuler Check for Update", "Reads ScanRuler's releases page and says when a new version is out.",
-                         "update", lambda: check("ScanRuler", quiet=False)),
+    "FW_SR_Update": _Cmd("Download or Update ScanRuler", "Download ScanRuler or update the local copy.",
+                         "update", lambda: update_now("ScanRuler")),
     "FW_SR_Notes": _Cmd("ScanRuler Release Notes", "Opens ScanRuler's releases page.", "notes", lambda: _notes("ScanRuler")),
     "FW_DT_Open": _Cmd("Diotopo (Topology Optimization)", APPS["Diotopo"]["tip"], "diotopo", lambda: open_app("Diotopo")),
     "FW_DT_Portable": _Cmd("Diotopo Portable Program", "Starts Diotopo's portable program from the download, if it has one.",
                            "diotopo", _portable),
-    "FW_DT_Update": _Cmd("Diotopo Update Now", "Downloads Diotopo's newest version from the author's GitHub.", "update",
+    "FW_DT_Update": _Cmd("Diotopo Update Now", "Downloads Diotopo's newest version from GitHub.", "update",
                          lambda: update_now("Diotopo")),
     "FW_DT_Folder": _Cmd("Diotopo Open Folder", "Shows the downloaded copy of Diotopo.", "folder", lambda: _folder("Diotopo")),
     "FW_DT_Page": _Cmd("Diotopo Project Page", "Opens Diotopo's GitHub page.", "notes", lambda: _page("Diotopo")),
@@ -1203,7 +1219,7 @@ COMMANDS = {
 KEYS = (
     ("SR_Open", "ScanRuler (3D Scan Inspection)", "FW_SR_Open", COMMANDS["FW_SR_Open"].tip, "ScanRuler", "scanruler"),
     ("SR_Send", "Send Selection to ScanRuler", "FW_SR_Send", COMMANDS["FW_SR_Send"].tip, "Send to\nScanRuler", "send"),
-    ("SR_Update", "ScanRuler Check for Update", "FW_SR_Update", COMMANDS["FW_SR_Update"].tip, "Check for\nUpdate", "update"),
+    ("SR_Update", "Download or Update ScanRuler", "FW_SR_Update", COMMANDS["FW_SR_Update"].tip, "Check for\nUpdate", "update"),
     ("SR_Notes", "ScanRuler Release Notes", "FW_SR_Notes", COMMANDS["FW_SR_Notes"].tip, "Release\nNotes", "notes"),
     ("DT_Open", "Diotopo (Topology Optimization)", "FW_DT_Open", COMMANDS["FW_DT_Open"].tip, "Diotopo", "diotopo"),
     ("DT_Portable", "Diotopo Portable Program", "FW_DT_Portable", COMMANDS["FW_DT_Portable"].tip, "Portable\nProgram", "diotopo"),
@@ -1317,7 +1333,7 @@ def _options_hook():
         for app in APPS:
             if not installed(app):
                 rows.append(op.Button("Download %s..." % app, lambda _dlg, a=app: ask_download(a),
-                                      tip="%s is not part of this download. This fetches it from the author's GitHub; "
+                                      tip="%s is not part of this download. This fetches it from GitHub; "
                                           "its tab appears when done." % app))
                 continue
             rows.append(op.BoolFn("ExtApp" + app + "Tab", "Show the %s tab" % app,
@@ -1325,10 +1341,10 @@ def _options_hook():
                                   tip="%s in the CommandManager, next to Add-Ins" % app))
             if APPS[app]["mode"] == "local":
                 rows.append(op.Button("Update %s now" % app, lambda _dlg, a=app: update_now(a),
-                                      tip="Downloads the newest version from the author's GitHub"))
+                                      tip="Downloads the newest version from GitHub"))
         rows.append(op.BoolFn("ExtAppAutoUpdate", "Check for updates automatically (once a day)", auto_update,
-                              set_auto_update, tip="ScanRuler: tells you when a new release is out. Diotopo: "
-                                                   "downloads the new version from the author's GitHub."))
+                              set_auto_update, tip="Installed apps only. FreeWorks "
+                                                   "downloads the new version from GitHub."))
         return ("Add-In Apps", [(None, rows)], None, [])
 
     def system_pages(base=()):

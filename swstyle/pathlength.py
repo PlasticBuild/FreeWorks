@@ -357,6 +357,7 @@ class PathLengthPage(sketchtoolpm.ToolPage):
     ICON = "SKETCH_PATH_LENGTH_DIMENSION"
     PIXMAP = "Constraint_Length"
     TRANSACTION = "Path Length Dimension"
+    LOOK_PICKED = True
 
     def build(self):
         self.entities = []

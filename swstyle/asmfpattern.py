@@ -26,6 +26,7 @@ from PySide import QtCore, QtWidgets
 
 from . import asmcore as ac
 from . import asmfeature as af
+from . import pmlength, unitbox
 
 V = App.Vector
 NAMES = {"LPattern": "LPattern", "CPattern": "CirPattern", "MPattern": "Mirror", "TPattern": "TPattern",
@@ -84,8 +85,86 @@ def sketch_points(sketch):
     return out
 
 
-def copies(feat, asm, solid, reference=None):
-    """The copies of solid the pattern makes (the seed itself left out)."""
+def _along(a, b):
+    return a is not None and b is not None and a.cross(b).Length < 1e-6
+
+
+def _cut_direction(f):
+    """The unit direction a feature is cut in (its depth), or None where it has no single one."""
+    kind = getattr(f, af.FEATURE_PROP, "")
+    if kind in ("Hole", "Wizard", "Series"):
+        found = [V(f.Normal)]
+        if kind == "Wizard":        # holes on a round face: each its own way
+            import json
+            try:
+                found += [V(*n) for n in json.loads(f.Spec or "{}").get("normals") or []]
+            except (ValueError, TypeError, AttributeError):
+                return None
+    elif kind == "Extrude" and f.Profile is not None:
+        found = [f.Profile.getGlobalPlacement().Rotation.multVec(V(0, 0, 1))]
+    elif is_pattern(f):
+        d = _common_direction(f)
+        if d is None:
+            return None
+        found = [d]
+        for how, *at in _moves(f, V()) if kind in ("CPattern", "MPattern") else ():
+            if how == "turn":
+                found.append(App.Rotation(at[1], at[2]).multVec(d))
+            else:
+                m = V(at[1]).normalize()
+                found.append(d - m * (2 * d.dot(m)))
+    else:
+        return None
+    if any(d.Length < 1e-9 for d in found):
+        return None
+    found = [V(d).normalize() for d in found]
+    return found[0] if all(_along(found[0], d) for d in found) else None
+
+
+def family(feat, on, dependents=False):
+    """feat and the assembly features that Suppress (on) or Unsuppress takes along, as SOLIDWORKS and as in a part: with
+    a hole go the patterns made of it, also through another pattern; with a pattern come the features it is made of.
+    dependents: Unsuppress with Dependents, the patterns come back too. Anything else is alone."""
+    if not af.is_feature(feat):
+        return [feat]
+    out = [feat]
+    if not on:
+        for f in out:           # (it grows while it is walked)
+            out += [s for s in getattr(f, "Sources", None) or [] if s not in out]
+    if on or dependents:
+        below = [feat]
+        for f in below:
+            below += [p for p in f.InList if is_pattern(p) and f in p.Sources and p not in below]
+        out += [p for p in below if p not in out]
+    return out
+
+
+def _common_direction(feat):
+    found = [_cut_direction(f) for f in feat.Sources if f is not feat]
+    return found[0] if found and all(_along(found[0], d) for d in found) else None
+
+
+def level_direction(feat):
+    """The direction a Sketch or Table Driven copy is not moved in, so that it keeps the depth of its seed: the
+    sketch's normal, or the direction the seeds of a table are cut in (None: seeds cut in different directions).
+    Up to 0.5.4 the middle of the seed's tool was put at the height of the point: a blind hole was copied half as
+    deep, and a Through All counterbore, whose tool is as long as the assembly, lost its head."""
+    kind = getattr(feat, af.FEATURE_PROP, "")
+    if kind == "SPattern" and feat.Profile is not None:
+        return feat.Profile.getGlobalPlacement().Rotation.multVec(V(0, 0, 1))
+    return _common_direction(feat) if kind == "TPattern" else None
+
+
+def _level_shifts(feat, points, reference):
+    n = level_direction(feat)
+    shifts = [p - reference for p in points]
+    if n is not None:
+        shifts = [s - n * s.dot(n) for s in shifts]
+    return [("shift", s) for s in shifts if s.Length > 1e-6]
+
+
+def _moves(feat, reference):
+    """Where the pattern puts its copies: ("shift", vector), ("turn", point, axis, degrees) or ("mirror", point, normal)."""
     kind = getattr(feat, af.FEATURE_PROP)
     out = []
     if kind == "LPattern":
@@ -101,7 +180,7 @@ def copies(feat, asm, solid, reference=None):
             for k in range(n2):
                 if i == 0 and k == 0:
                     continue
-                out.append(solid.translated(d1 * (s1 * i) + d2 * (s2 * k)))
+                out.append(("shift", d1 * (s1 * i) + d2 * (s2 * k)))
     elif kind == "CPattern":
         axis = V(feat.AxisDir)
         n = max(1, feat.Count1)
@@ -112,37 +191,98 @@ def copies(feat, asm, solid, reference=None):
             step = total / n if abs(total - 360.0) < 1e-6 else total / (n - 1)
         else:
             step = total
-        for i in range(1, n):
-            s = solid.copy()
-            s.rotate(V(feat.AxisPoint), axis, step * i)
-            out.append(s)
+        out = [("turn", V(feat.AxisPoint), axis, step * i) for i in range(1, n)]
     elif kind == "MPattern":
         normal = V(feat.MirrorNormal)
         if normal.Length < 1e-9:
             return []
-        out.append(solid.mirror(V(feat.MirrorBase), normal))
+        out.append(("mirror", V(feat.MirrorBase), normal))
     elif kind == "TPattern":
-        ref = reference if reference is not None else V()
-        for p in feat.Offsets:
-            out.append(solid.translated(V(p) - ref))
-    elif kind == "SPattern":
-        sk = feat.Profile
-        if sk is None:
-            return []
-        ref = reference if reference is not None else solid.BoundBox.Center
-        for p in sketch_points(sk):
-            if (p - ref).Length > 1e-6:
-                out.append(solid.translated(p - ref))
+        out = _level_shifts(feat, [V(p) for p in feat.Offsets], reference)
+    elif kind == "SPattern" and feat.Profile is not None:
+        out = _level_shifts(feat, sketch_points(feat.Profile), reference)
     return out
+
+
+def copies(feat, asm, solid, reference=None):
+    """The copies of solid the pattern makes (the seed itself left out)."""
+    if reference is None:
+        reference = solid.BoundBox.Center if getattr(feat, af.FEATURE_PROP) == "SPattern" else V()
+    out = []
+    for how, *at in _moves(feat, reference):
+        if how == "shift":
+            out.append(solid.translated(at[0]))
+        elif how == "turn":
+            s = solid.copy()
+            s.rotate(*at)
+            out.append(s)
+        else:
+            out.append(solid.mirror(*at))
+    return out
+
+
+# A Hole Series has another hole in each part: head, clearance, tap. Its copies are made as the series itself is, part by
+# part at the new places. All its pieces together went into every part up to 0.5.4: the copies of a tapped hole had the
+# clearance size.
+def has_series(feat):
+    """The pattern copies a Hole Series, itself or through another pattern."""
+    return any(getattr(f, af.FEATURE_PROP, "") == "Series" or (is_pattern(f) and has_series(f))
+               for f in getattr(feat, "Sources", None) or [] if f is not feat)
+
+
+def series_places(feat, asm):
+    """[(Hole Series, point, normal, the component whose own hole it goes on from or "")]: the places of the copies."""
+    seeds = []
+    for f in feat.Sources:
+        if f is feat:
+            continue
+        if getattr(f, af.FEATURE_PROP, "") == "Series":
+            seeds += [(f, p, n, hole) for p, n, hole in af.series_spots(f)]
+        elif is_pattern(f):
+            seeds += series_places(f, asm)
+    out = []
+    for how, *at in _moves(feat, _reference(feat, asm) or V()):
+        for f, p, n, hole in seeds:
+            if how == "shift":
+                p = p + at[0]
+            elif how == "turn":
+                turn = App.Rotation(at[1], at[2])
+                p, n = at[0] + turn.multVec(p - at[0]), turn.multVec(n)
+            else:
+                m = V(at[1]).normalize()
+                p, n = p - m * (2 * (p - at[0]).dot(m)), n - m * (2 * n.dot(m))
+            out.append((f, p, n, hole))
+    return out
+
+
+def series_pieces(feat, asm):
+    """[(component, shape)]: what the copies of a Hole Series cut out of each component, once each."""
+    import Part
+    places = {}
+    for f, *place in series_places(feat, asm):
+        places.setdefault(f.Name, (f, []))[1].append(place)
+    found = {}
+    for f, at in places.values():
+        for comp, solid in af.copied_series_tools(f, asm, at, feat):
+            found.setdefault(comp.Name, (comp, []))[1].append(solid)
+    return [(comp, solids[0] if len(solids) == 1 else Part.makeCompound(solids)) for comp, solids in found.values()]
+
+
+def _reference(feat, asm):
+    return reference_point(feat, asm) if getattr(feat, af.FEATURE_PROP) in ("SPattern", "TPattern") else None
 
 
 def reference_point(feat, asm):
     """Sketch / Table Driven: the seed's centroid (SolidWorks' default reference point)."""
     pts = []
+    n = level_direction(feat)
+    flat = App.Rotation(n, V(0, 0, 1)) if n is not None else App.Rotation()
     for f in feat.Sources:
         s = seed_solid(f, asm)
         if s is not None and not s.isNull():
-            pts.append(s.BoundBox.Center)
+            # measured square to the cut: in a turned assembly the box of a counterbore is not centred on its axis
+            c = s.transformed(App.Placement(V(), flat).toMatrix()).BoundBox.Center
+            pts.append(flat.inverted().multVec(c))
     if not pts:
         return V()
     c = V()
@@ -151,15 +291,16 @@ def reference_point(feat, asm):
     return c * (1.0 / len(pts))
 
 
-def pattern_tool(feat, asm=None):
+def pattern_tool(feat, asm=None, series=True):
+    """The copies as one shape. series=False: without those of a Hole Series (series_pieces has them part by part)."""
     import Part
     asm = asm or ac.assembly_of(feat.Document)
-    ref = reference_point(feat, asm) if getattr(feat, af.FEATURE_PROP) in ("SPattern", "TPattern") else None
+    ref = _reference(feat, asm)
     shapes = []
     for f in feat.Sources:
-        if f is feat:
+        if f is feat or (not series and getattr(f, af.FEATURE_PROP, "") == "Series"):
             continue
-        s = seed_solid(f, asm)
+        s = pattern_tool(f, asm, False) if not series and is_pattern(f) else seed_solid(f, asm)
         if s is None or s.isNull():
             continue
         shapes += copies(feat, asm, s, ref)
@@ -237,6 +378,34 @@ def _geometry(asm, root, sub):
                 return "circle", V(s.Location if hasattr(s, "Location") else s.Center), V(s.Axis)
         except Exception as _fw_err:
             _fw_log("asmfpattern.py:238", _fw_err)
+    return None
+
+
+def _feature_at(asm, root, sub):
+    """The assembly cut that made the clicked face or edge of a component, or None."""
+    if root is None or not sub or not sub.split(".")[-1].startswith(("Face", "Edge")):
+        return None
+    try:
+        shape = root.getSubObject(sub)
+        if shape is None or shape.isNull():
+            return None
+        shape = shape.copy()            # a click gives the assembly's own place too: back to its axes, as the tools are
+        shape.Placement = asm.Placement.inverse().multiply(shape.Placement)
+        face = shape.ShapeType == "Face"
+        for feat in reversed(af.features(asm)):         # the last one made is the one on top
+            if af.is_suppressed(feat):
+                continue
+            solid = af.tool(feat, asm)
+            if solid is None or not solid.BoundBox.intersect(shape.BoundBox):
+                continue
+            for wall in solid.Faces:
+                if not wall.BoundBox.intersect(shape.BoundBox):
+                    continue
+                if type(wall.Surface) is type(shape.Surface) and shape.common(wall).Area > 1e-6 if face \
+                        else wall.common(shape).Length > 1e-6:
+                    return feat
+    except Exception as _fw_err:
+        _fw_log("asmfpattern.py:feature at", _fw_err)
     return None
 
 
@@ -352,17 +521,21 @@ class PatternPanel(af._FeaturePanel):
             self.table = QtWidgets.QTableWidget(0, 3)
             self.table.setObjectName("FW_AsmPatTable")
             self.table.setHorizontalHeaderLabels(["X", "Y", "Z"])
+            self._unit = pmlength.unit(self.doc)
+            self.table.setToolTip("X, Y and Z in %s. Another unit can be typed after the number." % self._unit[0])
+            self.table.itemChanged.connect(self._point_typed)
             lay.addWidget(self.table)
             add = QtWidgets.QPushButton("Add Point")
             add.setObjectName("FW_AsmPatAddRow")
             add.clicked.connect(lambda: self.add_row())
             lay.addWidget(add)
-            ref = reference_point(feat, asm) if feat is not None else None
             if feat is not None:
                 for p in feat.Offsets:
                     self.add_row(p)
-            self.reference = QtWidgets.QLabel("")
+            self.reference = QtWidgets.QLabel("Copies keep the depth of the original feature: the value along its depth "
+                                              "is not used.")
             self.reference.setObjectName("FW_AsmPatReference")
+            self.reference.setWordWrap(True)
             lay.addWidget(self.reference)
             self.form.append(box)
         elif kind == "SPattern":
@@ -381,6 +554,7 @@ class PatternPanel(af._FeaturePanel):
         self.list.installEventFilter(self._focus)
         for s in self.sources:
             self.list.addItem(s.Label)
+        self._say_level()
         flay.addWidget(self.list)
         self._error_label(flay)
         self.form.append(fbox)
@@ -393,8 +567,26 @@ class PatternPanel(af._FeaturePanel):
         r = self.table.rowCount()
         self.table.insertRow(r)
         for k in range(3):
-            self.table.setItem(r, k, QtWidgets.QTableWidgetItem("%g" % (p[k] if p is not None else 0.0)))
+            item = QtWidgets.QTableWidgetItem()
+            self.table.setItem(r, k, item)
+            self._set_point(item, p[k] if p is not None else 0.0)
         return r
+
+    def _set_point(self, item, mm):
+        """A cell of the point table: it keeps the value in mm and shows it in the assembly's length unit."""
+        old = self.table.blockSignals(True)
+        try:
+            item.setData(QtCore.Qt.UserRole, mm)
+            item.setText("" if mm is None else "%.6g" % (mm / self._unit[1]))
+        finally:
+            self.table.blockSignals(old)
+
+    def _point_typed(self, item):
+        """A bare number is in the assembly's unit, 25mm and 1in are taken as typed; what is no length changes
+        nothing. An emptied row is left out of the pattern."""
+        text = item.text().strip()
+        value = unitbox.parse_length(text.lstrip("="), *self._unit) if text else None
+        self._set_point(item, value if value is not None or not text else item.data(QtCore.Qt.UserRole))
 
     def _activate(self, w):
         for b in self._pick_boxes():
@@ -409,8 +601,15 @@ class PatternPanel(af._FeaturePanel):
         if obj is not None and af.is_feature(obj) and obj not in self.sources and obj is not self.feat:
             self.sources.append(obj)
             self.list.addItem(obj.Label)
+            self._say_level()
             return True
         return False
+
+    def _say_level(self):
+        """Table Driven: the line about the depth, shown where the picked features have one."""
+        if self.kind == "TPattern":
+            found = [_cut_direction(f) for f in self.sources]
+            self.reference.setVisible(bool(found) and all(_along(found[0], d) for d in found))
 
     def _pick(self, root, sub, point):
         if root is None:
@@ -437,6 +636,16 @@ class PatternPanel(af._FeaturePanel):
                 self.sketch_box.setText(sk.Label)
                 self._activate(self.list)
             return
+        if self.active is self.list:
+            # Features to Pattern is the box in use: a click on a cut's face adds the cut (SolidWorks). It took the
+            # place of the direction, the axis or the plane already picked.
+            feat = _feature_at(self.asm, root, sub)
+            if feat is not None and feat is not self.feat:
+                self._add_source(feat)
+                self.error.hide()
+                return
+            if {"LPattern": self.dir1, "CPattern": self.axis, "MPattern": self.plane}.get(self.kind) is not None:
+                return
         g = _geometry(self.asm, root, sub)
         if g is None:
             return
@@ -480,11 +689,9 @@ class PatternPanel(af._FeaturePanel):
         elif self.kind == "TPattern":
             pts = []
             for r in range(self.table.rowCount()):
-                try:
-                    pts.append(V(*[float(self.table.item(r, k).text().replace(",", ".")) for k in range(3)]))
-                except Exception as _fw_err:
-                    _fw_log("asmfpattern.py:486", _fw_err)
-                    continue
+                xyz = [self.table.item(r, k).data(QtCore.Qt.UserRole) for k in range(3)]
+                if any(c is not None for c in xyz):
+                    pts.append(V(*[c or 0.0 for c in xyz]))
             out["Offsets"] = pts
         elif self.kind == "SPattern":
             out["Profile"] = self.sketch
@@ -501,7 +708,7 @@ class PatternPanel(af._FeaturePanel):
             return self._fail("Pick the plane or flat face to mirror about.")
         if self.kind == "SPattern" and self.sketch is None:
             return self._fail("Pick the sketch whose points place the copies.")
-        if self.kind == "TPattern" and not self.table.rowCount():
+        if self.kind == "TPattern" and not self.values()["Offsets"]:
             return self._fail("Add the points of the copies.")
         values = self.values()
         self._close()

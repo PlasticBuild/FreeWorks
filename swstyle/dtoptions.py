@@ -147,8 +147,11 @@ def reload_link(sheet, force=False):
     for r, row in enumerate(rows):
         for c, value in enumerate(row):
             cell = "%s%d" % (_col(c), r + 1)
-            if str(sheet.getContents(cell)) != str(value):
-                sheet.set(cell, str(value))
+            now, value = str(sheet.getContents(cell)), str(value)
+            if now.startswith("'") and value and not value.startswith("'"):
+                value = "'" + value         # a name or a text stays one (001, 1/2), it is no number
+            if now != value:
+                sheet.set(cell, value)
     set_options(sheet, mtime=str(mtime))
     sheet.Document.recompute()
     return True

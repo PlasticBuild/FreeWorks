@@ -97,6 +97,9 @@ def insert_into_new_part(body, path=None, ask=True):
                                                      "FreeCAD part (*.FCStd)")[0]
         if not path:
             return None
+    from . import savefirst
+    if path and not savefirst.free(path, "Insert into New Part"):
+        return None
     doc = App.newDocument(os.path.splitext(os.path.basename(path))[0] if path else body.Label)
     obj = doc.addObject("Part::Feature", body.Label)
     obj.Shape = body.Shape.copy()

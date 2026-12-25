@@ -7,7 +7,7 @@
   Mod/<look>/PMLast/<title> when the page is accepted. Cancel keeps nothing.
 - restore(view): once per page, when the page makes a new feature (an object was created just
   before it opened), sets its number fields to the remembered values. Edit Feature never changes
-  anything: no object is created for it.
+  anything: no object is created in its undo step.
 Extrude and Cut keep their own last depth (pmkeys). Assembly, drawing and sketch pages are left alone.
 pmlayout.install calls both on every refresh; both are idempotent. Off switch: Mod/<look> PMLastValues false.
 """
@@ -44,7 +44,7 @@ SKIP_TITLES = ("Mate", "Move Component", "Rotate Component", "Insert Components"
 OWN_FIELDS = frozenset((
     "lengthEdit", "SWDraftAngle",
     "SWFilletRadius", "SWFilletDistance1", "SWFilletDistance2", "SWFilletRho",
-    "SWFilletConicRadius", "SWFilletSetbackDistance",
+    "SWFilletConicRadius", "SWFilletSetbackDistance", "SWVarFilletRadius", "SWVarFilletRadius2",
     "SWChamferDistance", "SWChamferDistance2", "SWChamferDistance3", "SWChamferAngle",
 ))
 
@@ -82,9 +82,12 @@ class _Watch:
         try:
             gui = Gui.ActiveDocument
             obj = editobj.of(gui.getInEdit()) if gui is not None else None
-            if obj is None:
-                return True    # standalone pages still use the time window
             active = App.getActiveTransaction()
+            if obj is None:
+                # A page of its own (Helix/Spiral, Curve Through XYZ Points...): the time window, unless its
+                # step has made nothing yet. That is Edit Feature just after something else was made: the
+                # last values went into the feature and OK kept them.
+                return not active or gui is None or self.transaction == (gui.Document.Name, active[1])
             return bool(active and self.transaction == (obj.Document.Name, active[1])
                         and obj.Name in self.names)
         except Exception as error:
@@ -151,6 +154,13 @@ def _skip(title):
     return not title or any(title.startswith(t) for t in SKIP_TITLES)
 
 
+def _mate_page(view):
+    """The Mate page takes the name of its mate (Coincident1) after the second pick, so SKIP_TITLES misses it.
+    The last values then went into its Distance and Angle boxes like typed ones, and the first mate of the
+    next assembly came out as an Angle or Distance instead of Coincident."""
+    return view.findChild(QtWidgets.QDoubleSpinBox, "FW_MateDistance") is not None
+
+
 def _accept_buttons(view):
     out = []
     for box in view.findChildren(QtWidgets.QDialogButtonBox):
@@ -161,7 +171,7 @@ def _accept_buttons(view):
 
 
 def remember(view, title):
-    if not _on() or _skip(title):
+    if not _on() or _skip(title) or _mate_page(view):
         return
     _start_watch()
     for b in _accept_buttons(view):
@@ -185,7 +195,7 @@ def _save(view, title):
 
 
 def restore(view, title):
-    if not _on() or _skip(title):
+    if not _on() or _skip(title) or _mate_page(view):
         return
     _start_watch()
     buttons = _accept_buttons(view)

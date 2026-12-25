@@ -14,8 +14,17 @@ at the label point, and listed in the warnings.
 
 import math
 
+from . import exact
+
 TOL_MM = 1e-3          # geometry match tolerance in model mm (values are stored to 1e-15 m)
 TOL_RAD = 1e-6
+
+
+def _as_text(d):
+    """A dimension's text when the file keeps none: its value with what stands before and after it."""
+    angle = d.get("kind") == "angular"
+    value = "%.2f" % (math.degrees(d["value"]) if angle else d["value"] * 1000)
+    return (d.get("prefix") or "") + value + ("<MOD-DEG>" if angle else "") + (d.get("suffix") or "")
 
 
 def _past_end(exc):
@@ -159,7 +168,7 @@ def _true_candidates(d, view, geo, scale, label):
         return (u * ct - v * st, u * st + v * ct)
     out = []
     for j, m in enumerate(shape.Edges):
-        if type(m.Curve).__name__ not in ("Line", "LineSegment") or abs(m.Length - want_mm) > TOL_MM:
+        if m.Degenerated or type(m.Curve).__name__ not in ("Line", "LineSegment") or abs(m.Length - want_mm) > TOL_MM:
             continue
         a3, b3 = proj(m.Vertexes[0].Point), proj(m.Vertexes[-1].Point)
         if _dist(a3, b3) < 1e-6 or abs(_dist(a3, b3) - want_mm) <= TOL_MM:
@@ -176,6 +185,7 @@ def _true_candidates(d, view, geo, scale, label):
 
 
 TOL_NONE, TOL_BILATERAL, TOL_LIMIT, TOL_SYMMETRIC = 0, 2, 3, 4   # moDimTolerance_c type (drw-dimtol witnesses)
+TOL_BASIC, TOL_FIT_LIMITS, TOL_FIT_ONLY = 1, 8, 9                # as SOLIDWORKS's API numbers them (swTolType_e)
 
 
 def _limits_stacked():
@@ -227,6 +237,16 @@ def _tolerance(dim, d, warnings):
     shown."""
     t = d["tolerance"]
     kind = t.get("type")
+    if kind == TOL_BASIC:
+        dim.TheoreticalExact = True
+    if kind in (TOL_FIT_LIMITS, TOL_FIT_ONLY):          # "69.00 h8" with its two limits written small
+        if d.get("limits"):
+            dim.EqualTolerance = False
+            dim.OverTolerance, dim.UnderTolerance = t["plus"] * 1000, t["minus"] * 1000
+            dim.ArbitraryTolerances = True              # first, then the texts (TechDraw warns on a text without a format)
+            dim.FormatSpecOverTolerance, dim.FormatSpecUnderTolerance = d["limits"]
+            return
+        kind = TOL_BILATERAL
     if kind not in (TOL_BILATERAL, TOL_LIMIT, TOL_SYMMETRIC):
         return
     k = 180.0 / math.pi if d.get("kind") == "angular" else 1000.0
@@ -279,11 +299,12 @@ def _extra_text(dim, d, warnings):
     """The dimension's own text around its value (" TYP" after it, "NOTE" above, "THRU" below): kept in TechDraw's
     format string around the value, on one line (TechDraw's formatted text ends at a line break, which loses the
     value): above + value + suffix + below. '%' in them is doubled so the format string keeps one value field."""
+    shown = {k: exact.symbols(d.get(k)) for k in ("prefix", "suffix", "above", "below")}
     if d.get("limit_stacked"):
         # limitdims r1: no value field (the limits stand where the tolerance goes); the texts as they are, on one
         # line (an Arbitrary format is shown as written)
-        pre = d["prefix"].replace("<MOD-DIAM>", "\u2300").replace("<MOD-DEG>", "\u00b0") if _custom_prefix(d) else ""
-        text = " ".join(x for x in (d.get("above"), pre + (d.get("suffix") or ""), d.get("below")) if x and x.strip())
+        pre = shown["prefix"] if _custom_prefix(d) else ""
+        text = " ".join(x for x in (shown["above"], pre + shown["suffix"], shown["below"]) if x.strip())
         try:
             dim.FormatSpec = text
         except Exception as exc:
@@ -292,12 +313,12 @@ def _extra_text(dim, d, warnings):
     spec = dim.FormatSpec or "%.2f"
     esc = lambda t: t.replace("%", "%%")
     if _custom_prefix(d):   # SOLIDWORKS's prefix replaces the default symbol ("2X 0.39", no diameter sign)
-        spec = esc(d["prefix"].replace("<MOD-DIAM>", "\u2300").replace("<MOD-DEG>", "\u00b0")) + spec[spec.find("%"):]
-    text = spec + esc(d.get("suffix") or "")
-    if d.get("above"):
-        text = esc(d["above"]) + " " + text
-    if d.get("below"):
-        text = text + " " + esc(d["below"])
+        spec = esc(shown["prefix"]) + spec[spec.find("%"):]
+    text = spec + esc(shown["suffix"])
+    if shown["above"]:
+        text = esc(shown["above"]) + " " + text
+    if shown["below"]:
+        text = text + " " + esc(shown["below"])
     try:
         dim.FormatSpec = text
     except Exception as exc:
@@ -312,10 +333,18 @@ def place(doc, layout, views, warnings):
     dims = layout.get("dimensions") or []
     if not dims:
         return 0
+    from swfiles.slddrw.walked import unknown_code
     doc.recompute()
     made = 0
     cache = {}
+    usual = exact.habit(dims)
+    rows = {}
     for d in dims:
+        if d.get("row"):
+            rows.setdefault((d.get("view"), d["row"], d.get("hide")), []).append(d)
+    for d in dims:
+        if d.get("object"):             # (one of a row of ordinates that is shown already)
+            continue
         view = views.get(d.get("view"))
         if view is None:
             warnings.append("Dimension %s: its view %r is not open" % (d.get("name"), d.get("view")))
@@ -326,8 +355,21 @@ def place(doc, layout, views, warnings):
         scale = view.getScale() if hasattr(view, "getScale") else float(view.Scale)
         lx, ly = d["text_xy"]
         label = (lx * 1000 - view.X.Value, ly * 1000 - view.Y.Value)
-        page = view.findParentPage()
-        cands = _candidates(d, geo, verts, scale, label)
+        page = next((o for o in view.InList if o.TypeId == "TechDraw::DrawPage"), None)
+        if page is None:        # (FreeCAD 26.3's findParentPage crashes for a view on no page)
+            warnings.append("Dimension %s: its view %r is not open" % (d.get("name"), d.get("view")))
+            continue
+        row = rows.pop((d.get("view"), d.get("row"), d.get("hide")), None)
+        together = exact.ordinates(page, view, row, verts, scale) if row else None
+        if together is not None:
+            for e in row:
+                e["object"], e["attached"] = together.Name, []
+            made += len(row)
+            continue
+        known = exact.find(view, d, geo, verts, scale, label) if not d.get("row") else None
+        if known:
+            cache[view.Name] = (geo, _vertices(view))       # (it may have got a point of its own)
+        cands = [(0.0, *known)] if known else _candidates(d, geo, verts, scale, label) if not d.get("row") else []
         if not cands and d.get("kind") in ("radius", "diameter") and _custom_prefix(d):
             # a radial dimension whose prefix SOLIDWORKS replaced ("2X " for "<MOD-DIAM>"): its kind came from the
             # prefix, so the other one is tried
@@ -341,14 +383,21 @@ def place(doc, layout, views, warnings):
             if slanted:
                 cands = [c[:3] for c in slanted]
                 true3d = slanted[0][3]
+        sign = exact.chamfer(page, view, d, scale) if not cands else None
+        if sign is not None:
+            sign.Label = d.get("full_name") or d.get("name") or sign.Label
+            d["object"], d["attached"] = sign.Name, [sign.SWChamferEdges]
+            made += 1
+            continue
         if not cands:
             note = doc.addObject("TechDraw::DrawViewAnnotation", "DimensionText")
             note.Label = "%s (not attached)" % d.get("name")
-            note.Text = [(d.get("text") or "").replace("<MOD-DIAM>", "⌀").replace("<MOD-DEG>", "°")]
+            note.Text = exact.symbols(d.get("text") or _as_text(d)).split("\n")
             page.addView(note)
             note.X, note.Y = lx * 1000, ly * 1000
             d["object"], d["attached"] = note.Name, False
-            warnings.append("Dimension %s (%s %s) found no matching edge in %s; shown as text"
+            warnings.append(("Dimension %s (%s %s) in %s had lost its edge in SOLIDWORKS already; shown as text" if d.get("dangling")
+                             else "Dimension %s (%s %s) found no matching edge in %s; shown as text")
                             % (d.get("name"), d.get("kind"), d.get("text"), d.get("view")))
             continue
         _, typ, subs = cands[0]
@@ -360,13 +409,23 @@ def place(doc, layout, views, warnings):
             dim.References3D = [true3d]
             dim.MeasureType = "True"
         dim.Label = d.get("full_name") or d.get("name") or dim.Label
+        if d.get("full_name") and not d.get("driven"):      # the model's own dimension: black (one added on the sheet: gray)
+            dim.addProperty("App::PropertyString", "SWModelItem", "FreeCAD", "the model dimension it shows")
+            dim.SWModelItem = d["full_name"]
         page.addView(dim)
         dim.X, dim.Y = label
         d["object"], d["attached"] = dim.Name, subs
+        if "ends" in d:
+            exact.dress(dim, d, usual)
+            exact.arrows(dim, d, scale)
+            exact.on_its_line(dim, d)
         if d.get("tolerance"):
             _tolerance(dim, d, warnings)
-        if d.get("suffix") or d.get("above") or d.get("below") or _custom_prefix(d):
+        if ("ends" not in d or d.get("limit_stacked")) and (d.get("suffix") or d.get("above") or d.get("below")
+                                                            or _custom_prefix(d)):
             _extra_text(dim, d, warnings)
+        if any(unknown_code(d.get(k)) for k in ("prefix", "suffix", "above", "below")):
+            d["lost_code"] = True           # (its text is not written back: dimtextsave)
         made += 1
     doc.recompute()
     return made

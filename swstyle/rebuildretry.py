@@ -33,6 +33,9 @@ def _fw_log(site, err):
         return
 
 import FreeCAD as App
+import Part
+
+from swfiles import kept_tolerances
 
 WORDS = ("Invalid edge link", "Invalid face link", "Invalid vertex link", "Invalid shape name",
          "Invalid element", "Invalid link", "Base feature's TopoShape is invalid")
@@ -148,7 +151,7 @@ def _remember(doc):
     good rebuild after the file opened or the picks changed. Not on every rebuild: with an earlier
     feature suppressed a fillet can still build, on other edges of the same names."""
     try:
-        from . import picksgeo
+        from . import persistrefs, picksgeo
     except Exception:
         return
     new = []
@@ -159,6 +162,8 @@ def _remember(doc):
             had = picksgeo.remembered(o)
             if had and [sub for sub, _sig in had] == list(o.Base[1]):
                 continue
+            if had and persistrefs.behind(o, "Base"):
+                continue        # the numbers are from the rebuild before: these are the places of other edges
             new.append(o)
         except Exception:
             continue
@@ -227,6 +232,61 @@ def _failed_bodies(doc):
     return out
 
 
+def _keeps_place():
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("FailedFeatureKeepsPlace", True)
+    except Exception:
+        return True
+
+
+def _in_own_place(obj, want, place):
+    """The shape want for a feature that keeps its own Placement. FreeCAD hands the Placement of a shape to the feature
+    it is given to, and puts the feature's Placement on whatever a FreeWorks feature builds next: with the Placement of
+    the feature before it, the whole part came back moved or turned once the failed feature could be built again."""
+    inner = Part.Shape(want)
+    inner.Placement = place.inverse().multiply(want.Placement)
+    out = Part.makeCompound([inner])
+    out.Placement = place
+    return out
+
+
+def _took_place(obj):
+    """This body tool failed before this fix and still has the shape and the Placement of the feature before it."""
+    from . import multibody
+    if not isinstance(getattr(obj, "Proxy", None), multibody._BodyOp):
+        return False            # the others set their Placement themselves
+    base = getattr(obj, "BaseFeature", None)
+    if base is None or obj.Placement.isIdentity() or base.Shape.isNull() or obj.Shape.isNull():
+        return False
+    mine, its = obj.Shape, base.Shape
+    if not obj.Placement.isSame(its.Placement, 1e-9):
+        return False
+    if mine.isPartner(its):
+        return True
+    a, b = mine.BoundBox, its.BoundBox      # a file reads each feature's shape by itself
+    return all(mine.countElement(k) == its.countElement(k) for k in ("Solid", "Face", "Edge", "Vertex")) \
+        and (a.Center - b.Center).Length < 1e-6 and abs(a.DiagonalLength - b.DiagonalLength) < 1e-6 \
+        and abs(mine.Volume - its.Volume) < 1e-9 * max(1.0, abs(its.Volume))
+
+
+def _give_back_place(doc):
+    """Before a rebuild: such a feature may be built again now (a part saved while it failed)."""
+    if not _keeps_place():
+        return
+    for obj in doc.findObjects("PartDesign::FeaturePython"):
+        if _took_place(obj):
+            obj.Shape = _in_own_place(obj, obj.BaseFeature.Shape, App.Placement())
+
+
+def _note_saved(doc):
+    """Steps that an earlier version saved turned stay so (simplefeature.take)."""
+    try:
+        from . import simplefeature
+        simplefeature.note_saved(doc)
+    except Exception as _fw_err:
+        _fw_log("rebuildretry.py:saved", _fw_err)
+
+
 def _fallback(obj):
     """A failed feature shows the model as it was before it (SolidWorks), not its old result."""
     base = getattr(obj, "BaseFeature", None)
@@ -239,10 +299,26 @@ def _fallback(obj):
         have = obj.Shape
         if not have.isNull() and have.isPartner(want):
             return False
+        if obj.TypeId == "PartDesign::FeaturePython" and _keeps_place() and not obj.Placement.isSame(want.Placement, 1e-9):
+            inside = have.SubShapes if not have.isNull() and have.ShapeType == "Compound" else []
+            if len(inside) == 1 and inside[0].isPartner(want) and inside[0].Placement.isSame(want.Placement, 1e-9):
+                return False
+            want = _in_own_place(obj, want, obj.Placement)
         obj.Shape = want
         return True
     except Exception:
         return False
+
+
+def _shell_again(obj):
+    """A Shell that FreeCAD can't make any more after an edit (a pocket that now runs out through the side):
+    once more with the join or Intersection that does make it. True when it is built."""
+    from . import multishell
+    if not multishell.other_way(obj):
+        return False
+    if obj.recompute() and "Invalid" not in obj.State:
+        obj.purgeTouched()
+    return "Invalid" not in obj.State
 
 
 _carried = [0]      # how many carry_on passes changed something (for the checks)
@@ -313,6 +389,27 @@ def _defer(doc, retry=False):
         _fw_log("rebuildretry.py:defer", _fw_err)
 
 
+def _equations_now(doc):
+    """FreeCAD left out the steps after a failed one, and carry_on() rebuilds them once the edit's Undo step is closed. A size
+    that a new equation gives was set only then: Undo took the equation back and left its value. So it is set here."""
+    for obj in doc.Objects:
+        if "Touched" not in obj.State or "Invalid" in obj.State:
+            continue
+        for path, rule in obj.ExpressionEngine:
+            name = path.lstrip(".")
+            if name not in obj.PropertiesList:
+                continue            # part of a property (a sketch's dimension, a placement)
+            try:
+                old, new = getattr(obj, name), obj.evalExpression(rule)
+                if isinstance(old, int):        # a count (3.0 is refused), or a yes or no
+                    new = type(old)(int(getattr(new, "Value", new) + 0.5))      # 2.5 is 3, as FreeCAD has it
+                if isinstance(getattr(old, "Value", old), (int, float)) and \
+                        abs(getattr(old, "Value", old) - getattr(new, "Value", new)) > 1e-9:
+                    setattr(obj, name, new)
+            except Exception as err:
+                _fw_log("rebuildretry.py:equations", err)
+
+
 def carry_on(doc):
     """Rebuild past the failed features of each body, as SolidWorks does. True when something changed."""
     if doc.Name in _busy:
@@ -320,6 +417,7 @@ def carry_on(doc):
     if _page_previewing(doc):
         _defer(doc)
         return False
+    from . import arcfillet, seamturn
     changed = False
     _busy.add(doc.Name)
     try:
@@ -331,8 +429,12 @@ def carry_on(doc):
             for o in chain[first:]:
                 try:
                     if o is not chain[first] and (dirty or "Touched" in o.State):
-                        if o.recompute() and "Invalid" not in o.State:
+                        if arcfillet.recompute(o) and "Invalid" not in o.State:
                             o.purgeTouched()
+                        here = dirty = True
+                    if o.TypeId == "PartDesign::Thickness" and "Invalid" in o.State and _shell_again(o):
+                        here = dirty = True
+                    if "Invalid" in o.State and seamturn.made_again(o):
                         here = dirty = True
                     if _solid(o) and "Invalid" in o.State and _fallback(o):
                         here = dirty = True
@@ -366,6 +468,8 @@ class _Watch:
                 picksgeo._good_maps.pop(k, None)
             for k in [k for k in picksgeo._links_good if k[0] == doc.Name]:
                 picksgeo._links_good.pop(k, None)
+            from . import stalepicks
+            stalepicks.forget(doc.Name)
         except Exception as _fw_err:
             _fw_log("rebuildretry.py:300", _fw_err)
         _stuck.pop(doc.Name, None)
@@ -375,9 +479,55 @@ class _Watch:
         except Exception:
             pass
 
+    def slotBeforeRecomputeDocument(self, doc):
+        try:                    # before OpenCascade is asked for a pair of settings that can crash it
+            from . import multishell
+            for obj in doc.findObjects("PartDesign::Thickness"):
+                multishell.drop_crash_pair(obj)
+            multishell.note_place(doc)
+        except Exception as _fw_err:
+            _fw_log("rebuildretry.py:pair", _fw_err)
+        try:                    # what its picks are on, before a rebuild can lose them
+            from . import stalepicks
+            stalepicks.before_rebuild(doc)
+        except Exception as _fw_err:
+            _fw_log("rebuildretry.py:picks", _fw_err)
+        try:
+            _give_back_place(doc)
+        except Exception as _fw_err:
+            _fw_log("rebuildretry.py:place", _fw_err)
+        try:
+            kept_tolerances.before_rebuild(doc)
+        except Exception as _fw_err:
+            _fw_log("rebuildretry.py:tolerances", _fw_err)
+        _note_saved(doc)
+
+    def slotStartSaveDocument(self, doc, *_):
+        try:
+            from . import stalepicks
+            stalepicks.saving(doc)
+        except Exception as _fw_err:
+            _fw_log("rebuildretry.py:picks", _fw_err)
+
+    def slotRecomputedObject(self, obj):
+        try:                    # inside the rebuild, before the features after it are built on it
+            if obj.TypeId == "PartDesign::Thickness" and "Invalid" not in obj.State:
+                from . import multishell
+                multishell.mend(obj)
+        except Exception as _fw_err:
+            _fw_log("rebuildretry.py:shell", _fw_err)
+        try:
+            kept_tolerances.rebuilt(obj)
+        except Exception as _fw_err:
+            _fw_log("rebuildretry.py:tolerances", _fw_err)
+
     def slotRecomputedDocument(self, doc):
+        try:
+            kept_tolerances.after_rebuild(doc)
+        except Exception as _fw_err:
+            _fw_log("rebuildretry.py:tolerances", _fw_err)
         RECOMPUTES[0] += 1
-        if doc.Name in _busy:
+        if doc.Name in _busy or doc.Temporary:      # (a try in a hidden helper may fail: What's Wrong is not for it)
             return
         if _retry_waits(doc):
             _remember(doc)
@@ -388,6 +538,8 @@ class _Watch:
         later = _later if failed and _stuck.get(doc.Name) != _sign(failed) else _carry_later
         if later is _carry_later and not _failed_bodies(doc):
             return
+        if doc.HasPendingTransaction:
+            _equations_now(doc)
         # not inside FreeCAD's own recompute: right after it
         try:
             from PySide import QtCore
@@ -438,3 +590,5 @@ def install():
     if not _watch:
         _watch.append(_Watch())
         App.addDocumentObserver(_watch[0])
+        from . import restorehook
+        restorehook.on_restored(_note_saved)

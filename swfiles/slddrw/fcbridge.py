@@ -9,38 +9,87 @@ so editing the part updates every view. The layout read from the file is kept in
 Save As can write only what changed.
 """
 
+import contextlib
 import json
 import math
 import os
 import re
 from pathlib import Path
 
-from . import reader
-from .. import review053
+from . import reader, walked
+from .. import fcsheets, review053
 
 META_KIND = "slddrw-general"
 META_LAYOUT = "FreeWorksDrawingLayout"
 
-TEMPLATES = {  # (w, h) mm rounded -> TechDraw template file (stock FreeCAD 1.1)
+TEMPLATES = {  # (w, h) mm rounded -> FreeCAD's blank sheet (fcsheets)
     (297, 210): "ISO/A4_Landscape_blank.svg", (210, 297): "ISO/A4_Portrait_blank.svg",
     (420, 297): "ISO/A3_Landscape_blank.svg", (594, 420): "ISO/A2_Landscape_blank.svg",
     (841, 594): "ISO/A1_Landscape_blank.svg", (1189, 841): "ISO/A0_Landscape_blank.svg",
-    (279, 216): "ANSI/ANSIA_Landscape_blank.svg", (216, 279): "ANSI/ANSIA_Portrait_blank.svg",
-    (432, 279): "ANSI/ANSIB_Landscape_blank.svg", (559, 432): "ANSI/ANSIC_Landscape_blank.svg",
-    (864, 559): "ANSI/ANSID_Landscape_blank.svg", (1118, 864): "ANSI/ANSIE_Landscape_blank.svg",
 }
 
 
-def _template_path(App, size_m):
+def _template_path(size_m):
     key = (round(size_m[0] * 1000), round(size_m[1] * 1000))
-    base = Path(App.getResourceDir()) / "Mod" / "TechDraw" / "Templates"
     name = TEMPLATES.get(key)
-    if name and (base / name).is_file():
-        return str(base / name), True
+    if name and os.path.isfile(fcsheets.stock(name)):
+        return fcsheets.stock(name), True
     # nearest stock template by area; the page keeps the true size in its label
     best = min(TEMPLATES.items(), key=lambda kv: abs(kv[0][0] * kv[0][1] - key[0] * key[1]))
-    path = base / best[1]
-    return (str(path) if path.is_file() else ""), False
+    path = fcsheets.stock(best[1])
+    return (path if os.path.isfile(path) else ""), False
+
+
+def _own_template(template, sheet, stock):
+    """The page takes the sheet's own size, border and title block, and what is drawn on it (sheetformat). False: use a stock
+    blank template (``stock``: one of the sheet's size exists, and the sheet has nothing of its own or it was not read)."""
+    if stock and not sheet.get("format") and not sheet.get("art"):
+        return False
+    from . import sheetformat
+    path = sheetformat.template(sheet["size"], sheet.get("format"), sheet.get("art"))
+    try:
+        template.Template = path
+        template.recompute()        # the document keeps its own copy now
+        ok = abs(float(template.Width) - sheet["size"][0] * 1000) < .1
+        template.Template = ""      # and does not point at the temporary file
+        return ok
+    except Exception:
+        template.Template = ""
+        return False
+    finally:
+        sheetformat.discard(path)
+
+
+DRAWN = ("Shown as part of the sheet, like its title block, and can't be changed here: the lines, hatched areas, blocks and "
+         "dimensions that are not in a view of a model (on %s)")
+LOST = "%d blocks on sheet %s are not shown: where they are could not be read"
+
+
+def _sheet_art(layout, warnings):
+    """What is drawn on the sheets and not in a view of a model (sheetart): each sheet gets its own, with that of its views
+    without a model ("on_sheet": there is nothing else to show in them) and the dimensions that came with a DWG."""
+    from . import sheetart
+    sheets = []
+    for s in layout["sheets"]:
+        art = s.get("art") or sheetart.empty()
+        for v in layout["views"]:
+            if v["sheet"] != s["name"] or not v.get("drawn"):
+                continue
+            sheetart.add(art, v["pictures"])
+            if not v.get("model_paths") and (v.get("model_file") or "-") == "-" and (
+                    v["drawn"]["lines"] or v["drawn"]["arcs"] or sheetart.something(v["pictures"])):
+                sheetart.add(art, {**sheetart.empty(), "lines": v["drawn"]["lines"], "arcs": v["drawn"]["arcs"]})
+                v["on_sheet"], v["model_found"] = True, ""
+                for n in layout["notes"]:
+                    if n.get("in_view") == v["name"] and n.get("leaders") and not n.get("hidden"):
+                        sheetart.add(art, sheetart.leaders(n, (layout.get("look") or {}).get("arrow")))
+        s["art"] = art if sheetart.something(art) else None
+        if s["art"]:
+            sheets.append(s["name"])
+        if art["lost"]:
+            warnings.append(LOST % (art["lost"], s["name"]))
+    if sheets:
+        warnings.append(DRAWN % ", ".join(sheets))
 
 
 def _open_once(doc, path, bridge):
@@ -100,7 +149,7 @@ def _cached_model_part(doc, path):
     rebuilt as before and offered to the cache, which stores it only when any fresh open would give the same."""
     import time
     import FreeCAD as App
-    from .. import part, partcache, assembly
+    from .. import assembly, import_wait, part, partcache
     k = parts = None
     if partcache.drawings_enabled():
         try:
@@ -124,7 +173,8 @@ def _cached_model_part(doc, path):
     with partcache.watch_budget() as budget, partcache.watch_side_effects(doc) as effects:
         _, how = part.open_part(str(path), doc, read_tree=True)
     new = [o for o in doc.Objects if o.Name not in before]
-    partcache.store(new, k, parts, how, budget, effects, seconds=time.monotonic() - t0)
+    if not import_wait.STOPPED[0]:      # a part without its features because somebody stopped it is not what the next open gives
+        partcache.store(new, k, parts, how, budget, effects, seconds=time.monotonic() - t0)
     return how
 
 
@@ -161,6 +211,103 @@ def _open_model(doc, path):
     return _open_once(doc, path, bridge=False)
 
 
+SAME_VOLUME = 2e-5
+
+
+def _as_saved(doc, path, sources, new):
+    """(sources, new objects) of the part's saved shape in place of its rebuilt tree, or None when the tree gives the same
+    shape. A tree may open with a fillet or chamfer left out (part.rebuild_tree allows small differences); in a drawing
+    that is a wrong view and a dimension with nothing to hold on to. Assemblies have the same rule (FW_ASM_STRICT_TREE).
+    Switch Mod/FreeWorks/SolidWorksFiles DrawingExactModel (on)."""
+    import FreeCAD as App
+    from .. import params, part
+    try:
+        if not params().GetBool("DrawingExactModel", True):
+            return None
+        bodies = part.exact_bodies(str(path), use_bridge=False)
+        if not bodies or not all(shape.Solids for _label, shape, _look in bodies):
+            return None
+        want = sum(abs(shape.Volume) for _label, shape, _look in bodies)
+        have = sum(abs(o.Shape.Volume) for o in sources)
+        if abs(want - have) <= SAME_VOLUME * want:
+            return None
+        before = set(o.Name for o in doc.Objects)
+        made = part.add_imported(doc, bodies, path.stem)
+    except Exception as exc:
+        App.Console.PrintLog("Drawing import: saved shape of %s not compared (%s)\n" % (path.name, exc))
+        return None
+    _remove(doc, new)
+    return made, [o for o in doc.Objects if o.Name not in before]
+
+
+def _not_found(v):
+    return "View %r: model %r not found beside the drawing" % (v["name"], v["model_file"])
+
+
+def _drawable(model):
+    """Whether an opened model gives a view anything to draw (an assembly without any of its parts does not)."""
+    import Part
+    for src in (model or {}).get("sources", ()):
+        if src.TypeId in _ORIGIN_TYPES:
+            continue
+        shape = Part.getShape(src)
+        if not shape.isNull() and shape.Edges:
+            return True
+    return False
+
+
+BENT = "The section line of %s has several pieces. The section is cut along the longest one only."
+BENT_STORED = ("The section line of %s has several pieces. The section shows the lines stored in the drawing, and doesn't follow "
+               "the model.")
+
+
+def _stored_lines(doc, path, layout, models, warnings):
+    """{view: hidden object with the lines SOLIDWORKS drew} for the views whose model gives nothing to draw: its file is
+    missing, or it is an assembly without any of its parts; and for the sections along a bent line, which are not cut here.
+    One note for each model says so.
+    Switch Mod/FreeWorks/SolidWorksFiles DrawingStoredLines (on)."""
+    import FreeCAD as App
+    from .. import params
+    from ..sldasm import container
+    from . import storedlines
+    out = {}
+    try:
+        lacking = [v for v in layout["views"] if not v.get("on_sheet") and not _drawable(models.get((v.get("model_found") or "").casefold()))]
+        bent = [v for v in layout["views"] if (v.get("section") or {}).get("path") is not None and v not in lacking]
+        if bent:
+            warnings.append(BENT % ", ".join(v["name"] for v in bent))
+        lacking += bent
+        if not lacking or not params().GetBool("DrawingStoredLines", True):
+            return out
+        data = container.read(str(path)).get(storedlines.STREAM)
+        if not data:
+            return out
+        buckets = storedlines.of_views(layout["views"], storedlines.read(data))
+        named = {v["name"]: v for v in layout["views"]}
+        for v in lacking:
+            bucket, shown = buckets.get(v["name"]), None
+            if bucket is None and v.get("kind") == "detail" and v.get("detail") and v.get("parent") in buckets:
+                bucket = buckets[v["parent"]]
+                shown = storedlines.part_shown(v, named[v["parent"]], bucket)
+            if bucket is None or v.get("kind") == "alternate":
+                continue
+            made = storedlines.add(doc, v, bucket, shown)
+            if made is not None:
+                out[v["name"]] = made
+        if bent and all(v["name"] in out for v in bent):
+            warnings[warnings.index(BENT % ", ".join(v["name"] for v in bent))] = BENT_STORED % ", ".join(v["name"] for v in bent)
+        lacking = [v for v in lacking if v not in bent]
+        for model in dict.fromkeys(v["model_file"] for v in lacking if v["name"] in out):
+            mine = [v for v in lacking if v["name"] in out and v["model_file"] == model]
+            warnings[:] = [w for w in warnings if w not in [_not_found(v) for v in mine]]
+            warnings.append("%s not found beside the drawing. These views show the lines stored in the drawing, and don't "
+                            "follow the model: %s" % ("The parts of %s were" % model if mine[0].get("model_found") else
+                                                      "%s was" % model, ", ".join(v["name"] for v in mine)))
+    except Exception as exc:
+        App.Console.PrintLog("Drawing import: stored lines of %s not shown (%s)\n" % (path.name, exc))
+    return out
+
+
 def open_drawing(path, layout=None):
     from .mfc import renumber
     with renumber.walk_once():   # drawingopen r1: the Definition stream is walked once for the whole open
@@ -181,7 +328,8 @@ def _open_drawing(path, layout=None):
         from ..sldasm import container
         if viewrot.ENABLED:
             definition = container.read(str(path)).get("Contents/Definition")
-            layout["_turns"] = {v["name"]: a for v in layout["views"] if v.get("position")
+            # (a view read from its own object needs none: its axes say how it is turned)
+            layout["_turns"] = {v["name"]: a for v in layout["views"] if v.get("position") and v.get("by") != "walk"
                                 for a in [_view_turn(definition, v)] if a}
     except Exception as exc:
         layout["_turns"] = {}
@@ -190,15 +338,22 @@ def _open_drawing(path, layout=None):
     try:
         models = {}
         warnings = list(layout["warnings"])
+        _sheet_art(layout, warnings)
         for v in layout["views"]:
+            if v.get("on_sheet"):
+                continue
             model = reader.find_model(path, v)
             v["model_found"] = str(model) if model else ""
             if model is None:
-                warnings.append("View %r: model %r not found beside the drawing" % (v["name"], v["model_file"]))
+                warnings.append(_not_found(v))
                 continue
             key = str(model).casefold()
             if key not in models:
                 sources, how, new = _open_model(doc, model)
+                saved = _as_saved(doc, model, sources, new) if how == "tree" and not layout.get("measured", True) else None
+                if saved:
+                    (sources, new), how = saved, "saved shape"
+                    _OPEN_NOTES[str(model)] = "its features do not rebuild to exactly this shape"
                 models[key] = {"path": str(model), "sources": sources, "how": how,
                                "objects": [o.Name for o in new]}
                 why = _OPEN_NOTES.pop(str(model), None)
@@ -208,49 +363,61 @@ def _open_drawing(path, layout=None):
                 for o in new:
                     if hasattr(o, "Visibility"):
                         o.Visibility = False
+        stored = _stored_lines(doc, path, layout, models, warnings)
+        line_names = {o.Name for o in stored.values()}
         pages = {}
         for i, s in enumerate(layout["sheets"]):
             page = doc.addObject("TechDraw::DrawPage", "Sheet%d" % (i + 1))
             page.Label = s["name"]
             template = doc.addObject("TechDraw::DrawSVGTemplate", "Template%d" % (i + 1))
-            tpath, exact = _template_path(App, s["size"])
-            if tpath:
-                template.Template = tpath
-            if not exact:
-                warnings.append("Sheet %r: no stock template for %.0f x %.0f mm; nearest used"
-                                % (s["name"], s["size"][0] * 1000, s["size"][1] * 1000))
+            tpath, exact = _template_path(s["size"])
+            if not _own_template(template, s, exact and tpath):
+                if tpath:
+                    template.Template = tpath
+                if not exact:
+                    warnings.append("Sheet %r: no stock template for %.0f x %.0f mm; nearest used"
+                                    % (s["name"], s["size"][0] * 1000, s["size"][1] * 1000))
             page.Template = template
             page.Scale = s["scale"]
             page.ProjectionType = "Third angle"
-            _mark_standard(page)
+            _mark_standard(page, layout.get("standard"), s.get("first_angle"))
             pages[s["name"]] = page
         _mark_units(pages, layout)
+        _mark_zeros(pages, layout)
+        _mark_look(pages, layout)
+        _mark_arrows(layout)
         made = {}
         # plain views first: detail and section views are built on their parent view
         order = sorted(layout["views"], key=lambda v: v.get("kind") in ("detail", "section", "alternate"))
         for v in order:
             page = pages.get(v["sheet"])
             m = models.get((v.get("model_found") or "").casefold())
-            if page is None:
+            if page is None or v.get("on_sheet"):
                 continue
             if not v.get("direction") or not v.get("x_direction") or not v.get("position") or not v.get("scale"):
                 warnings.append("View %r (%s) is not shown: its layout could not be read"
                                 % (v["name"], v.get("kind") or "unknown kind"))
                 continue
             parent = made.get(v.get("parent"))
-            view = _special_view(doc, v, parent, m, warnings) if parent is not None else None
+            lines = stored.get(v["name"])
+            plain = lines is not None or parent is not None and parent.Source and parent.Source[0].Name in line_names
+            view = _special_view(doc, v, parent, m, warnings) if parent is not None and not plain else None
             if view is None:
                 view = doc.addObject("TechDraw::DrawViewPart", "View")
-                if m:
+                if lines is not None:
+                    view.Source = [lines]
+                elif m:
                     view.Source = m["sources"]
                 view.Direction = App.Vector(*v["direction"])
                 view.XDirection = App.Vector(*v["x_direction"])
             view.Label = v["name"]
             view.ScaleType = "Custom"
             view.Scale = v["scale"]
-            page.addView(view)
-            view.X = v["position"][0] * 1000
-            view.Y = v["position"][1] * 1000
+            _display_style(view, v.get("style"))
+            with _each_in_its_place():
+                page.addView(view)
+                view.X = v["position"][0] * 1000
+                view.Y = v["position"][1] * 1000
             made[v["name"]] = view
             v["object"] = view.Name
             if v.get("kind") == "alternate":
@@ -274,9 +441,10 @@ def _open_drawing(path, layout=None):
             note.Label = "Note " + n["text"][:20]
             note.Text = n["text"].split("\n")
             page.addView(note)
-            note.X = n["position"][0] * 1000
-            note.Y = n["position"][1] * 1000
+            _place_note(note, n)
             n["object"] = note.Name
+            if n.get("view_label") and made.get(n.get("in_view")) is not None:
+                _label_of(made[n["in_view"]], note)
             if n.get("attach") is not None and n["text"] not in leaders_off:
                 try:
                     annshow.note_leader(doc, layout, page, note, n)
@@ -285,8 +453,26 @@ def _open_drawing(path, layout=None):
                     warnings.append("Note %r: its leader is not shown (%s)" % (n["text"][:20], exc))
         doc.recompute()
         _wait_for_views(made, layout)   # drwwait r1: in the GUI the views' lines come from a background thread
+        before = {view.Name: (view.X.Value, view.Y.Value) for view in made.values()}
+        _place_exact(layout, made)
+        annshow.stay(doc, layout, before)
+        for v in layout["views"]:
+            if v["name"] in stored and v["name"] in made:
+                _stored_style(made[v["name"]])
+        for view in made.values():      # (FreeCAD 26.3 captions a section or detail view when it is first drawn)
+            if getattr(view, "SWLabelNote", "") or getattr(view, "Caption", "") and any(
+                    view.Caption.split("\n")[0] == n["text"].split("\n")[0] for n in layout["notes"]):
+                view.Caption = ""
+        _draw_sketches(layout, made)
+        _cut_lines(doc, layout, pages, made, warnings)
         _center_marks(doc, layout, made, warnings)
         _center_lines(layout, made, warnings)
+        broken = {v["name"]: v for v in layout["views"] if v.get("breaks") and v["name"] in stored}
+        for d in layout["dimensions"]:      # the stored lines of a broken view stand where the breaks put them
+            for key in ("ends", "other_ends") if d.get("view") in broken else ():
+                if d.get(key):
+                    d[key] = [walked.broken(broken[d["view"]], p) for p in d[key]]
+        annshow.hide(doc, layout["notes"])
         _dimensions(doc, layout, made, warnings)
         try:   # each dimension's text as opened, for a Save As of text edits (dimtextsave, off until measured)
             from . import dimtextsave
@@ -298,10 +484,13 @@ def _open_drawing(path, layout=None):
             obj = doc.getObject(d.get("object") or "")
             if obj is not None and not getattr(obj, "Visibility", True):
                 d["hidden"] = True
-        if dimhide.ENABLED:   # dimensions SOLIDWORKS keeps hidden open hidden (drw-dimdel-02 X05 / X06)
+        if dimhide.ENABLED and layout["dimensions"]:   # dimensions SOLIDWORKS keeps hidden open hidden (drw-dimdel-02 X05 / X06)
             try:
                 from ..sldasm import container
-                gone = dimhide.hidden(container.read(str(path)).get("Contents/Definition"))
+                if any("hide" in d for d in layout["dimensions"]):      # each one was read from its own object
+                    gone = {(d.get("view"), d.get("name")) for d in layout["dimensions"] if d["hide"]}
+                else:
+                    gone = dimhide.hidden(container.read(str(path)).get("Contents/Definition"))
                 for d in layout["dimensions"]:
                     obj = doc.getObject(d.get("object") or "")
                     if obj is not None and (d.get("view"), d.get("name")) in gone:
@@ -316,7 +505,8 @@ def _open_drawing(path, layout=None):
                 definition = container.read(str(path)).get("Contents/Definition")
                 for v in layout["views"]:
                     obj = doc.getObject(v.get("object") or "")
-                    if obj is not None and v.get("position") and viewhide.is_hidden(definition, v):
+                    if obj is not None and v.get("position") and (
+                            v["hidden"] if "hidden" in v else viewhide.is_hidden(definition, v)):
                         obj.Visibility = False
             except Exception as exc:
                 warnings.append("Hidden views may be shown (%s)" % exc)
@@ -335,6 +525,9 @@ def _open_drawing(path, layout=None):
                     obj.Rotation = math.degrees(a)
                 except Exception as exc:
                     warnings.append("View %s may open unrotated (%s)" % (v["name"], exc))
+        _shade(layout, made)
+        from . import annsave
+        annsave.record(doc, layout)
         try:   # what each view, note, sheet and balloon had when opened, and each view's display style (saveguard)
             from . import saveguard
             source_bytes = path.read_bytes()
@@ -347,6 +540,7 @@ def _open_drawing(path, layout=None):
         doc.Meta = {**doc.Meta, "FreeWorksSource": str(path.resolve()), "FreeWorksSourceKind": META_KIND,
                     META_SHA: _sha256(path), META_LAYOUT: json.dumps(_storable(layout))}
         remember_models(doc)
+        _sides(doc, layout)
         if source_bytes is not None:
             _settle_later(doc, layout, source_bytes)
         try:
@@ -354,6 +548,7 @@ def _open_drawing(path, layout=None):
             sympm.hook()
         except Exception as exc:
             App.Console.PrintLog("FreeCAD: symbol PropertyManager: %s\n" % exc)
+        _on_its_sheet(pages, layout)
         if warnings:
             text = "%s opened. Notes:\n\n%s" % (path.name, "\n".join(warnings))
             try:
@@ -371,29 +566,103 @@ def _open_drawing(path, layout=None):
 SETTLE_MS = (300, 1000, 2500, 5000)   # the GUI's restyle timers of new views (labels retry for about 3 s)
 
 
+_HIDDEN = []            # the main window's document area once its windows are watched
+
+
+def _hidden_of_window(_window=None):
+    """What is hidden is not drawn on the sheet in front. FreeCAD 26.3 takes an item off a sheet only while the sheet has a
+    window, so the hidden dimensions of a drawing just opened are taken off when its sheets' windows come."""
+    import FreeCAD as App
+    try:
+        import FreeCADGui as Gui
+        doc = getattr(Gui.activeDocument(), "Document", None)
+        if doc is None or doc.Meta.get("FreeWorksSourceKind") != META_KIND:
+            return
+        for page in doc.findObjects("TechDraw::DrawPage"):
+            for o in page.Views:
+                if not o.Visibility:
+                    o.ViewObject.hide()
+    except Exception as exc:
+        App.Console.PrintLog("FreeCAD: hidden drawing items: %s\n" % exc)
+
+
+def _sides_of_window():
+    import FreeCADGui as Gui
+    doc = getattr(Gui.activeDocument(), "Document", None)
+    if doc is not None:
+        _sides(doc)
+
+
+def _watch_hidden():
+    if _HIDDEN:
+        return
+    import FreeCADGui as Gui
+    from PySide import QtCore
+    area = Gui.getMainWindow().centralWidget()
+    area.subWindowActivated.connect(lambda _w: QtCore.QTimer.singleShot(0, _hidden_of_window))
+    area.subWindowActivated.connect(lambda _w: QtCore.QTimer.singleShot(300, _sides_of_window))
+    _HIDDEN.append(area)
+
+
+def _sides(doc, layout=None):
+    """Arrows on the side SOLIDWORKS draws them (arrowside), once there is something drawn. layout: a drawing just opened."""
+    import FreeCAD as App
+    if not getattr(App, "GuiUp", False):
+        return
+    try:
+        from . import arrowside
+        if layout is None:
+            arrowside.settle(doc)
+        else:
+            arrowside.expect(doc, layout)
+    except Exception as exc:
+        App.Console.PrintLog("FreeCAD: arrows of an opened drawing: %s\n" % exc)
+
+
+def _on_its_sheet(pages, layout):
+    """The drawing comes up on the sheet that was in front when it was saved. FreeCAD leaves a new document on its 3D view,
+    which is empty here."""
+    import FreeCAD as App
+    page = pages.get(layout.get("active_sheet")) or next(iter(pages.values()), None)
+    if page is None or not getattr(App, "GuiUp", False):
+        return
+    try:
+        from swstyle import drawsheet
+        _watch_hidden()
+        drawsheet.show_page(page)
+        _hidden_of_window()
+    except Exception as exc:
+        App.Console.PrintLog("FreeCAD: the sheet was not brought to the front: %s\n" % exc)
+
+
 def _undo_mark(doc):
     return int(getattr(doc, "UndoCount", 0) or 0), bool(getattr(doc, "HasPendingTransaction", False))
 
 
 DRAWING_STANDARD = "ISO"
+NOTE_FONT = "Century Gothic"            # SOLIDWORKS's own, for a note that names none
+CAPITALS = 0.718                        # the height of its capitals; Arial's is .716
 
 
-def _mark_standard(page):
+def _mark_standard(page, standard=None, first_angle=None):
     """isodims r1: the drafting standard an opened SOLIDWORKS drawing is taken to have. The file's standard is not read
     yet (its detailing record moISO_c is the same in all 39 test drawings), and every SOLIDWORKS drawing checked
     (SW read drwlook055) is ISO; until now the sheet's Third angle projection made FreeCAD take it as ANSI, so its
     dimensions broke the dimension line and diameters got a shoulder. Marked as already applied, so Document
     Properties OK does not flip the views. Switch Mod/FreeWorks/SolidWorksFiles DrawingAssumeISO (on;
     off = as before: the standard follows the projection). drwunits r1: the sheet is First angle, as every
-    SOLIDWORKS ISO drawing read (switch DrawingFirstAngle, on)."""
+    SOLIDWORKS ISO drawing read (switch DrawingFirstAngle, on). ``standard`` and ``first_angle``: the drawing's own,
+    read from its objects (walked.py); the ISO and First angle above are for a drawing where they were not found."""
+    if first_angle is not None:
+        page.ProjectionType = "First angle" if first_angle else "Third angle"
     try:
         from .. import params
-        if not params().GetBool("DrawingAssumeISO", True):
+        if not standard and not params().GetBool("DrawingAssumeISO", True):
             return
         if "SWDraftStandard" not in page.PropertiesList:
             page.addProperty("App::PropertyString", "SWDraftStandard", "FreeCAD", "drafting standard last applied")
-        page.SWDraftStandard = DRAWING_STANDARD
-        if params().GetBool("DrawingFirstAngle", True):
+        page.SWDraftStandard = standard or DRAWING_STANDARD
+        if first_angle is None and params().GetBool("DrawingFirstAngle", True):
             # drwunits r1: SOLIDWORKS ISO sheets are First angle (SW read drwstd055: all 6 drawings); the views
             # keep their places (opened projected views are plain views), only the sheet's projection changes
             page.ProjectionType = "First angle"
@@ -490,6 +759,61 @@ def _install_units_redraw():
         App.Console.PrintLog("FreeCAD: drawing units redraw hook: %s\n" % exc)
 
 
+_ARROWS = []            # the main window's document area once its windows are watched
+ANSI_ARROWS, USER_ARROWS = 0, "DrawingSectionArrowsUser"
+
+
+def _arrows(ansi):
+    """The arrows of a section line. ANSI: from the line's ends the way you look, the letter at the head. ISO, FreeCAD's
+    own default: towards the line. FreeCAD has one setting for all drawings, so it is changed only while a drawing opened
+    from SOLIDWORKS with the ANSI standard is in front; what the user had is kept in USER_ARROWS and put back."""
+    import FreeCAD as App
+    from .. import params
+    ours = params()
+    group = App.ParamGet("User parameter:BaseApp/Preferences/Mod/TechDraw/Standards")
+    kept, unset = ours.GetInt(USER_ARROWS, -1), 99
+    if ansi and kept < 0:
+        ours.SetInt(USER_ARROWS, group.GetInt("SectionLineStandard", unset))
+        group.SetInt("SectionLineStandard", ANSI_ARROWS)
+    elif not ansi and kept >= 0:
+        if kept == unset:
+            group.RemInt("SectionLineStandard")
+        else:
+            group.SetInt("SectionLineStandard", kept)
+        ours.RemInt(USER_ARROWS)
+
+
+def _arrows_of_window(_window=None):
+    import FreeCAD as App
+    try:
+        import FreeCADGui as Gui
+        doc = getattr(Gui.activeDocument(), "Document", None)
+        _arrows(doc is not None and doc.Meta.get("FreeWorksSourceKind") == META_KIND and any(
+            getattr(p, "SWDraftStandard", "") == "ANSI" for p in doc.findObjects("TechDraw::DrawPage")))
+    except Exception as exc:
+        App.Console.PrintLog("FreeCAD: section line arrows: %s\n" % exc)
+
+
+def _mark_arrows(layout):
+    """See _arrows. Switch Mod/FreeWorks/SolidWorksFiles DrawingSectionArrows (on)."""
+    import FreeCAD as App
+    try:
+        from .. import params
+        if layout.get("standard") != "ANSI" or not getattr(App, "GuiUp", False) \
+                or not params().GetBool("DrawingSectionArrows", True):
+            return
+        _arrows(True)
+        if not _ARROWS:
+            import FreeCADGui as Gui
+            from PySide import QtWidgets
+            area = Gui.getMainWindow().centralWidget()
+            area.subWindowActivated.connect(_arrows_of_window)
+            QtWidgets.QApplication.instance().aboutToQuit.connect(lambda: _arrows(False))
+            _ARROWS.append(area)
+    except Exception as exc:
+        App.Console.PrintLog("FreeCAD: section line arrows: %s\n" % exc)
+
+
 def _mark_units(pages, layout):
     """drwunits r1: an opened drawing whose dimensions are shown in inches gets FreeCAD's Imperial decimal unit system
     (the document's own: Document Properties > Units then reads IPS), so TechDraw draws its dimensions in inches as
@@ -508,6 +832,69 @@ def _mark_units(pages, layout):
     except Exception as exc:
         import FreeCAD as App
         App.Console.PrintLog("FreeCAD: drawing units: %s\n" % exc)
+
+
+def shown_zeros(layout):
+    """(Trailing zeroes setting, precision item) the drawing's millimetre lengths are written with: ("Show", ".12") for
+    63.00, ("Smart", ...) for 63 beside 28.50, ("Remove", ...) for 63 beside 28.5; None when no length tells."""
+    whole, broken = set(), set()
+    for d in layout.get("dimensions", []):
+        if d.get("kind") not in ("linear", "diameter", "radius", "distance"):
+            continue
+        text = re.sub(r"<[^>]*>", " ", str(d.get("text") or "")).split("STACK")[0]
+        m = _NUMBER.search(text)
+        if m is None:
+            continue
+        digits = re.split("[.,]", m.group(0))[1] if re.search("[.,]", m.group(0)) else ""
+        (broken if digits.strip("0") else whole).add(digits)
+    if not whole and not broken:
+        return None
+    n = max(len(x) for x in whole | broken)
+    if any(whole):
+        mode = "Show"
+    elif any(len(x) < n for x in broken) or not any(x.endswith("0") for x in broken) and len(broken) > 3:
+        mode = "Remove"
+    else:
+        mode = "Smart"
+    return mode, "." + "123456789"[:n] if n else "None"
+
+
+def _mark_look(pages, layout):
+    """The drawing's own height of dimension texts and size of arrowheads, as its Document Properties."""
+    import FreeCAD as App
+    look = layout.get("look") or {}
+    if not look or not pages or not getattr(App, "GuiUp", False):
+        return
+    try:
+        from swstyle import drawdocprops
+        doc = list(pages.values())[0].Document
+        known = dict(drawdocprops.stored(doc), dim_height=round(look["text"] * 1000, 3))
+        if look.get("arrow"):
+            known["dim_arrow_size"] = round(look["arrow"][1] * 1000, 3)
+        drawdocprops.set_props(doc, known)
+    except Exception as exc:
+        App.Console.PrintLog("FreeCAD: size of the dimension texts: %s\n" % exc)
+
+
+def _mark_zeros(pages, layout):
+    """A drawing read from its own objects gets the Trailing zeroes and Primary precision its lengths are written with
+    as its Document Properties, so 63.00 stays 63.00 (FreeCAD's restyle made it 63)."""
+    import FreeCAD as App
+    if layout.get("measured", True) or not pages or not getattr(App, "GuiUp", False):
+        return
+    try:
+        found = shown_zeros(layout)
+        if found is None:
+            return
+        from swstyle import drawdocprops
+        doc = list(pages.values())[0].Document
+        known = dict(drawdocprops.stored(doc))
+        known["dim_trail"] = found[0]
+        if found[1] in drawdocprops.PRECISIONS and any(c.isdigit() for c in found[1]):
+            known["dim_precision"] = found[1]
+        drawdocprops.set_props(doc, known)
+    except Exception as exc:
+        App.Console.PrintLog("FreeCAD: drawing decimals: %s\n" % exc)
 
 
 def _settle_later(doc, layout, source_bytes):
@@ -535,9 +922,11 @@ def _settle(dname, layout, source_bytes, mark, sha):
         doc = App.listDocuments().get(dname)
         if doc is None or doc.Meta.get(META_SHA) != sha or META_LAYOUT not in doc.Meta:
             return                         # closed, or saved / reopened since
+        _sides(doc)
         if _undo_mark(doc) != mark:
             return                         # the user has edited: what they changed must stay a change
-        from . import saveguard
+        from . import annshow, saveguard
+        annshow.keep_looks(doc, layout.get("tables", ()))
         saveguard.record(doc, layout, source_bytes)
         try:   # each dimension's text as it shows now (the stored layout: it carries the models' shape keys)
             from . import dimtextsave
@@ -622,10 +1011,16 @@ def _special_view(doc, v, parent, model, warnings):
         look = App.Vector(parent.Direction)
         up = look.cross(x)
         (ax, ay), (bx, by) = s["points"]
+        if v.get("frame"):              # the middle of the cutting line: FreeCAD centres its own line and the view there
+            (ax, ay), (bx, by) = ((ax + bx) / 2, (ay + by) / 2), (bx, by)
         along = x * (bx - ax) + up * (by - ay)
         if along.Length < 1e-12:
             return None
         along.normalize()
+        if not v.get("frame"):          # else only its middle is known: the point of the line in front of that
+            way = ((bx - ax), (by - ay))
+            t = -(ax * way[0] + ay * way[1]) / (way[0] ** 2 + way[1] ** 2)
+            ax, ay = ax + t * way[0], ay + t * way[1]
         normal = along.cross(look)
         normal.normalize()
         direction = App.Vector(*v["direction"])
@@ -650,8 +1045,233 @@ def _special_view(doc, v, parent, model, warnings):
         view.XDirection = App.Vector(*v["x_direction"])
         if s.get("letter"):
             view.SectionSymbol = s["letter"]
+        if v.get("frame"):
+            _hatched(view)
         return view
     return None
+
+
+def _hatched(view):
+    """A section of an opened drawing is hatched like a new one, with a pattern file that has the ANSI patterns
+    (FreeCAD's own has none, so the cut stayed empty)."""
+    import FreeCAD as App
+    if not getattr(App, "GuiUp", False):
+        return
+    try:
+        from swstyle import drawviews
+        view.CutSurfaceDisplay = "PatHatch"
+        view.NameGeomPattern = "ansi31"
+        drawviews.ansi_hatch(view)
+    except Exception as exc:
+        App.Console.PrintLog("FreeCAD: section hatch: %s\n" % exc)
+
+
+def _stored_style(view):
+    """Dashes and thin lines in a view that shows its stored lines."""
+    import FreeCAD as App
+    from . import storedlines
+    try:
+        storedlines.style(view)
+    except Exception as exc:
+        App.Console.PrintLog("Drawing import: line styles of %s not set (%s)\n" % (view.Label, exc))
+
+
+def _cut_lines(doc, layout, pages, views, warnings):
+    """The section lines and detail circles that TechDraw does not draw: those of views without their model."""
+    from . import cutlines
+    named = {v["name"]: v for v in layout["views"]}
+    for v in layout["views"]:
+        view, parent, on = views.get(v["name"]), named.get(v.get("parent")), views.get(v.get("parent"))
+        if view is None or on is None or not parent.get("position") or not getattr(on, "Source", None):
+            continue
+        if view.TypeId != "TechDraw::DrawViewPart" and getattr(view, "Source", None):
+            continue
+        try:
+            v["cut_objects"] = cutlines.show(doc, pages[v["sheet"]], v, parent, on, layout.get("standard"),
+                                              (layout.get("look") or {}).get("text", cutlines.USUAL) / cutlines.USUAL)
+        except Exception as exc:        # the views themselves are what matters
+            warnings.append("The section line or circle of view %s is not shown (%s)" % (v["name"], exc))
+
+
+@contextlib.contextmanager
+def _each_in_its_place():
+    """The views follow each other when one is moved (drawviewcmds); while a drawing is opened each has its own place. Yields
+    drawviewcmds, or None without a main window."""
+    try:
+        from swstyle import drawviewcmds
+        follow = drawviewcmds._AlignObserver
+    except Exception:
+        yield None                      # nothing lines the views up
+        return
+    held, follow.busy = follow.busy, True
+    try:
+        yield drawviewcmds
+    finally:
+        follow.busy = held
+
+
+def _place_exact(layout, views):
+    """Views where SOLIDWORKS has them. A FreeCAD view is placed by the middle of what it draws, a SOLIDWORKS view by the
+    middle of the model's box, which is another point in an isometric view; a section view of FreeCAD stands on its
+    section origin. The view's own frame (walked.correct) says where that point of the model is on the sheet."""
+    with _each_in_its_place() as drawviewcmds:
+        _place_views(layout, views)
+    for v in layout["views"] if drawviewcmds is not None else ():
+        view = views.get(v["name"])
+        try:                            # out of line in the file: Break Alignment was used there
+            if v.get("shown") and _out_of_line(drawviewcmds, view):
+                drawviewcmds._prop(view, "SWAlignmentBroken", "App::PropertyBool", "alignment broken by the user")
+                view.SWAlignmentBroken = True
+        except Exception:
+            continue
+
+
+def _out_of_line(cmds, view, by=0.05):
+    """A view the file keeps more than ``by`` mm out of line with the view FreeCAD would line it up with."""
+    found = cmds.alignment_of(view)
+    if found is None:
+        return False
+    target, axis, how = found
+    if axis != "Along":
+        return abs(cmds._offset(view, target, axis, how)) > by
+    n = cmds._along(view, target)
+    p, q = cmds.model_centre_on_sheet(view), cmds.model_centre_on_sheet(target)
+    return n is not None and abs((q[0] - p[0]) * n[1] - (q[1] - p[1]) * n[0]) > by
+
+
+def _drawn_middle(view):
+    """The point of the model a view is drawn around. getGeometricCenter() takes a looser box, up to 0.006 mm beside it: a
+    dimension to a point that no line has then said 36.01 for 36.00."""
+    c = view.getGeometricCenter()
+    try:
+        from swstyle import drawviews
+        tight = drawviews.model_centre(view)
+    except Exception:                   # no main window
+        return c
+    return tight if (tight - c).Length < 0.1 else c
+
+
+def _place_views(layout, views):
+    for v in layout["views"]:
+        view = views.get(v["name"])
+        if view is None or not v.get("frame"):
+            continue
+        try:
+            if view.TypeId == "TechDraw::DrawViewDetail":           # FreeCAD centres it on its circle
+                x, y = v["middle"]
+            else:
+                c = view.SectionOrigin if view.TypeId == "TechDraw::DrawViewSection" else _drawn_middle(view)
+                x, y = walked.on_sheet(v["frame"], (c.x / 1000, c.y / 1000, c.z / 1000))
+        except Exception:
+            continue                    # no geometry (its model is missing): the stored middle is all there is
+        if not getattr(view, "Source", None):
+            continue
+        view.X, view.Y = x * 1000, y * 1000
+        v["shown"] = (float(view.X.Value) / 1000, float(view.Y.Value) / 1000)
+
+
+def _display_style(view, style):
+    """Hidden lines, wireframe or shaded, as the view's own object says (a shaded view's picture comes last: _shade)."""
+    from .viewprops import STYLE_NAMES
+    if style not in STYLE_NAMES:
+        return
+    if "SWDisplayStyle" not in view.PropertiesList:
+        view.addProperty("App::PropertyString", "SWDisplayStyle", "FreeCAD", "Display Style")
+    view.SWDisplayStyle = STYLE_NAMES[style]
+    view.HardHidden = style in ("hlv", "wireframe")
+
+
+def _shade(layout, views):
+    """The colours of the shaded views (a picture under their lines, FreeCAD draws lines only)."""
+    import FreeCAD as App
+    if not getattr(App, "GuiUp", False):
+        return
+    for v in layout["views"]:
+        view = views.get(v["name"])
+        if view is None or not str(v.get("style") or "").startswith("shaded") or not getattr(view, "Source", None):
+            continue
+        try:
+            from swstyle import drawshade
+            drawshade.apply(view, view.SWDisplayStyle)
+        except Exception as exc:
+            App.Console.PrintLog("FreeCAD: shaded view %s: %s\n" % (view.Label, exc))
+
+
+COSMETIC_STYLES = {1: 2, 2: 5, 3: 4, 4: 4, 5: 3, 6: 4}     # SOLIDWORKS's line style -> TechDraw's (dash, dot, dash-dot)
+SKETCH_GREY = (192, 192, 192)       # SOLIDWORKS's colour for a line drawn on a drawing that has none of its own
+SKETCH_BATCH = 20                   # lines added at a time: FreeCAD works through all lines of the view for each new one
+
+
+def _draw_sketches(layout, views):
+    """What is drawn by hand in the views (circles for a pitch circle's diameter, extra lines) as cosmetic lines."""
+    import FreeCAD as App
+    from swstyle import cosmeticsafe
+    for v in layout["views"]:
+        view, drawn = views.get(v["name"]), v.get("drawn")
+        if view is None or not drawn or not hasattr(view, "makeCosmeticLine"):
+            continue
+        s = float(view.Scale) or 1.0
+        done = []                   # put by, so that the view has few lines while the next ones are added
+
+        def at(p):
+            return App.Vector((p[0] * 1000 - view.X.Value) / s, (p[1] * 1000 - view.Y.Value) / s, 0)
+
+        for lines, make in ((drawn["lines"], lambda p, q: cosmeticsafe.line(view, at(p), at(q))),
+                            (drawn["arcs"], lambda c, r, span: cosmeticsafe.arc(view, at(c), r * 1000 / s, *span) if span
+                             else cosmeticsafe.circle(view, at(c), r * 1000 / s))):
+            for *shape, width, colour, style in lines:
+                try:
+                    tag = make(*shape)
+                    rgb = tuple(c / 255.0 for c in colour or SKETCH_GREY)
+                    edge = view.getCosmeticEdge(tag)
+                    look = (COSMETIC_STYLES.get(style, 1), width, (*rgb, 1.0), True)
+                    edge.Format = dict(zip(("style", "weight", "color", "visible"), look)) \
+                        if isinstance(edge.Format, dict) else look
+                    if hasattr(view, "replaceCosmeticEdge"):        # (FreeCAD 26.3 has none: the edge is the view's own)
+                        view.replaceCosmeticEdge(edge)
+                    if len(view.CosmeticEdges) >= SKETCH_BATCH:
+                        done += view.CosmeticEdges
+                        view.CosmeticEdges = []
+                        cosmeticsafe.refresh(view)
+                except Exception as exc:
+                    App.Console.PrintLog("FreeCAD: sketch line in %s: %s\n" % (view.Label, exc))
+        if done:
+            view.CosmeticEdges = done + list(view.CosmeticEdges)
+            cosmeticsafe.refresh(view)
+
+
+def _label_of(view, note):
+    """The view's label is a note of the drawing: the view gets none of its own (drawdocprops.caption_blank)."""
+    if "SWLabelNote" not in view.PropertiesList:
+        view.addProperty("App::PropertyString", "SWLabelNote", "FreeCAD", "The note that is this view's label")
+        view.setPropertyStatus("SWLabelNote", ["Hidden"])
+    view.SWLabelNote = note.Name
+    view.Caption = ""
+
+
+def _place_note(note, n):
+    """A note where SOLIDWORKS shows it, in its own font. FreeCAD places a note by its middle, SOLIDWORKS by a point on the
+    text's upper edge; a note read from its object knows how large its text is (walked.place)."""
+    x, y = n.get("place") or n["position"]
+    note.X, note.Y = x * 1000, y * 1000
+    if n.get("place"):
+        n["shown"] = (float(note.X.Value) / 1000, float(note.Y.Value) / 1000)
+    if n.get("em"):
+        note.TextSize = n["em"] * 1000 * CAPITALS       # (FreeCAD's size is the height of the capitals)
+        note.Font = n.get("font") or NOTE_FONT
+    if n.get("colour"):
+        note.TextColor = tuple(c / 255 for c in n["colour"])
+
+
+def _own_xy(obj, n):
+    """Where a note's or view's own point is now, in sheet metres: the stored one, moved as the user moved the item."""
+    x, y = obj.X.Value / 1000, obj.Y.Value / 1000
+    if n.get("shown"):
+        (sx, sy), (px, py) = n["shown"], n["position"]
+        if abs(x - sx) <= 1e-9 and abs(y - sy) <= 1e-9:
+            return tuple(n["position"])
+        return x - sx + px, y - sy + py
+    return x, y
 
 
 def _storable(layout):
@@ -660,9 +1280,10 @@ def _storable(layout):
                       for s in layout["sheets"]]
     keep["views"] = [{k: v.get(k) for k in ("name", "sheet", "kind", "orientation", "position", "scale",
                                             "direction", "x_direction", "record", "exact", "object",
-                                            "model_found", "model_file", "parent")} for v in layout["views"]]
+                                            "model_found", "model_file", "parent", "shown",
+                                            "cut_objects")} for v in layout["views"]]
     keep["notes"] = [{k: n.get(k) for k in ("text", "position", "record", "sheet", "exact", "object", "balloon",
-                                            "leader", "view_label")}
+                                            "leader", "leaders_too", "view_label", "shown")}
                      for n in layout["notes"]]
     keep["symbols"] = [{k: a.get(k) for k in ("name", "kind", "record", "sheet", "position", "view", "object", "xy",
                                               "leader", "attach", "texts", "label", "symbol", "tolerance", "datums",
@@ -671,8 +1292,8 @@ def _storable(layout):
     keep["tables"] = [{k: t.get(k) for k in ("name", "kind", "record", "sheet", "anchor", "object", "xy", "spreadsheet",
                                              "cell_texts")}
                       for t in layout.get("tables", [])]
-    keep["dimensions"] = [{k: d.get(k) for k in ("name", "kind", "value", "text_xy", "view", "driven", "object",
-                                                   "format_spec", "arbitrary", "hidden")}
+    keep["dimensions"] = [{k: d.get(k) for k in ("name", "kind", "value", "text_xy", "view", "driven", "object", "text_off", "row",
+                                                   "format_spec", "arbitrary", "hidden", "text_frame", "lost_code")}
                           for d in layout["dimensions"]]
     keep["center_marks"] = [{k: c.get(k) for k in ("name", "model", "position", "record", "sheet", "view", "object",
                                                     "snapped", "ends")} for c in layout.get("center_marks", [])]
@@ -681,6 +1302,7 @@ def _storable(layout):
     # what open_drawing showed as each view's label letter (detail / section), for annsave.refusals
     for v, k in zip(layout["views"], keep["views"]):
         k["letter"] = (v.get("detail") or v.get("section") or {}).get("letter")
+        k.update((what, v[what]) for what in ("lines_shown", "points_shown") if v.get(what))
     keep["models"] = [{"path": m["path"], "how": m["how"], "objects": m["objects"],
                        "sources": [o.Name for o in m["sources"]]} for m in layout.get("models", [])]
     return keep
@@ -1075,6 +1697,11 @@ def _center_marks(doc, layout, views, warnings):
         doc.recompute()
 
 
+def _page_of(view):
+    """The page a view is on, None when it is on none. (FreeCAD 26.3's own findParentPage crashes for such a view.)"""
+    return next((o for o in getattr(view, "InList", ()) if o.TypeId == "TechDraw::DrawPage"), None)
+
+
 def _dimensions(doc, layout, views, warnings):
     """TechDraw dimensions for decoded dimensions: matched to a projected edge of the owning view by
     kind and value (diameter / radius: circle of that size; linear: edge of that length)."""
@@ -1091,7 +1718,8 @@ def _dimensions(doc, layout, views, warnings):
         return
     for d in layout["dimensions"]:
         view = views.get(d.get("view"))
-        if view is None:
+        page = _page_of(view)
+        if page is None:
             warnings.append("Dimension %r: owning view not open" % d.get("name"))
             continue
         # fidelity R3: every edge with the value is a candidate; the one nearest the label wins (as in
@@ -1139,7 +1767,7 @@ def _dimensions(doc, layout, views, warnings):
         dim = doc.addObject("TechDraw::DrawViewDimension", "Dimension")
         dim.Type = cands[0][2]
         dim.References2D = [(view, "Edge%d" % target)]
-        view.findParentPage().addView(dim)
+        page.addView(dim)
         if d.get("text_xy"):
             dim.X = d["text_xy"][0] * 1000 - view.X.Value
             dim.Y = d["text_xy"][1] * 1000 - view.Y.Value
@@ -1164,6 +1792,7 @@ def open_any(path):
 
 
 def _shape_key(objs):
+    """(For FreeCAD files from before 0.5.5; now remember_models keeps more.)"""
     keys = []
     for o in objs:
         shape = getattr(o, "Shape", None)
@@ -1177,11 +1806,48 @@ def _shape_key(objs):
 
 
 def remember_models(doc):
-    """Store each model's shape fingerprint right after open, to tell an edited part at Save As."""
+    """Keep what each model's parts are and where they sit right after open, to tell an edited one at Save As."""
+    from .. import partedits
     layout = json.loads(doc.Meta[META_LAYOUT])
+    parts = []
     for m in layout["models"]:
-        m["shape_key"] = _shape_key([doc.getObject(n) for n in m["sources"]])
+        objs = [doc.getObject(n) for n in m["sources"]]
+        m["places"] = [_place(o) for o in objs]
+        parts += _model_parts(objs)
+    partedits.keep(parts)
     doc.Meta = {**doc.Meta, META_LAYOUT: json.dumps(layout)}
+
+
+def _place(obj):
+    """Where a source of a model sits; [] for one without a place (a model none of whose parts were found gives all its
+    objects, its Material row too)."""
+    p = getattr(obj, "Placement", None)
+    return [] if p is None else [*p.Base, *p.Rotation.toMatrix().A[:11]]
+
+
+def _model_parts(objs):
+    """The parts behind a model's objects: bodies, or the components of an assembly."""
+    from .. import partedits
+    parts = []
+    for o in objs:
+        target = o.getLinkedObject(True)
+        found = partedits.parts(target) if target.TypeId == "Assembly::AssemblyObject" else [target]
+        parts += [p for p in found if p not in parts]
+    return parts
+
+
+def _model_changes(doc, m):
+    """Names of what is not as it was opened in a model: changed parts, moved components, objects that are gone."""
+    from .. import partedits
+    stem = Path(m["path"]).stem
+    objs = [doc.getObject(n) for n in m["sources"]]
+    if None in objs:
+        return [stem]
+    if "places" not in m:       # a FreeCAD file from before this was kept
+        return [stem] if "shape_key" in m and _shape_key(objs) != m["shape_key"] else []
+    names = partedits.changed(_model_parts(objs))
+    return names + [o.Label for o, was in zip(objs, m["places"]) if o.Label not in names
+                    and any(abs(a - b) > 1e-6 for a, b in zip(_place(o), was))]
 
 
 def _half(view):
@@ -1400,11 +2066,11 @@ def _rotation_extent(obj):
 
 
 def _added_detail(doc, layout, obj, sheet, taken, label):
-    """(spec, None) for a TechDraw detail view the native writer can store (adddetail, EXPERIMENTAL: only while
-    adddetail.ENABLED), else (None, reason)."""
+    """(spec, None) for a TechDraw detail view the native writer can store (only while adddetail.ENABLED), else
+    (None, reason)."""
     from . import adddetail
     if not adddetail.ENABLED:
-        return None, label + " (detail views are not saved natively yet)"
+        return None, "Detail view %s was added" % obj.Label
     base = getattr(obj, "BaseView", None)
     parent = next((v for v in layout["views"] if base is not None and v.get("object") == base.Name), None)
     if parent is None:
@@ -1416,18 +2082,19 @@ def _added_detail(doc, layout, obj, sheet, taken, label):
     if not (parent.get("model_file") or ""):
         return None, label + " (its base view's part file is not known)"
     ps = float(base.Scale)
-    ax, ay = obj.AnchorPoint.x, obj.AnchorPoint.y
+    at = getattr(obj, "SWCircleAt", None)       # where the circle is when FreeWorks draws it (swstyle/drawdetailcircle.py)
+    if at is None or at.z < 0.5:
+        at = obj.AnchorPoint
+    ax, ay = at.x, at.y
     bx, by = base.X.Value / 1000, base.Y.Value / 1000
-    circle = (bx + ps * ax / 1000, by + ps * ay / 1000, ps * obj.Radius.Value / 1000)
+    circle = (bx + ps * ax / 1000, by + ps * ay / 1000, ps * float(getattr(obj.Radius, "Value", obj.Radius)) / 1000)
     used = {v.get("internal_name") or v["name"] for v in layout["views"]} | set(taken)
     n = 1 + max([int(u[12:]) for u in used if u.startswith("Drawing View") and u[12:].isdigit()] or [0])
     from pathlib import Path as _P
     model = parent.get("model_file") or ""
     return {"kind": "detail", "name": "Drawing View%d" % n, "parent": parent.get("internal_name") or parent["name"],
             "part_title": _P(model).stem, "sheet": sheet, "letter": (getattr(obj, "Reference", "") or "A")[:3],
-            # SOLIDWORKS stores a detail's scale relative to its parent (drw-witness-05: the detail block maps the
-            # parent's sheet points by s, and "2 : 1" details of 1:1, 2:1 and 5:1 parents all have the same outline);
-            # TechDraw's Scale is the absolute one
+            # right for a parent at 1:1 only, see adddetail
             "geom": {"circle": circle, "centre": (obj.X.Value / 1000, obj.Y.Value / 1000), "scale": float(obj.Scale) / ps},
             "parent_scale": ps}, None
 
@@ -1436,10 +2103,9 @@ def _added_section(doc, layout, obj, sheet, taken, label):
     """(spec, None) for a TechDraw section view the native writer can store, else (None, reason). The checks are
     addsection.section_spec's (drawing-caches thread; it refuses everything while addsection.ENABLED is off); this
     hook only finds the base view and the part's box centre."""
-    try:
-        from . import addsection
-    except ImportError:
-        return None, label + " (section views are not saved natively yet)"
+    from . import addsection
+    if not addsection.ENABLED:
+        return None, "Section view %s was added" % obj.Label
     base = getattr(obj, "BaseView", None)
     parent = next((v for v in layout["views"] if base is not None and v.get("object") == base.Name), None)
     if parent is None:
@@ -1534,8 +2200,9 @@ def _check_dimension_inventory(writer, layout, got, source, archive, gone, names
             writer._require(False, "Read back: dimension %s in %s is missing or changed unexpectedly; "
                             "nothing was written" % (name, view))
 
-    def decoded(rows):
-        return [(d.get("view"), d.get("name"), d.get("kind"), None) for d in rows]
+    def decoded(rows):      # (a sign typed over tells no diameter from a radius: slddrw_dims.techdraw.place finds out which)
+        return [(d.get("view"), d.get("name"), "round" if d.get("kind") in ("radius", "diameter") else d.get("kind"), None)
+                for d in rows]
 
     verify(decoded(layout.get("dimensions", ())), decoded(got.get("dimensions", ())))
 
@@ -1592,7 +2259,8 @@ def _final_check(writer, raw, source, layout, moves, scales, deleted, added, add
         want = moves.get(v["name"], v["position"])
         moved_parent = v.get("parent") in moves or v.get("parent") in scales or v["name"] in scales
         if not moved_parent:
-            writer._require(all(abs(a - b) < 1e-9 for a, b in zip(w["position"], want)),
+            writer._require(w["position"] is None if want is None      # its place could not be read at opening either
+                            else all(abs(a - b) < 1e-9 for a, b in zip(w["position"], want)),
                             "Read back: view %s is not where it should be; nothing was written" % v["name"])
     for a in added:
         writer._require(a["name"] in views, "Read back: added view %s is missing; nothing was written" % a["name"])
@@ -1608,8 +2276,9 @@ def _final_check(writer, raw, source, layout, moves, scales, deleted, added, add
                         "Read back: deleted note %r is still there; nothing was written" % text)
 
 
-BROKENOUT_REFUSAL = ("Drawings with broken-out views cannot be saved as SOLIDWORKS yet (SOLIDWORKS does not open "
-                     "our saves of them); save as FreeCAD instead")
+BROKENOUT_REFUSAL = ("This drawing has a broken-out view. Changes to such a drawing can't be saved as a SOLIDWORKS drawing "
+                     "yet. Save it as a FreeCAD file to keep your changes, or undo them to save an exact copy of the "
+                     "original.")
 
 
 def _has_brokenout(source):
@@ -1624,7 +2293,43 @@ def _has_brokenout(source):
     return b"moBreakoutSectionPart_c" in data
 
 
+UNWRITTEN_REFUSAL = ("FreeCAD can't write the changes into this SOLIDWORKS drawing.\n\nUndo them, or save the drawing as a "
+                     "FreeCAD file (.FCStd), which keeps them.")
+CHANGES_REFUSAL = ("These changes can't be saved as a SOLIDWORKS drawing yet: %s.\n\nUndo them, or save the drawing as a "
+                   "FreeCAD file (.FCStd), which keeps them.")
+READ_ONLY_REFUSAL = ("This drawing was changed, and changes to it can't be saved as a SOLIDWORKS drawing yet: it holds "
+                     "objects FreeCAD can show but not write. Save it as a FreeCAD file to keep your changes, or undo "
+                     "them to save an exact copy of the original.")
+
+
+def _writable(source):
+    """The drawing has only the layouts our edits were tested on."""
+    from ..sldasm import container
+    from . import reader
+    try:
+        return reader._measured(container.parse(Path(source).read_bytes()).get("Contents/Definition"))
+    except Exception:
+        return False
+
+
 def save_as(doc, target):
+    """Save As .SLDDRW for a drawing opened by the general reader (_save_as). Whatever stops it is said in plain words, as a
+    writer.SaveRefused; a full disk or a folder without write access stays the OSError it is."""
+    from . import writer
+    try:
+        return _save_as(doc, target)
+    except (writer.SaveRefused, OSError):
+        raise
+    except Exception as exc:
+        import traceback
+        import FreeCAD as App
+        App.Console.PrintLog("Drawing export: %s\n" % traceback.format_exc())
+        kind = type(exc)
+        plain = kind.__module__.startswith(__package__ + ".") and not kind.__module__.startswith(__package__ + ".mfc")
+        raise writer.SaveRefused(CHANGES_REFUSAL % exc if plain else UNWRITTEN_REFUSAL) from exc
+
+
+def _save_as(doc, target):
     """Save As .SLDDRW for a drawing opened by the general reader.
 
     Save safety (dev-050 SAVE-SAFETY-050 D1-D8): every edit is made on the drawing bytes in memory, in the
@@ -1634,6 +2339,7 @@ def save_as(doc, target):
     import shutil
     import tempfile
     import FreeCAD as App
+    from .. import partedits
     from . import writer
 
     source = Path(doc.Meta.get("FreeWorksSource", ""))
@@ -1642,8 +2348,10 @@ def save_as(doc, target):
     opened = doc.Meta.get(META_SHA)
     writer._require(not opened or _sha256(source) == opened,
                     "%s changed on disk after it was opened here; open it again before saving" % source.name)
-    writer._require(not _has_brokenout(source), BROKENOUT_REFUSAL)
     layout = json.loads(doc.Meta[META_LAYOUT])
+    model_changes = [_model_changes(doc, m) for m in layout.get("models", [])]
+    changed_parts = list(dict.fromkeys(name for names in model_changes for name in names))
+    parts_refusal = partedits.refusal(doc.Label, "drawing", changed_parts)
     moves, notes, halves, refused, texts, dims, scales = {}, {}, {}, [], {}, {}, {}
     deleted = []        # views deleted in FreeCAD: written natively (delview.py), projected children first
     deleted_notes = []  # sheet notes deleted in FreeCAD (delnote.py)
@@ -1681,7 +2389,8 @@ def save_as(doc, target):
     for v in layout["views"]:
         obj = doc.getObject(v.get("object") or "")
         if obj is None:
-            deleted.append(v)
+            if v.get("object"):     # one that could not be shown when the drawing was opened was not deleted here
+                deleted.append(v)
             continue
         on_sheet(obj, v.get("sheet"), "view %s" % v["name"])
         if abs(obj.Scale - v["scale"]) > 1e-12:
@@ -1689,17 +2398,19 @@ def save_as(doc, target):
         if (obj.Direction - App.Vector(*v["direction"])).Length > 1e-9 or (
                 obj.XDirection - App.Vector(*v["x_direction"])).Length > 1e-9:
             refused.append("view %s orientation changed" % v["name"])
-        xy = (obj.X.Value / 1000, obj.Y.Value / 1000)
+        xy = _own_xy(obj, v)
         if any(abs(a - b) > 1e-9 for a, b in zip(xy, v["position"])):
             moves[v["name"]] = xy
             halves[v["name"]] = _half(obj)
     for n in layout["notes"]:
         if n.get("balloon"):
             continue   # shown as a balloon symbol: annsave checks it
-        obj = doc.getObject(n.get("object") or "")
+        if not n.get("object"):
+            continue   # its place could not be read, so it was never shown (the opening notes say so)
+        obj = doc.getObject(n["object"])
         if n.get("view_label"):   # a detail / section view's label (reader._view_labels): edits not measured yet
             if obj is None or "\n".join(obj.Text) != n["text"] or any(
-                    abs(a - b) > 1e-9 for a, b in zip((obj.X.Value / 1000, obj.Y.Value / 1000), n["position"])):
+                    abs(a - b) > 1e-9 for a, b in zip(_own_xy(obj, n), n["position"])):
                 refused.append("the label of a view (%r) was changed (not saved yet)" % n["text"].split("\n")[0])
             continue
         if obj is None:
@@ -1709,7 +2420,7 @@ def save_as(doc, target):
             continue
         if "\n".join(obj.Text) != n["text"]:
             texts[n["text"]] = "\n".join(obj.Text)
-        xy = (obj.X.Value / 1000, obj.Y.Value / 1000)
+        xy = _own_xy(obj, n)
         if any(abs(a - b) > 1e-9 for a, b in zip(xy, n["position"])):
             notes[n["text"]] = xy
     edited = sorted(set(notes) | set(texts) | set(deleted_notes))
@@ -1745,6 +2456,14 @@ def save_as(doc, target):
             sheet = view_sheets.get(d.get("view"))
             if not on_sheet(obj, sheet, "dimension %s" % d["name"]):
                 continue
+        if d.get("row"):        # ordinate dimensions, one object for a row of them: changes are not saved (propguard)
+            if d.get("object") and d.get("view") not in gone_views and (obj is None or not hasattr(obj, "SWOrdinatePoints")
+                    and any(abs(a.Value / 1000 - b) > 1e-9 for a, b in zip((obj.X, obj.Y), d["text_xy"]))):
+                said = "ordinate dimensions in %s were %s (not saved yet)" % (d.get("view") or "the sheet",
+                                                                              "moved" if obj else "deleted")
+                if said not in refused:
+                    refused.append(said)
+            continue
         if obj is not None and d.get("view") not in gone_views and hasattr(obj, "Visibility"):
             if not obj.Visibility and not d.get("hidden"):
                 if dimhide.ENABLED and d.get("view"):
@@ -1771,10 +2490,13 @@ def save_as(doc, target):
         view = doc.getObject(next((v.get("object") for v in layout["views"] if v["name"] == d.get("view")), "") or "")
         if view is None:
             continue
+        # text_off: how far beside its stored place a text stands (over its line, at a bent leader); a number: to the right
+        off = d.get("text_off") or (0.0, 0.0)
+        x, y = (a.Value - b for a, b in zip((obj.X, obj.Y), off if isinstance(off, (list, tuple)) else (off, 0.0)))
         if obj.TypeId == "TechDraw::DrawViewDimension":
-            xy = ((obj.X.Value + view.X.Value) / 1000, (obj.Y.Value + view.Y.Value) / 1000)
-        else:  # dimension shown as text (no matching edge): annotation positions are on the page
-            xy = (obj.X.Value / 1000, obj.Y.Value / 1000)
+            x, y = x + view.X.Value, y + view.Y.Value
+        # else shown as text (no matching edge), or a chamfer's sign: their positions are on the page
+        xy = (x / 1000, y / 1000)
         if any(abs(a - b) > 1e-9 for a, b in zip(xy, d["text_xy"])) and d.get("view") not in moves:
             same = sum(1 for e in layout["dimensions"] if e.get("name") == d["name"])
             dims[d["name"] if same == 1 else "%s@%s" % (d["name"], d["view"])] = xy
@@ -1782,12 +2504,16 @@ def save_as(doc, target):
              | {d.get("object") for d in layout.get("dimensions", [])}
              | {a.get("object") for a in layout.get("symbols", []) + layout.get("tables", [])}
              # leader lines opened from the file (annshow): part of their note or symbol, not added views
-             | {a.get("leader") for a in layout.get("symbols", []) + layout.get("notes", [])})
+             | {a.get("leader") for a in layout.get("symbols", []) + layout.get("notes", [])}
+             | {name for n in layout.get("notes", []) for name in n.get("leaders_too") or ()}
+             | {n for v in layout["views"] for n in v.get("cut_objects") or ()})
     added, added_notes = [], []
     from . import dimadd        # dimensions added in a view: copies of a reference dimension (drw-dimadd-02), off
     dim_adds = []               # until checked in SOLIDWORKS (drw-dimadd-open-01)
     for sheet_name, p in pages.items():
         for o in p.Views:
+            if getattr(o, "SWShadeOf", ""):     # the colours of a shaded view (drawshade): part of that view
+                continue
             if o.Name not in known and o.TypeId == "TechDraw::DrawViewAnnotation":
                 text = "\n".join(o.Text)
                 from . import addnote   # notes of several lines: addnote.MULTILINE (off until checked)
@@ -1838,6 +2564,27 @@ def save_as(doc, target):
     caption_edits = {}                          # captions typed under a view: notes (caption.py, when ENABLED)
     refused += saveguard.refusals(doc, layout, display_edits, visibility_edits, rotation_edits, tangent_edits,
                                   sheet_edits, caption_edits, note_edits=note_edits)
+    labels = annsave.label_edits(doc, layout)   # written natively after the writer (labeledit.py)
+    from . import dimtextsave   # dimension text edits (prefix, suffix, whole text): nothing while not ENABLED
+    dim_texts, why = dimtextsave.edits(doc, layout, {v["name"] for v in deleted})
+    refused += why
+    # our edits were tested on drawings that hold only the layouts of mfc/grammar.py; in any other one a place found by
+    # searching could be the wrong one, so nothing is written into it
+    changes = (moves, notes, texts, dims, scales, deleted, deleted_notes, added, added_notes, dim_adds, dim_deletes,
+               dim_hides, dim_shows, dim_texts, cmark_deletes, display_edits, visibility_edits, rotation_edits,
+               tangent_edits, sheet_edits, caption_edits, note_edits, labels["renames"], labels["letters"],
+               any(symbol_edits.values()))
+    from . import proven        # what SOLIDWORKS has not been seen to open stays unwritten
+    if changed_parts:           # first: views and dimensions follow a changed part
+        writer._require(proven.unproven_on() and _writable(source), parts_refusal)
+    if changed_parts or refused or any(changes):
+        writer._require(not _has_brokenout(source), BROKENOUT_REFUSAL)
+        writer._require(_writable(source), READ_ONLY_REFUSAL)
+        from ..sldasm import container
+        refused += proven.stops(layout, container.parse(source.read_bytes()).get("Contents/Definition"), moves=moves,
+                                scales=scales, dims=dims, deleted=deleted, added=added, labels=labels,
+                                symbols=symbol_edits, turned=rotation_edits, shown=visibility_edits)
+        writer._require(not refused, CHANGES_REFUSAL % "; ".join(refused))
     if note_edits:
         from . import notefmt
         try:
@@ -1906,7 +2653,6 @@ def save_as(doc, target):
             refused.append("dimension%s %s hidden or shown: %s"
                            % ("s" if len(dim_hides) + len(dim_shows) > 1 else "",
                               ", ".join("%s in %s" % (n, v) for v, n in dim_hides + dim_shows), exc))
-    labels = annsave.label_edits(doc, layout)   # written natively after the writer (labeledit.py)
     label_names = None
     if labels["renames"] or labels["letters"]:
         from . import labeledit
@@ -1921,26 +2667,19 @@ def save_as(doc, target):
                 label_names = None
             if label_names is None:
                 refused.append("view labels were changed but the new view names do not read back")
-    from . import dimtextsave   # dimension text edits (prefix, suffix, whole text): nothing while not ENABLED
-    dim_texts, why = dimtextsave.edits(doc, layout, {v["name"] for v in deleted})
-    refused += why
     if dim_texts:
         refused += dimtextsave.dry_run(source.read_bytes(), dim_texts)     # on the original: refuse early
-    writer._require(not refused, "This drawing can be saved as SOLIDWORKS only with view moves and scales, note moves, "
-                    "one-line note text edits, added one-line notes, deleted sheet notes, deleted views, added Right, Isometric or projected Top, Bottom, Left or Right views, view renames, "
-                    "detail and section label letters, whole center marks deleted, and linked part edits for now. "
-                    "Undo these changes or save as FreeCAD: " + "; ".join(refused))
+    writer._require(not refused, CHANGES_REFUSAL % "; ".join(refused))
     # linked models, checked before anything is written (D4, D5): an unchanged one is copied beside the new
     # drawing unless the same bytes are already there; a different file with its name there is refused (the
     # drawing would show that part). An edited one is exported to a temp folder now and moved in after the drawing.
     companions, copies, edited = [], [], []
-    for m in layout.get("models", []):
+    for m, changed in zip(layout.get("models", []), model_changes):
         src = Path(m["path"])
         dst = target.with_name(src.name)
         objs = [doc.getObject(n) for n in m["sources"]]
-        changed = "shape_key" in m and _shape_key(objs) != m["shape_key"]
         if changed:
-            writer._require(src.suffix.lower() == ".sldprt", "Edited assemblies inside a drawing are not saved yet")
+            writer._require(src.suffix.lower() == ".sldprt" and None not in objs, parts_refusal)
             writer._require(not _same_file(dst, src),
                             "Save the drawing to another folder so the edited part does not overwrite the original")
             edited.append((objs, dst))
@@ -2193,6 +2932,8 @@ def save_as(doc, target):
         except viewrot.RotateRefused as exc:
             writer._require(False, "Rotated views cannot be saved as SOLIDWORKS yet: %s" % exc)
         report["views_rotated"] = {n: round(math.degrees(a), 6) for n, (a, _o) in rotation_edits.items()}
+    if raw != source.read_bytes():
+        writer._require(_writable(source), READ_ONLY_REFUSAL)
     from . import thumbs   # slddrwthumbs050: the FreeCAD-drawn sheet as PreviewPNG / Images/Sheet_0 (off by default)
     if thumbs.ENABLED:
         try:
@@ -2218,7 +2959,11 @@ def save_as(doc, target):
             tmpdir = Path(tempfile.mkdtemp(prefix=".fw-parts-", dir=str(target.parent)))
             for objs, dst in edited:
                 tmp = tmpdir / dst.name
-                fwsave.export_part(objs, str(tmp))
+                try:
+                    fwsave.export_part(objs, str(tmp))
+                except Exception as exc:
+                    App.Console.PrintLog("Drawing export: %s not written (%s)\n" % (dst.name, exc))
+                    raise writer.SaveRefused(parts_refusal) from exc
                 writer._require(tmp.is_file() and tmp.stat().st_size > 0, "The edited part %s was not written" % dst.name)
                 staged.append((tmp, dst))
         # saving over the opened drawing keeps its old bytes as .bak (D2)
@@ -2247,7 +2992,7 @@ def save_as(doc, target):
             if obj is not None:
                 obj.Scale = v["scale"] * scales[parent["name"]] / parent["scale"]
     doc.recompute()
-    App.Console.PrintMessage("Drawing saved: %s (%d stored values changed; views %s; notes %s). "
-                             "Not yet checked in SOLIDWORKS for this layout.\n"
-                             % (target.name, report["changed_values"], sorted(moves), sorted(notes)))
+    App.Console.PrintMessage("Drawing saved: %s (%s)\n" % (target.name, "an exact copy of the original" if raw == original else
+                             "%d stored values changed. SOLIDWORKS has opened drawings with these kinds of change, but not this "
+                             "one yet" % report["changed_values"]))
     return report

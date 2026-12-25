@@ -31,6 +31,7 @@ def _fw_log(site, err):
         return
 
 import re
+import zlib
 
 import FreeCAD as App
 
@@ -49,6 +50,109 @@ TEXT_COLUMNS = (DESCRIPTION, PART_NUMBER, BOM_MODE)
 
 def _safe(text):
     return re.sub(r"[^A-Za-z0-9_]", "_", text)
+
+
+def own(text):
+    """text as (a part of) a column's name. A name with letters a column can't have gets a mark of its own: α and β, or
+    Höhe and Hähe, became the same column, and the size of one was the other's."""
+    safe = _safe(text)
+    return safe if safe == text else "%s_%08x" % (safe, zlib.crc32(text.encode("utf-8")))
+
+
+GONE = "FreeWorks:CfgColumnsOf:"        # + the name of a deleted object: its number
+
+
+def bound(t, obj, prop):
+    """The column obj.prop follows now, or None."""
+    paths = [prop]
+    if prop.startswith("Constraints."):
+        paths += ["Constraints[%d]" % i for i, c in enumerate(obj.Constraints) if c.Name == prop.split(".", 1)[1]]
+    for path, expression in getattr(obj, "ExpressionEngine", None) or []:
+        if path.lstrip(".") in paths:
+            m = re.match(r"^\s*%s\.(\w+)\s*(==\s*1\s*)?$" % re.escape(t.sheet.Name), expression or "")
+            if m and column_of(t, m.group(1)) is not None:
+                return m.group(1)
+    return None
+
+
+def alias_of(obj, prefix="", prop="", t=None):
+    """The name of the column for obj's prop (or, with a prefix, for its suppression, its configuration ...).
+
+    The column it follows, when it follows one (also after its dimension was renamed). Else the name made from obj's:
+    with obj's number behind it when a deleted object had the same name, whose columns are still in the table. FreeCAD
+    gives the name of a deleted Pocket to the next one, and that one took the old one's values without a word."""
+    t = t or cm.table(obj.Document)
+    text = obj.Name + ("_" + prop.replace("Constraints.", "") if prop else "")
+    alias = prefix + own(text)
+    if t is None:
+        return alias
+    follows = bound(t, obj, prop or "Suppressed") if prop or prefix == SUPPRESS else None
+    if follows:
+        return follows
+    gone = dict(obj.Document.Meta or {}).get(GONE + obj.Name)
+    if gone and gone != str(obj.ID):
+        return "%s_%d" % (alias, obj.ID)
+    before = [old for old in (prefix + _safe(text), (prefix + _safe(text))[:60]) if old != alias]
+    if before and column_of(t, alias) is None:          # a table made before: the names it has
+        for old in before:
+            if column_of(t, old) is not None and not _followed(t, old):
+                return old
+    if prop or prefix == SUPPRESS:
+        first, n = alias, 1
+        while column_of(t, alias) is not None and _followed(t, alias):      # another dimension, renamed since, has it
+            n += 1
+            alias = "%s_%d" % (first, n)
+    return alias
+
+
+def _followed(t, alias):
+    ref = re.compile(r"\b%s\.%s\b" % (re.escape(t.sheet.Name), re.escape(alias)))
+    return any(ref.search(expression or "") for obj in t.sheet.Document.Objects
+               for _path, expression in getattr(obj, "ExpressionEngine", None) or [])
+
+
+def usable(obj, prop):
+    """prop, for a dimension whose name can stand in a formula. FreeCAD takes no formula, and so no size per
+    configuration, on a dimension called Wall Gap: it becomes Wall_Gap. Nor on W, which it reads as watt: W_."""
+    from . import formulanames
+    name = prop[len("Constraints."):]
+    if not prop.startswith("Constraints.") or formulanames.fits(obj, name):
+        return prop
+    index = next((i for i, c in enumerate(obj.Constraints) if c.Name == name), None)
+    if index is None:
+        return prop
+    safe = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in name)
+    safe = first = safe if safe.isidentifier() else "_" + safe
+    if not formulanames.fits(obj, safe):
+        safe = first = formulanames.fitting(obj, safe)
+    n, others = 1, {c.Name for c in obj.Constraints}
+    while safe in others:
+        n += 1
+        safe = "%s_%d" % (first, n)
+    from . import dimensionpm
+    dimensionpm.rename(obj, index, safe)
+    return "Constraints." + safe
+
+
+def names_in_table(sketch):
+    """The names of the sketch's dimensions, also of deleted ones, that have a column in the configuration table."""
+    t = cm.table(sketch.Document)
+    head = _safe(sketch.Name) + "_"
+    aliases = [t.sheet.getAlias("%s%d" % (c, t.first - 1)) or "" for c in t.columns()] if t is not None else []
+    return {alias[len(head):] for alias in aliases if alias.startswith(head)}
+
+
+def _object_gone(obj):
+    """obj is deleted: what it has in the table stays its own (Undo brings it back), a new object doesn't get it."""
+    doc = obj.Document
+    t = cm.table(doc) if doc is not None else None
+    if t is None or GONE + obj.Name in (doc.Meta or {}):
+        return
+    name = _safe(obj.Name)
+    if any(name in (t.sheet.getAlias("%s%d" % (c, t.first - 1)) or "") for c in t.columns()):
+        meta = dict(doc.Meta)
+        meta[GONE + obj.Name] = str(obj.ID)
+        doc.Meta = meta
 
 
 def table(doc, create=True):
@@ -165,15 +269,36 @@ def is_suppressed(obj):
 def set_suppressed(obj, on, scope="this"):
     """Suppress / Unsuppress in This configuration, All configurations or the named ones
     (SolidWorks' Suppress with the Configurations choice). Returns the table."""
-    doc = obj.Document
+    return drive([obj], on, scope)
+
+
+def drive(objs, on, scope="this"):
+    """set_suppressed for several features of one part, all in one rebuild. One after the other, the first one's rebuild
+    failed at a sketch on its face, and nothing after that sketch was suppressed or built again."""
+    from . import suppress
+    doc = objs[0].Document
     t = table(doc)
-    alias = SUPPRESS + _safe(obj.Name)
     names = _scope(t, scope)
+    aliases = {obj.Name: alias_of(obj, SUPPRESS, t=t) for obj in objs}
     opened = _open(doc, "Suppress" if on else "Unsuppress")
     try:
-        ensure_column(t, alias, "1" if is_suppressed(obj) else "0")
-        set_cell(t, alias, "1" if on else "0", names)
-        obj.setExpression("Suppressed", "%s.%s == 1" % (t.sheet.Name, alias))
+        from . import wesuppress
+        wesuppress.note(objs, on)
+        try:
+            for obj in objs:
+                alias, state = aliases[obj.Name], is_suppressed(obj)
+                if any(path == "Suppressed" for path, _e in obj.ExpressionEngine):
+                    obj.setExpression("Suppressed", None)       # it waits until every cell is written
+                ensure_column(t, alias, "1" if state else "0")
+                set_cell(t, alias, "1" if on else "0", names)
+            for obj in objs:        # as the shown configuration has it now: it may be derived from one of names
+                obj.Suppressed = (cell_value(t, aliases[obj.Name]) or "").strip() in ("1", "1.0", "True")
+            suppress._sketches_follow(doc)
+        finally:
+            for obj in objs:
+                alias = aliases[obj.Name]
+                if column_of(t, alias) is not None:
+                    obj.setExpression("Suppressed", "%s.%s == 1" % (t.sheet.Name, alias))
         doc.recompute()
     finally:
         _close(doc, opened)
@@ -185,13 +310,13 @@ def suppressed_in(obj, name):
     t = cm.table(obj.Document)
     if t is None:
         return is_suppressed(obj)
-    v = cell_value(t, SUPPRESS + _safe(obj.Name), name)
+    v = cell_value(t, alias_of(obj, SUPPRESS, t=t), name)
     return is_suppressed(obj) if v is None else v.strip() in ("1", "1.0", "True")
 
 
 # ----------------------------------------------------------------------------- values per configuration
 def _alias_for(obj, prop):
-    return _safe("%s_%s" % (obj.Name, prop.replace("Constraints.", "")))
+    return alias_of(obj, prop=prop)
 
 
 def _number(value):
@@ -213,14 +338,14 @@ def configured(obj, prop):
     return t is not None and column_of(t, _alias_for(obj, prop)) is not None
 
 
-def set_value(obj, prop, value, scope="all", old=None):
+def set_value(obj, prop, value, scope="all", old=None, column=None):
     """SolidWorks' Modify box with This configuration / All configurations / Specify
     configurations: prop is a property ("Length") or a named sketch constraint
     ("Constraints.Width"). With All configurations and nothing configured yet, the value is
-    simply set."""
+    simply set. column: the column it followed before the edit took its formula off."""
     doc = obj.Document
     t = cm.table(doc)
-    alias = _alias_for(obj, prop)
+    alias = column or _alias_for(obj, prop)
     if scope == "all" and (t is None or column_of(t, alias) is None):
         _plain_set(obj, prop, value)
         doc.recompute()
@@ -243,6 +368,8 @@ def set_value(obj, prop, value, scope="all", old=None):
     names = _scope(t, scope)
     opened = _open(doc, "Modify")
     try:
+        prop = usable(obj, prop)
+        alias = column or _alias_for(obj, prop)
         # the value before the edit: the Modify box may have set the datum already (old says what
         # it was); the configurations not chosen keep it
         before = _number(old) if old is not None else _number(_current(obj, prop))
@@ -317,7 +444,7 @@ def rename(t, old, new):
         return False
     active = t.active()
     sheet, doc = t.sheet, t.sheet.Document
-    sheet.set("%s%d" % (t.col, row), new)
+    sheet.set("%s%d" % (t.col, row), cm.words(new))
     cm._settle(sheet)
     cm._bind(t)
     setattr(sheet, t.prop, new if active == old else active)
@@ -331,6 +458,11 @@ def rename(t, old, new):
         displaystates.config_renamed(doc, old, new)
     except Exception as _fw_err:
         _fw_log("configs.py:rename-states", _fw_err)
+    try:
+        from . import drawpartcfg          # and the drawing views that show it
+        drawpartcfg.config_renamed(doc, old, new)
+    except Exception as _fw_err:
+        _fw_log("configs.py:rename-views", _fw_err)
     return True
 
 
@@ -359,7 +491,7 @@ def set_properties(doc, name, description=None, part_number=None, bom=None, supp
     t = table(doc)
     if bom == "User Specified Name":        # the label the Properties page shows for "User Specified"
         bom = "User Specified"
-    doc.openTransaction("Configuration Properties")
+    cm._open_step(doc, "Configuration Properties")
     try:
         for alias, value, blank in ((DESCRIPTION, description, ""), (PART_NUMBER, part_number, ""),
                                     (BOM_MODE, bom, "Document Name"),
@@ -367,11 +499,12 @@ def set_properties(doc, name, description=None, part_number=None, bom=None, supp
             if value is None:
                 continue
             ensure_column(t, alias, blank)
-            set_cell(t, alias, value, [name])
+            # words: the part number 0012 stays 0012, and 1E5 doesn't become 100000
+            set_cell(t, alias, value if alias == SUPPRESS_NEW else cm.words(value), [name])
         if new_name:
             rename(t, name, new_name)
     finally:
-        doc.commitTransaction()
+        cm._close_step(doc)
     cm.refresh_all()
     return t
 
@@ -391,7 +524,7 @@ def new_feature(obj, names=None):
     if not names or not hasattr(obj, "Suppressed"):
         return False
     t = cm.table(obj.Document)
-    alias = SUPPRESS + _safe(obj.Name)
+    alias = alias_of(obj, SUPPRESS, t=t)
     ensure_column(t, alias, "0")
     set_cell(t, alias, "1", names)
     obj.setExpression("Suppressed", "%s.%s == 1" % (t.sheet.Name, alias))
@@ -413,7 +546,7 @@ def suppress_component(comp, on, scope="this"):
     from . import asmcomp
     doc = comp.Document
     t = table(doc)
-    alias = COMP + _safe(comp.Name)
+    alias = alias_of(comp, COMP, t=t)
     names = _scope(t, scope)
     ensure_column(t, alias, "1" if asmcomp.is_suppressed(comp) else "0")
     set_cell(t, alias, "1" if on else "0", names)
@@ -431,7 +564,7 @@ def apply_assembly(doc):
     from . import asmcomp, asmcore
     n = 0
     for comp in asmcore.components(asm):
-        v = cell_value(t, COMP + _safe(comp.Name))
+        v = cell_value(t, alias_of(comp, COMP, t=t))
         if v is None:
             continue
         want = v.strip() in ("1", "1.0")
@@ -464,12 +597,14 @@ def install():
     old_show = cm.show
 
     def show(t, name, *more, **named):
-        ok = old_show(t, name, *more, **named)
-        if ok:
-            try:
-                apply_assembly(t.sheet.Document)
-            except Exception as error:
-                App.Console.PrintWarning("FreeCAD: configuration: %s\n" % error)
+        doc = t.sheet.Document
+        with cm.one_step(doc, "Show Configuration"):        # Undo brings back what was suppressed, too
+            ok = old_show(t, name, *more, **named)
+            if ok:
+                try:
+                    apply_assembly(doc)
+                except Exception as error:
+                    App.Console.PrintWarning("FreeCAD: configuration: %s\n" % error)
         return ok
 
     cm.show = show
@@ -500,7 +635,8 @@ def _patch_fmmenu():
 
     def set_suppressed(obj, on, *more, **named):
         if "Suppressed" in obj.PropertiesList and cm.table(obj.Document) is not None:
-            set_suppressed_cfg(obj, on, "this")
+            from . import editextras
+            editextras.suppress_in([obj], on, "this")
             return True
         return old_set(obj, on, *more, **named)
 
@@ -555,14 +691,15 @@ set_suppressed_cfg = set_suppressed
 
 
 def scope_menu(menu, obj, on):
-    """This Configuration / All Configurations / Specify Configurations..."""
+    """This Configuration / All Configurations / Specify Configurations... (children go along, as in Edit > Suppress)"""
+    from . import editextras
     for text, scope in (("This Configuration", "this"), ("All Configurations", "all")):
         a = menu.addAction(text)
         a.setObjectName("SWConfigScope_%s" % scope)
-        a.triggered.connect(lambda _c=False, s=scope: set_suppressed_cfg(obj, on, s))
+        a.triggered.connect(lambda _c=False, s=scope: editextras.suppress_in([obj], on, s))
     a = menu.addAction("Specify Configurations...")
     a.setObjectName("SWConfigScope_specify")
-    a.triggered.connect(lambda _c=False: specify(obj.Document, lambda names: set_suppressed_cfg(obj, on, names)))
+    a.triggered.connect(lambda _c=False: specify(obj.Document, lambda names: editextras.suppress_in([obj], on, names)))
 
 
 def specify(doc, run, parent=None):
@@ -610,6 +747,12 @@ def QtCore_ItemIsUserCheckable():
 
 
 class _NewFeatures:
+    def slotDeletedObject(self, obj):
+        try:
+            _object_gone(obj)
+        except Exception as _fw_err:
+            _fw_log("configs.py:gone", _fw_err)
+
     def slotCreatedObject(self, obj):
         if obj.TypeId.startswith("PartDesign::") and obj.TypeId not in ("PartDesign::Body",) \
                 and hasattr(obj, "Suppressed"):

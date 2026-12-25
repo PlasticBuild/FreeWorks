@@ -71,7 +71,8 @@ def _contours(pocket):
 def is_flipped(pocket):
     c = _contours(pocket)
     if c is not None:
-        return bool(getattr(c, "FlipSide", False))
+        from . import contours
+        return contours.flipped(c)
     return helper_of(pocket) is not None
 
 
@@ -92,13 +93,19 @@ def _edges(src):
     return out
 
 
+def reach(size):
+    """How far the cut goes past a part of this size. The square is made once, and what the part has grown to
+    outside it stayed standing: ten times the size, and at least a metre."""
+    return 10.0 * size + 1000.0
+
+
 def _square(h, base):
     """Corners of a square round the part, in the sketch's own coordinates."""
     V = App.Vector
     size = 100.0
     cx = cy = 0.0
     try:
-        inv = h.getGlobalPlacement().inverse()
+        inv = h.Placement.inverse()         # base.Shape is in the body's coordinates, as h is
         shape = base.Shape.copy()
         shape.transformShape(inv.toMatrix())
         bb = shape.BoundBox
@@ -106,7 +113,7 @@ def _square(h, base):
         cx, cy = (bb.XMin + bb.XMax) / 2.0, (bb.YMin + bb.YMax) / 2.0
     except Exception as _fw_err:
         _fw_log("flipside.py:107", _fw_err)
-    r = size + 10.0
+    r = reach(size)
     return [V(cx - r, cy - r, 0), V(cx + r, cy - r, 0), V(cx + r, cy + r, 0), V(cx - r, cy + r, 0)]
 
 
@@ -147,8 +154,9 @@ def _axis_in(h, groove):
         obj, sub = None, ""
     p = d = None
     if obj is not None and obj.TypeId == "Sketcher::SketchObject":
+        own = AXIS in h.PropertiesList          # (False: h is the person's sketch, not a helper)
         local = _sketch_axis(obj, sub) if obj is not h else None
-        if obj is h and h.getPropertyByName(AXIS):
+        if obj is h and own and h.getPropertyByName(AXIS):
             local = _sketch_axis(h.getPropertyByName(PROP), h.getPropertyByName(AXIS))
             obj = h.getPropertyByName(PROP)
         elif obj is h:
@@ -161,12 +169,27 @@ def _axis_in(h, groove):
             p, d = V(groove.Base), V(groove.Axis)
         except Exception:
             return None
-    inv = h.getGlobalPlacement().inverse()
+        inv = h.Placement.inverse()         # these are in the body's coordinates, as h is
+    else:
+        inv = h.getGlobalPlacement().inverse()
     p, d = inv.multVec(p), inv.Rotation.multVec(d)
     p.z = d.z = 0.0
     if d.Length < 1e-9:
         return None
     return p, d.normalize()
+
+
+def axis_line(groove, sketch):
+    """The groove's axis in the sketch's own coordinates (point, unit direction), else None. For a groove made from
+    a Selected Contours object, whose own axes stand for the sketch's."""
+    ref = groove.ReferenceAxis
+    obj, sub = (ref[0], (ref[1] or [""])[0]) if ref else (None, "")
+    if obj is not None and obj is _contours(groove):
+        line = _sketch_axis(sketch, getattr(obj, "AxisRef", "") if sub == "V_Axis" and getattr(obj, "AxisRef", "")
+                            else sub)
+        if line is not None:
+            return line[0], App.Vector(line[1]).normalize()
+    return _axis_in(sketch, groove)
 
 
 def _half(h, base, src, groove):
@@ -179,7 +202,7 @@ def _half(h, base, src, groove):
     p, d = axis
     n = V(-d.y, d.x, 0)
     size, centre = 100.0, None
-    inv = h.getGlobalPlacement().inverse()
+    inv = h.Placement.inverse()             # the shapes are in the body's coordinates, as h is
     try:
         shape = (base if base is not None else src).Shape.copy()
         shape.transformShape(inv.toMatrix())
@@ -198,9 +221,85 @@ def _half(h, base, src, groove):
     except Exception as _fw_err:
         _fw_log("flipside.py:198", _fw_err)
     far = (centre - p).Length if centre is not None else 0.0
-    r = size + far + 10.0
+    r = reach(size) + far
     a, b = p - d * r, p + d * r
     return [a, b, b + n * r, a + n * r]
+
+
+def _on_axis(src, axis):
+    """[(from, to, name)] along the axis (point, unit direction): the profile's lines that lie on it, in order."""
+    p, d = axis
+    out = []
+    names = iter(_edges(src))
+    for i, g in enumerate(src.Geometry):
+        if src.getConstruction(i) or type(g).__name__ == "Point":
+            continue
+        name = next(names)
+        if type(g).__name__ != "LineSegment":
+            continue
+        ends = [g.StartPoint - p, g.EndPoint - p]
+        if all((e - d * e.dot(d)).Length < 1e-6 for e in ends):
+            t = sorted(e.dot(d) for e in ends)
+            out.append((t[0], t[1], name))
+    return sorted(out)
+
+
+def _touches(src, axis, gaps):
+    """The profile meets the axis in a point, not along a line. What is left inside such a profile would hold together
+    in one point only, which is no solid (SolidWorks refuses it as zero-thickness geometry)."""
+    import Part
+    p, d = axis
+    line = Part.makeLine(p - d * 1e5, p + d * 1e5)
+    ends = [p + d * t for g in gaps for t in g[:2]]
+    for i, g in enumerate(src.Geometry):
+        if src.getConstruction(i) or type(g).__name__ == "Point":
+            continue
+        dist, near, _info = g.toShape().distToShape(line)
+        if dist < 1e-6 and any(all((q - e).Length > 1e-5 for e in ends) for q, _on in near):
+            return True
+    return False
+
+
+def _profile_edges(h, src, groove=None):
+    """(names of the person's edges the helper takes, the edges on the axis). A line of the profile on the axis of a
+    Cut-Revolve is no part of the outside: taken as well, it lay on the rectangle's own side there, the profile was no
+    hole in it any more, and the cut took the whole part away."""
+    names = _edges(src)
+    if groove is None or groove.TypeId != "PartDesign::Groove":
+        return names, []
+    axis = _axis_in(h, groove)
+    gaps = _on_axis(src, axis) if axis is not None else []
+    skip = {g[2] for g in gaps}
+    return [n for n in names if n not in skip], gaps
+
+
+def _taken(h):
+    """The names of the person's edges the helper has now."""
+    return [sub for _obj, subs in h.ExternalGeometry for sub in subs]
+
+
+def _add_half(h, pts, axis, gaps):
+    """The outside rectangle, its side on the axis left open where the profile lies on it. The ends there are tied to the
+    profile's corners and move with them."""
+    import Part
+    import Sketcher
+    a, b, c, e = pts
+    p, d = axis
+    corners = [(-3 - i, pos, q) for i, g in enumerate(list(h.ExternalGeo)[2:]) if hasattr(g, "StartPoint")
+               for pos, q in ((1, g.StartPoint), (2, g.EndPoint))]
+    stops = [(a - p).dot(d)] + [t for g in gaps for t in g[:2]] + [(b - p).dot(d)]
+    last = len(stops) - 1
+    for k in range(0, last, 2):
+        if stops[k + 1] - stops[k] < 1e-7:
+            continue            # two lines of the profile meet on the axis
+        i = h.addGeometry(Part.LineSegment(p + d * stops[k], p + d * stops[k + 1]), False)
+        for own, at in ((1, k), (2, k + 1)):
+            q = p + d * stops[at]
+            near = [x for x in corners if (x[2] - q).Length < 1e-6] if 0 < at < last else []
+            if near:
+                h.addConstraint(Sketcher.Constraint("Coincident", i, own, near[0][0], near[0][1]))
+    for u, v in ((b, c), (c, e), (e, a)):
+        h.addGeometry(Part.LineSegment(u, v), False)
 
 
 def sync(h, pocket=None):
@@ -215,6 +314,8 @@ def sync(h, pocket=None):
                 setattr(h, prop, getattr(src, prop))
         except Exception as _fw_err:
             _fw_log("flipside.py:216", _fw_err)
+    if h.MapMode == "Deactivated" and not h.Placement.isSame(src.Placement, 1e-9):
+        h.Placement = src.Placement         # a sketch that is not attached stands where its Placement says
     try:
         h.recompute()
     except Exception as _fw_err:
@@ -228,7 +329,8 @@ def sync(h, pocket=None):
         except Exception as _fw_err:
             _fw_log("flipside.py:229", _fw_err)
             break
-    for sub in _edges(src):
+    names, gaps = _profile_edges(h, src, pocket)
+    for sub in names:
         try:
             h.addExternal(src.Name, sub, True)       # defining: part of the profile
         except Exception as error:
@@ -250,6 +352,11 @@ def sync(h, pocket=None):
                 import Part as _P
                 h.addGeometry(_P.LineSegment(line[0], line[0] + line[1]), True)     # the helper's Axis0
         pts = _half(h, base, src, pocket)
+        axis = _axis_in(h, pocket)
+        if pts is not None and not _touches(src, axis, gaps):
+            _add_half(h, pts, axis, gaps)
+            return
+        pts = None          # the square goes over the axis: the cut fails with FreeCAD's message, and takes nothing away
     if pts is None:
         pts = _square(h, base) if base is not None else _square(h, src)
     for i in range(4):
@@ -300,11 +407,8 @@ def set_flipped(pocket, on):
         src = h.getPropertyByName(PROP)
         pocket.Profile = src
         _move_refs(pocket, h, src)
-        try:
-            body.removeObject(h)
-        except Exception as _fw_err:
-            _fw_log("flipside.py:304", _fw_err)
-        doc.removeObject(h.Name)
+        from . import spareprofile
+        spareprofile.remove(h, pocket)
     install()
     return True
 
@@ -333,12 +437,31 @@ def _move_refs(pocket, old, new):
 class _Observer:
     """The person's sketch changed: its helpers follow."""
 
+    def slotRecomputedObject(self, obj):
+        """The part has grown past the square (one made up to 0.5.4 is only 10 mm larger than the part was), or a line of
+        the profile came to lie on the axis (up to 0.5.4 such a Cut-Revolve took the whole part away)."""
+        try:
+            if obj.TypeId not in ("PartDesign::Pocket", "PartDesign::Groove") or obj.Document.Restoring or \
+                    not is_flipped(obj) or (_covers(obj) and not _stale(obj)):
+                return
+        except Exception as err:
+            _fw_log("flipside.py:covers", err)
+            return
+        state = "%s %s" % (obj.BaseFeature.Shape.BoundBox if obj.BaseFeature is not None else "", _wanted(obj))
+        key = ("size", obj.Document.Name, obj.Name)
+        if key in _pending or _grown.get(key) == state:         # once for each size
+            return
+        _grown[key] = state
+        _pending.add(key)
+        from PySide import QtCore
+        QtCore.QTimer.singleShot(0, lambda: _resync_size(key))
+
     def slotChangedObject(self, obj, prop):
         if prop == "ReferenceAxis":
             self._axis_moved(obj)
             return
         try:
-            if prop not in ("Geometry", "AttachmentSupport", "AttachmentOffset", "MapMode") or \
+            if prop not in ("Geometry", "AttachmentSupport", "AttachmentOffset", "MapMode", "Placement") or \
                     obj.TypeId != "Sketcher::SketchObject" or PROP in obj.PropertiesList:
                 return
             if obj.Document.Restoring:
@@ -358,10 +481,16 @@ class _Observer:
         except Exception:
             _pending.discard(key)
 
+    def slotDeletedDocument(self, doc):
+        for key in [k for k in _grown if k[1] == doc.Name]:
+            del _grown[key]         # the same part opened again: its square is looked at again
+
     def _axis_moved(self, obj):
         """A flipped Cut-Revolve got another axis: its outside rectangle follows."""
         try:
-            if obj.TypeId != "PartDesign::Groove" or obj.Document.Restoring or helper_of(obj) is None:
+            if obj.TypeId != "PartDesign::Groove" or obj.Document.Restoring:
+                return
+            if helper_of(obj) is None and not (_contours(obj) is not None and is_flipped(obj)):
                 return
         except Exception:
             return
@@ -376,11 +505,61 @@ class _Observer:
             _pending.discard(key)
 
 
+_grown = {}
+
+
+def _covers(pocket):
+    """The outside square of a flipped cut still goes past the part."""
+    base = pocket.BaseFeature
+    if base is None or base.Shape.isNull():
+        return True
+    profile = pocket.Profile[0]
+    part, square = base.Shape.BoundBox, profile.Shape.BoundBox
+    if pocket.TypeId == "PartDesign::Groove":       # (a rectangle from the axis, twice as long as wide)
+        return square.DiagonalLength > 1.5 * part.DiagonalLength
+    inv = profile.Placement.inverse().toMatrix()    # both shapes are in the body's coordinates
+    part, square = part.transformed(inv), square.transformed(inv)
+    return square.XMin < part.XMin and square.XMax > part.XMax and square.YMin < part.YMin and \
+        square.YMax > part.YMax
+
+
+def _wanted(pocket):
+    """The person's edges the helper of a flipped cut should have now."""
+    h = helper_of(pocket)
+    return _profile_edges(h, h.getPropertyByName(PROP), pocket)[0] if h is not None else []
+
+
+def _stale(pocket):
+    """The helper has other edges than it should: a line of the profile came to lie on the axis, or left it, or lines were
+    deleted and others drawn. FreeCAD keeps a deleted line in the helper as it was and drops only its name, so the same
+    number of lines says nothing."""
+    h = helper_of(pocket)
+    return h is not None and sorted(_taken(h)) != sorted(_wanted(pocket))
+
+
+def _resync_size(key):
+    _pending.discard(key)
+    try:
+        pocket = App.getDocument(key[1]).getObject(key[2])
+        h = helper_of(pocket)
+        if h is not None:
+            sync(h, pocket)
+        else:
+            _contours(pocket).touch()
+        pocket.Document.recompute()
+    except Exception as err:
+        _fw_log("flipside.py:size", err)
+
+
 def _resync_axis(key):
     _pending.discard(key)
     try:
         groove = App.getDocument(key[1]).getObject(key[2])
         h = helper_of(groove)
+        if h is None and is_flipped(groove):        # a Selected Contours object: its shape stops at the axis
+            _contours(groove).touch()
+            groove.Document.recompute()
+            return
     except Exception:
         return
     if h is None:
@@ -413,8 +592,10 @@ def _resync(key):
         return
     changed = False
     for h in [o for o in src.InList if PROP in o.PropertiesList and o.getPropertyByName(PROP) is src]:
-        if len(_edges(src)) != len(h.ExternalGeo) - 2:
-            pocket = next((o for o in h.InList if getattr(o, "Profile", None) and o.Profile[0] is h), None)
+        pocket = next((o for o in h.InList if getattr(o, "Profile", None) and o.Profile[0] is h), None)
+        wanted = _profile_edges(h, src, pocket)[0]
+        if len(wanted) != len(h.ExternalGeo) - 2 or sorted(wanted) != sorted(_taken(h)) or \
+                not h.Placement.isSame(src.Placement, 1e-7):
             sync(h, pocket)
             changed = True
     if changed:
@@ -423,6 +604,6 @@ def _resync(key):
 
 def install():
     global _observer
-    if _observer is None:
+    if _observer is None and App.GuiUp:       # without a window nothing runs its timers, and one left at the end crashes FreeCAD
         _observer = _Observer()
         App.addDocumentObserver(_observer)

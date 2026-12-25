@@ -107,6 +107,8 @@ CLOSED = {
     ("Boundary Boss/Base", "Thin Feature"), ("Boundary Boss/Base", "Curvature Display"),
     ("Boundary Cut", "Thin Feature"), ("Boundary Cut", "Curvature Display"),
     ("Sweep", "Guide Curves"), ("Loft", "Guide Curves"),
+    ("Sweep", "Curvature Display"), ("Cut-Sweep", "Curvature Display"),
+    ("Loft", "Curvature Display"), ("Cut-Loft", "Curvature Display"),
     # surfpm-1121: the surface Loft and Sweep start with these folded (Surfaces video)
     ("Surface-Loft", "Start/End Constraints"), ("Surface-Loft", "Centerline Parameters"),
     ("Surface-Loft", "Curvature Display"), ("Surface-Loft", "Sketch Tools"), ("Surface-Sweep", "Guide Curves"), ("Surface-Sweep", "Options"),
@@ -140,6 +142,9 @@ HEADER_CHECKS = {
     # Base Flange: Bend Allowance / Auto Relief are ticked in their header (unticked: the sheet metal defaults)
     ("Base Flange", "Bend Allowance"): ("inner", "SWSMUseAllowance"),
     ("Base Flange", "Auto Relief"): ("inner", "SWSMUseRelief"),
+    # Weld Bead: From/To Length and Intermittent Weld are ticked in their header
+    ("Weld Bead", "From/To Length"): ("inner", "SWWEWeldFromTo"),
+    ("Weld Bead", "Intermittent Weld"): ("inner", "SWWEWeldIntermittent"),
     # Simulation Mesh: Mesh Parameters is ticked in its header (unticked: the density slider's Standard size)
     ("Mesh", "Mesh Parameters"): ("inner", "SWSimMeshUseParams"),
     # Interference Detection: Excluded Components is ticked in its header, as SolidWorks (not a second row inside)
@@ -153,7 +158,7 @@ HEADER_CHECKS_ANY = {
     "Corner Treatment": ("inner", "SWWECapCorner"),
     # Fillet: Partial Edge Parameters is ticked in its title and starts open, unticked (SolidWorks 2024
     # read 16, fillet-manual-dark.jpg; features-464)
-    "Partial Edge Parameters": ("inner", "SWFilletPartialOn"),
+    "Partial Edge Parameters": ("inner", ("SWFilletPartialOn", "SWChamferPartialOn")),
     # Simulation plot PMs (Stress, Displacement, Strain...): Deformed shape is ticked in its title
     "Deformed shape": ("inner", "SWSimPlotDeformed"),
 }
@@ -351,10 +356,35 @@ def _title(view):
         return ""
 
 
+def _page(view, title):
+    """The name the tables here know the page by. Edit Feature titles a page with the feature's own name
+    ("CirPattern1", "Loft1"), so its title found nothing and the page was laid out differently from a new
+    feature's: no check boxes in the headings, no folded groups, another order of the Loft and Sweep options."""
+    from . import propertymanager
+    try:
+        for widget in propertymanager._children(view):
+            page = widget.property("swstyle_pm_page")
+            if page:
+                return page
+        gdoc = propertymanager.Gui.ActiveDocument
+        edit = gdoc.getInEdit() if gdoc is not None else None
+        obj = propertymanager.editobj.of(edit) if edit is not None else None
+        if obj is not None and obj.Label == title and obj.TypeId != "Sketcher::SketchObject":
+            return propertymanager.TITLES.get(obj.TypeId, (title,))[0]
+    except Exception as _fw_err:
+        _fw_log("pmlayout.py:page", _fw_err)
+    return title
+
+
+def _filled(group):
+    """A group with picks in it."""
+    return any(b.count() for b in group.findChildren(QtWidgets.QListWidget))
+
+
 def _group_title(group):
     for label in group.findChildren(QtWidgets.QWidget):
         if label.inherits("QSint::ActionLabel") and callable(getattr(label, "text", None)):
-            return label.text()
+            return label.property(FULL_TITLE) or label.text()       # whole, also when the pane shows it cut short
     return ""
 
 
@@ -396,6 +426,15 @@ def _show_hide(group):
         QtCore.QMetaObject.invokeMethod(group, "showHide")
     except Exception as _fw_err:
         _fw_log("pmlayout.py:295", _fw_err)
+
+
+def _fold_by_code(group, title):
+    """Fold or open a group without the page memory taking it for the user's doing. It is noted first, under
+    the key _fold_memory uses: the rows can hide or show inside the call."""
+    from . import propertymanager
+    propertymanager.settle_fold(group)
+    propertymanager._FOLD_SEEN[id(group)] = ((title, _group_title(group)), not _group_open(group))
+    _show_hide(group)
 
 
 def _holder(widget):
@@ -458,6 +497,20 @@ def _chevron_beside(widget, is_open, on_click):
 
 
 # ---------------------------------------------------------------- icons
+class _CellFollows(QtCore.QObject):
+    """Shows and hides the cell of a box and its glyph together with the box."""
+
+    def __init__(self, cell):
+        super().__init__(cell)
+        self.cell = cell
+
+    def eventFilter(self, box, event):
+        kind = event.type()
+        if kind in (QtCore.QEvent.ShowToParent, QtCore.QEvent.HideToParent) and _alive(self.cell):
+            self.cell.setVisible(kind == QtCore.QEvent.ShowToParent)
+        return False
+
+
 def _box_icons(view):
     """The glyph SolidWorks draws at the left of a selection box."""
     for box in view.findChildren(QtWidgets.QWidget):
@@ -520,10 +573,12 @@ def _box_icons(view):
             label.setParent(cell)
             line.addWidget(label, 0, Qt.AlignTop)
             line.addWidget(box)
+            on = not box.isHidden()     # a box the page keeps hidden stays hidden, and its glyph with it
             lay.setWidget(row, role, cell)
-            cell.show()
             label.show()
-            box.show()
+            box.setVisible(on)
+            cell.setVisible(on)
+            box.installEventFilter(_CellFollows(cell))
         else:
             label.deleteLater()
             continue
@@ -602,9 +657,17 @@ def _label_icons(view):
 
 
 # ---------------------------------------------------------------- folds
-def _seed_folds(view, title):
+def _ticked(page, name, group):
+    """The check box this group's heading stands for is on."""
+    kind, arg = HEADER_CHECKS.get((page, name)) or (None, None)
+    inner = group.findChild(QtWidgets.QCheckBox, arg) if kind == "inner" and isinstance(arg, str) else None
+    return inner is not None and inner.isChecked()
+
+
+def _seed_folds(view, page, title):
     """SolidWorks' fold defaults go into the page memory once; a group the memory saw before the
-    seed (the very first page) is folded here."""
+    seed (the very first page) is folded here. On Edit Feature a group that is in use stays open, and so does one
+    the user has opened on this feature's page before (kept under its title)."""
     global _seeded
     from . import propertymanager
     if not _seeded:
@@ -614,16 +677,17 @@ def _seed_folds(view, title):
     for group in view.findChildren(QtWidgets.QWidget):
         if not group.inherits("QSint::ActionGroup") or group.isHidden() or group.property("swlayout_fold"):
             continue
-        key = (title, _group_title(group))
+        key = (page, _group_title(group))
         if key not in CLOSED or not _expandable(group):
+            continue
+        if page != title and (_filled(group) or _ticked(page, key[1], group)
+                              or propertymanager.FOLDS.get((title, key[1]))):
             continue
         group.setProperty("swlayout_fold", True)
         # a fold already running (the page memory folded it a moment ago) is not toggled again: a second
         # showHide while the first still animates opened the group back up (features-464)
         if propertymanager.FOLDS.get(key) is False and _group_open(group) and not propertymanager._settling(group):
-            propertymanager.settle_fold(group)
-            _show_hide(group)
-            propertymanager._FOLD_SEEN[id(group)] = (key, False)
+            _fold_by_code(group, title)
 
 
 # ---------------------------------------------------------------- header check boxes
@@ -652,18 +716,65 @@ def _header_check(group, name):
     return cb
 
 
-def _header_checks(view, title):
-    for group in view.findChildren(QtWidgets.QWidget):
-        if not group.inherits("QSint::ActionGroup") or group.property(DONE):
+def _tick_still(cb, name, *near):
+    """cb, or the tick box of that name found again on the page of one of near. PySide drops a widget's handle when its
+    parent's handle goes, though the widget is still on the page: a tick then did nothing, or left its group shut."""
+    if _alive(cb):
+        return cb
+    for w in near:
+        while w is not None and _alive(w):
+            if w.inherits("QSint::ActionPanel"):
+                return w.findChild(QtWidgets.QCheckBox, name)
+            w = w.parentWidget()
+    return None
+
+
+def _group_still(group, cb):
+    """group, or the same group found again round the tick box in its heading."""
+    if _alive(group):
+        return group
+    w = cb
+    while w is not None and _alive(w):
+        if w.inherits("QSint::ActionGroup"):
+            return w
+        w = w.parentWidget()
+    return None
+
+
+def _match_pair(pair, title, editing):
+    """Of Features and Faces and Bodies the ticked one is open and the other folded. The page memory kept the
+    folds of a body pattern but not its tick: the next new pattern opened with the ticked group folded and the
+    other one open. On Edit Feature the group without a tick is folded when nothing is in it."""
+    if len(pair) < 2 or not all(_alive(w) for p in pair.values() for w in p) \
+            or len({p[1].parentWidget() for p in pair.values()}) > 1:       # one of them is still an earlier page's
+        return
+    mine, other = sorted(pair.values(), key=lambda p: not p[0].isChecked())
+    if not _group_open(mine[1]) and _group_open(other[1]):
+        _fold_by_code(mine[1], title)
+        _fold_by_code(other[1], title)
+    elif editing and _group_open(other[1]) and not _filled(other[1]):
+        from . import propertymanager
+        if not propertymanager.FOLDS.get((title, _group_title(other[1]))):      # opened there by the user: stays
+            _fold_by_code(other[1], title)
+
+
+def _header_checks(view, page, title):
+    groups = [g for g in view.findChildren(QtWidgets.QWidget) if g.inherits("QSint::ActionGroup")]
+    # Edit Feature of a body pattern: Bodies is the one ticked
+    used = {_group_title(g) for g in groups if page != title and not g.isHidden() and _filled(g)}
+    ticked = "bodies" if "Bodies" in used and "Features and Faces" not in used else "features"
+    for group in groups:
+        if group.property(DONE):
             continue
         name = _group_title(group)
-        spec = HEADER_CHECKS.get((title, name)) or HEADER_CHECKS_ANY.get(name)
+        spec = HEADER_CHECKS.get((page, name)) or HEADER_CHECKS_ANY.get(name)
         if spec is None:
             continue
         group.setProperty(DONE, True)
         kind, arg = spec
         if kind == "inner":
-            inner = group.findChild(QtWidgets.QCheckBox, arg)
+            names = (arg,) if isinstance(arg, str) else arg
+            inner = next(filter(None, (group.findChild(QtWidgets.QCheckBox, n) for n in names)), None)
             if inner is None:
                 continue
             cb = _header_check(group, name)
@@ -674,19 +785,25 @@ def _header_checks(view, title):
             if inner.isChecked() and not _group_open(group):
                 _show_hide(group)       # a group that starts folded opens when its box is already ticked (Edit Feature)
 
-            def _down(on, inner=inner, cb=cb, group=group):
-                if _alive(inner) and inner.isChecked() != on:
-                    inner.setChecked(on)
-                if on and _alive(group) and not _group_open(group):
-                    _show_hide(group)
+            def _down(on, inner=inner, cb=cb, group=group, names=(inner.objectName(), cb.objectName())):
+                tick = _tick_still(inner, names[0], cb, group)
+                if tick is not None and tick.isChecked() != on:
+                    # _up opens the group. Asked twice while it was still opening, it could fold again
+                    tick.setChecked(on)
+                elif on:
+                    box = _group_still(group, _tick_still(cb, names[1], group, inner))
+                    if box is not None and not _group_open(box):
+                        _show_hide(box)
 
-            def _up(on, cb=cb, group=group):
-                if _alive(cb) and cb.isChecked() != on:
-                    cb.blockSignals(True)
-                    cb.setChecked(on)
-                    cb.blockSignals(False)
-                if on and _alive(group) and not _group_open(group):
-                    _show_hide(group)      # ticked from the page (Edit Feature, a script): unfold
+            def _up(on, inner=inner, cb=cb, group=group, name=cb.objectName()):
+                tick = _tick_still(cb, name, group, inner)
+                if tick is not None and tick.isChecked() != on:
+                    tick.blockSignals(True)
+                    tick.setChecked(on)
+                    tick.blockSignals(False)
+                box = _group_still(group, tick)
+                if on and box is not None and not _group_open(box):
+                    _show_hide(box)      # ticked from the page (Edit Feature, a script): unfold
             cb.toggled.connect(_down)
             inner.toggled.connect(_up)
         else:
@@ -695,27 +812,36 @@ def _header_checks(view, title):
                 continue
             pair = _pairs.setdefault(id(view), {})
             pair[arg] = (cb, group)
-            cb.setChecked(arg == "features")
+            cb.setChecked(arg == ticked)
+            _match_pair(pair, title, page != title)
 
             def _pick(on, arg=arg, view=view):
                 pair = _pairs.get(id(view), {})
-                mine = pair.get(arg)
-                other = pair.get("bodies" if arg == "features" else "features")
+                near = [w for p in pair.values() for w in p]
+
+                def now(which):
+                    if which not in pair:
+                        return None, None
+                    name = "FeaturesandFaces" if which == "features" else "Bodies"
+                    tick = _tick_still(pair[which][0], HEADER_CHECK + "_" + name, *near)
+                    return tick, _group_still(pair[which][1], tick)
+                mine, box = now(arg)
+                other, other_box = now("bodies" if arg == "features" else "features")
                 if not on:
                     # one of the two is always on, as SolidWorks
-                    if other is None or not _alive(other[0]) or not other[0].isChecked():
-                        mine[0].blockSignals(True)
-                        mine[0].setChecked(True)
-                        mine[0].blockSignals(False)
+                    if mine is not None and (other is None or not other.isChecked()):
+                        mine.blockSignals(True)
+                        mine.setChecked(True)
+                        mine.blockSignals(False)
                     return
-                if other is not None and _alive(other[0]) and other[0].isChecked():
-                    other[0].blockSignals(True)
-                    other[0].setChecked(False)
-                    other[0].blockSignals(False)
-                    if _alive(other[1]) and _group_open(other[1]):
-                        _show_hide(other[1])
-                if mine is not None and _alive(mine[1]) and not _group_open(mine[1]):
-                    _show_hide(mine[1])
+                if other is not None and other.isChecked():
+                    other.blockSignals(True)
+                    other.setChecked(False)
+                    other.blockSignals(False)
+                    if other_box is not None and _group_open(other_box):
+                        _fold_by_code(other_box, title)
+                if box is not None and not _group_open(box):
+                    _fold_by_code(box, title)
             cb.toggled.connect(_pick)
             group.destroyed.connect(lambda *a, k=id(view): _pairs.pop(k, None))
 
@@ -1414,27 +1540,135 @@ def _top_chevrons(view):
             button = _chevron(header)
             button.setObjectName(TOP_CHEVRON)
             button.clicked.connect(lambda *a, t=title: _alive(t) and t.click())
+            header.installEventFilter(_follow_header())
         mark.setVisible(False)
-        g = mark.geometry()
-        # chevx-1121: the hidden mark keeps the place it had when the header was last laid out with it, so
-        # a header that grew later (Edit Sketch: the pane was narrower when it opened) left the chevron in
-        # the middle of the row. Its place is worked out from the header's width: where the mark goes, at
-        # the right end, inside the header's right margin.
-        lay = header.layout()
-        right = lay.contentsMargins().right() if lay is not None else 4
-        mark_w = max(mark.sizeHint().width(), g.width(), 1)
-        want = header.width() - right - mark_w // 2 - button.width() // 2
-        # FreeCAD's header can lay its mark out past its own right edge (Base Flange): the chevron then
-        # showed cut in half, as a slash. It is kept inside the header.
-        x = min(want, header.width() - button.width() - 2)
-        button.move(x, g.center().y() - button.height() // 2)
-        button.show()
-        button.raise_()
+        _place_chevron(header, title, button, mark)
         open_ = content.isVisible() and content.maximumHeight() > 0
         if button.property("swopen") != open_:
             button.setProperty("swopen", open_)
             set_chevron(button, open_)
 
+
+def _place_chevron(header, title, button, mark):
+    g = mark.geometry()
+    # chevx-1121: the hidden mark keeps the place it had when the header was last laid out with it, so
+    # a header that grew later (Edit Sketch: the pane was narrower when it opened) left the chevron in
+    # the middle of the row. Its place is worked out from the header's width: where the mark goes, at
+    # the right end, inside the header's right margin.
+    lay = header.layout()
+    right = lay.contentsMargins().right() if lay is not None else 4
+    mark_w = max(mark.sizeHint().width(), g.width(), 1)
+    want = header.width() - right - mark_w // 2 - button.width() // 2
+    # FreeCAD's header can lay its mark out past its own right edge (Base Flange): the chevron then
+    # showed cut in half, as a slash. It is kept inside the header.
+    x = min(want, header.width() - button.width() - 2)
+    button.move(x, g.center().y() - button.height() // 2)
+    button.show()
+    button.raise_()
+    _fit_title(title, button)
+
+
+_header_eyes = []
+
+
+class _HeaderEye(QtCore.QObject):
+    """The fold arrow of a group stays at the right end of its title row while the pane is made wider or narrower."""
+
+    def eventFilter(self, header, event):
+        try:
+            if event.type() == QtCore.QEvent.Resize:
+                button = header.findChild(QtWidgets.QToolButton, TOP_CHEVRON)
+                title = next((w for w in header.children() if isinstance(w, QtWidgets.QToolButton) and w is not button), None)
+                mark = next((w for w in reversed(header.children()) if type(w) is QtWidgets.QLabel
+                             and w.pixmap() is not None and not w.pixmap().isNull()), None)
+                if button is not None and title is not None and mark is not None:
+                    _place_chevron(header, title, button, mark)
+        except Exception as _fw_err:
+            _fw_log("pmlayout.py:header_eye", _fw_err)
+        return False
+
+
+def _follow_header():
+    if not _header_eyes:
+        _header_eyes.append(_HeaderEye())
+    return _header_eyes[0]
+
+
+FULL_TITLE = "SWStyle_FullTitle"
+
+
+def _fit_title(title, chevron):
+    """A title wider than the pane pushed the whole page out of it, and the fold arrows of every group with it
+    (Base Flange: Sheet Metal Parameters From Material). It takes the room it gets, ends in ... when that is too
+    little, and shows whole in a wider pane."""
+    full = title.property(FULL_TITLE) or title.text()
+    policy = title.sizePolicy()
+    if policy.horizontalPolicy() != QtWidgets.QSizePolicy.Ignored:
+        if title.sizeHint().width() <= 240:         # fits in the narrowest pane there is
+            return
+        title.setProperty(FULL_TITLE, full)
+        policy.setHorizontalPolicy(QtWidgets.QSizePolicy.Ignored)
+        title.setSizePolicy(policy)
+    text = title.fontMetrics().elidedText(full, Qt.ElideRight, max(chevron.x() - title.x() - 8, 40))
+    if text != title.text():
+        title.setText(text)
+        title.setToolTip(full if text != full else "")
+
+
+
+ROOM = 300 - 14 - 40         # for one row: the pane at its first width without its scroll bar, and the margins
+
+
+def _holds(item, box):
+    """The layout item is box, or a widget or a row that box stands in."""
+    if item.widget() is not None:
+        return item.widget() is box or item.widget().isAncestorOf(box)
+    lay = item.layout()
+    return lay is not None and any(_holds(lay.itemAt(i), box) for i in range(lay.count()))
+
+
+def _tight(lay, box):
+    """The row of this layout that box stands in asks for more than the pane has. In a form that is the field alone:
+    it goes under its label where both don't fit side by side (propertymanager._narrow_rows)."""
+    item = next((lay.itemAt(i) for i in range(lay.count()) if _holds(lay.itemAt(i), box)), None)
+    if item is None:
+        return False
+    if isinstance(lay, (QtWidgets.QHBoxLayout, QtWidgets.QGridLayout)):
+        beside = [lay.itemAt(i).widget() for i in range(lay.count())]
+        if lay.minimumSize().width() > ROOM or any(w is not None and w.isHidden() for w in beside):     # may come up later
+            return True
+    if max(item.minimumSize().width(), box.minimumSizeHint().width()) > ROOM:
+        return True
+    return item.layout() is not None and _tight(item.layout(), box)
+
+
+def _no_room(box, view):
+    w = box.parentWidget()
+    while w is not None:
+        if w.layout() is not None and _tight(w.layout(), box):
+            return True
+        if w is view or isinstance(w.layout(), QtWidgets.QFormLayout):
+            return False
+        w = w.parentWidget()
+    return False
+
+
+def _fit_boxes(view):
+    """A number box asks for room for its largest number (a million mm: 150 px), a list for its longest entry. Two
+    of them in a row, or one beside a long label, made the page wider than the pane, and its right end was cut off
+    (Gear mate, Bill of Materials, Sweep). They may get narrower where the pane has no room for them. Elsewhere they stay
+    as they are: a form puts a wide box under its label, over the whole width, and would put a narrow one beside it."""
+    boxes = view.findChildren(QtWidgets.QAbstractSpinBox) + view.findChildren(QtWidgets.QComboBox)
+    for box in [b for b in boxes if _no_room(b, view)]:
+        if box.minimumWidth():          # it has a least width of its own
+            continue
+        least = box.fontMetrics().horizontalAdvance("000.00mm") + 26        # and the arrows
+        if box.minimumSizeHint().width() <= least:
+            continue
+        box.setMinimumWidth(least)
+        if isinstance(box, QtWidgets.QComboBox) and box.count():
+            drop = box.view()           # the open list still shows its entries whole
+            drop.setMinimumWidth(max(drop.minimumWidth(), box.sizeHint().width()))
 
 
 UNIT_GAP = "swlayout_unitgap"
@@ -1451,10 +1685,11 @@ def _close_unit(edit):
     m = _UNIT_TEXT.match(text)
     if not m:
         return
-    new = m.group(1) + m.group(2)
-    cut = len(m.group(1))
+    from . import pmlength
+    new = pmlength.halves_up(edit.parent(), text).replace(" ", "")
+    cut, new_cut = len(m.group(1)), len(new) - len(m.group(2))      # 9.995 reads 10.00: a figure more
     pos, start, length = edit.cursorPosition(), edit.selectionStart(), len(edit.selectedText())
-    shift = lambda i: i - 1 if i > cut else i
+    shift = lambda i: i if i < cut else new_cut + max(i - cut - 1, 0)
     old = edit.blockSignals(True)
     try:
         edit.setText(new)
@@ -1489,21 +1724,22 @@ def install(view):
     if view is None:
         return
     title = _title(view)
-    _seed_folds(view, title)
+    page = _page(view, title)
+    _seed_folds(view, page, title)
     _label_icons(view)
     _box_icons(view)
     try:
         _order_arrows(view)         # loftpm-1121
     except Exception as error:
         App.Console.PrintLog("FreeCAD: PM layout arrows: %r\n" % error)
-    _header_checks(view, title)
+    _header_checks(view, page, title)
     _section_chevrons(view)
     _end_condition_row(view)
-    _revolve_merge(view, title)
-    _group_boxes(view, title)
-    _loft_order(view, title)
-    _sweep_order(view, title)
-    for step in (_align_titles, _check_column, _top_chevrons, _unit_gaps):
+    _revolve_merge(view, page)
+    _group_boxes(view, page)
+    _loft_order(view, page)
+    _sweep_order(view, page)
+    for step in (_align_titles, _check_column, _top_chevrons, _unit_gaps, _fit_boxes):
         try:
             try:
                 step(view)
@@ -1537,3 +1773,8 @@ def install(view):
         pmlast.restore(view, title)
     except Exception as error:
         App.Console.PrintLog("FreeCAD: PM last values: %r\n" % (error,))
+    try:        # Cancel takes back all that was done since the page opened
+        from . import pagestep
+        pagestep.watch(view, title)
+    except Exception as error:
+        App.Console.PrintLog("FreeCAD: PM step: %r\n" % (error,))

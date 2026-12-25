@@ -30,7 +30,8 @@ def _fw_log(site, err):
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
-from . import naming, pmboxes, scratchdoc
+from . import naming, ownframe, pmboxes, scratchdoc
+from .facemerge import tidy
 
 TYPE = "PartDesign::FeaturePython"
 COMMAND = "SWStyle_DeleteFace"
@@ -191,7 +192,7 @@ def delete_faces(base, faces, option, tangent=False):
             raise RuntimeError("These faces can't be patched: the faces round them don't meet when grown. "
                                "Try Delete and Fill.")
         try:
-            result = result.removeSplitter()
+            result = tidy(result)
         except Exception as _fw_err:
             _fw_log("deleteface.py:186", _fw_err)
         return result
@@ -241,8 +242,8 @@ def delete_faces(base, faces, option, tangent=False):
         shell = Part.Shell(keep) if len(keep) > 1 else keep[0]
         try:
             sewn = Part.Shape(shell).copy()
-            sewn.sewShape()
-            return sewn
+            from . import sewtol
+            return sewtol.sew(sewn)
         except Exception:
             return shell
     if len(faces) == 1 and len(base.Solids) == 1 and len(base.Faces) == 8:
@@ -257,8 +258,8 @@ def delete_faces(base, faces, option, tangent=False):
                 return delete_face(base, face, 3 if tangent else 2)
     # Delete and Fill
     fills = fill_faces(boundary_loops(keep), keep, tangent)
-    sewn = Part.Compound(keep + fills)
-    sewn.sewShape()
+    from . import sewtol
+    sewn = sewtol.joined(keep, fresh=fills)
     shells = [sh for sh in sewn.Shells if sh.isClosed()]
     if len(shells) != 1 or len(shells[0].Faces) != len(sewn.Faces):
         raise RuntimeError("The gap left by these faces could not be filled")
@@ -266,7 +267,7 @@ def delete_faces(base, faces, option, tangent=False):
     if solid.Volume < 0:
         solid.reverse()
     try:
-        solid = solid.removeSplitter()
+        solid = tidy(solid)
     except Exception as _fw_err:
         _fw_log("deleteface.py:212", _fw_err)
     if not solid.isValid():
@@ -274,7 +275,15 @@ def delete_faces(base, faces, option, tangent=False):
     return solid
 
 
+def lost_selection(obj):
+    picked = obj.Faces
+    return bool(picked and any("?" in sub for sub in picked[1]))
+
+
 class DeleteFaceFeature:
+    def FRAME_FROM(self, obj):
+        return None if obj.TypeId.startswith("PartDesign::") else ("Faces",)       # a surface body's own
+
     def __init__(self, obj):
         self.setup(obj)
         obj.Proxy = self
@@ -291,25 +300,34 @@ class DeleteFaceFeature:
             obj.addProperty("App::PropertyBool", "TangentFill", "Delete Face",
                             "Delete and Fill: make the new face tangent to the faces round the hole")
 
+    def mustExecute(self, obj):
+        return lost_selection(obj) and obj.isValid() or ownframe.left_behind(obj)
+
+    @ownframe.worked
     def execute(self, obj):
+        if lost_selection(obj):
+            import Part
+            obj.Shape = Part.Shape()
+            raise RuntimeError("Delete Face lost a face. Restore the previous step or reselect the face.")
+
         import Part
         if getattr(obj, "BaseFeature", None) is not None:
             base = obj.BaseFeature.Shape
         else:
 
-            base = obj.Faces[0].Shape if obj.Faces is not None and obj.Faces[0] is not None else None
+            base = ownframe.shape(obj.Faces[0]) if obj.Faces is not None and obj.Faces[0] is not None else None
         if base is None or base.isNull():
             raise RuntimeError("Delete Face needs a part")
         if obj.Faces is None or not obj.Faces[1]:
-            obj.Shape = base
+            ownframe.put(obj, base)
             return
         source, subs = obj.Faces
-        source_shape = source.Shape
+        source_shape = ownframe.shape(source)
         selected = {}
         candidates = None
         for sub in subs:
             try:
-                face = source_shape.getElement(sub.split(".")[-1].lstrip("?"))
+                face = source_shape.getElement(sub.split(".")[-1])
             except Exception as err:
                 raise RuntimeError("Delete Face cannot find " + sub) from err
             if face.ShapeType != "Face":
@@ -334,10 +352,13 @@ class DeleteFaceFeature:
             number, matched = matches[0]
             selected[number] = matched
         faces = [selected[i] for i in sorted(selected)]
-        obj.Shape = delete_faces(base, faces, obj.Option, obj.TangentFill)
+        ownframe.put(obj, delete_faces(base, faces, obj.Option, obj.TangentFill))
 
     def onDocumentRestored(self, obj):
         self.setup(obj)
+        if lost_selection(obj):
+            import Part
+            obj.Shape = Part.Shape()
         obj.Proxy = self
 
     def dumps(self):
@@ -360,11 +381,60 @@ class DeleteFaceView:
     def claimChildren(self):
         return []
 
+    def setEdit(self, vobj, mode=0):
+        """Edit Feature: the page of the command, with what the feature has."""
+        if mode != 0:
+            return None
+        obj = vobj.Object
+        base = getattr(obj, "BaseFeature", None) or (obj.Faces[0] if obj.Faces else None)
+        if base is None:
+            return None
+        inside = obj.TypeId.startswith("PartDesign::")
+        body = next((p for p in obj.InList if p.TypeId == "PartDesign::Body"), None) if inside else None
+        Gui.Control.showDialog(DeleteFacePanel(body, _picked_on(obj, base), None if inside else base, obj))
+        return True
+
+    def unsetEdit(self, vobj, mode=0):
+        Gui.Control.closeDialog()
+        return True
+
+    def doubleClicked(self, vobj):
+        return bool(Gui.getDocument(vobj.Object.Document.Name).setEdit(vobj.Object.Name))
+
     def dumps(self):
         return None
 
     def loads(self, state):
         return None
+
+
+def _picked_on(obj, base):
+    """The faces of the feature as face names of base, the part it works on. A pick can be on an earlier step
+    whose face goes on unchanged. One that is not there (any more) is left out."""
+    if not obj.Faces:
+        return []
+    source, subs = obj.Faces
+    out = []
+    for sub in subs:
+        name = sub.split(".")[-1]
+        if source is not base:
+            try:
+                face = source.Shape.getElement(name)
+            except Exception:
+                continue                # the face is lost
+            number = base.Shape.findSubShape(face)[1]
+            if not number:
+                near = [i for i, f in enumerate(base.Shape.Faces, 1) if abs(f.Area - face.Area) < 1e-7
+                        and (f.CenterOfMass - face.CenterOfMass).Length < 1e-7]
+                if len(near) != 1:
+                    continue
+                number = near[0]
+            name = "Face%d" % number
+        elif "?" in name:
+            continue
+        if name not in out:
+            out.append(name)
+    return out
 
 
 def _body(doc):
@@ -505,7 +575,8 @@ class DeleteFacePanel:
     ""
 
 
-    def __init__(self, body, faces=(), source=None):
+    def __init__(self, body, faces=(), source=None, edited=None):
+        self.edited = edited           # Edit Feature: the feature the page is about
         self.body = body
         self.source = source            # a surface body (no PartDesign tip): its faces are deleted
         self.doc = body.Document if body is not None else (source.Document if source is not None else App.ActiveDocument)
@@ -558,6 +629,9 @@ class DeleteFacePanel:
         self.tangent.toggled.connect(lambda _on: self._preview())
 
         self.buttons[0 if body is None or body.Tip is None else 1].setChecked(True)
+        self._shown = []
+        if edited is not None:
+            self._start_edit()
         self.form = [page, options]
         try:
             from . import selectiontoolbar
@@ -566,6 +640,9 @@ class DeleteFacePanel:
         except Exception:
             self.strip = None
         self._show()
+        if edited is not None and self._lost:
+            self._say("%d of the faces to delete %s missing. Select %s again." % (
+                self._lost, "is" if self._lost == 1 else "are", "it" if self._lost == 1 else "them"))
         Gui.Selection.addObserver(self)
         try:
             # Faces to delete: a click by a face's edge stays on the face
@@ -578,10 +655,54 @@ class DeleteFacePanel:
         except Exception:
             pass
 
+    # -------------------------------------------------------------- Edit Feature
+    def _start_edit(self):
+        """The page of a feature that is there: its option and faces, on the part as it was before it."""
+        obj = self.edited
+        if not self.doc.HasPendingTransaction:
+            self.doc.openTransaction("Edit " + obj.Label)
+        self._had = list(self.faces)
+        self._lost = max(0, len(obj.Faces[1]) - len(self.faces)) if obj.Faces else 0
+        self.tangent.setChecked(bool(obj.TangentFill))
+        self.buttons[OPTIONS.index(obj.Option)].setChecked(True)
+        steps = [f for f in self.body.Group if f.isDerivedFrom("PartDesign::Feature")] if self.body is not None \
+            else [self.source, obj]
+        self._shown = [(f, bool(f.ViewObject.Visibility)) for f in steps]
+        for f in steps:
+            if f is not self.base:
+                f.ViewObject.Visibility = False
+        self.base.ViewObject.Visibility = True
+        Gui.Selection.clearSelection()
+
+    def _say(self, text):
+        self.message.setText(text)
+        self.message.setStyleSheet("color: #c00000;")
+        self.message.setVisible(True)
+
+    def _store(self):
+        """OK of Edit Feature: the feature takes what the page says. False when that cannot be built; the
+        page stays open and says why."""
+        obj = self.edited
+        if obj.Option != self.option():
+            obj.Option = self.option()
+        if bool(obj.TangentFill) != self.tangent.isChecked():
+            obj.TangentFill = self.tangent.isChecked()
+        if self.faces != self._had or self._lost:
+            obj.Faces = (self.base, list(self.faces))
+        obj.recompute()
+        if not obj.isValid():
+            self._say(obj.getStatusString())
+            return False
+        self.doc.recompute()
+        self.doc.commitTransaction()
+        return True
+
     # -------------------------------------------------------------- selection toolbar
     # selectiontoolbar.Strip talks to its panel through base / items / update() / selection_sets()
     @property
     def base(self):
+        if self.edited is not None and self.source is None:
+            return self.edited.BaseFeature
         return self.source if self.source is not None else (self.body.Tip or self.body)
 
     @property
@@ -693,6 +814,11 @@ class DeleteFacePanel:
             mat.transparency = 0.35
             mat.setOverride(True)
             sep.addChild(mat)
+            where = ownframe.holder(self.base)      # the faces are in the body's coordinates, the view shows the document's
+            place = coin.SoTransform()
+            place.translation.setValue(*where.Base)
+            place.rotation.setValue(*where.Rotation.Q)
+            sep.addChild(place)
             sep.addChild(geo)
             Gui.ActiveDocument.ActiveView.getSceneGraph().addChild(sep)
             self._preview_node = sep
@@ -741,7 +867,10 @@ class DeleteFacePanel:
     def addSelection(self, doc, name, sub, pnt):
         if doc != self.doc.Name or self._gone():
             return
-        if self.body is None or self.body.Tip is None:
+        if self.edited is not None:
+            if name not in (self.base.Name, getattr(self.body, "Name", "")):
+                return              # a face of another body
+        elif self.body is None or self.body.Tip is None:
             picked = free_source(self.doc.getObject(name))
             if picked is None or (self.source is not None and picked is not self.source and self.faces):
                 return
@@ -784,6 +913,14 @@ class DeleteFacePanel:
             except Exception as _fw_err:
                 _fw_log("deleteface.py:692", _fw_err)
             self.strip = None
+        if self.edited is not None:
+            for f, on in sorted(self._shown, key=lambda row: row[1]):       # the one that shows comes last
+                try:
+                    if f.ViewObject.Visibility != on:
+                        f.ViewObject.Visibility = on
+                except Exception as _fw_err:
+                    _fw_log("deleteface.py:shown", _fw_err)
+            Gui.getDocument(self.doc.Name).resetEdit()
         Gui.Control.closeDialog()
 
     def accept(self):
@@ -793,6 +930,15 @@ class DeleteFacePanel:
             self.message.setVisible(True)
             return False
         self._clear_preview()
+        if self.edited is not None:
+            try:
+                if not self._store():
+                    return False
+            except Exception as error:
+                self._say(str(error))
+                return False
+            self._close()
+            return True
         try:
             tangent = self.option() == OPTIONS[2] and self.tangent.isChecked()
             if self.source is not None:
@@ -808,6 +954,9 @@ class DeleteFacePanel:
         return True
 
     def reject(self):
+        if self.edited is not None:
+            self.doc.abortTransaction()
+            self.doc.recompute()
         self._close()
         return True
 

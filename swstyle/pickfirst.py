@@ -63,7 +63,7 @@ def _entry(kinds, obj, sub):
 
 
 class PickPanel:
-    def __init__(self, title, label, kinds, then, minimum=1, maximum=0, box=False):
+    def __init__(self, title, label, kinds, then, minimum=1, maximum=0):
         global _LAST
         _LAST = self
         self.title, self.kinds, self.then, self.minimum = title, tuple(kinds), then, minimum
@@ -71,9 +71,7 @@ class PickPanel:
         self.picks = []
         self.form = QtWidgets.QWidget()
         self.form.setObjectName("SWPickPanel")
-        # box: the group is titled with the box's name and has no heading above it (SolidWorks' Planar
-        # Surface: Bounding Entities)
-        self.form.setWindowTitle(label if box else title)
+        self.form.setWindowTitle(title)
         self.form.setProperty("swstyle_pm_title", title)
         lay = QtWidgets.QVBoxLayout(self.form)
         lay.setContentsMargins(4, 4, 4, 4)
@@ -83,7 +81,6 @@ class PickPanel:
         head.setFont(f)
         head.setWordWrap(True)
         lay.addWidget(head)
-        head.setVisible(not box)
         self.list = QtWidgets.QListWidget()
         self.list.setObjectName("SWPickList")
         self.list.setToolTip(label)
@@ -99,7 +96,7 @@ class PickPanel:
         lay.addWidget(self.message)
         lay.addStretch(1)
         # the group is as tall as its rows: the list box must not stretch it into the pane's spare height
-        # (a ~170 px blank band under Planar Surface's Bounding Entities box, look audit AA2)
+        # (look audit AA2)
         self.form.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Maximum)
         for sel in Gui.Selection.getSelectionEx():      # picks made before the command go in the box
             for sub in sel.SubElementNames or [""]:
@@ -213,11 +210,11 @@ class PickPanel:
         return True
 
 
-def ask(title, label, kinds, then, minimum=1, maximum=0, box=False):
+def ask(title, label, kinds, then, minimum=1, maximum=0):
     """Opens the pick PM (tool first). Returns None, so a command can `return ask(...)`."""
     if Gui.Control.activeDialog():
         return None
-    Gui.Control.showDialog(PickPanel(title, label, kinds, then, minimum, maximum, box))
+    Gui.Control.showDialog(PickPanel(title, label, kinds, then, minimum, maximum))
     return None
 
 
@@ -245,6 +242,7 @@ def ask_in_sketch(sketch, title, label, then, single=False, bodies=False, option
             QtCore.QTimer.singleShot(0, lambda s=sub.rsplit(".", 1)[-1]: page.picked(s))
 
     class PickPage(sketchtoolpm.ToolPage):
+        TAKES_PICKS = True      # a running sketch tool ends when it opens (sketchtoolpm.end_running_tool)
         TITLE = title
         TRANSACTION = title
 
@@ -561,19 +559,18 @@ class NativeCommand:
             new[-1].Label = naming.next_label(doc, self.feature)
 
     def Activated(self):
+        if self.native == "Part_MakeFace":
+            # SolidWorks opens Planar Surface with the picks in Bounding Entities and waits for OK
+            from . import planarsurface
+            return planarsurface.open_page()
         if _ready(self.kinds, self.minimum, self.maximum):
-            if self.native == "Part_MakeFace":
-                # SolidWorks opens Planar Surface with the picks in Bounding Entities and waits for OK
-                from . import planarsurface
-                return planarsurface.open_page()
             return self._run()
         if self.native == "Part_Defeaturing":
             if not Gui.Control.activeDialog():
                 Gui.Control.showDialog(DefeaturePanel(self.title, self.label, self.kinds, self._run,
                                                       self.minimum, self.maximum))
             return None
-        ask(self.title, self.label, self.kinds, self._run, self.minimum, self.maximum,
-            box=self.native == "Part_MakeFace")     # Planar Surface: one Bounding Entities group (SolidWorks)
+        ask(self.title, self.label, self.kinds, self._run, self.minimum, self.maximum)
 
 
 class EditMaterialCommand:

@@ -29,7 +29,8 @@ import FreeCAD as App
 import FreeCADGui as Gui
 import Part
 
-from . import naming
+from . import naming, smcopies, smformconfig, smformflat, smformposition
+from .facemerge import tidy
 
 COMMAND = "SWStyle_SMFormingTool"
 TITLE = "Forming Tool"
@@ -116,13 +117,124 @@ def form(sheet, thickness, tool_shape, stop, removed, insertion, point, face_nor
             open_faces.append(f)
     if len(open_faces) == len(p.Faces):
         raise ValueError("The tool has no faces to form the sheet with.")
-    skin = p.makeThickness(open_faces, thickness, 1e-4, False, False, 0, 0)
+    skin = _skin(tool_shape, p, open_faces, removed, thickness, stop.CenterOfMass, n)
     cut = place(p, insertion, n, point, face_normal, angle)
     wrap = place(skin, insertion, n, point, face_normal, angle)
-    out = sheet.cut(cut).fuse(wrap.cut(sheet)).removeSplitter()
+    out = joined(sheet.cut(cut), wrap.cut(sheet))
+    if not removed and len(out.Solids) > len(sheet.Solids):
+        raise ValueError(NO_SKIN)           # the form hangs in the air: a part of its wall is missing
     if len(out.Solids) == 1:
         out = out.Solids[0]
     return out
+
+
+def joined(sheet, wall):
+    """sheet and the wall over it, which only touch, as one shape. A joint that loses metal is refused: OpenCascade can drop
+    a wall and call the rest valid."""
+    out = tidy(sheet.fuse(wall))
+    if out.Volume <= 0 or abs(out.Volume - sheet.Volume - wall.Volume) > 1e-4 * wall.Volume + 1e-6:
+        raise ValueError(NO_SKIN)
+    return out
+
+
+NO_SKIN = ("FreeCAD could not calculate the sheet over this shape. It may be undercut, or have an inner corner that is too tight "
+           "for the sheet's thickness: change the shape, or the thickness.")
+
+
+def thickened(solid, faces, t, half, check):
+    """The sheet of thickness t over solid as far as it lies in half, or None. faces stay open: those the solid lies in half
+    with, and any that leave a hole. check(skin) says if it is right: OpenCascade can make one that lacks walls, or none
+    where an inner corner is sharp, and says nothing."""
+    ways = [lambda: solid.makeThickness(faces, t, 1e-4, False, False, 0, 0)]
+    if not any(_beyond(f, half) for f in faces):        # all round it, less itself: no hole is asked for
+        ways.append(lambda: solid.makeOffsetShape(t, 1e-4, False, False, 0, 0).cut(solid))
+    for way in ways:
+        try:
+            whole = way()
+            skin = whole.common(half)
+        except Exception:
+            continue
+        # a part with more metal than the whole: a wall is inside out, and is lost when it is joined to the sheet
+        if skin.Volume < whole.Volume * (1 + 1e-6) and check(skin):
+            return skin
+    return None
+
+
+def _beyond(face, half):
+    """face reaches into half (it does not only lie on its border or before it)."""
+    return face.common(half).Area > 1e-6 and half.isInside(face.CenterOfMass, 1e-6, False)
+
+
+def _skin(tool, p, open_faces, removed, t, start, n):
+    """The sheet over the punch p, outside the sheet's own thickness t: there the metal is the sheet's, and a flat ramp's skin
+    would run on far past the punch, over the sheet's edge or a bend."""
+    half = _halfspace(start + n * t, n, p.BoundBox.DiagonalLength * 4 + 20 * t)
+    skins = []
+    for solid in p.Solids:              # FreeCAD makes the walls of one solid at a time
+        faces = [f for f in open_faces if any(f.isSame(g) for g in solid.Faces)]
+        skins.append(thickened(solid, faces, t, half, lambda skin, s=solid, o=faces: covers(skin, s, o, t, start, n)))
+        if skins[-1] is None:
+            break
+    else:
+        if len(skins) == 1:
+            return skins[0]
+        try:
+            skin = skins[0].fuse(skins[1:]).cut(p)      # two of them can be closer than the sheet is thick
+            if covers(skin, p, open_faces, t, start, n):
+                return skin
+        except Exception as _fw_err:
+            _fw_log("smformingtool.py:_skin", _fw_err)
+    if removed:         # the way below made none of them right, and with a face open OpenCascade closed FreeCAD in it
+        raise ValueError(NO_SKIN)
+    # a punch with a round foot runs out flat on its open face, where that fails: the tool with its plate has no such edge
+    back = [f for f in tool.Faces if f.Surface.TypeId == "Part::GeomPlane" and (f.CenterOfMass - start).dot(n) < -1e-6]
+    gone = [f for f in tool.Faces if any(_same_face(f, r) for r in removed)]
+    skin = thickened(tool, back + gone, t, half, lambda skin: covers(skin, p, open_faces, t, start, n))
+    if skin is None:
+        raise ValueError(NO_SKIN)
+    return skin
+
+
+def _flat_at(face, at, n):
+    """face is a flat one on the plane through at, square to n."""
+    return face.Surface.TypeId == "Part::GeomPlane" and abs(abs(face.normalAt(0, 0).dot(n)) - 1) < 1e-7 \
+        and abs((face.CenterOfMass - at).dot(n)) < 1e-6
+
+
+def covers(skin, p, open_faces, t, start, n):
+    """The sheet over the punch p is where it has to be: no wider than its thickness t, and on every wall of p.
+    OpenCascade can give a skin that lacks walls, or one that is inside out, without an error."""
+    room = App.BoundBox(p.BoundBox)
+    room.enlarge(3 * t + 0.05 * p.BoundBox.DiagonalLength)      # the box of a round face can be too big
+    if skin.isNull() or skin.Volume <= 0 or not room.isInside(skin.BoundBox):
+        return False
+    for f in p.Faces:
+        if any(f.isSame(g) for g in open_faces):
+            continue
+        points, triangles = f.tessellate(max(0.1, p.BoundBox.DiagonalLength / 200))
+        if not triangles:
+            continue
+        for i, j, k in triangles[::max(1, len(triangles) // 8)]:
+            at = f.Surface.projectPoint((points[i] + points[j] + points[k]) * (1 / 3), "NearestPoint")
+            for deep in (0.5, 0.95):
+                q = at + f.normalAt(*f.Surface.parameter(at)) * (t * deep)
+                if (q - start).dot(n) < 1.01 * t or p.isInside(q, 1e-5, True) or skin.isInside(q, 1e-4, True):
+                    continue
+                v = Part.Vertex(q)
+                if all(g.distToShape(v)[0] > t and not _past(g, q, v, t) for g in open_faces if not _flat_at(g, start, n)):
+                    return False
+    return True
+
+
+def _past(face, q, v, t):
+    """q (v as a vertex), near an open face, lies on its outer side: the walls beside it end there, where the face would go on."""
+    if face.distToShape(v)[0] > 3 * t:
+        return False
+    try:
+        at = face.Surface.projectPoint(q, "NearestPoint")
+        return (q - at).dot(face.normalAt(*face.Surface.parameter(at))) > -1e-3 * t
+    except Exception:
+        return False
 
 
 def _same_face(f, g):
@@ -194,17 +306,46 @@ class SWFormingTool:
         if base is None:
             raise ValueError("Forming Tool: needs a solid part")
         shape = baked(base.Shape)
+        _follow(obj)
         if obj.StopNormal.Length > 1e-9:
             _s, stop, removed, _i = self.parts(obj, shape)
             punch(shape, stop)
         obj.Shape = shape
         _colour(obj, shape)
 
+    def onDocumentRestored(self, obj):
+        from . import pointrefs
+        pointrefs.restored(obj, _follow)
+
     def dumps(self):
         return None
 
     def loads(self, state):
         return None
+
+
+def _follow(obj):
+    """The picked faces follow an edit before the feature, and the points on them (the positions of a pressed form, a
+    tool's insertion point) go up or down with their face."""
+    from . import pointrefs
+    base = obj.BaseFeature
+    if is_forming_tool(obj):
+        pointrefs.follow(obj, base, "RemovePoints", "face", "RemoveNormals")
+        pointrefs.follow(obj, base, "StopPoint", "face", "StopNormal")
+        if obj.InsertionSet:
+            pointrefs.follow(obj, base, "InsertionPoint", "vertex")
+            pointrefs.put(obj, "InsertionPoint", [_level(obj.InsertionPoint, obj.StopPoint, obj.StopNormal)], True)
+    else:
+        pointrefs.follow(obj, base, "FacePoint", "face", "FaceNormal")
+        sketch = smformposition.sketch_of(obj)
+        places = obj.Positions if sketch is None else smformposition.points(sketch)
+        pointrefs.put(obj, "Positions", [_level(p, obj.FacePoint, obj.FaceNormal) for p in places])
+
+
+def _level(p, on, normal):
+    """p moved square onto the plane through on."""
+    off = (p - on).dot(normal)
+    return p - normal * off if abs(off) > 1e-7 and normal.Length > 1e-9 else p
 
 
 def _colour(obj, shape):
@@ -296,13 +437,10 @@ class SWFormFeature:
         sheet = baked(base.Shape)
         if linked(obj):
             sync(obj)
+        _follow(obj)
         if obj.ToolShape.isNull() or not obj.Positions or obj.FaceNormal.Length < 1e-9:
             obj.Shape = sheet
             return
-        face = _face_at(sheet, obj.FacePoint, obj.FaceNormal)
-        if face is None:
-            raise ValueError("The placement face is no longer there.")
-        n = face.normalAt(*face.Surface.parameter(obj.FacePoint))
         tool_shape = obj.ToolShape
         stop = _face_at(tool_shape, obj.StopPoint, obj.StopNormal)
         removed = [_face_at(tool_shape, q, m) for q, m in zip(obj.RemovePoints, obj.RemoveNormals)]
@@ -311,22 +449,36 @@ class SWFormFeature:
         ins = V(obj.InsertionPoint)
         thickness = None
         out = sheet
-        for p in obj.Positions:
-            q, m = V(p), V(n)
-            far, fn, t = opposite(sheet, q, m)
+        for t, q, m in spots(obj, sheet):
             thickness = t
-            if obj.FlipTool:
-                q, m = far, fn
             out = form(out, t, tool_shape, stop, removed, ins, q, m, float(obj.RotationAngle))
         if thickness is not None:
             obj.Thickness = thickness
         obj.Shape = out
+
+    def onDocumentRestored(self, obj):
+        from . import pointrefs
+        pointrefs.restored(obj, _follow)
 
     def dumps(self):
         return None
 
     def loads(self, state):
         return None
+
+
+def spots(obj, sheet):
+    """[(sheet thickness, point, outward normal)] where the tool is pressed into sheet, the shape before the feature."""
+    face = _face_at(sheet, obj.FacePoint, obj.FaceNormal)
+    if face is None:
+        raise ValueError("The placement face is no longer there.")
+    n = face.normalAt(*face.Surface.parameter(obj.FacePoint))
+    out = []
+    for p in obj.Positions:
+        q, m = V(p), V(n)
+        far, fn, t = opposite(sheet, q, m)
+        out.append((t, far, fn) if obj.FlipTool else (t, q, m))
+    return out
 
 
 def tool_of(obj):
@@ -344,6 +496,8 @@ def use(obj, tool):
     body = _body_of(tool)
     obj.ToolDocument, obj.ToolFile, obj.ToolName = tool.Document.Name, tool.Document.FileName, tool.Name
     obj.ToolLabel = body.Label if body is not None else tool.Label
+    smformconfig.add_props(obj)
+    obj.ToolConfiguration, obj.ToolStamp = smformconfig.active(tool), ""
     sync(obj)
 
 
@@ -361,11 +515,21 @@ def sync(obj):
     tool = tool_of(obj)
     if tool is None or "Invalid" in tool.State:
         return
-    shape, stop, _removed, ins = tool.Proxy.parts(tool)
-    obj.ToolShape = shape
-    obj.StopPoint, obj.StopNormal = tool.StopPoint, tool.StopNormal
-    obj.RemovePoints, obj.RemoveNormals = list(tool.RemovePoints), list(tool.RemoveNormals)
-    obj.InsertionPoint = ins
+    smformconfig.add_props(obj)
+    if obj.ToolConfiguration and obj.ToolConfiguration not in smformconfig.names(tool):
+        return          # that configuration was deleted: the copy kept with the part is used
+    made, done, stamp = smformconfig.read(tool, _body_of(tool), obj.ToolConfiguration, obj.ToolStamp)
+    if made is not None:
+        try:
+            shape, _stop, _removed, ins = made.Proxy.parts(made)
+            obj.ToolShape = shape
+            obj.StopPoint, obj.StopNormal = made.StopPoint, made.StopNormal
+            obj.RemovePoints, obj.RemoveNormals = list(made.RemovePoints), list(made.RemoveNormals)
+            obj.InsertionPoint = ins
+        finally:
+            done()
+        if obj.ToolStamp != stamp:
+            obj.ToolStamp = stamp
     if tool.Document.FileName:
         obj.ToolFile = tool.Document.FileName
 
@@ -374,24 +538,73 @@ def is_form_feature(obj):
     return type(getattr(obj, "Proxy", None)).__name__ == "SWFormFeature"
 
 
+def _cut_tools(obj):
+    """The tool of a cut, or those of the copies that FreeCAD's own patterns and mirrors of cuts make: these keep no
+    tool themselves."""
+    from . import patterns, threadcopies
+    from .multibody import _placed_tool
+    from .smnormalcut import baked
+    if hasattr(obj, "AddSubShape"):
+        return [] if obj.AddSubShape.isNull() else [baked(_placed_tool(obj))]
+    if not threadcopies.is_pattern(obj) or threadcopies._whole(obj):
+        return []
+    seeds = []
+    for f in patterns.with_own_ends(list(obj.Originals)):
+        if hasattr(f, "AddSubShape"):
+            if patterns._subtractive(f) and not patterns.is_dressup(f) and not f.AddSubShape.isNull():
+                seeds.append(baked(patterns._tool_shape(f)))
+        else:
+            seeds += _cut_tools(f)
+    return [s.transformed(m, True) for _key, m in threadcopies._matrices(obj) for s in seeds]
+
+
+def _later_cuts(body, form, near):
+    """The tools of the cuts made after the form that reach the metal near it: a hole through a dimple is one in the
+    flat sheet too."""
+    out, after = [], False
+    for o in body.Group:
+        base = getattr(o, "BaseFeature", None)
+        if after and base is not None and "Invalid" not in o.State and o.Shape.Volume < base.Shape.Volume - 1e-9:
+            out += [t for t in _cut_tools(o) if t.BoundBox.intersect(near.BoundBox) and t.common(near).Volume > 1e-9]
+        after = after or o is form
+        if o is body.Tip:
+            break
+    return out
+
+
+def pieces(obj):
+    """(the metal a form or stamp adds to the part, the metal it takes away), kept until one of the two shapes changes:
+    these are the slow steps of the flat pattern."""
+    from .smnormalcut import baked
+    base, formed = obj.BaseFeature.Shape, obj.Shape
+    kept = getattr(obj.Proxy, "pieces", None)
+    if kept is None or not (kept[0].isSame(base) and kept[1].isSame(formed)):
+        b, f = baked(base), baked(formed)
+        kept = obj.Proxy.pieces = base, formed, f.cut(b), b.cut(f)
+    return kept[2:]
+
+
 def without_forms(body, shape):
     """shape (the part's last feature) with its formed features and stamps taken back out, for the flat
     pattern: the material each one added is cut away and what it cut is put back."""
-    from .smnormalcut import baked
-    out = shape
-    for o in body.Group:
-        if not (is_form_feature(o) or type(getattr(o, "Proxy", None)).__name__ == "SWStamp") or o.BaseFeature is None or "Invalid" in o.State or o.Shape.isNull():
-            continue
+    out, metal, gaps = shape, [], []
+    for o, at, by in smcopies.standing(body, lambda o: type(getattr(o, "Proxy", None)).__name__ in ("SWFormFeature", "SWStamp")):
         try:
-            base, formed = baked(o.BaseFeature.Shape), baked(o.Shape)
-            added, removed = formed.cut(base), base.cut(formed)
+            added, removed = (smcopies.put(shape, at) for shape in pieces(o))
             if added.Volume > 1e-9:
-                out = out.cut(added)
+                metal.append(added)
             if removed.Volume > 1e-9:
-                out = out.fuse(removed)
-            out = out.removeSplitter()
+                later = _later_cuts(body, by, removed) + ([] if by is o else smcopies.cuts(by))
+                gaps.append(removed.cut(later) if later else removed)
         except Exception as _fw_err:
             _fw_log("smformingtool.py:393", _fw_err)
+    try:
+        out = out.cut(metal) if metal else out
+        out = out.fuse(gaps) if gaps else out
+        if metal or gaps:
+            out = tidy(out)
+    except Exception as _fw_err:
+        _fw_log("smformingtool.py:without_forms", _fw_err)
     if len(out.Solids) == 1:
         out = out.Solids[0]
     return out
@@ -407,6 +620,10 @@ class ViewProviderForming:
     def getIcon(self):
         from .smunfold import _icon
         return _icon(ICON)
+
+    def claimChildren(self):
+        sketch = smformposition.sketch_of(self.Object)
+        return [sketch] if sketch is not None else []
 
     def setEdit(self, vobj, mode=0):
         if mode != 0:
@@ -447,6 +664,9 @@ def make(body, kind, name, label):
         ViewProviderForming(obj.ViewObject)
     body.addObject(obj)
     obj.Label = naming.next_label(doc, label)
+    if kind is SWFormFeature:
+        from . import smflatten
+        smflatten.form_lines(body)      # in the form's own undo step
     try:
         doc.recompute()         # the new feature shows the part at once (else it is blank till a rebuild)
     except Exception as _fw_err:
@@ -732,6 +952,11 @@ class ApplyPanel(_Panel):
         self.flip.setCheckable(True)
         self.flip.setChecked(bool(obj.FlipTool))
         f.addRow(self.flip)
+        self.config_box = _box("Configuration")
+        self.config = QtWidgets.QComboBox()
+        self.config.setObjectName("SWSMFormConfiguration")
+        self.config.setToolTip("The forming tool's configuration")
+        self.config_box.layout().addRow(self.config)
         link = _box("Link")
         self.link = QtWidgets.QCheckBox("Link to forming tool")
         self.link.setObjectName("SWSMFormLink")
@@ -748,9 +973,15 @@ class ApplyPanel(_Panel):
         self.positions = _list("SWSMFormPositions", "#e6d6ff",
                                "Where the tool goes: pick points on the placement face", rows=3)
         f.addRow(self.positions)
+        self.edit_sketch = QtWidgets.QPushButton("Edit Sketch")
+        self.edit_sketch.setObjectName("SWSMFormEditSketch")
+        self.edit_sketch.setToolTip("OK, and open the sketch of the positions to dimension them")
+        self.edit_sketch.clicked.connect(self._to_sketch)
+        f.addRow(self.edit_sketch)
         typ.setProperty("swstyle_pm_title", APPLY_TITLE)
         typ.setProperty("swstyle_pm_icon", ICON)
-        self.form = [typ, link, pos]
+        self.flat = smformflat.Visibility(obj, self._apply)
+        self.form = [typ, self.config_box, link, pos, self.flat.box]
         self.active = self.face
         self.keys = _DeleteKey(self)
         for w in (self.face, self.positions):
@@ -766,6 +997,8 @@ class ApplyPanel(_Panel):
             self.tools.insert(0, None)
             self.tool.setCurrentIndex(0)
         self.tool.currentIndexChanged.connect(self._changed)
+        self._configurations()
+        self.config.currentIndexChanged.connect(self._configured)
         self.angle.valueChanged.connect(self._changed)
         self.flip.toggled.connect(self._changed)
         self.link.toggled.connect(self._changed)
@@ -788,10 +1021,12 @@ class ApplyPanel(_Panel):
         o = self.obj
         if w is self.face:
             o.FaceNormal, o.Positions = V(), []
+            if smformposition.sketch_of(o) is not None:
+                smformposition.put(o, [])
         elif w is self.positions and w.currentRow() >= 0:
             pts = list(o.Positions)
             del pts[w.currentRow()]
-            o.Positions = pts
+            smformposition.put(o, pts)
         self._apply()
 
     def _picked(self, doc_name, name, sub, at):
@@ -816,10 +1051,56 @@ class ApplyPanel(_Panel):
             abs((p - o.FacePoint).dot(n)) < 1e-6
         if not same:
             # a new placement face: the tool goes where it was picked
-            o.FacePoint, o.FaceNormal, o.Positions = p, n, [p]
+            o.FacePoint, o.FaceNormal = p, n
+            smformposition.new_face(o, p)
         else:
-            o.Positions = list(o.Positions) + [p]
+            smformposition.put(o, list(o.Positions) + [p])
         self._apply()
+
+    def _to_sketch(self):
+        from PySide import QtCore
+        o = self.obj
+        if not self._report():
+            return
+        smformposition.put(o, list(o.Positions))
+        name, sketch = o.Document.Name, o.PositionSketch.Name
+        if self.accept():
+            QtCore.QTimer.singleShot(0, lambda: smformposition.edit(name, sketch))
+
+    def _configurations(self):
+        """Lists the tool's configurations; a tool with one configuration has no list."""
+        tool = tool_of(self.obj)
+        smformconfig.add_props(self.obj)
+        names = smformconfig.names(tool)
+        now = self.obj.ToolConfiguration or smformconfig.active(tool)
+        if now and now not in names:
+            names = [now] + names       # deleted from the tool, or its document is closed
+        busy, self.busy = self.busy, True
+        self.config.clear()
+        self.config.addItems(names)
+        self.config.setCurrentIndex(names.index(now) if now else -1)
+        self.config_box.setVisible(len(names) > 1)
+        self.busy = busy
+
+    def _configured(self, *_a):
+        if self.busy:
+            return
+        o, tool = self.obj, tool_of(self.obj)
+        if tool is None or self.config.currentText() not in smformconfig.names(tool):
+            self._configurations()
+            return
+        before = o.ToolConfiguration, o.ToolStamp
+        o.ToolConfiguration, o.ToolStamp = self.config.currentText(), ""
+        why = ""
+        try:
+            sync(o)
+        except (ValueError, RuntimeError) as error:     # the form stays as it was, and the list says so
+            why = str(error)
+            o.ToolConfiguration, o.ToolStamp = before
+            self._configurations()
+        self._apply()
+        if why:
+            self._show(why)
 
     def _changed(self, *_a):
         if self.busy:
@@ -828,6 +1109,7 @@ class ApplyPanel(_Panel):
         k = self.tool.currentIndex()
         if 0 <= k < len(self.tools) and self.tools[k] is not None and (tool_of(o) is not self.tools[k] or not o.ToolName):
             use(o, self.tools[k])       # a tool picked (or Replace Tool): copied in, linked or not
+            self._configurations()
         linked(o)
         o.LinkToTool = self.link.isChecked()
         o.RotationAngle = self.angle.value()

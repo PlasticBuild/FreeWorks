@@ -31,7 +31,7 @@ import os
 import FreeCAD as App
 import Part
 
-from . import profiledata
+from . import profiledata, weplace
 
 V = App.Vector
 ANCHOR_X = ("Left", "Center", "Right")
@@ -164,6 +164,7 @@ def section(family, W, H, T, TF, R1, R2, fillet=True):
     """The section face of a standard family, its corner at the origin (x: 0..W, y: 0..H)."""
     if not fillet:
         R1 = R2 = 0.0
+    ansi = family in profiledata.ANSI_FAMILIES
     family = profiledata.ANSI_FAMILIES.get(family, family)
     if family.startswith("T-Slot "):
         return tslot(int(family.split()[1]), W, H)
@@ -178,15 +179,20 @@ def section(family, W, H, T, TF, R1, R2, fillet=True):
         return outer.cut(inner).Faces[0]
     if family in ("UPN", "UPE"):
         # web along the top (thickness T), flanges hanging down (thickness TF)
-        yd = (H - T) / 2.0 * TAPER.get(family, 0.0) / 100.0
-        pts = [(0, 0), (0, H), (W, H), (W, 0), (W - TF + yd, 0), (W - TF - yd, H - T), (TF + yd, H - T),
-               (TF - yd, 0)]
+        # TF is the thickness at half the flange's width, over 300 mm (DIN 1026-1) and
+        # of an American C at the middle of its free length
+        slope = (5.0 if W > 300 and not ansi else TAPER[family]) / 100.0 if family in TAPER else 0.0
+        at = (H - T) / 2.0 if W > 300 or ansi else H / 2.0
+        toe, root = TF - at * slope, TF + (H - T - at) * slope
+        pts = [(0, 0), (0, H), (W, H), (W, 0), (W - toe, 0), (W - root, H - T), (root, H - T), (toe, 0)]
         return Part.Face(_poly(pts, [0, 0, 0, 0, R2, R1, R1, R2]))
     if family in ("IPE", "IPN", "HEA", "HEB", "HEM"):
         x1, x2 = W / 2.0 - T / 2.0, W / 2.0 + T / 2.0
-        yd = (x1 / 2.0) * TAPER.get(family, 0.0) / 100.0
-        pts = [(0, 0), (0, TF - yd), (x1, TF + yd), (x1, H - TF - yd), (0, H - TF + yd), (0, H), (W, H),
-               (W, H - TF + yd), (x2, H - TF - yd), (x2, TF + yd), (W, TF - yd), (W, 0)]
+        # TF is the thickness at a quarter of the flange's width (DIN 1025-1), of an American S its mean thickness (AISC)
+        slope, at = TAPER.get(family, 0.0) / 100.0, x1 / 2.0 if ansi else W / 4.0
+        a, b = TF - at * slope, TF + (x1 - at) * slope
+        pts = [(0, 0), (0, a), (x1, b), (x1, H - b), (0, H - a), (0, H), (W, H),
+               (W, H - a), (x2, H - b), (x2, b), (W, a), (W, 0)]
         toe = R2 if family == "IPN" else 0.0
         return Part.Face(_poly(pts, [0, toe, R1, R1, toe, 0, 0, toe, R1, R1, toe, 0]))
     if family == "Round Bar":
@@ -283,6 +289,7 @@ class Profile:
         add("App::PropertyFloat", "RotationAngle", GROUP, "Turn of the section about the path (degrees)")
         obj.RotationAngle = float(init_rotation)
         add("App::PropertyLinkSubGlobal", "Target", "Base", "The path edge").Target = link_sub
+        weplace.add_place(obj)
         add("App::PropertyLength", "Width", "Structure", "").Width = float(init_w)
         add("App::PropertyLength", "Height", "Structure", "").Height = float(init_h)
         add("App::PropertyLength", "Length", "Structure", "")
@@ -307,6 +314,8 @@ class Profile:
         return face, True
 
     def execute(self, obj):
+        if obj.Target is None:
+            return              # its sketch was deleted: it stays where it is until the weldment is built without it
         try:
             edge = obj.Target[0].getSubObject(obj.Target[1][0])
             obj.ProfileLength = edge.Length
@@ -336,7 +345,7 @@ class Profile:
             obj.Shape = face
         obj.Placement = pl
         try:
-            obj.positionBySupport()
+            weplace.position(obj)
         except Exception as _fw_err:
             _fw_log("weprofile.py:317", _fw_err)
         obj.Length = max(L, 0.0)
@@ -344,6 +353,8 @@ class Profile:
 
     def onDocumentRestored(self, obj):
         obj.Proxy = self
+        if "PathPlace" in obj.PropertiesList:
+            weplace.watch()
 
     def dumps(self):
         return None
@@ -379,18 +390,22 @@ class ViewProviderProfile:
 
 
 # ================================================================ trims
+def _base(obj):
+    """The profile under a member body, through its trims."""
+    while obj is not None and not hasattr(obj, "Target"):
+        obj = getattr(obj, "TrimmedBody", None)
+    return obj
+
+
 def target_of(obj):
     """The path edge (object, [sub]) under a member body, through its trims."""
-    while obj is not None:
-        if hasattr(obj, "Target"):
-            return obj.Target
-        obj = getattr(obj, "TrimmedBody", None)
-    return None
+    base = _base(obj)
+    return base.Target if base is not None else None
 
 
 def _edge(obj):
-    t = target_of(obj)
-    return t[0].getSubObject(t[1][0]) if t else None
+    base = _base(obj)
+    return weplace.path_edge(base) if base is not None and base.Target else None
 
 
 def _half_space(point, normal, size):
@@ -440,10 +455,19 @@ def _path_ends(body):
     """The two ends of a member's path, or None (a body that is not a member)."""
     try:
         from . import wetrim
-        base = wetrim.base_of(body)
-        return wetrim.line_of(base) if base is not None else None
+        return wetrim.line_at(body) if wetrim.base_of(body) is not None else None
     except Exception:
         return None
+
+
+def _beside(obj, p, n):
+    """The point p of the cutting plane (p, n), or the one beside the member where p is far off. The cut reaches four
+    lengths of the member round it: from the middle of a long beam's face it missed a short member."""
+    box = obj.TrimmedBody.Shape.BoundBox
+    if not getattr(obj, "Beside", False) or (box.Center - p).Length < box.DiagonalLength:
+        return p                    # (Beside is missing in older files: they keep their shape until edited)
+    n = V(n).normalize()
+    return box.Center - n * (box.Center - p).dot(n)
 
 
 def _keep_point(cog, ends, p, n):
@@ -458,6 +482,44 @@ def _keep_point(cog, ends, p, n):
     return cog
 
 
+def _far_end(body, ends, tool):
+    """The end of a member's path that a cut by the body tool leaves alone, or None when both are as far. The
+    path runs into the tool's middle, so the end is told by where the path goes in and out, not by how far it
+    lies from the tool's wall (a short member's free end is nearer to it than the end inside the tube)."""
+    a, b = ends
+    length = (b - a).Length
+    if length < 1e-9:
+        return None
+    edge = _edge(body)
+    if edge is not None and edge.Curve.TypeId == "Part::GeomLine":
+        from . import wetrim
+        u = (b - a) * (1.0 / length)
+        past = wetrim._margin(wetrim.base_of(body))
+        at = [(v.Point - a).dot(u) for v in Part.makeLine(a - u * past, b + u * past).section(tool).Vertexes]
+        if at:
+            middle = (min(at) + max(at)) / 2
+            return None if abs(middle - length / 2) < 1e-6 else b if middle < length / 2 else a
+    da, db = (tool.distToShape(Part.Vertex(p))[0] for p in (a, b))
+    return None if abs(da - db) < 1e-6 else a if da > db else b
+
+
+def _piece_at(solids, point):
+    """The solid whose surface comes nearest to the point (a tube's end has no material on its path)."""
+    v = Part.Vertex(point)
+    return min(solids, key=lambda s: s.distToShape(v)[0])
+
+
+def _cut(shape, tool):
+    """shape without tool. The cut of two pipes of one size can come back whole although they cross (at 120
+    degrees the coped pipe ran through the other): a small tolerance finds the crossing."""
+    out = shape.cut(tool)
+    if abs(out.Volume - shape.Volume) < 1e-9 * abs(shape.Volume) and shape.section(tool).Edges:
+        again = shape.cut([tool], 1e-6)
+        if again.Solids:
+            return again
+    return out
+
+
 class TrimmedProfile:
     def __init__(self, obj):
         add = obj.addProperty
@@ -467,8 +529,11 @@ class TrimmedProfile:
         obj.TrimmedProfileType = ["End Trim", "End Miter"]
         add("App::PropertyEnumeration", "CutType", "TrimmedProfile", "Perfect fit or Simple fit")
         obj.CutType = ["Perfect fit", "Simple fit"]
+        add("App::PropertyBool", "Beside", "TrimmedProfile", "The cut is made beside the member")
+        obj.Beside = True
+        obj.setEditorMode("Beside", 2)
         add("App::PropertyString", "Family", GROUP, "")
-        add("App::PropertyLink", "CustomProfile", GROUP, "")
+        add("App::PropertyLinkGlobal", "CustomProfile", GROUP, "")
         add("App::PropertyString", "SizeName", GROUP, "")
         add("App::PropertyString", "Material", GROUP, "")
         add("App::PropertyFloat", "ApproxWeight", "Base", "kg")
@@ -488,6 +553,7 @@ class TrimmedProfile:
         size = 4 * shape.BoundBox.DiagonalLength + 100.0
         result = shape
         ends = _path_ends(body)
+        side = getattr(obj, "KeepSide", "") if ends is not None else ""     # Trim/Extend: the piece chosen
         if obj.TrimmedProfileType == "End Miter":
             mine = _edge(body)
             for other, _subs in obj.TrimmingBoundary or []:
@@ -513,13 +579,23 @@ class TrimmedProfile:
                         continue
                     face = faces[0]
                     p, n = face.CenterOfMass, face.normalAt(0, 0)
-                    if (_keep_point(cog, ends, p, n) - p).dot(n) > 0:
+                    stay = ends[0 if side == "Start" else 1] if side else _keep_point(cog, ends, p, n)
+                    if (stay - p).dot(n) > 0:
                         n = -n
-                    result = result.cut(_half_space(p, n, size))
+                    result = result.cut(_half_space(_beside(obj, p, n), n, size))
         else:                       # Perfect fit: cut to the other bodies' shape, keep this body's side
             tools = [o.Shape for o, _s in obj.TrimmingBoundary or [] if not o.Shape.isNull()]
             for t in tools:
-                result = result.cut(t)
+                result = _cut(result, t)
+                if len(result.Solids) > 1 and ends is not None and not side:
+                    # the centre of mass of a member lengthened through the other body can lie inside that body:
+                    # the trim kept the stub in the tube instead of the brace
+                    far = _far_end(body, ends, t)
+                    if far is not None:
+                        result = _piece_at(result.Solids, far)
+            if side and len(result.Solids) > 1:
+                u = ends[1] - ends[0]
+                result = (min if side == "Start" else max)(result.Solids, key=lambda s: s.CenterOfMass.dot(u))
         result = _outward(_keep(result, cog))
         obj.Shape = result
         self._data(obj)

@@ -6,12 +6,14 @@ the same axis that touch (a counterbore and its hole, a stepped shaft) share the
 
 Before this a centerline needed two straight edges clicked one after the other (or Select View for all of them).
 
-Off by default until the PC check passes: Preferences parameter "CenterlineFacePick" (Mod/FreeWorks/Drawings) =
+On by default. Switch: Preferences parameter "CenterlineFacePick" (Mod/FreeWorks/Drawings) =
 True. A click on a straight edge still starts the two-edge centerline. install() (drawannot calls it when it loads)
 wraps CenterlinePanel.sheet_click.
 """
 
 import FreeCAD as App
+
+from . import cosmeticsafe
 
 PARAM_GROUP = "User parameter:BaseApp/Preferences/Mod/FreeWorks/Drawings"
 PARAM = "CenterlineFacePick"
@@ -30,7 +32,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -44,7 +46,7 @@ def axes(view):
     out = []
     for o in DV.source_shapes(view):
         try:
-            faces = o.Shape.Faces
+            faces = DA.shown_shape(o).Faces
         except Exception:
             continue
         for f in faces:
@@ -123,7 +125,7 @@ def centerline_on_face(view, g, over=None):
         if (abs(s.x - a.x) < 1e-3 and abs(s.y - a.y) < 1e-3 and abs(e.x - b.x) < 1e-3 and abs(e.y - b.y) < 1e-3) or \
                 (abs(s.x - b.x) < 1e-3 and abs(s.y - b.y) < 1e-3 and abs(e.x - a.x) < 1e-3 and abs(e.y - a.y) < 1e-3):
             return ""
-    tag = DA._styled(view, view.makeCosmeticLine(a, b))
+    tag = DA._styled(view, cosmeticsafe.line(view, a, b))
     DA._keep(view, "SWCenterlines", [tag])
     return tag
 
@@ -133,13 +135,16 @@ def face_click(panel, p):
     from . import drawannot as DA, drawviews as DV
     if panel.auto.isChecked() or panel.first is not None:
         return None                                 # Select View, or the second of two edges: as before
-    view = DV.view_at(panel.page, p)
+    view = DV.any_view_at(panel.page, p)
     if view is None:
         return None
     g = DV.to_geometry(view, p)
     k = DV.view_scale(view)
-    if DA.line_at(view, g, 2.0 / k) is not None:
-        return None                                 # on an edge: the two-edge centerline
+    hit = DA.line_at(view, g, 2.0 / k)
+    if hit is not None and not any((hit[1] - s).Length < 1e-3 and (hit[2] - e).Length < 1e-3 or
+                                   (hit[1] - e).Length < 1e-3 and (hit[2] - s).Length < 1e-3
+                                   for s, e in DA._centerline_ends(view)):
+        return None                                 # on an edge (not on a centerline): the two-edge centerline
     with DA.quiet_view(view):
         tag = centerline_on_face(view, App.Vector(g[0], g[1], 0))
     if tag is None:

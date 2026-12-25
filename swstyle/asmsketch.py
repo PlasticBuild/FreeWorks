@@ -81,6 +81,8 @@ def make(asm, obj, sub):
             sk.Support = [(obj, sub)]
         sk.MapMode = "FlatFace"
         doc.recompute()
+        from . import asmcutsketch
+        asmcutsketch.store(asm)     # on a component with a cut: the part can change before the next cut is made
     except BaseException:
         try:
             doc.abortTransaction()
@@ -125,7 +127,7 @@ class _Pick:
         lab = QtWidgets.QLabel("Select a plane on which to create a sketch for the entity.")
         lab.setWordWrap(True)
         lay.addWidget(lab)
-        Gui.Selection.addObserver(self)
+        Gui.Selection.addObserver(self, 0)      # 0: the pick as the assembly sees it, not as the part's own file does
         PICKING.append(self)
 
     def addSelection(self, doc, obj, sub, pnt):

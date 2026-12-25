@@ -14,10 +14,11 @@ stay), and on release:
   (drawedgefollow's SWEdgeLink, so it follows the model, and a dangling one is no longer dangling);
 - anywhere else: the end stays where it was dropped and is no longer attached to an edge.
 One undo step ("Move Leader") puts it back. A short click (under DRAG_PX) is left as a click: it selects as before.
+A balloon's leader end is dropped on a component, whose item number it gets then (drawballoonfollow); elsewhere it goes back.
 Surface finish, weld, geometric tolerance and datum target symbols are taken too when drawsymleader's switch is on
 (their leader end is kept in their PM settings: see drawsymleader.py).
 
-Off by default until the PC check passes: Preferences parameter "LeaderEndDrag" (Mod/FreeWorks/Drawings) = True,
+On by default. Switch: Preferences parameter "LeaderEndDrag" (Mod/FreeWorks/Drawings) = True,
 read live. install() (drawannot calls it when it loads) registers a sheet mouse filter (events.register).
 """
 
@@ -27,7 +28,7 @@ import FreeCAD as App
 
 PARAM_GROUP = "User parameter:BaseApp/Preferences/Mod/FreeWorks/Drawings"
 PARAM = "LeaderEndDrag"
-KINDS = ("Note", "DatumFeature")
+KINDS = ("Note", "DatumFeature", "Balloon")
 GRAB_MM = 1.5              # sheet mm: how near the leader end a press takes it
 DRAG_PX = 4                # pixels: less than this is a click
 
@@ -45,12 +46,15 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
 
 def tip_of(s):
+    if getattr(s, "SWAnnotation", "") == "Balloon":
+        from . import drawannot
+        return drawannot.balloon_tip(s)
     t = getattr(s, "SWTip", None)
     return (t.x, t.y) if t is not None and t.z >= 0 else None
 
@@ -88,14 +92,20 @@ def redraw(DA, s):
 
 
 def set_tip(DA, s, p):
+    if getattr(s, "SWAnnotation", "") == "Balloon":
+        from . import drawballoonfollow
+        return drawballoonfollow.draw_to(s, p)
     s.SWTip = App.Vector(p[0], p[1], 0)
     redraw(DA, s)
 
 
 def drop(DA, s, p, view=None, edge=None):
     """The leader end dropped at sheet point p; on view's edge index edge when given: snapped to it and linked.
-    Returns "attached" or "free"."""
+    Returns "attached", "free", or "back" for a balloon that wasn't dropped on a component."""
     from . import drawedgefollow as EF
+    if getattr(s, "SWAnnotation", "") == "Balloon":
+        from . import drawballoonfollow
+        return "attached" if drawballoonfollow.drop(s, p) else "back"
     if view is not None and edge is not None:
         import Part
         from . import drawviews as DV, drawings as D
@@ -107,6 +117,7 @@ def drop(DA, s, p, view=None, edge=None):
         set_tip(DA, s, (x0 + near.x * k, y0 + near.y * k))
         d = EF.describe(e, (near.x, near.y))
         d.update({"view": view.Name, "k": k})
+        d.update(EF.line_of(view, "Edge%d" % int(edge)))
         if EF.LINK not in s.PropertiesList:
             s.addProperty("App::PropertyString", EF.LINK, "FreeCAD", "the model edge the symbol is attached to")
             try:
@@ -191,10 +202,15 @@ class _Drag:
                             break
                     how = drop(self.DA, s, p, *(target or (None, None)))
                     s.X, s.Y = held[2], held[3]      # the text stays where it was
+                    if how == "back":
+                        s.Document.abortTransaction()
                 finally:
                     s.Document.commitTransaction()
                 s.Document.recompute()
-                _status("Leader attached to the edge." if how == "attached" else "Leader end moved.")
+                balloon = getattr(s, "SWAnnotation", "") == "Balloon"
+                _status("Drop the balloon's leader on a part in its view." if how == "back" else
+                        "Balloon attached to the part." if balloon else
+                        "Leader attached to the edge." if how == "attached" else "Leader end moved.")
                 return True
         except Exception as error:
             _fw_log("drawleaderdrag", error)

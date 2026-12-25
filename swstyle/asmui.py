@@ -274,15 +274,18 @@ def activate_opened(doc):
             return
     except Exception:
         pass
-    activate(asm)
+    from . import cleanopen
+    with cleanopen.none_changed():      # FreeCAD computes a subassembly's components again for it: no edit of a file
+        activate(asm)
 
 
 def _free():
     """No panel open, or an assembly PropertyManager the next command may close."""
     if not Gui.Control.activeDialog():
         return True
-    from . import asmpm
-    return asmpm.OPEN is not None
+    from . import asmpm, featureflow
+    # (the last page can be remembered though it is gone, and the open panel is a sketch's: featureflow closes that)
+    return asmpm.OPEN is not None and featureflow.editing_sketch() is None
 
 
 def start_insert(begin=False):
@@ -572,6 +575,24 @@ def _tree():
         return None
 
 
+def _rows_objects(model, doc):
+    """[(row, its object)] of FreeCAD's tree; None for the rows of other documents than doc and under its parts."""
+    from . import fmtree
+
+    def walk(parent, home, depth):
+        for row in range(model.rowCount(parent)):
+            index = model.index(row, 0, parent)
+            obj = home.getObject(fmtree.row_name(index)) if home is not None and fmtree.row_name(index) else None
+            yield index, obj if obj is not None and obj.Document is doc else None
+            if depth < 6 and model.rowCount(index):
+                if depth == 0:
+                    down = doc if plain(index.data(Qt.DisplayRole)) == doc.Label else None
+                else:
+                    down = fmtree.rows_home(obj) if obj is not None else None
+                yield from walk(index, down, depth + 1)
+    yield from walk(QtCore.QModelIndex(), None, 0)
+
+
 def _rows(model, parent=QtCore.QModelIndex(), depth=0):
     for row in range(model.rowCount(parent)):
         index = model.index(row, 0, parent)
@@ -685,6 +706,21 @@ def wanted_texts(asm):
 EDIT_BLUE = "#0a64d8"      # SolidWorks' blue for the component being edited in context
 ORIGIN_ROLE_NAMES = {"XZ_Plane": "Front Plane", "XY_Plane": "Top Plane", "YZ_Plane": "Right Plane",
                      "X_Axis": "X-axis", "Y_Axis": "Y-axis", "Z_Axis": "Z-axis", "Origin": "Origin"}
+
+
+def sub_origin_name(obj):
+    """"Front Plane" for the plane, axis or Origin of a subassembly that FreeCAD calls "Front Plane001" here; None for
+    anything else."""
+    try:
+        if obj.TypeId not in ("App::Origin", "App::Plane", "App::Line", "App::Point"):
+            return None
+        origin = obj if obj.TypeId == "App::Origin" else next((p for p in obj.InList if p.TypeId == "App::Origin"), None)
+        if origin is None or not any(ac.is_subassembly(p) for p in origin.InList):
+            return None
+        return "Origin" if obj is origin else ORIGIN_ROLE_NAMES.get(getattr(obj, "Role", ""))
+    except Exception as _fw_err:
+        _fw_log("asmui.py:sub origin name", _fw_err)
+        return None
 
 
 def _sub_mate_text(joint):
@@ -802,11 +838,14 @@ def apply_tree():
     n = 0
     _applying = True
     try:
-        for index in _rows(model):
+        for index, obj in _rows_objects(model, asm.Document):
             text = index.data(Qt.DisplayRole)
             if not text:
                 continue
-            target = by_text.get(text) or by_text.get(plain(text))
+            if obj is not None and obj.Label in want:       # its own text, never that of a row with the same name
+                target = want[obj.Label]
+            else:
+                target = by_text.get(text) or by_text.get(plain(text))
             if target is not None and text != target:
                 model.setData(index, target, Qt.DisplayRole)
                 n += 1
@@ -1040,6 +1079,8 @@ class _DragStart(QtCore.QObject):
                 if event.button() == Qt.LeftButton and _dragging_assembly():
                     _symmetric_now()        # pkg304: before FreeCAD's last solve of the drag (same Undo step)
                     _patterns_now()         # pkg305: pattern instances with their seed, in the drag's Undo step
+                    from . import asmisland
+                    asmisland.let_go()
                 if _TREE_HELD:
                     QtCore.QTimer.singleShot(0, lambda: _tree_hold(False))
                 try:
@@ -1511,6 +1552,44 @@ def _dragging_assembly():
 _drag_start = None
 
 
+_hidden = []        # components that were just hidden or suppressed
+
+
+def _left_view(obj):
+    """A component that is hidden or suppressed (also by Undo and Redo) is no longer selected, as in
+    SolidWorks: FreeCAD draws a selected object on top even when it is hidden, so it stayed there in
+    blue with its move arrows. A hidden component can still be picked in the tree: the picture shown
+    while the pointer is on its row goes away with the click, and that is no hiding."""
+    try:
+        if obj.Visibility or not Gui.Selection.hasSelection() or not (
+                obj.isDerivedFrom("App::Link") or obj.isDerivedFrom("Assembly::AssemblyLink")):    # a part, a subassembly
+            return
+        from . import asmfmoptions
+        if asmfmoptions.HOVER.ending:
+            return
+    except Exception as _fw_err:
+        _fw_log("asmui.py:_left_view", _fw_err)
+        return
+    if not _hidden:
+        QtCore.QTimer.singleShot(0, _unpick_hidden)
+    _hidden.append(obj)
+
+
+def _unpick_hidden():
+    gone, _hidden[:] = list(_hidden), []
+    try:
+        if Gui.Control.activeDialog():      # a page keeps its own picks
+            return
+        gone = {(o.Document.Name, o.Name) for o in gone if not o.Visibility}
+        for picked in Gui.Selection.getSelectionEx("", 0):
+            for sub in picked.SubElementNames or ("",):
+                path = picked.Object.getSubObjectList(sub) if sub else [picked.Object]
+                if any((o.Document.Name, o.Name) in gone for o in path):
+                    Gui.Selection.removeSelection(picked.DocumentName, picked.ObjectName, sub)
+    except Exception as _fw_err:            # a component deleted meanwhile
+        _fw_log("asmui.py:_unpick_hidden", _fw_err)
+
+
 class _Observer:
     def __init__(self):
         self.timer = QtCore.QTimer()
@@ -1551,12 +1630,17 @@ class _Observer:
     def slotChangedObject(self, obj, prop):
         if prop in ("Label", "Placement", "Reference1", "Reference2", "JointType", "ObjectToGround", "Group"):
             self.soon()
+        elif prop == "Visibility":
+            _left_view(obj)
 
     def slotRecomputedDocument(self, doc):
         self.soon()
 
     def slotActivateDocument(self, doc):
         self.soon()
+
+    def slotRelabelDocument(self, doc):
+        self.soon()             # Save and Save As give the assembly its file's name: the top row shows it
 
 
 class _GuiObserver:
@@ -1584,7 +1668,7 @@ def assembly_layout(model, doc):
     if doc_index is None:
         return False
     kids = model._children(doc_index)
-    asm_index = next((i for i in kids if fmtree._object(doc, i.data(Qt.DisplayRole)) is asm), None)
+    asm_index = next((i for i in kids if fmtree.row_object(i, doc) is asm), None)
     if asm_index is None:
         return False
     # the assembly's row stands for the document, as SolidWorks' top row
@@ -1592,7 +1676,7 @@ def assembly_layout(model, doc):
     model.by_id.setdefault(asm_index.internalId(), []).append(part)
     for name, _draw, tip in fmtree.VIRTUAL:
         part.add(fmtree.Node(text=name, icon=model.icons[name], tip=tip))
-    rows = [(i, fmtree._object(doc, plain(i.data(Qt.DisplayRole)))) for i in model._children(asm_index)]
+    rows = [(i, fmtree.row_object(i, doc)) for i in model._children(asm_index)]
     rows += _stray_components(asm, kids, rows, doc)
     # SolidWorks' Tables folder (after Annotations) holds the assembly's Bill of Materials
     from . import asmbom
@@ -1606,7 +1690,7 @@ def assembly_layout(model, doc):
     origin = next(((i, o) for i, o in rows if o is not None and o.TypeId == fmtree.ORIGIN), None)
     if origin is not None:
         roles = {f.Name: getattr(f, "Role", "") for f in getattr(origin[1], "OriginFeatures", None) or []}
-        okids = [(i, fmtree._object(doc, i.data(Qt.DisplayRole))) for i in model._children(origin[0])]
+        okids = [(i, fmtree.row_object(i, doc)) for i in model._children(origin[0])]
         planes = {roles.get(o.Name): i for i, o in okids if o is not None and roles.get(o.Name) in fmtree.PLANES}
         for role in fmtree.PLANES:
             if role in planes:
@@ -1663,7 +1747,7 @@ def _stray_components(asm, kids, rows, doc):
         return []
     out = []
     for i in kids:
-        o = fmtree._object(doc, plain(i.data(Qt.DisplayRole)))
+        o = fmtree.row_object(i, doc)
         if o is not None and o.Name in want:
             out.append((i, o))
     return out
@@ -1672,7 +1756,8 @@ def _stray_components(asm, kids, rows, doc):
 def _has_rows(comp):
     """The component's part shows rows of its own under it (a Body's features), once opened."""
     try:
-        target = comp.getLinkedObject(True)
+        from . import asmfeature
+        target = asmfeature.source(comp.getLinkedObject(True))
         vo = getattr(target, "ViewObject", None)
         return bool(vo.claimChildren()) if vo is not None else bool(target.OutList)
     except Exception:
@@ -1687,7 +1772,7 @@ def _component_mates(model, part, doc, asm, mates_rows):
     while todo:
         i = todo.pop()
         for k in model._children(i):
-            o = fmtree._object(doc, plain(k.data(Qt.DisplayRole)))
+            o = fmtree.row_object(k, doc)
             if o is None:
                 continue
             if ac.mate_type(o) and hasattr(o, "Reference1"):
@@ -1779,11 +1864,11 @@ def lay_out_subassembly(model, parent, index, doc, comp):
     in that folder too; a flexible one's are the mates solved here."""
     from . import fmtree
     node = model._mirror(parent, index, doc, deep=False)
-    rows = [(i, fmtree._object(doc, plain(i.data(Qt.DisplayRole)))) for i in model._children(index)]
+    rows = [(i, fmtree.row_object(i, doc)) for i in model._children(index)]
     origin = next(((i, o) for i, o in rows if o is not None and o.TypeId == fmtree.ORIGIN), None)
     if origin is not None:
         roles = {f.Name: getattr(f, "Role", "") for f in getattr(origin[1], "OriginFeatures", None) or []}
-        okids = [(i, fmtree._object(doc, i.data(Qt.DisplayRole))) for i in model._children(origin[0])]
+        okids = [(i, fmtree.row_object(i, doc)) for i in model._children(origin[0])]
         planes = {roles.get(o.Name): i for i, o in okids if o is not None and roles.get(o.Name) in fmtree.PLANES}
         for role in fmtree.PLANES:          # SolidWorks' names, not FreeCAD's copies ("Top Plane001")
             if role in planes:
@@ -1833,6 +1918,7 @@ def _rigid_mates(node, comp):
                                   tip="The mates of %s (edit them in the subassembly)" % comp.Label))
     for j in joints:
         folder.add(fmtree.Node(text=ac.mate_text(j), icon=icon(j), tip="A mate of %s" % sub.Document.Label))
+    _MATES_IN[folder] = sub         # a right click has the folder rows' menu, as "Mates in ..." under a component
     return folder
 
 
@@ -2065,7 +2151,8 @@ def _patch_joint_edit():
     FreeCAD's joint panel."""
     import JointObject
     cls = JointObject.ViewProviderJoint
-    if getattr(cls, "_fw_mate", False):
+    from . import fcupdate
+    if getattr(cls, "_fw_mate", False) or not fcupdate.fits("Double-click on a mate opens the Mate page"):
         return
     original = cls.doubleClicked
 
@@ -2127,8 +2214,12 @@ def _patch_joint_create():
             return
         return original(index)
 
-    CommandCreateJoint.activateJoint = activateJoint
+    from . import fcupdate
+    if fcupdate.fits("FreeCAD's joint buttons open the Mate page"):
+        CommandCreateJoint.activateJoint = activateJoint
     CommandCreateJoint._fw_mate = True
+    if not fcupdate.fits("FreeCAD's joint panel leaves the parts solid"):
+        return
     task = JointObject.TaskAssemblyCreateJoint
     isolate = task.updateIsolation
 
@@ -2218,6 +2309,8 @@ def register():
     asmrefopts.install()        # System Options' assembly rows (External References, Colors, Messages, Toolbox)
     from . import asminsert
     asminsert.install_bom_filter()
+    from . import asmcomp
+    asmcomp.watch_inside()              # suppressed in a subassembly's file: out of the assemblies that use it
     try:
         from . import configs
         configs.install()
@@ -2266,6 +2359,13 @@ def register():
         asmgen.install()               # tree answers kept till the document changes; no tree paints mid-rebuild
     except Exception as error:
         App.Console.PrintLog("FreeCAD: assembly change count: %s\n" % error)
+    try:
+        from . import asmundo
+        asmundo.install()              # Undo and Redo with subassemblies: FreeCAD closed, or parts did not come back
+        from . import stepsheets
+        stepsheets.install()           # Undo of a step that made and deleted a table: FreeCAD closed
+    except Exception as error:
+        App.Console.PrintLog("FreeCAD: undo with subassemblies: %s\n" % error)
     try:
         from . import asmloadprogress
         asmloadprogress.install()      # large assembly open: stages and time, as SolidWorks

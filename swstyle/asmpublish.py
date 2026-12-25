@@ -93,8 +93,6 @@ def publish(asm, comps, sublink):
             ac.fix(src, link)          # an envelope holds the place of its source
         out.append(link)
     src.Document.recompute()
-    if src.Document.FileName:
-        src.Document.save()
     asmreorg._resync(sublink)
     asm.Document.recompute()
     return out
@@ -121,8 +119,6 @@ def update(asm, sublink):
             moved += 1
     if moved:
         src.Document.recompute()
-        if src.Document.FileName:
-            src.Document.save()
         asmreorg._resync(sublink)
         asm.Document.recompute()
     return moved
@@ -175,11 +171,11 @@ class EnvelopePublisherPanel:
         lay.addStretch(1)
         self.form = form
         self.by_box.clicked.connect(self.select_by_box)
-        for sel in Gui.Selection.getSelectionEx(self.doc.Name):
+        for sel in Gui.Selection.getSelectionEx(self.doc.Name, 0):
             for sub in (sel.SubElementNames or ("",)):
                 self._add(sel.Object, sub)
         self._show()
-        Gui.Selection.addObserver(self)
+        Gui.Selection.addObserver(self, 0)      # 0: the pick as the assembly sees it, not as the part's own file does
         OPEN.append(self)
 
     def sublink(self):
@@ -427,11 +423,11 @@ class AssetPublisherPanel:
         lay.addStretch(1)
         self.form = form
         self.add_ref.clicked.connect(self._mate_reference)
-        for sel in Gui.Selection.getSelectionEx(doc.Name):
+        for sel in Gui.Selection.getSelectionEx(doc.Name, 0):
             for sub in (sel.SubElementNames or ("",)):
                 self._add(sel.Object, sub)
         self._show()
-        Gui.Selection.addObserver(self)
+        Gui.Selection.addObserver(self, 0)      # 0: the pick as the assembly sees it, not as the part's own file does
         OPEN.append(self)
 
     def _mate_reference(self):
@@ -452,7 +448,7 @@ class AssetPublisherPanel:
 
     def _add(self, obj, sub):
         from . import refplane
-        obj, sub = refplane.resolve(obj, sub or "")
+        obj, sub = refplane.resolve_placed(obj, sub or "")
         ok = False
         if sub:
             try:

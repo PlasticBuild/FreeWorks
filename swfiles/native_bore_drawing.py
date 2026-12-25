@@ -6,7 +6,7 @@ from math import isfinite
 from pathlib import Path, PureWindowsPath
 from struct import pack, unpack_from
 
-from . import native_patterned_drawing as drawing
+from . import fcsheets, native_patterned_drawing as drawing
 from .native_drawing_copy_refs import _path
 from .native_patterned_drawing import declaration, near, require, unique
 
@@ -137,7 +137,7 @@ def open_drawing(path, model, data):
         page = doc.addObject("TechDraw::DrawPage", "Sheet")
         page.Label, page.Scale = data.sheet, data.sheet_scale
         template = doc.addObject("TechDraw::DrawSVGTemplate", "DrawingTemplate")
-        template.Template = str(Path(App.getResourceDir()) / "Mod/TechDraw/Templates/ISO/A4_Landscape_blank.svg")
+        template.Template = fcsheets.stock("ISO/A4_Landscape_blank.svg")
         page.Template = template
         view = doc.addObject("TechDraw::DrawViewPart", "FrontView")
         view.Label, view.Source = data.view, [body]

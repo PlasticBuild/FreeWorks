@@ -185,6 +185,8 @@ def page(data):
 
 
 def publish(doc, path):
+    from . import exportguard
+    exportguard.require([o for _name, o, _shape in items(doc)])
     data = model(doc)
     if data is None:
         return None
@@ -197,6 +199,9 @@ def start(doc=None, path=None, opener=None):
     """Save As (.html) next to the document, then open it as eDrawings opens its file."""
     doc = doc or App.ActiveDocument
     if doc is None:
+        return None
+    from . import exportguard
+    if exportguard.blocked("Publish to 3D Viewer", [o for _name, o, _shape in items(doc)]):
         return None
     if not path:
         base = os.path.splitext(doc.FileName)[0] if doc.FileName else os.path.join(os.path.expanduser("~"), doc.Label)

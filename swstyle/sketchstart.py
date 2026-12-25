@@ -14,7 +14,7 @@ A new sketch left with nothing in it is not kept, as in SolidWorks: when its edi
 Sketch, the red X, Esc) and it has no geometry, no external references, no relations and nothing
 built on it, it is deleted in its own undo step.
 """
-from . import editobj
+from . import editobj, viewpixel
 
 _FW_SEEN = set()
 
@@ -27,6 +27,8 @@ def _fw_log(site, err):
             __import__("FreeCAD").Console.PrintLog("FreeCAD %s: %s\n" % (site, err))
     except Exception:
         return
+
+import re
 
 import FreeCAD as App
 import FreeCADGui as Gui
@@ -130,8 +132,8 @@ def draw_enabled(native):
     try:
         if Gui.Control.activeDialog():
             return False
-        gdoc = Gui.ActiveDocument
-        return gdoc is not None and gdoc.getInEdit() is None
+        from . import asmincontext
+        return asmincontext.at_rest()
     except Exception as _fw_err:
         _fw_log("sketchstart.py:119", _fw_err)
         return False
@@ -141,8 +143,9 @@ def run_draw(native):
     """Line, Rectangle... with no sketch open. Returns True when handled here."""
     if not draw_enabled(native):
         return False
+    from . import asmincontext
     try:
-        selection = Gui.Selection.getSelectionEx()
+        selection = asmincontext.picks()
     except Exception:
         selection = []
     if selection:
@@ -160,7 +163,28 @@ def run_draw(native):
     body = _body()
     if body is None:
         return False
+    asmincontext.begin()
     Gui.Control.showDialog(PlanePicker(body, message=DRAW_MESSAGE, tool=native))
+    return True
+
+
+def _no_profile(native, selection):
+    """Extrude and Revolve with only round faces or edges of a solid picked: they are no profile.
+    FreeCAD takes them all the same: a round face extruded leaves only that face's own solid of the
+    whole part, or cuts nothing but the part in two, and drawing one turned about an axis never ends."""
+    if native not in ("PartDesign_Pad", "PartDesign_Pocket", "PartDesign_Revolution", "PartDesign_Groove"):
+        return False
+    for entry in selection:
+        subs = [s for s in entry.SubElementNames if s]
+        if not subs or entry.Object.isDerivedFrom("Sketcher::SketchObject") or \
+                any(not s.startswith(("Face", "Edge")) or (s.startswith("Face") and _is_flat(entry.Object, s))
+                    for s in subs):
+            return False
+        try:
+            if not entry.Object.Shape.Solids:
+                return False
+        except Exception:
+            return False
     return True
 
 
@@ -174,10 +198,10 @@ def run_feature(native):
     try:
         if Gui.Control.activeDialog():
             return False
-        gdoc = Gui.ActiveDocument
-        if gdoc is None or gdoc.getInEdit() is not None:
+        from . import asmincontext
+        if not asmincontext.at_rest():
             return False
-        selection = Gui.Selection.getSelectionEx()
+        selection = asmincontext.picks()
     except Exception:
         return False
     if selection:
@@ -192,11 +216,18 @@ def run_feature(native):
                 ((obj.TypeId in PLANES and not sub) or (sub.startswith("Face") and _is_flat(obj, sub))):
             _sketch_on(obj, sub, feature=native)
             return True
-        return False
+        if not _no_profile(native, selection):
+            return False
+        from . import sketchedge
+        if sketchedge.run(feature=native):
+            return True                         # one edge: the sketch is drawn on a plane normal to it
     body = _body()
     if body is None:
         return False
+    if selection:
+        Gui.Selection.clearSelection()          # as with nothing picked: the page asks for a plane or a flat face
     title, icon = FEATURES[native]
+    asmincontext.begin()
     Gui.Control.showDialog(PlanePicker(body, title=title, icon=icon, message=FEATURE_MESSAGE, feature=native))
     return True
 
@@ -215,9 +246,13 @@ def _feature_on(sketch, feature):
     Gui.Selection.clearSelection()
     if not _live(doc, name, sketch) or not _free(doc):
         return
-    Gui.Selection.addSelection(doc.Name, name)
+    from . import asmincontext
+    asmincontext.pick(sketch)
     picked = Gui.Selection.getSelection()
     if len(picked) == 1 and picked[0] is sketch and _live(doc, name, sketch) and _free(doc):
+        asmincontext.begin()
+        from . import editrescue
+        editrescue.arm()
         Gui.runCommand(feature, 0)
 
 
@@ -253,7 +288,8 @@ def _edit_existing(obj, tool):
         return
     Gui.Selection.clearSelection()
     if _live(doc, name, obj) and _free(doc):
-        Gui.ActiveDocument.setEdit(name)
+        from . import asmincontext
+        asmincontext.open_page(obj)
         if _live(doc, name, obj):
             _after_edit(obj, tool)
 
@@ -266,6 +302,11 @@ def _sketch_on(obj, sub, tool=None, feature=None):
     Gui.Selection.clearSelection()
     if not _live(doc, name, obj) or not _free(doc):
         return
+    from . import asmincontext, editrescue
+    if doc is not App.ActiveDocument:
+        sketch = asmincontext.new_sketch(obj, sub)
+        _after_edit(sketch, tool, feature)
+        return
     if sub:
         Gui.Selection.addSelection(doc.Name, name, sub)
     else:
@@ -273,6 +314,7 @@ def _sketch_on(obj, sub, tool=None, feature=None):
     if not _live(doc, name, obj) or not _free(doc):
         return
     before = {o.Name for o in doc.Objects if o.TypeId == SKETCH} if tool or feature else None
+    editrescue.arm()
     Gui.runCommand(NATIVE, 0)
     if before is not None and _live(doc, name, obj):
         made = [o for o in doc.Objects if o.TypeId == SKETCH and o.Name not in before]
@@ -290,6 +332,10 @@ def run(native):
             return True
     except Exception as error:
         App.Console.PrintLog("FreeCAD: in-context sketch: %s\n" % error)
+    from . import asmincontext
+    if asmincontext._front() is not None:
+        _run_in_part()
+        return True
     try:
         if Gui.Control.activeDialog():
             return False
@@ -297,6 +343,9 @@ def run(native):
         if gdoc is not None and gdoc.getInEdit() is not None:
             return False
         if Gui.Selection.getSelectionEx():
+            from . import sketchedge
+            if sketchedge.run():
+                return True         # an edge: a plane normal to it at its end, and the sketch on that
             if not _only_curved_faces():
                 return False  # Something picked first: FreeCAD starts on it directly.
             # A curved face picked first: SolidWorks keeps the Edit Sketch box open and waits
@@ -310,6 +359,30 @@ def run(native):
     panel = PlanePicker(body, message=sketch_message())
     Gui.Control.showDialog(panel)
     return True
+
+
+def _run_in_part():
+    """Sketch while a part is edited in the assembly in front. FreeCAD's own command is not for there
+    (asmincontext.new_sketch)."""
+    from . import asmincontext
+    if Gui.Control.activeDialog() or not asmincontext.at_rest():
+        return
+    selection = asmincontext.picks()
+    if selection:
+        obj, subs = selection[-1].Object, [s for s in selection[-1].SubElementNames if s]
+        sub = subs[-1] if subs else ""
+        if obj.TypeId == SKETCH and not sub.startswith("Face"):
+            _edit_existing(obj, None)
+            return
+        if (obj.TypeId in PLANES and not sub) or (sub.startswith("Face") and _is_flat(obj, sub)):
+            _sketch_on(obj, sub)
+            return
+        from . import sketchedge
+        if sub.startswith("Edge") and sketchedge.run():
+            return              # an edge: a plane normal to it at its end, and the sketch on that
+    Gui.Selection.clearSelection()
+    asmincontext.begin()
+    Gui.Control.showDialog(PlanePicker(asmincontext._front()[2], message=sketch_message()))
 
 
 def _only_curved_faces():
@@ -363,6 +436,10 @@ def view3d():
 
 def _body():
     """The active body; the only body is made active, a part with none gets one."""
+    from . import asmincontext
+    ctx = asmincontext._front()
+    if ctx is not None:
+        return ctx[2]
     doc = App.ActiveDocument
     view = view3d()
     try:
@@ -381,7 +458,13 @@ def _body():
             _fw_log("sketchstart.py:312", _fw_err)
         return bodies[0]
     if not bodies:
+        solids = _imported(doc)
+        if len(solids) == 1:
+            return _take(doc, solids[0])
         gui = Gui.ActiveDocument
+        from swfiles import asmpicture
+        if asmpicture.shown(doc):
+            Gui.Selection.clearSelection()      # the picture of a missing part can't be the base of the new body
         Gui.runCommand("PartDesign_Body", 0)
         try:
             if doc is not App.ActiveDocument or gui is not Gui.ActiveDocument:
@@ -395,6 +478,13 @@ def _body():
             _fw_log("sketchstart.py:322", _fw_err)
             return None
     return None  # Several bodies and none active: let FreeCAD ask.
+
+
+def _flat_at(obj, path):
+    try:
+        return obj.getSubObject(path).findPlane() is not None
+    except Exception:
+        return False            # no face
 
 
 def _is_flat(obj, sub):
@@ -418,14 +508,15 @@ _FRESH_BODIES = {}       # (document, name) -> original document, body and initi
 
 
 def _live(doc, name, obj):
-    return (doc is not None and obj is not None and App.ActiveDocument is doc
+    from . import asmincontext
+    return (doc is not None and obj is not None and asmincontext.in_front(doc)
             and any(item is doc for item in App.listDocuments().values())
             and doc.getObject(name) is obj and obj.Document is doc)
 
 
 def _free(doc):
-    gui = Gui.ActiveDocument
-    return (gui is not None and Gui.getDocument(doc.Name) is gui and gui.getInEdit() is None
+    from . import asmincontext
+    return (asmincontext.in_front(doc) and asmincontext.at_rest()
             and not Gui.Control.activeDialog() and not QtCore.QCoreApplication.closingDown()
             and QtWidgets.QApplication.activeModalWidget() is None
             and not getattr(doc, "Recomputing", False) and not getattr(doc, "Restoring", False))
@@ -518,6 +609,9 @@ def _remember_body(doc, body):
 
 def _drop_after_cancel(doc_name, name, original):
     key = (doc_name, name)
+    if _TAKEN.get(key) is original:
+        _give_back(original)
+        return
     entry = _FRESH_BODIES.get(key)
     if entry is None or entry[1] is not original:
         return
@@ -531,7 +625,8 @@ def _retire_body(entry, name):
         return (now is not None and now[0] == mark[0] and len(now[1]) == len(mark[1])
                 and all(a is b and old == new for (a, old), (b, new) in zip(mark[1], now[1])))
 
-    if not _remove_owned(doc, name, body, "Delete empty body", eligible):
+    if not _taken_back(doc, name, body, None, eligible, (NEW_BODY,)) and \
+            not _remove_owned(doc, name, body, "Delete empty body", eligible):
         _fw_log("sketchstart.py:body-kept", "Could not establish exclusive ownership of an empty body")
 
 
@@ -553,14 +648,22 @@ def _new_sketch(sketch):
         return None
 
 
-def discard(record, positions=False):
-    """The caller must own this particular sketch. Only explicit wizard Cancel may discard points."""
+AUTO_REFS = "FreeWorksAutoRefs"     # fwsketch.references' list of the references it added itself
+
+
+def discard(record, positions=False, under=None):
+    """The caller must own this particular sketch. Only explicit wizard Cancel may discard points.
+    under: the Undo steps below the one the sketch was made in, to take that one back when nothing came after it."""
     if record is None:
         return False
     doc, name, sketch, mark, body, body_entry = record
 
     def eligible():
-        if sketch.TypeId != SKETCH or _mark(sketch) != mark:
+        now = _mark(sketch)
+        if positions and now is not None and mark is not None:
+            # placing a hole at an edge or a center notes the reference it added (fwsketch.references)
+            now = (now[0], tuple(p for p in now[1] if p in mark[1] or p != AUTO_REFS)) + now[2:]
+        if sketch.TypeId != SKETCH or now != mark:
             return False
         if body is None:
             if sketch.InList:
@@ -570,13 +673,15 @@ def discard(record, positions=False):
             return False
         if not positions:
             return _blank(sketch)
-        # Never remove profiles, external references or a sketch picture as hole positions.
+        # Never remove profiles, external references or a sketch picture as hole positions. A reference that
+        # only holds a position (the rim of the round face clicked at its center) goes with the positions.
         import Part
-        return (not sketch.ExternalGeometry and all(isinstance(g, Part.Point) for g in sketch.Geometry)
+        return (_holds_positions_only(sketch) and all(isinstance(g, Part.Point) for g in sketch.Geometry)
                 and not _has_picture(sketch))
 
-    if not _remove_owned(doc, name, sketch, "Discard hole positions" if positions else "Delete empty sketch",
-                         eligible):
+    if not (under is not None and _taken_back(doc, name, sketch, under, eligible)) and \
+            not _remove_owned(doc, name, sketch, "Discard hole positions" if positions else "Delete empty sketch",
+                              eligible):
         return False
     if body_entry is not None and body_entry[1] is body and doc is App.ActiveDocument:
         try:
@@ -584,6 +689,29 @@ def discard(record, positions=False):
         except Exception as error:
             _fw_log("sketchstart.py:after-sketch", error)
     return True
+
+
+NEW_BODY = "Add a Body"     # FreeCAD's name for the step
+
+
+def _taken_back(doc, name, obj, under, eligible, steps=None):
+    """The step obj was made in is the last one: undone, so that nothing of it stays on the Undo list."""
+    try:
+        from . import sketchexit
+        return (_live(doc, name, obj) and _free(doc) and bool(eligible())
+                and sketchexit.undo_new(doc, name, steps or sketchexit.CREATED_BY, under))
+    except Exception as error:
+        _fw_log("sketchstart.py:taken-back", error)
+        return False
+
+
+def _holds_positions_only(sketch):
+    """True when every external reference of the sketch is used by a relation of its points."""
+    count = sum(len(subs) for _obj, subs in sketch.ExternalGeometry)
+    if not count:
+        return True
+    used = {index for c in sketch.Constraints for index in (c.First, c.Second, c.Third)}
+    return all(-3 - k in used for k in range(count))
 
 
 def _has_picture(sketch):
@@ -608,8 +736,10 @@ class _EmptySketches:
         self.resume = {}
         self.resets = {}
         self.positions = {}
+        self.under = {}         # the Undo steps there were as the sketch was made
 
     def _forget(self, key):
+        self.under.pop(key, None)
         self.fresh.pop(key, None)
         self.entries.pop(key, None)
         self.resume.pop(key, None)
@@ -621,6 +751,7 @@ class _EmptySketches:
         key = (obj.Document.Name, obj.Name)
         self._forget(key)
         self.fresh[key] = obj
+        self.under[key] = list(obj.Document.UndoNames)[1 if obj.Document.HasPendingTransaction else 0:]
 
         def expire():
             if self.fresh.get(key) is obj and key not in self.entries:
@@ -646,17 +777,25 @@ class _EmptySketches:
         self._forget(key)
         self.positions.pop(key, None)
         _FRESH_BODIES.pop(key, None)
+        _TAKEN.pop(key, None)
 
-    def _invalidate(self, doc):
+    def _invalidate(self, doc, but=None):
+        """but: the sketch that is open and stays known as new, with the feature that goes on with it."""
         name = getattr(doc, "Name", None)
         if name:
-            for index in (self.fresh, self.entries, self.resume, self.resets, self.positions, _FRESH_BODIES):
+            own = (self.fresh, self.entries, self.resume, self.under, self.positions)
+            for index in own + (self.resets, _FRESH_BODIES, _TAKEN):
                 for key in list(index):
-                    if key[0] == name:
+                    if key[0] == name and (key[1] != but or not any(index is d for d in own)):
                         index.pop(key, None)
 
     def slotDeletedDocument(self, doc):
         self._invalidate(doc)
+
+    def slotAbortTransaction(self, doc):
+        for key, body in list(_TAKEN.items()):
+            if key[0] == doc.Name:
+                given_up(body)
 
     def slotStartSaveDocument(self, doc, filename):
         self._invalidate(doc)
@@ -668,10 +807,14 @@ class _EmptySketches:
         self._invalidate(doc)
 
     def slotUndoDocument(self, doc):
-        self._invalidate(doc)
+        from . import sketchexit
+        if not sketchexit.undoing(doc):
+            # Ctrl+Z on a line of the new sketch: the sketch is still the same new one
+            sketch = sketchexit.sketch_in_edit()
+            here = sketch is not None and sketch.Document is doc and self.fresh.get((doc.Name, sketch.Name)) is sketch
+            self._invalidate(doc, sketch.Name if here else None)
 
-    def slotRedoDocument(self, doc):
-        self._invalidate(doc)
+    slotRedoDocument = slotUndoDocument
 
     def slotResetEdit(self, view_provider):
         try:
@@ -681,21 +824,25 @@ class _EmptySketches:
             return
         if self.fresh.get(key) is obj or key in self.resume:
             ticket = self.resets[key] = object()
-            QtCore.QTimer.singleShot(0, lambda: self._check(key, obj, ticket))
+            # one turn later than sketchexit, which takes FreeCAD's rebuild step off the Undo list
+            QtCore.QTimer.singleShot(0, lambda: QtCore.QTimer.singleShot(0, lambda: self._check(key, obj, ticket)))
 
     def _check(self, key, sketch, ticket):
         if self.resets.get(key) is not ticket:
             return
         entry = self.entries.get(key) if self.fresh.get(key) is sketch else None
-        resume = self.resume.get(key)
+        resume, under = self.resume.get(key), self.under.get(key)
         self._forget(key)
         try:
             doc = App.listDocuments().get(key[0])
             if not _live(doc, key[1], sketch) or not _free(doc):
                 return
             if _blank(sketch):
+                from . import sketchedge
+                if sketchedge.given_up(sketch):
+                    return              # the plane made with it went too
                 if entry is not None and entry[2] is sketch:
-                    discard(entry)
+                    discard(entry, under=under)
             elif resume is not None and resume[0] is sketch:
                 _feature_on(sketch, resume[1])
         except Exception as error:
@@ -729,6 +876,13 @@ def positions(sketch, release=False):
 
 
 _empty = None
+
+
+def left_blank(doc, name):
+    """The red X: a new sketch with nothing in it goes now, as it does a moment after Exit Sketch."""
+    key, sketch = (doc.Name, name), doc.getObject(name)
+    if _empty is not None and sketch is not None and key in _empty.resets and _blank(sketch):
+        _empty._check(key, sketch, _empty.resets[key])
 
 
 def install():
@@ -772,6 +926,112 @@ def sketch_message():
     return MESSAGE_SW
 
 
+# --------------------------------------------------------------------------- an imported part
+# SolidWorks: an imported solid is a body of the part, so a sketch, a boss or a cut goes on it at once. FreeCAD keeps
+# it beside the bodies: a picked face gave its box "Active Body Required", and with nothing picked an empty body was
+# made beside the solid, so a cut had nothing to cut. The solid becomes the body's base first, as for Fillet or Dome.
+_TAKEN = {}              # (document, body) names -> body made around an imported solid for a page that can be cancelled
+
+
+def _imported(doc, picked=False):
+    """The imported solids a sketch or a feature can go on: shown, plain, used by nothing. picked: those picked now,
+    also beside a body. Else none in a part that has a body with something in it, a weldment or an assembly."""
+    from . import solidbody
+    try:
+        if any(o.TypeId.startswith("Assembly::") for o in doc.Objects):
+            return []
+        if picked:
+            chosen = [entry.Object for entry in Gui.Selection.getSelectionEx(doc.Name)]
+            return [o for o in doc.Objects if o in chosen and _plain_solid(o)] or \
+                [o for o in [solidbody.stands_on(q) for q in chosen] if o is not None and _plain_solid(o)][:1]
+        if any(o.TypeId == "PartDesign::Body" and not _bare_body(o) and not solidbody._cam_tool(o) for o in doc.Objects):
+            return []
+        out = [o for o in doc.Objects if _plain_solid(o)]
+        if any(o.TypeId.endswith("Python") for o in solidbody.loose_solids(doc)):
+            return []           # structural members and other solids of this add-on have tools of their own
+        return out
+    except Exception as error:
+        _fw_log("sketchstart.py:imported", error)
+        return []
+
+
+def _plain_solid(o):
+    from . import solidbody
+    if not solidbody.is_repeat(o) and (o.TypeId.startswith(solidbody._SKIP) or o.TypeId.endswith("Python")
+                                       or not hasattr(o, "Shape")):
+        return False
+    if o.ViewObject is None or not solidbody.shown(o) or not solidbody._solid(o):
+        return False
+    return not solidbody.used(o) and not solidbody._in_cam_job(o)
+
+
+def _take(doc, solid):
+    """The body around solid, the picks moved onto it. An empty body that is there already is used."""
+    from . import solidbody
+    empty = [o for o in doc.Objects if o.TypeId == "PartDesign::Body" and _bare_body(o)]
+    body = solidbody.adopt(doc, solid, body=empty[0] if len(empty) == 1 else None)
+    if body is None:
+        return None
+    solidbody.move_picks(body, solid)
+    _TAKEN[doc.Name, body.Name] = body
+    return body
+
+
+def given_up(body):
+    """A page on this body was cancelled: when the body was made for it, it goes again once the page is closed."""
+    try:
+        doc_name, name = body.Document.Name, body.Name
+        if _TAKEN.get((doc_name, name)) is body:
+            QtCore.QTimer.singleShot(0, lambda: _drop_after_cancel(doc_name, name, body))
+    except Exception as error:
+        _fw_log("sketchstart.py:given-up", error)
+
+
+def give_up_taken(body):
+    """True when an imported solid became this body for the page that is given up. The caller takes that step back."""
+    if body is None or _TAKEN.get((body.Document.Name, body.Name)) is not body:
+        return False
+    del _TAKEN[body.Document.Name, body.Name]
+    return True
+
+
+def _give_back(body):
+    """Cancel leaves nothing: the solid is as it was imported."""
+    try:
+        doc = body.Document
+        if not _live(doc, body.Name, body) or not _free(doc) or doc.HasPendingTransaction:
+            return              # an open page rebuilds its preview: not given up
+        _TAKEN.pop((doc.Name, body.Name), None)
+        if list(doc.UndoNames[:1]) == ["Body"]:
+            from . import simplefeature
+            simplefeature._undo_adopt(doc, body, "")
+    except Exception as error:
+        _fw_log("sketchstart.py:give-back", error)
+
+
+def take_imported(native):
+    """Before a sketch or a feature made from one starts: the imported solid it goes on becomes the part's body.
+    True when there are several and the page that asks for one is open; it starts native again."""
+    doc = App.ActiveDocument
+    try:
+        gui = Gui.ActiveDocument
+        if doc is None or gui is None or gui.getInEdit() is not None or Gui.Control.activeDialog() or view3d() is None \
+                or _sheet_in_front():
+            return False
+    except Exception as error:
+        _fw_log("sketchstart.py:take-imported", error)
+        return False
+    solids = _imported(doc, picked=True) or _imported(doc)
+    if len(solids) == 1:
+        _take(doc, solids[0])
+        return False
+    if not solids:
+        return False
+    Gui.Selection.clearSelection()
+    Gui.Control.showDialog(BodyPicker(doc, solids, native))
+    return True
+
+
 class PlanePicker:
     """The "Edit Sketch" PropertyManager that waits for a plane or face.
 
@@ -786,6 +1046,7 @@ class PlanePicker:
         self.planes = planes
         self.on_face = on_face
         self.tool = tool  # sketch tool to start once the sketch is open
+        self.asked = (title, icon, message, planes, on_face, tool, feature)
         self.done = False
         self.form = QtWidgets.QWidget()
         self.form.setWindowTitle("Message")
@@ -796,7 +1057,7 @@ class PlanePicker:
             self.form.setProperty("swstyle_pm_noicon", True)     # sketchmsg2: SOLIDWORKS 2024 shot 30, no icon
         layout = QtWidgets.QVBoxLayout(self.form)
         layout.setContentsMargins(4, 4, 4, 4)
-        text = QtWidgets.QLabel(message)
+        text = QtWidgets.QLabel(self._message(message))
         text.setWordWrap(True)
         layout.addWidget(text)
         self.error = QtWidgets.QLabel("")
@@ -840,7 +1101,7 @@ class PlanePicker:
             shape = self.body.Shape
             if not shape.isNull() and shape.Volume > 1e-9:
                 return
-            view3d().fitAll()
+            viewpixel.fit(view3d())
         except Exception as _fw_err:
             _fw_log("sketchstart.py:510", _fw_err)
 
@@ -874,6 +1135,26 @@ class PlanePicker:
             self._start(plane, "")
 
     # ---------------------------------------------------------------- picks
+    def _takes_edges(self):
+        from . import sketchedge
+        from . import asmincontext
+        return self.planes and self.on_face is None and asmincontext.in_front(self.body.Document) and sketchedge.on()
+
+    def _message(self, text):
+        """SolidWorks' words: "a plane, a planar face or an edge on which to sketch"."""
+        if not self._takes_edges():
+            return text
+        return re.sub(r"(a) plane or (a )?(planar|flat) face on which", r"\1 plane, a \3 face or an edge on which", text,
+                      flags=re.IGNORECASE)
+
+    def _start_on_edge(self, edge):
+        from . import sketchedge
+
+        def start():
+            if not sketchedge.run(self.tool, self.feature, edge):
+                Gui.Control.showDialog(PlanePicker(self.body, *self.asked))        # no plane there: ask again
+        self._finish(start)
+
     def _alive(self):
         """False once the page's widgets are gone (closed any way, document closed)."""
         try:
@@ -893,9 +1174,13 @@ class PlanePicker:
             self.done = True
             self._cleanup()
             return
+        from . import asmincontext
         try:
-            selection = Gui.Selection.getSelectionEx()
+            selection = asmincontext.picks()
+            elsewhere = not selection and bool(Gui.Selection.getSelectionEx())
         except Exception:
+            return
+        if elsewhere and self._other_component():
             return
         if not selection:
             return
@@ -918,10 +1203,39 @@ class PlanePicker:
         if sub.startswith("Face") and _is_flat(obj, sub):
             self._start(obj, sub)
             return
+        if sub.startswith("Edge") and self._takes_edges():
+            from . import sketchedge
+            edge = sketchedge.found()
+            if edge is not None:
+                self._start_on_edge(edge)
+                return
         Gui.Selection.clearSelection()
         self.error.setText("That is not flat. Pick a plane, a flat face or a sketch."
                            if self.planes else "That is not flat. Pick a flat face.")
         self.error.show()
+
+    def _other_component(self):
+        """A pick outside the part that is edited in the assembly. A flat face of another component takes the sketch
+        through a reference, as when it is picked before Sketch; anything else is refused."""
+        from . import asmextref, asmtools
+        asm, comp = asmtools.editing()[:2]
+        picked = [(s.Object, sub) for s in Gui.Selection.getSelectionEx("", 0) for sub in s.SubElementNames or ()]
+        ref = asmextref.ac.reference(asm, *picked[-1]) if picked and picked[-1][1] else None
+        if ref is not None and ref[0] is comp:
+            return False
+        if ref is not None and self.on_face is None and self.planes and _flat_at(*picked[-1]):
+            tool, feature = self.tool, self.feature
+
+            def go_on():
+                sketch = asmextref.toolbar_sketch()
+                if sketch is not None:
+                    _after_edit(sketch, tool, feature)
+            self._finish(go_on)
+            return True
+        Gui.Selection.clearSelection()
+        self.error.setText("That is not in the part. Pick a plane or a flat face of the part.")
+        self.error.show()
+        return True
 
     def _start(self, obj, sub):
         if self.on_face is not None:
@@ -1004,6 +1318,76 @@ class PlanePicker:
         return self.reject()
 
 
+_WAITS = {}              # document name -> (solidbody's count of changes, the answer)
+
+
+def import_waits(doc):
+    """A command that works on the part's body is live on an imported part too: the body is made when it starts.
+    FreeCAD asks several times a second, so the answer is kept until something changes (400 solids: 40 ms a call)."""
+    if doc is None:
+        return False
+    from . import solidbody
+    solidbody.loose_solids(doc)             # it starts the watch for changes
+    kept = _WAITS.get(doc.Name)
+    if kept is None or kept[0] != solidbody._GEN[0] or not solidbody._OBSERVER:
+        kept = _WAITS[doc.Name] = (solidbody._GEN[0], bool(_imported(doc)))
+    return kept[1]
+
+
+class BodyPicker(PlanePicker):
+    """An imported file with several solids: which one the sketch or the feature goes on."""
+
+    def __init__(self, doc, solids, native):
+        self.solids = [(o.Name, o) for o in solids]
+        title, icon = FEATURES.get(native) or _title_of(native)
+        super().__init__(solids[0], title=title, icon=icon, planes=False, feature=native,
+                         message=BODY_MESSAGE % len(solids))
+
+    def picked(self):
+        if self.done:
+            return
+        if not self._alive():
+            self.done = True
+            self._cleanup()
+            return
+        try:
+            chosen = [entry.Object for entry in Gui.Selection.getSelectionEx()]
+        except Exception:
+            return
+        if not chosen:
+            return
+        doc, native = self.body.Document, self.feature
+        solid = next((o for name, o in self.solids if o is chosen[-1] and doc.getObject(name) is o), None)
+        if solid is None:
+            Gui.Selection.clearSelection()
+            self.error.setText("That is not one of the solid bodies. Pick a solid body.")
+            self.error.show()
+            return
+
+        def go_on():
+            Gui.Selection.clearSelection()
+            if _take(doc, solid) is None:
+                return
+            from . import featureflow
+            if not featureflow.run(native):
+                Gui.runCommand(native, 0)
+        self._finish(go_on)
+
+
+BODY_MESSAGE = "This part has %d solid bodies. Pick the one to work on."
+
+
+def _title_of(native):
+    if native != NATIVE and not is_draw_tool(native):
+        try:
+            from . import catalog
+            entry = next(c for c in catalog._ALL if native in c.natives)
+            return entry.label, entry.icon
+        except Exception as error:
+            _fw_log("sketchstart.py:title", error)
+    return "Edit Sketch", "SKETCH_SKETCH"
+
+
 class PlaneOverlay:
     """Front, Top and Right planes drawn and picked the SolidWorks way.
 
@@ -1018,6 +1402,8 @@ class PlaneOverlay:
         self.view = view3d()
         if self.view is None:
             raise RuntimeError("no 3D view")
+        from . import asmincontext
+        self.frame = asmincontext.body_frame(body)      # in an assembly, where the component sits
         self.hover = None
         self.planes = []  # (name, origin feature, corners, normal axis, fill mat, edge mat)
         features = {}
@@ -1034,6 +1420,10 @@ class PlaneOverlay:
         hints.vertexOrdering = coin.SoShapeHints.COUNTERCLOCKWISE
         hints.shapeType = coin.SoShapeHints.UNKNOWN_SHAPE_TYPE
         self.root.addChild(hints)
+        place = coin.SoTransform()
+        place.translation.setValue(*self.frame.Base)
+        place.rotation.setValue(*self.frame.Rotation.Q)
+        self.root.addChild(place)
         lo, hi = self._extent()
         self.sw = _sw_details()
         self._span = max(h - l for l, h in zip(lo, hi))
@@ -1064,7 +1454,9 @@ class PlaneOverlay:
         """Box the planes span: the part plus a margin, always around the origin."""
         lo, hi = [-25.0] * 3, [25.0] * 3
         try:
-            box = self.body.Shape.BoundBox
+            shape = self.body.Shape.copy(False)
+            shape.Placement = self.body.Placement.inverse().multiply(shape.Placement)
+            box = shape.BoundBox
             if box.isValid() and box.DiagonalLength > 1e-6:
                 margin = 0.12 * box.DiagonalLength
                 lo = [min(box.XMin, 0.0) - margin, min(box.YMin, 0.0) - margin, min(box.ZMin, 0.0) - margin]
@@ -1202,7 +1594,8 @@ class PlaneOverlay:
         ray = self._ray(pos)
         if ray is None:
             return None
-        start, direction = ray
+        back = self.frame.inverse()
+        start, direction = back.multVec(ray[0]), back.Rotation.multVec(ray[1])
         best = None
         for plane in self.planes:
             corners, n, (u, v) = plane[2], plane[3], plane[4]

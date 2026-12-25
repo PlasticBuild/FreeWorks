@@ -149,6 +149,16 @@ def _named(v, name):
         return False
 
 
+def _open_in(page_name):
+    """The drawing of every open window of a sheet of that name. Only after dead_sheet_open() said no: it asks them."""
+    out = []
+    for name in App.listDocuments():
+        gdoc = Gui.getDocument(name)
+        pages = [v.getPage() for v in gdoc.mdiViewsOfType("TechDrawGui::MDIViewPage")] if gdoc is not None else []
+        out += [name for p in pages if p is not None and p.Name == page_name]
+    return out
+
+
 def find_scene(page):
     """The fallback alone: page's scene from the open sheet views, or None."""
     try:
@@ -157,6 +167,11 @@ def find_scene(page):
         return None
     if dead_sheet_open():
         return None         # a removed sheet's window is still open: its view and scene may already be freed
+    windows = _open_in(page_name)
+    if doc_name not in windows:
+        return None         # else the one unclaimed Sheet1 of another drawing was taken for it
+    if sum(1 for v in sheet_views() if _named(v, page_name)) < len(windows):
+        _CACHE[0] = 0.0     # a window opened just now is not among the views yet
     remember_active()
     want = _key(doc_name, page_name)
     loose, taken = [], 0

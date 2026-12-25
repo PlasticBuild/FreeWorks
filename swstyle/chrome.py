@@ -1510,26 +1510,39 @@ def _sketch_point(sketch, name):
     return None
 
 
+def _origin_shapes(sel):
+    """Front, Top and Right Plane, the origin and its axes among the picks, where they stand: FreeCAD's selection has no
+    shape for them, and one face picked with a plane read as that face alone."""
+    out = []
+    for sub in sel.SubElementNames or ("",):
+        obj = (sel.Object.getSubObjectList(sub) or [sel.Object])[-1] if sub else sel.Object
+        if obj.TypeId in ("App::Plane", "App::Line", "App::Point"):
+            shape = obj.Shape.copy()
+            shape.Placement = sel.Object.getSubObject(sub, 3) if sub else obj.Placement
+            out.append(shape)
+    return out
+
+
 def _picked_shapes(sketch=None):
     """The points, edges and faces picked, as shapes: sketch geometry in sketch coordinates when a
     sketch is in edit, model sub-shapes otherwise. None when something without a measurement is
     picked (an axis, a constraint)."""
     import Part
+    if sketch is None:      # 0: with the whole path, so that a component of an assembly counts where it sits
+        return [s for sel in Gui.Selection.getSelectionEx("", 0) for s in list(sel.SubObjects) + _origin_shapes(sel)
+                if s.ShapeType in ("Vertex", "Edge", "Face")]
     shapes = []
     for sel in Gui.Selection.getSelectionEx():
-        if sketch is not None:
-            if sel.Object != sketch:
+        if sel.Object != sketch:
+            continue
+        for name in sel.SubElementNames:
+            if name.startswith("Edge"):
+                shapes.append(sketch.Geometry[int(name[4:]) - 1].toShape())
                 continue
-            for name in sel.SubElementNames:
-                if name.startswith("Edge"):
-                    shapes.append(sketch.Geometry[int(name[4:]) - 1].toShape())
-                    continue
-                point = _sketch_point(sketch, name)
-                if point is None:
-                    return None     # an axis or a relation: no readout
-                shapes.append(Part.Vertex(point))
-        else:
-            shapes.extend(s for s in sel.SubObjects if s.ShapeType in ("Vertex", "Edge", "Face"))
+            point = _sketch_point(sketch, name)
+            if point is None:
+                return None     # an axis or a relation: no readout
+            shapes.append(Part.Vertex(point))
     return shapes
 
 
@@ -1541,11 +1554,28 @@ def _straight(shape):
     return shape.ShapeType == "Edge" and type(shape.Curve).__name__ in ("Line", "LineSegment")
 
 
+def _endless(shape):
+    """A reference plane or axis: FreeCAD gives it no ends, and an area or length of 90 digits."""
+    return shape.ShapeType in ("Face", "Edge") and not shape.Vertexes and (
+        shape.Area if shape.ShapeType == "Face" else shape.Length) > 1e50
+
+
+def _spot(shape):
+    """A point on a flat face or a straight line."""
+    if shape.Vertexes:
+        return shape.Vertexes[0].Point
+    return shape.Surface.Position if shape.ShapeType == "Face" else shape.Curve.Location
+
+
 def _direction(edge):
+    if _endless(edge):
+        return App.Vector(edge.Curve.Direction).normalize()
     return (edge.Vertexes[-1].Point - edge.Vertexes[0].Point).normalize()
 
 
 def _one_readout(shape):
+    if _endless(shape):
+        return ""
     kind = shape.ShapeType
     if kind == "Vertex":
         p = shape.Point
@@ -1572,21 +1602,27 @@ def _one_readout(shape):
 def _two_readout(a, b, sketch=None):
     kinds = (a.ShapeType, b.ShapeType)
     edges = kinds == ("Edge", "Edge")
-    total = (" Total Length: " + _measure_text(a.Length + b.Length)) if edges else ""
+    total = (" Total Length: " + _measure_text(a.Length + b.Length)) if edges and not (_endless(a) or _endless(b)) else ""
     if edges and all(type(e.Curve).__name__ == "Circle" for e in (a, b)):
         gap = (a.Curve.Center - b.Curve.Center).Length
         return "Distance between circular centers: " + _measure_text(gap)
+    if kinds == ("Face", "Face") and all(type(f.Surface).__name__ == "Cylinder" for f in (a, b)):
+        # SOLIDWORKS gives two parallel round faces their axis distance, not the gap between the surfaces
+        axis = a.Surface.Axis
+        if abs(abs(axis.dot(b.Surface.Axis)) - 1) < 1e-9:       # as for flat faces below: parts placed by mates can be a hair off
+            off = b.Surface.Center - a.Surface.Center
+            return "Distance between axes: " + _measure_text((off - axis * off.dot(axis)).Length)
     if kinds == ("Face", "Face") and all(type(f.Surface).__name__ == "Plane" for f in (a, b)):
         na, nb = a.normalAt(0, 0), b.normalAt(0, 0)
         if abs(abs(na.dot(nb)) - 1) < 1e-9:
-            gap = abs((b.Vertexes[0].Point - a.Vertexes[0].Point).dot(na))
+            gap = abs((_spot(b) - _spot(a)).dot(na))
             return "Normal Distance: " + _measure_text(gap)
         import math
         return "Angle: " + _angle_text(math.degrees(na.getAngle(nb)))
     if edges and _straight(a) and _straight(b):
         da, db = _direction(a), _direction(b)
         if abs(abs(da.dot(db)) - 1) < 1e-9:
-            off = b.Vertexes[0].Point - a.Vertexes[0].Point
+            off = _spot(b) - _spot(a)
             gap = (off - da * off.dot(da)).Length
             return "Normal Distance: " + _measure_text(gap) + total
         import math
@@ -1620,6 +1656,8 @@ def selection_readout(sketch=None):
             return _one_readout(shapes[0])
         if len(shapes) == 2:
             return _two_readout(shapes[0], shapes[1], sketch)
+        if any(_endless(s) for s in shapes):
+            return ""
         if all(s.ShapeType == "Edge" for s in shapes):
             return "Total Length: " + _measure_text(sum(s.Length for s in shapes))
         if all(s.ShapeType == "Face" for s in shapes):
@@ -1679,7 +1717,7 @@ def hover_readout():
             curve = type(shape.Curve).__name__
             if curve == "Circle":
                 return "Radius: " + _measure_text(shape.Curve.Radius) + " Center: " + _point_text(shape.Curve.Center)
-            if curve in ("Line", "LineSegment"):
+            if curve in ("Line", "LineSegment") and not _endless(shape):
                 return "Length: " + _measure_text(shape.Length)
     except Exception as _fw_err:
         _fw_log("chrome.py:1377", _fw_err)

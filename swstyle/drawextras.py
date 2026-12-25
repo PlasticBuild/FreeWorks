@@ -23,6 +23,8 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
+from . import symbolbox
+
 RES = 10.0
 
 
@@ -54,14 +56,8 @@ def _transaction(doc, name, body):
 
 
 def _page_of(o):
-    try:
-        return o.findParentPage()
-    except Exception as _fw_err:
-        _fw_log("drawextras.py:59", _fw_err)
-    for p in o.InList:
-        if p.isDerivedFrom("TechDraw::DrawPage"):
-            return p
-    return None
+    from . import drawings as D
+    return D.page_of(o)
 
 
 # --------------------------------------------------------------------------- layers
@@ -407,14 +403,17 @@ def paste_sheet(doc=None):
 
 
 def delete_object(o, ask=True):
-    """Delete (SolidWorks asks first for a sheet or a view)."""
+    """Delete (SolidWorks asks first for a sheet or a view). A view takes what is on it along, as with the Delete key."""
+    page = _page_of(o) if not o.isDerivedFrom("TechDraw::DrawPage") else None
+    if page is not None:
+        from . import drawkeys
+        return drawkeys.delete(page, [o], ask)
     if ask:
         r = QtWidgets.QMessageBox.question(_mw(), "Confirm Delete", "Delete %s?" % o.Label,
                                            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No)
         if r != QtWidgets.QMessageBox.Yes:
             return False
     doc = o.Document
-    page = _page_of(o) if not o.isDerivedFrom("TechDraw::DrawPage") else None
 
     def body():
         Gui.Selection.clearSelection()
@@ -515,8 +514,8 @@ def automatic_border(page, cols=None, rows=None, margin=10.0):
                         % (-cx, ye, -cx + margin, ye))
             body.append('<line x1="%g" y1="%g" x2="%g" y2="%g" stroke="#000" stroke-width="0.35"/>'
                         % (cx - margin, ye, cx, ye))
-    svg = ('<svg xmlns="http://www.w3.org/2000/svg" width="%gmm" height="%gmm" viewBox="%g %g %g %g">%s</svg>'
-           % (w, h, -cx, -cy, w, h, "".join(body)))
+    svg = symbolbox.whole('<svg xmlns="http://www.w3.org/2000/svg" width="%gmm" height="%gmm" viewBox="%g %g %g %g">%s</svg>'
+                          % (w, h, -cx, -cy, w, h, "".join(body)))
     doc = page.Document
     s = doc.addObject("TechDraw::DrawViewSymbol", "AutoBorder")
     s.Symbol = svg
@@ -625,6 +624,10 @@ def detail_views_of(v):
 
 
 def toggle_cutting_line(section):
+    from . import drawbrokenlines
+    on = drawbrokenlines.toggle(section)
+    if on is not None:
+        return on
     base = section.BaseView
     try:
         vo = base.ViewObject
@@ -720,6 +723,8 @@ def replace_model(v, new=None):
             else:
                 w.XSource = [new]
                 w.Source = []
+            from . import drawpartcfg
+            drawpartcfg.model_changed(w, new.Document)
     _transaction(v.Document, "Replace Model", body)
     return True
 
@@ -781,7 +786,7 @@ def add_view_label(v):
     result = {}
 
     def work():
-        body, reach = DA.note_svg(text, at, align="Center")
+        body, reach = DA.note_svg(text, at, align="Center", doc=page.Document)
         n = 1 + len([o for o in page.Document.Objects if getattr(o, "SWAnnotation", "") == "Note"])
         s = DA.svg_symbol(page, "Note", body, reach, at, "Note%d" % n, "Note")
         _prop(s, "SWViewLabelOf", doc="the view this label names")
@@ -912,7 +917,8 @@ def component_line_font(v):
 # --------------------------------------------------------------------------- dimensions
 def dim_value_text(dim):
     try:
-        val = dim.getRawValue()
+        from . import breakkeep
+        val = breakkeep.measured(dim)
         return "%g" % round(val, 2)
     except Exception:
         return ""
@@ -969,6 +975,9 @@ def is_offset(dim):
 
 
 def has_parentheses(dim):
+    from . import drawdimpm
+    if drawdimpm.ours(dim):             # with text above or below it, the ( is not the first character
+        return bool(drawdimpm.options_of(dim).get("parens"))
     f = dim.FormatSpec or ""
     return f.startswith("(") and f.endswith(")")
 
@@ -977,6 +986,11 @@ def toggle_parentheses(dim):
     on = not has_parentheses(dim)
 
     def body():
+        from . import breakkeep, drawdimpm, drawmaint
+        if drawdimpm.ours(dim) and not drawmaint._shown_lost(dim):
+            drawdimpm.edit_options(dim, {"parens": on})
+            return
+        breakkeep.release(dim)
         f = dim.FormatSpec or "%.2f"
         dim.FormatSpec = "(%s)" % f if on else f[1:-1]
     _transaction(dim.Document, "Show Parentheses", body)
@@ -1023,8 +1037,9 @@ def format_painter():
     src = dims[0]
 
     def body():
+        from . import drawdimpm
         for d in dims[1:]:
-            d.FormatSpec = src.FormatSpec
+            drawdimpm.paint(d, src)
             for p in ("Fontsize", "Arrowsize", "Font", "Color", "LineWidth"):
                 try:
                     setattr(d.ViewObject, p, getattr(src.ViewObject, p))
@@ -1048,10 +1063,9 @@ def edit_text(note):
 def _note_svg(note, text):
     from . import drawannot as DA
     at = (float(note.X), float(note.Y))
-    body, reach = DA.note_svg(text, at)
+    body, reach = DA.note_svg(text, at, doc=note.Document)
     R = max(5.0, reach + 5.0)
-    return ('<svg xmlns="http://www.w3.org/2000/svg" width="%gmm" height="%gmm" viewBox="%g %g %g %g">%s</svg>'
-            % (2 * R, 2 * R, -R, -R, 2 * R, 2 * R, body))
+    return DA.with_font(symbolbox.square(body, R), DA.doc_font(note.Document))
 
 
 def set_note_text(note, text, step="Edit Text"):

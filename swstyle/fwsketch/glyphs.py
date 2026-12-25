@@ -31,10 +31,12 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import time
+
 import FreeCAD as App
 import FreeCADGui as Gui
 
-from . import trace
+from . import glyphrows, trace
 
 try:
     from PySide import QtCore, QtGui, QtWidgets
@@ -194,13 +196,7 @@ def install(sizes=None):
 
 # --- clashing relations ----------------------------------------------------------------------
 def _constraint_group(view):
-    from pivy import coin
-    sa = coin.SoSearchAction()
-    sa.setName("ConstraintGroup")
-    sa.setInterest(coin.SoSearchAction.FIRST)
-    sa.apply(view.getSceneGraph())
-    path = sa.getPath()
-    return path.getTail() if path is not None else None
+    return glyphrows.find(view)[1]
 
 
 def _rgb(c):
@@ -217,14 +213,113 @@ def _set_label(node, colour):
         return False
 
 
+_whole = {}      # the text _one_click() left in a glyph's SoInfo: FreeCAD's own text
+
+
+def _text(info):
+    value = info.string.getValue()
+    return getattr(value, "getString", lambda: str(value))()
+
+
 def _ids(info):
     """The 0-based constraint indexes a glyph stands for (its SoInfo: "7" or "5,7" when grouped)."""
     import re
     try:
-        value = info.string.getValue()
-        return {int(x) for x in re.findall(r"\d+", getattr(value, "getString", lambda: str(value))())}
+        text = _text(info)
+        return {int(x) for x in re.findall(r"\d+", _whole.get(text, text))}
     except Exception:
         return set()
+
+
+def _one_click(info):
+    """FreeCAD finds a relation of a glyph that stands for several by the text "5,7" in its SoInfo: it kept the places of the
+    squares and of the names under it. With the names gone those places still took the click, far beside the glyph. Under a
+    text it does not know FreeCAD takes what the pointer is really on. That text is the first number with zeros in front;
+    _ids() still finds all of them. A glyph for one relation gets it too: it tells that FreeCAD has not drawn it again."""
+    text = _text(info)
+    if text in _whole or not text:
+        return
+    first = text.split(",")[0]
+    mine = "0" + first
+    while _whole.get(mine, text) != text:
+        mine = "0" + mine
+        if len(mine) > 60:              # a long session: the old ones are not in the sketch any more
+            for old in [k for k in _whole if k.lstrip("0") == first.lstrip("0")]:
+                del _whole[old]
+            mine = "0" + first
+    _whole[mine] = text
+    info.string.setValue(mine)
+
+
+stacks = []      # (separator, SoImage, SoInfo) of the glyphs with several squares, the last paint_named()
+marked = []      # (SoImage, SoInfo) of the other glyphs with a name
+
+
+def _keep(rows, new):
+    """rows (stacks or marked) becomes new; FreeCAD may let go of a node while it is in the list."""
+    for row in new:
+        for node in row:
+            node.ref()
+    old, rows[:] = rows[:], new
+    for row in old:
+        for node in row:
+            node.unref()
+
+
+def _blank(node):
+    """FreeCAD has put this glyph on another relation's: its own image is empty, the SoInfo beside it still has the old text."""
+    try:
+        return bool(node.image.isDefault())
+    except AttributeError:          # a dimension's
+        return False
+
+
+def drawn_again():
+    """FreeCAD has drawn the glyphs since the last paint_named(), names and all: it does so without a word too."""
+    rows = marked or stacks
+    return any(_blank(rows[k][-2]) or _text(rows[k][-1]) not in _whole for k in {0, len(rows) - 1} if rows)
+
+
+def aim(view, pos):
+    """pos (a point in the 3D view, as Qt counts) on a glyph with several squares: FreeCAD finds the square by its own text,
+    see _one_click()."""
+    if not stacks:
+        return
+    from pivy import coin
+    region = view.getViewer().getSoRenderManager().getViewportRegion()
+    height = region.getWindowSize()[1]
+    ratio = view.graphicsView().viewport().devicePixelRatioF()
+    group = coin.SoSearchAction()
+    for sep, image, info in stacks:
+        group.reset()
+        group.setNode(sep)
+        group.setSearchingAll(True)
+        group.apply(view.getSceneGraph())
+        path = group.getPath()
+        if path is None:
+            continue
+        place = coin.SoGetMatrixAction(region)
+        place.apply(path)
+        # the glyph alone, where it is
+        root = coin.SoSeparator()
+        root.ref()
+        move = coin.SoMatrixTransform()
+        move.matrix.setValue(place.getMatrix())
+        for node in (view.getCameraNode(), move, sep):
+            root.addChild(node)
+        ray = coin.SoRayPickAction(region)
+        ray.setPoint(coin.SbVec2s(int(pos.x() * ratio), int(height - 1 - pos.y() * ratio)))
+        ray.setRadius(2.0)
+        ray.apply(root)
+        hit = ray.getPickedPoint()
+        on = hit is not None and hit.getPath().getTail() == image
+        del hit, ray, place, path
+        root.unref()
+        if on:
+            text = _text(info)
+            info.string.setValue(_whole.get(text, text))
+        else:
+            _one_click(info)
 
 
 def _set_icon(node, colour):
@@ -274,6 +369,124 @@ def _collinear_ids(sketch):
     except Exception as _fw_err:
         _fw_log("fwsketch/glyphs.py:257", _fw_err)
     return out
+
+
+def _pixels(node):
+    """(w, h, [0xRRGGBBAA]) of a glyph's image, None for any other node. The rows run bottom up."""
+    from pivy import coin
+    if not node.isOfType(coin.SoImage.getClassTypeId()):
+        return None
+    text = node.image.get()
+    parts = getattr(text, "getString", lambda: str(text))().split()
+    w, h, nc = int(parts[0]), int(parts[1]), int(parts[2])
+    return (w, h, [int(x, 16) for x in parts[3:3 + w * h]]) if nc == 4 and len(parts) >= 3 + w * h else None
+
+
+def _squares(px, w, h):
+    """(side, [first row]) of the squares in a glyph image. FreeCAD stacks the glyphs of the relations at one entity, one
+    square for each type, the names of all of them to the right."""
+    runs = []
+    for r in range(h):
+        if px[r * w] & 0xFF:                    # column 0 of a square is filled
+            if runs and runs[-1][0] + runs[-1][1] == r:
+                runs[-1][1] += 1
+            else:
+                runs.append([r, 1])
+    if not runs:
+        return 0, []
+    first = px[runs[0][0] * w:(runs[0][0] + 1) * w]          # a square's outermost row is filled, a gap before the names
+    side = next((x for x, v in enumerate(first) if not v & 0xFF), w)
+    if any(n % side for _r, n in runs):
+        # a name whose first letter touches the square ("a_name"): with names each square has a line of its own
+        side = min(n for _r, n in runs)
+        if side > w or any(n % side for _r, n in runs) or not all(v & 0xFF for v in first[:side]):
+            return 0, []
+    return side, [r + k for r, n in runs for k in range(0, n, side)]
+
+
+def _mask(px, w, r0, side):
+    """The filled pixels of a square, top row first. A symbol already drawn black is not one of them."""
+    return [px[(r0 + side - 1 - y) * w + x] & 0xFF != 0 and px[(r0 + side - 1 - y) * w + x] != MARK
+            for y in range(side) for x in range(side)]
+
+
+_filled_cache = {}
+
+
+def _filled(type_, side):
+    """_mask of the symbol of a glyph type."""
+    if (type_, side) not in _filled_cache:
+        image = glyph(type_, side)
+        _filled_cache[type_, side] = [QtGui.QColor.fromRgba(image.pixel(x, y)).alpha() != 0
+                                      for y in range(side) for x in range(side)]
+    return _filled_cache[type_, side]
+
+
+def _swap_stacked(node, type_, was):
+    """As _swap_square, for the square with the symbol of the glyph type was among several."""
+    try:
+        w, h, px = _pixels(node) or (0, 0, ())
+        side, rows = _squares(px, w, h)
+        masks = {r: _mask(px, w, r, side) for r in rows}
+        old, new = (_filled(was, side), _filled(type_, side)) if side else (None, None)
+        r0 = next((r for r in rows if masks[r] == old), None)
+        if r0 is None:
+            return new in masks.values()            # swapped by an earlier pass
+        colour = px[r0 * w] & 0xFFFFFF00
+        for n, on in enumerate(new):
+            px[(r0 + side - 1 - n // side) * w + n % side] = (colour | 0xFF) if on else 0
+        node.image.set("%d %d 4 %s" % (w, h, " ".join("0x%08x" % v for v in px)))
+        return True
+    except Exception as _fw_err:
+        _fw_log("fwsketch/glyphs.py:_swap_stacked", _fw_err)
+        return False
+
+
+def _drop_names(node, info=None):
+    """The squares alone, without the names FreeCAD writes beside them. Returns how many squares, 0 for no glyph."""
+    try:
+        w, h, px = _pixels(node) or (0, 0, ())
+        side, rows = _squares(px, w, h)
+        if not side:
+            return 0
+        if w > side:
+            node.image.set("%d %d 4 %s" % (side, h, " ".join("0x%08x" % px[r * w + x] for r in range(h) for x in range(side))))
+        if info is not None:
+            _one_click(info)
+        return len(rows)
+    except Exception as _fw_err:
+        _fw_log("fwsketch/glyphs.py:_drop_names", _fw_err)
+        return 0
+
+
+def _nodes_of(group, sketch, ids):
+    """[(constraint index, glyph image node, the relations it stands for)] of every glyph that stands for one of ids. FreeCAD
+    draws a stack at one of its relations and leaves the others blank: that one may be none of ids."""
+    count, constraints = group.getNumChildren(), sketch.Constraints
+    out, seen = [], set()
+
+    def look(i):
+        """False when a glyph of the relation is drawn elsewhere."""
+        sep, all_here = group.getChild(i), True
+        n = sep.getNumChildren()
+        for k in ICON_INDEXES:
+            mine = _ids(sep.getChild(k + 1)) if n > k + 1 and not _blank(sep.getChild(k)) else set()
+            if mine & ids:
+                out.append((i, sep.getChild(k), mine))
+                seen.update(mine)
+            all_here = all_here and (n <= k + 1 or bool(mine))
+        return all_here
+    elsewhere = [i for i in sorted(ids) if 0 <= i < min(count, len(constraints)) and not look(i)]
+    if any(constraints[i].Type in _GLYPHS and not constraints[i].InVirtualSpace and
+           (i not in seen or constraints[i].Type in _TWO_GLYPHS) for i in elsewhere):
+        for i in range(min(count, len(constraints))):
+            if i not in ids and constraints[i].Type in _GLYPHS:
+                look(i)
+    return out
+
+
+_TWO_GLYPHS = ("Equal", "Parallel")
+_GLYPHS = _TWO_GLYPHS + ("Horizontal", "Vertical", "PointOnObject", "Tangent", "Perpendicular", "Symmetric", "Block")
 
 
 def _swap_square(node, type_):
@@ -334,14 +547,11 @@ def _fill_mark(node):
             if nc != 4 or len(parts) < 3 + w * h:
                 return False
             px = [int(x, 16) for x in parts[3:3 + w * h]]
-            rows = [r for r in range(h) if px[r * w] & 0xFF]      # the square's rows: column 0 is filled
-            if not rows:
-                return False
-            r0, side = rows[0], len(rows)
-            if side > w or rows != list(range(r0, r0 + side)):
+            side, firsts = _squares(px, w, h)
+            if not side:
                 return False
             changed = False
-            for j in range(r0, r0 + side):
+            for j in [j for r0 in firsts for j in range(r0, r0 + side)]:
                 base = j * w
                 for x in range(side):
                     if not px[base + x] & 0xFF:
@@ -380,11 +590,15 @@ def fill_marks(view):
             continue
         for k in ICON_INDEXES:
             if count > k:
+                node = sep.getChild(k)
+                if glyphrows.filled.get(id(node)) == node.getNodeId():
+                    continue                # as it was left the last time
                 if seen >= MAX_MARKED:
                     return n
                 seen += 1
-                if _fill_mark(sep.getChild(k)):
+                if _fill_mark(node):
                     n += 1
+                glyphrows.filled[id(node)] = node.getNodeId()
     return n
 
 
@@ -518,34 +732,30 @@ patterned = []   # constraint indexes whose glyph became SolidWorks' Patterned, 
 
 
 def paint_patterned(view, sketch):
-    """SolidWorks' Patterned glyph on the Equal sides of FreeWorks' polygons (polygon.py)."""
+    """SolidWorks' Patterned glyph on the Equal sides of FreeWorks' polygons (polygon.py) and on the Equals of a sketch
+    pattern's copies (patternties.py)."""
     patterned[:] = []
     if not wanted():
         return patterned
     try:
+        from .patternties import COPY
         from .polygon import pattern_group
     except Exception:
         return patterned
     ids = {i for i, c in enumerate(sketch.Constraints)
-           if c.Type == "Equal" and pattern_group(c.Name) is not None}
+           if c.Type == "Equal" and (pattern_group(c.Name) is not None or c.Name.startswith(COPY))}
     if not ids:
         return patterned
     group = _constraint_group(view)
     if group is None:
         return patterned
-    for i in sorted(ids):
-        if not 0 <= i < group.getNumChildren():
-            continue
-        sep = group.getChild(i)
-        try:
-            n = sep.getNumChildren()
-        except Exception:
-            continue
-        for k in ICON_INDEXES:
-            mine = _ids(sep.getChild(k + 1)) if n > k + 1 else set()
-            if mine and mine <= ids and n > k and _swap_square(sep.getChild(k), "SW_Patterned"):
-                if i not in patterned:
-                    patterned.append(i)
+    constraints = sketch.Constraints
+    for _i, node, mine in _nodes_of(group, sketch, ids):
+        equals = {m for m in mine if constraints[m].Type == "Equal"}
+        # at an entity with an Equal of its own too the = stays
+        if equals <= ids and (_swap_square(node, "SW_Patterned") if mine == equals else
+                              _swap_stacked(node, "SW_Patterned", "Constraint_EqualLength")):
+            patterned.extend(sorted(equals - set(patterned)))
     return patterned
 
 
@@ -638,6 +848,86 @@ def paint_grouped(view, sketch):
     return grouped
 
 
+def _number_squares(node, sketch, each):
+    """Writes the numbers beside the squares of FreeCAD's glyph image anew, each once. each: the relations it stands for, one
+    square for each type of them. False when a square's type is not clear."""
+    w, h, px = _pixels(node) or (0, 0, ())
+    side, rows = _squares(px, w, h)
+    if not side or w <= side:
+        return False
+    kinds = {}
+    for i in each:
+        if sketch.Constraints[i].Type in _TWO_GLYPHS:       # only these have a number
+            kinds.setdefault(sketch.Constraints[i].Type, []).append(str(i + 1))
+    numbered = [r for r in rows if any(px[y * w + x] & 0xFF for y in range(r, r + side) for x in range(side, w))]
+    if len(numbered) != len(kinds):
+        return False
+    labels = []
+    for r in numbered:
+        mine = list(kinds)
+        if len(kinds) > 1:
+            mask = _mask(px, w, r, side)
+            mine = [k for k in kinds if _filled("Constraint_EqualLength" if k == "Equal" else "Constraint_Parallel", side) == mask]
+        if len(mine) != 1:
+            return False
+        labels.append((r, ", ".join(kinds[mine[0]])))
+    font = QtGui.QFont(QtWidgets.QApplication.font())
+    font.setPixelSize(max(6, side))                 # as FreeCAD writes them
+    font.setBold(True)
+    wide = max(int(QtGui.QFontMetrics(font).horizontalAdvance(t)) + 2 for _r, t in labels)
+    img = QtGui.QImage(side + wide, h, QtGui.QImage.Format_ARGB32)
+    img.fill(QtCore.Qt.transparent)
+    p = QtGui.QPainter(img)
+    p.setFont(font)
+    p.setPen(QtGui.QColor("black"))
+    for r, t in labels:                             # SoImage rows run bottom up, QImage rows top down
+        p.drawText(QtCore.QPointF(side, h - r), t)
+    p.end()
+    out = []
+    for y in range(h):
+        colour = px[max((r for r in rows if r <= y), default=rows[0]) * w] & 0xFFFFFF00
+        out += px[y * w:y * w + side]
+        for x in range(side, side + wide):
+            a = QtGui.QColor.fromRgba(img.pixel(x, h - 1 - y)).alpha()
+            out.append((colour | a) if a else 0)
+    node.image.set("%d %d 4 %s" % (side + wide, h, " ".join("0x%08x" % v for v in out)))
+    return True
+
+
+def paint_doubled(view, sketch):
+    """Where the two symbols of a Parallel or Equal lie on each other, zoomed out, FreeCAD draws one with the relation's
+    number twice ("18, 18"): each number once. After paint_named(); how many glyphs were redrawn."""
+    group = _constraint_group(view) if wanted() else None
+    if group is None:
+        return 0
+    done, several, single = 0, [], []
+    for i, c in enumerate(sketch.Constraints[:group.getNumChildren()]):
+        if c.Type not in _TWO_GLYPHS or c.InVirtualSpace or i in grouped:
+            continue
+        sep = group.getChild(i)
+        for k in ICON_INDEXES:
+            if sep.getNumChildren() <= k + 1 or _blank(sep.getChild(k)):
+                continue
+            node, info = sep.getChild(k), sep.getChild(k + 1)
+            text = _text(info)
+            each = [x.strip() for x in _whole.get(text, text).split(",")]
+            if len(set(each)) == len(each) or not all(x.isdigit() for x in each) or any(info == row[-1] for row in stacks + marked):
+                continue
+            if text not in _whole:
+                if not _number_squares(node, sketch, [int(x) for x in dict.fromkeys(each)]):
+                    continue
+                _one_click(info)            # the places of the old numbers took clicks too
+                done += 1
+            w, h, px = _pixels(node)
+            if len(_squares(px, w, h)[1]) > 1:
+                several.append((sep, node, info))
+            else:
+                single.append((node, info))
+    _keep(stacks, stacks + several)
+    _keep(marked, marked + single)
+    return done
+
+
 named = []       # constraint indexes whose name was taken off their glyph, the last paint()
 
 
@@ -645,6 +935,8 @@ def paint_named(view, sketch):
     """FreeCAD writes a named relation's name beside its glyph ("Patterned0_3", "FWOffset_2"...).
     SolidWorks shows the glyph alone: the name goes (Relation Group members show their number)."""
     named[:] = []
+    _keep(stacks, [])
+    _keep(marked, [])
     if not wanted():
         return named
     ids = {i for i, c in enumerate(sketch.Constraints) if c.Name and i not in grouped}
@@ -653,19 +945,21 @@ def paint_named(view, sketch):
     group = _constraint_group(view)
     if group is None:
         return named
-    for i in sorted(ids):
-        if not 0 <= i < group.getNumChildren():
+    several, single = [], []
+    for i, node, mine in _nodes_of(group, sketch, ids):
+        if mine & set(grouped):
             continue
         sep = group.getChild(i)
-        try:
-            n = sep.getNumChildren()
-        except Exception:
-            continue
-        for j in ICON_INDEXES:
-            mine = _ids(sep.getChild(j + 1)) if n > j + 1 else set()
-            if mine and mine <= ids and n > j and _number_image(sep.getChild(j), None):
-                if i not in named:
-                    named.append(i)
+        info = next(sep.getChild(k + 1) for k in ICON_INDEXES if sep.getNumChildren() > k + 1 and sep.getChild(k) == node)
+        squares = _drop_names(node, info)
+        if squares:
+            named.extend(sorted((mine & ids) - set(named)))
+        if squares > 1:
+            several.append((sep, node, info))
+        elif squares:
+            single.append((node, info))
+    _keep(stacks, several)
+    _keep(marked, single)
     return named
 
 
@@ -729,6 +1023,8 @@ def place_hv(view, sketch):
         axes.add(c.First)
         directions[i] = c.Type
         sep = group.getChild(i)
+        if sep.getNumChildren() < ICON_INDEXES[0]:
+            continue        # a dimension's: the scene still shows a change that was taken back (getChild past the end crashes)
         try:
             node = sep.getChild(ICON_INDEXES[0] - 1)
             if not hasattr(node, "translation"):
@@ -804,13 +1100,20 @@ def merged_points(view):
 
 
 def paint(view, sketch, yellow, red):
+    """As _paint(), FreeCAD's nodes looked up once."""
+    from .. import teardown
+    if not teardown.alive(sketch) or not teardown.alive(view):
+        painted.clear()
+        return painted          # the sketch's document closed before this repaint ran
+    with glyphrows.once(view):
+        return _paint(view, sketch, yellow, red)
+
+
+def _paint(view, sketch, yellow, red):
     """Puts the clash colours on the dimensions and glyphs of the clashing relations (0-based
     constraint indexes). FreeCAD's own colours come back by themselves on its next redraw."""
     from . import scene
-    from .. import teardown
     painted.clear()
-    if not teardown.alive(sketch) or not teardown.alive(view):
-        return painted          # the sketch's document closed before this repaint ran
     try:
         paint_collinear(view, sketch)
     except Exception as _fw_err:
@@ -831,6 +1134,10 @@ def paint(view, sketch, yellow, red):
         paint_named(view, sketch)
     except Exception as _fw_err:
         _fw_log("fwsketch/glyphs.py:532", _fw_err)
+    try:
+        paint_doubled(view, sketch)
+    except Exception as _fw_err:
+        _fw_log("fwsketch/glyphs.py:doubled", _fw_err)
     try:
         merged_points(view)
     except Exception as _fw_err:
@@ -889,27 +1196,66 @@ def paint(view, sketch, yellow, red):
 
 class SelectionRepaint:
     """FreeCAD repaints the constraint colours on every preselection and selection change: the
-    clash colours go back on a moment later."""
+    clash colours go back on a moment later.
 
-    def __init__(self, again):
+    It draws the names beside the glyphs again too, as part of the picture, and the picture takes the click: a pointer that
+    moved on before the names were off found the relation up to a name's length from its glyph (a polygon's side could not be
+    picked in its middle). So the names go before the pointer's next event gets to FreeCAD (names: the call that takes them
+    off), less often in a sketch so big that it takes long."""
+
+    EVENTS = (QtCore.QEvent.MouseMove, QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonDblClick)
+    SLOW = 0.04         # seconds
+
+    def __init__(self, again, names=None, view=None):
         self.again = again
+        self.names = names
+        self.view = view
         self._pending = False
+        self._named = False         # names may be back on the glyphs
+        self._rest = 0.0            # not before this time again
+        self.cost = 0.0             # of the last time, for tests
         Gui.Selection.addObserver(self)
+        if names is not None:
+            from .. import events
+            events.register(self._key(), self.EVENTS, self._before)
+
+    def _key(self):
+        return "glyph-names-%d" % id(self)
 
     def stop(self):
         try:
             Gui.Selection.removeObserver(self)
         except Exception as _fw_err:
             _fw_log("fwsketch/glyphs.py:577", _fw_err)
+        if self.names is not None:
+            from .. import events
+            events.unregister(self._key())
+        _keep(stacks, [])
+        _keep(marked, [])
+
+    def _before(self, _obj, event):
+        if (self._named or drawn_again()) and time.perf_counter() >= self._rest:
+            self._named = False
+            t = time.perf_counter()
+            self.names()
+            now = time.perf_counter()
+            self.cost = now - t
+            if self.cost > self.SLOW:
+                self._rest = now + 10 * self.cost
+        if stacks and self.view is not None:
+            port = self.view.graphicsView().viewport()
+            aim(self.view, port.mapFromGlobal(event.globalPosition()))
+        return False
 
     def _later(self, *_args):
+        self._named = True
         if self._pending:
             return
         self._pending = True
         QtCore.QTimer.singleShot(0, self._run)
 
     def _run(self):
-        self._pending = False
+        self._pending = self._named = False
         _SELECTION_ONLY[0] = True
         try:
             self.again()

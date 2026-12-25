@@ -26,6 +26,7 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
+from . import overpart
 from .toolbase import ViewMath, preselected_subs
 
 TRANSACTION = "Copy Entities"
@@ -71,23 +72,39 @@ def copy_entities(sketch, geos, delta):
     """Copies of the geos moved by delta (dx, dy), with the relations among them; returns the
     new geo ids. One undo step."""
     doc = sketch.Document
+    from . import helpers
+    from .. import textwhole
+    geos = textwhole.members(sketch, geos)
     doc.openTransaction(TRANSACTION)
     try:
         index = {}
-        for g in geos:
+        for g in helpers.with_all(sketch, geos):      # a spline's own points, an ellipse's axes, a slot's centre line come along
             c = sketch.Geometry[g].copy()
             c.translate(App.Vector(delta[0], delta[1], 0))
             index[g] = sketch.addGeometry(c, bool(sketch.getConstruction(g)))
         import Sketcher
+        from ..relationspm import via_point
         new = []
+        own = []
         for c in sketch.Constraints:
-            if c.Type not in KEPT:
+            if c.Type == "InternalAlignment" or c.Type == "Weight":
+                if c.First in index and (c.Type == "Weight" or c.Second in index):
+                    c.First, c.Second = index[c.First], index.get(c.Second, c.Second)
+                    new.append(c)
+                continue
+            angle = c.Type == "Angle" and c.InVirtualSpace and not c.Name and c.Second >= 0     # keeps a polygon regular
+            if c.Type not in KEPT and not angle:
                 continue
             used = [x for x in (c.First, c.Second, c.Third) if x != -2000]
             if not used or any(x not in index for x in used):
                 continue
             m = lambda x: index.get(x, x)
-            if c.Type in ("Horizontal", "Vertical") and c.Second == -2000:
+            if angle:
+                ends = () if c.FirstPos == c.SecondPos == 0 else (int(c.FirstPos), int(c.SecondPos))
+                new.append(Sketcher.Constraint("Angle", m(c.First), *ends[:1], m(c.Second), *ends[1:], c.Value))
+            elif c.Third != -2000 and via_point(c.Type, [(c.First, int(c.FirstPos)), (c.Second, int(c.SecondPos)), (c.Third, int(c.ThirdPos))]):
+                new.append(Sketcher.Constraint(c.Type + "ViaPoint", m(c.First), m(c.Second), m(c.Third), int(c.ThirdPos)))
+            elif c.Type in ("Horizontal", "Vertical") and c.Second == -2000:
                 new.append(Sketcher.Constraint(c.Type, m(c.First)))
             elif c.Type in ("Parallel", "Perpendicular", "Equal") and int(c.FirstPos) == 0 and int(c.SecondPos) == 0:
                 new.append(Sketcher.Constraint(c.Type, m(c.First), m(c.Second)))
@@ -100,8 +117,16 @@ def copy_entities(sketch, geos, delta):
                                                m(c.Third), int(c.ThirdPos)))
             elif c.Second != -2000:
                 new.append(Sketcher.Constraint(c.Type, m(c.First), int(c.FirstPos), m(c.Second), int(c.SecondPos)))
+            else:
+                continue
+            own.append((c, new[-1]))
         if new:
+            hidden = helpers.carry_tool_names(sketch, own)
+            first_new = sketch.ConstraintCount
             sketch.addConstraint(new)
+            if hidden:
+                sketch.setVirtualSpace([first_new + i for i, c in enumerate(new) if any(c is h for h in hidden)], True)
+        textwhole.copied(sketch, index, App.Placement(App.Vector(delta[0], delta[1], 0), App.Rotation()))
         sketch.solve()
         doc.commitTransaction()
     except Exception:
@@ -131,7 +156,7 @@ class _Session(ViewMath):
         self.ls.numVertices.setNum(0)
         for n in (pick, light, col, style, self.co, self.ls):
             self.root.addChild(n)
-        self.view.getSceneGraph().addChild(self.root)
+        overpart.add(self.view, self.root)
         self.polys = []
         for g in geos:
             try:

@@ -19,12 +19,14 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import math
+
 import FreeCAD as App
 import FreeCADGui as Gui
 import Part
 from PySide import QtCore, QtWidgets
 
-from . import naming, pmboxes
+from . import bodynames, naming, pmboxes
 
 
 def _error_css():
@@ -61,6 +63,17 @@ def _context():
         return None
 
 
+def _picked_before():
+    """What is selected when a command starts, each with its whole path. While a part is edited in an assembly (and is
+    a file of its own) only what lies in that part, as the part's own features have it: a face named through the
+    component was taken for one of the component itself, which FreeCAD refuses as a reference in the part."""
+    from . import asmincontext
+    ctx = asmincontext._front()
+    if ctx is None:
+        return Gui.Selection.getSelectionEx("", 0)
+    return [s for s in Gui.Selection.getSelectionEx("*") if s.Object.Document is ctx[2].Document]
+
+
 def _map_pick(obj, sub):
     """A component picked in the assembly, as a reference in the edited part (or obj itself)."""
     try:
@@ -69,11 +82,6 @@ def _map_pick(obj, sub):
     except Exception as _fw_err:
         _fw_log("simplefeature.py:59", _fw_err)
         return obj
-
-
-def _open_in_context(ctx, obj):
-    from . import asmincontext
-    return asmincontext.open_edit(ctx[0], ctx[1], obj)
 
 
 _DELETE_KEYS = (0x01000007, 0x01000003)     # Qt.Key_Delete, Qt.Key_Backspace
@@ -87,28 +95,45 @@ def _keycode(event):
 class PointGrid(QtWidgets.QTableWidget):
     """pkg465: SolidWorks' Table Driven Pattern point table: Point | X | Y. Point 0 (the reference) is
     filled in and read-only; type in the empty last row to add a point; Delete removes the selected
-    points. Reads and writes the feature's "X Y per line" text."""
+    points. Reads and writes the feature's "X Y per line" text, which is in millimeters; the cells are in the
+    document's length unit."""
     textChanged = QtCore.Signal()
+    MM = QtCore.Qt.UserRole         # the value as the text has it: the cell shows it rounded in an inch part
+    REST = QtCore.Qt.UserRole + 1   # what a line has after its last column (Z)
 
-    def __init__(self, text, columns):
+    def __init__(self, text, columns, doc=None):
         super().__init__(0, 1 + len(columns))
+        self._doc = doc
         self.setObjectName("SWPatternPointTable")
         self.setHorizontalHeaderLabels(["Point"] + columns)
         self.verticalHeader().setVisible(False)
-        self.horizontalHeader().setStretchLastSection(True)
+        self.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)     # no column out of sight
+        self.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
         self.setMinimumHeight(150)
         self.setMaximumHeight(240)
         self._filling = False
         self.setPlainText(text)
         self.itemChanged.connect(self._edited)
 
-    def _cell(self, text, editable):
+    def _cell(self, text, editable, mm=None, rest=""):
         item = QtWidgets.QTableWidgetItem(text)
+        item.setData(self.MM, mm)
+        item.setData(self.REST, rest)
         flags = QtCore.Qt.ItemIsEnabled | QtCore.Qt.ItemIsSelectable
         item.setFlags(flags | QtCore.Qt.ItemIsEditable if editable else flags)
         return item
 
+    def _shown(self, mm):
+        """A value of the text as its cell shows it."""
+        try:
+            return mm if self._unit[1] == 1.0 else "%.6g" % (float(mm) / self._unit[1])
+        except ValueError:
+            return mm
+
     def setPlainText(self, text):
+        from . import pmlength
+        self._unit = pmlength.unit(self._doc)
+        self.setToolTip("X and Y in %s. Another unit can be typed after the number." % self._unit[0])
         rows = [line.split() for line in str(text).replace(";", "\n").splitlines() if line.strip()] or [["0", "0"]]
         self._filling = True
         try:
@@ -117,21 +142,26 @@ class PointGrid(QtWidgets.QTableWidget):
                 last = r == len(rows)
                 self.setItem(r, 0, self._cell("" if last else str(r), False))
                 for c in range(1, self.columnCount()):
-                    self.setItem(r, c, self._cell(values[c - 1] if c - 1 < len(values) else "", r != 0))
+                    mm = values[c - 1] if c - 1 < len(values) else ""
+                    self.setItem(r, c, self._cell(self._shown(mm), r != 0, mm,
+                                                  " ".join(values[c:]) if c == self.columnCount() - 1 else ""))
         finally:
             self._filling = False
 
     def toPlainText(self):
         lines = []
         for r in range(self.rowCount()):
-            values = [(self.item(r, c).text().strip() if self.item(r, c) else "") for c in range(1, self.columnCount())]
+            cells = [self.item(r, c) for c in range(1, self.columnCount())]
+            values = [(cell.data(self.MM) or "") if cell else "" for cell in cells]
             if not any(values):
                 continue
-            lines.append(" ".join(v or "0" for v in values))
+            rest = cells[-1].data(self.REST) if cells[-1] else ""
+            lines.append(" ".join([v or "0" for v in values] + ([rest] if rest else [])))
         return "\n".join(lines)
 
     def refresh(self, text):
-        if text.strip() != self.toPlainText().strip():
+        from . import pmlength
+        if text.strip() != self.toPlainText().strip() or pmlength.unit(self._doc) != self._unit:
             self.setPlainText(text)
 
     def _renumber(self):
@@ -144,9 +174,21 @@ class PointGrid(QtWidgets.QTableWidget):
             self._filling = False
 
     def _edited(self, item):
-        if self._filling:
+        if self._filling or item.column() == 0:
             return
-        if item.row() == self.rowCount() - 1 and item.text().strip():
+        from . import unitbox
+        typed, was = item.text().strip(), item.data(self.MM) or ""
+        value = unitbox.parse_length(typed.lstrip("="), *self._unit) if typed else None
+        mm = "%.10g" % value if value is not None else was if typed else ""     # what is no length changes nothing
+        self._filling = True
+        try:
+            item.setData(self.MM, mm)
+            item.setText(self._shown(mm))
+        finally:
+            self._filling = False
+        if mm == was:
+            return
+        if item.row() == self.rowCount() - 1 and mm:
             self._filling = True
             try:
                 r = self.rowCount()
@@ -177,9 +219,19 @@ class PointGrid(QtWidgets.QTableWidget):
         super().keyPressEvent(event)
 
 
-def _face_maker(holder, element, own):
+def _face_maker(holder, element, own, field=None):
     """pkg464: SolidWorks: a face clicked for Features to Pattern / Mirror is the feature that made it (the
-    seed boss), not the last feature whose shape shows it (a pattern made after the boss)."""
+    seed boss), not the last feature whose shape shows it (a pattern made after the boss). A copy's face is
+    the pattern or mirror that made the copy."""
+    try:
+        from . import mirrorpm
+        body = mirrorpm.body_of_obj(holder)
+        if body is not None and element.startswith("Face"):
+            copier = mirrorpm.copier_of_face(body, holder, element)
+            if copier is not None and copier is not own and (field is None or _kind_ok(field, copier)):
+                return copier
+    except Exception as _fw_err:
+        _fw_log("simplefeature.py:face-copier", _fw_err)
     try:
         from . import contextbar
         maker = contextbar.owner_feature(holder, element)
@@ -233,9 +285,20 @@ class Field:
         return self.PROPERTY[self.kind]
 
 
+def _trim(obj, name, trim):
+    """Keep only what a pick box may hold together."""
+    pairs = [(source, sub) for source, subs in getattr(obj, name) or []
+             for sub in (subs if isinstance(subs, (list, tuple)) else [subs])]
+    kept = trim(pairs) if pairs else pairs
+    if kept != pairs:
+        setattr(obj, name, [(source, [sub]) for source, sub in kept])
+
+
 def _kind_ok(field, holder):
     """Whole-object boxes may name the kinds they take: field.kinds, TypeId prefixes (Wrap's Source
-    Sketch takes sketches only; a click on a solid's edge left "Mounting Boss1" in it)."""
+    Sketch takes sketches only; a click on a solid's edge left "Mounting Boss1" in it), or say it with field.fits(object)."""
+    if getattr(field, "fits", None) is not None:
+        return field.fits(holder)
     kinds = getattr(field, "kinds", None)
     return not kinds or getattr(holder, "TypeId", "").startswith(tuple(kinds))
 
@@ -249,6 +312,8 @@ class Spec:
         self.refine = refine           # False keeps split faces (Split Line)
         self.panel = panel             # a Panel subclass for a page that needs more than the fields
         self.cache = cache             # slow features keep results for unchanged inputs (fcache)
+        self.opener = None             # callable(obj): opens another page for Edit Feature, True when it does
+        self.relisted = None           # callable(obj, name): a pick changed the list in a box of whole objects
         self.internal = "".join(title.split())
         SPECS[self.internal] = self
 
@@ -258,22 +323,24 @@ class Spec:
 
 
 def elements(obj, field):
-    """[(object, shape element)] of a pick field."""
+    """[(object, shape element)] of a pick field, in the feature's own coordinates (ownframe: what stands
+    beside the body, or in another one, is not given in this body's coordinates)."""
+    from . import ownframe
     value = getattr(obj, field, None)
     out = []
     if not value:
         return out
     if isinstance(value, App.DocumentObject):
-        return [(value, Part.getShape(value))]
+        return [(value, ownframe.shape(value, obj))]
     for item in value:
         if isinstance(item, App.DocumentObject):
-            out.append((item, Part.getShape(item)))
+            out.append((item, ownframe.shape(item, obj)))
             continue
         source, subs = item
         subs = subs if isinstance(subs, (list, tuple)) else [subs]
         for sub in subs:
-            shape = Part.getShape(source)
-            out.append((source, _element(source, shape, sub) if sub else shape))
+            shape = ownframe.shape(source, obj)
+            out.append((source, _element(source, shape, sub, (obj, field)) if sub else shape))
     return out
 
 
@@ -294,18 +361,44 @@ def put_value(obj, name, value):
     setattr(obj, name, value)
 
 
-def _element(source, shape, sub):
-    """shape's sub-element. A pick FreeCAD lost track of after the tree changed (a reorder put a
-    feature under the one picked) comes back as "?Face2": its own name, by number, is used then,
-    as SolidWorks keeps a pick when the tree is reordered."""
-    try:
+def _signed(obj, name):
+    """A length of an older file whose box now takes less than 0 (Fill Pattern's Margin): FreeCAD keeps such a
+    property at 0 or more, so it is made again as a distance with what it held. Only as the file opens: Undo does not
+    bring back a property taken out and put in again."""
+    if obj.getTypeIdOfProperty(name) != "App::PropertyLength":
+        return
+    value, group, words = getattr(obj, name), obj.getGroupOfProperty(name), obj.getDocumentationOfProperty(name)
+    formula = next((e for path, e in obj.ExpressionEngine or [] if path.lstrip(".") == name), None)
+    obj.setExpression(name, None)
+    obj.removeProperty(name)
+    obj.addProperty("App::PropertyDistance", name, group, words)
+    setattr(obj, name, value)
+    if formula is not None:
+        obj.setExpression(name, formula)
+
+
+def _element(source, shape, sub, pick=None):
+    """shape's sub-element. FreeCAD marks a pick it lost track of ("?Face2"), and Face2 may be any face now: nothing
+    is built on it (pick: the feature that is built, and its box). The pick guard (persistrefs) looks for the face right
+    after the rebuild and builds again. With the guard off the number counts, as long as nothing else has it now. The
+    page only shows it, by its number."""
+    name = sub.split(".")[-1]
+    building = pick is not None and "Recompute" in getattr(pick[0], "State", ())      # (a page's stand-in has none)
+    if building and name.startswith("?"):
+        from . import picktrail, stalepicks
+        if not picktrail.on():
+            stalepicks.check(pick[0], pick[1], source, name.lstrip("?"))
+            return shape.getElement(name.lstrip("?"))
+        from . import persistrefs
+        if persistrefs.as_saved(pick[0], pick[1], source, sub):     # lost in the file already: as it was saved
+            return shape.getElement(name.lstrip("?"))
+    if not name.startswith("?"):
         return shape.getElement(sub)
-    except Exception:
-        name = sub.split(".")[-1].lstrip("?")
-        if name == sub:
-            raise
-        _fw_log("simplefeature.py:lost pick", "%s: %s used as %s" % (source.Name, sub, name))
-        return shape.getElement(name)
+    if building:
+        kind = {"F": "face", "E": "edge", "V": "vertex"}.get(name[1:2], "item")
+        raise RuntimeError("The %s picked on %s is gone, or is cut in two. Edit the feature and select it again."
+                           % (kind, source.Label))
+    return shape.getElement(name.lstrip("?"))
 
 
 def _valid(shape):
@@ -327,6 +420,64 @@ def _base_valid(base):
         return True
 
 
+def _imported(obj):
+    """importcheck, when the feature stands on an imported solid (SLDPRT, STEP, IGES), else None."""
+    try:
+        from . import importcheck
+        return importcheck if importcheck.refine_on() and importcheck.body_of(obj) is not None else None
+    except Exception as err:
+        _fw_log("simplefeature.py:imported", err)
+        return None
+
+
+def merged(obj, base, shape):
+    """The new solid with the faces that continue each other made one, as FreeCAD's Refine does.
+
+    FreeCAD merges in place, also the corners and edges a cut shares with the part before it. On an imported part that
+    can damage them without an error, and every later feature is then wrong. There facemerge.tidy() tries it on a copy.
+    The merge is not left out where only faces of the imported part itself would be merged: in a part saved before
+    this rule, later features stand on the merged faces and edges."""
+    try:
+        if _imported(obj) is not None and base is not None and not base.isNull():
+            from .facemerge import tidy
+            return _faces_joined(obj, shape, base, tidy)
+        return _faces_joined(obj, shape, base)
+    except Exception as err:
+        _fw_log("simplefeature.py:merged", err)
+        return shape
+
+
+def mended(obj, shape):
+    """A cut of an imported part that came out broken, repaired; None when it cannot be. Corners that lie a little off
+    their edges in the imported file can leave a cut whose faces do not close, though no material is wrong. FreeCAD's
+    repair closes them. It counts only when the solid keeps its volume and its corners are not stretched."""
+    check = _imported(obj)
+    if check is None or shape.isNull() or not shape.Solids:
+        return None
+    try:
+        if check.sound(shape):
+            return shape
+        copy, corner = shape.copy(), shape.getTolerance(1, Part.Vertex)
+        limit = max(check.TOL_FLOOR, check.TOL_GROWTH * corner)
+        copy.fix(1e-6, 1e-6, limit)
+        if copy.isValid() and len(copy.Solids) == len(shape.Solids) and copy.getTolerance(1, Part.Vertex) <= limit \
+                and abs(copy.Volume - shape.Volume) <= 1e-6 * abs(shape.Volume):
+            return copy
+    except Exception as err:
+        _fw_log("simplefeature.py:mended", err)
+    return None
+
+
+def _waiting_shape(obj, base):
+    """What a feature that waits for its picks holds: the part as it was. The first feature of a part has none, and
+    with no shape at all FreeCAD put a red "Body: Tip shape is empty" up: it holds an empty one while its page is open.
+    With no page open its picks are lost (a deleted sketch), and the red mark is right."""
+    if base is not None and not base.isNull():
+        return base
+    from . import pickwait
+    return Part.makeCompound([]) if pickwait._in_pm(obj) else Part.Shape()
+
+
 def store(obj, shape, tool=None):
     """Sets a PartDesign Python feature's Shape and AddSubShape from shapes in global coordinates.
 
@@ -342,7 +493,162 @@ def store(obj, shape, tool=None):
         local = tool.copy()
         local.Placement = place.inverse().multiply(tool.Placement)
         obj.AddSubShape = local
+    if App.GuiUp and shape is not None and not shape.isNull():
+        from . import quickpattern
+        quickpattern.before(obj, shape)
     obj.Shape = shape
+
+
+def take(obj, shape):
+    """store() for a feature without an AddSubShape: one that hands on the part so far, or builds on it. FreeCAD puts the
+    feature's Placement on a shape given to it during a rebuild, and drops the shape's own.
+    A step that an earlier version saved turned stays as it was saved, see note_saved."""
+    place = shape.Placement if shape is not None and not shape.isNull() else App.Placement()
+    if getattr(obj, TURNED, False):
+        if place.isIdentity() or not _turned_stays():
+            setattr(obj, TURNED, False)     # it builds something of its own now, and is right from here on
+        else:
+            place = App.Placement()
+    obj.Placement = place
+    obj.Shape = shape
+
+
+TURNED = "SavedTurned"      # on a step that an earlier version saved turned; Undo, Cancel and Delete take it along
+_noted = {}                 # document name -> (the document, the IDs of its turned steps), once they were looked at
+
+
+def _turned_stays():
+    return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("SavedTurnedStays", True)
+
+
+def _points(shape):
+    return [vertex.Point for vertex in shape.Vertexes]
+
+
+def _same_points(a, b):
+    return len(a) == len(b) and all((p - q).Length < 1e-6 for p, q in zip(a, b))
+
+
+def _saved_flat(obj):
+    """True for a step that hands on the part and lies in the file as the part without its Placement: turned."""
+    base = getattr(obj, "Source", None) or getattr(obj, "BaseFeature", None)
+    if base is None or not hasattr(base, "Shape") or not obj.Placement.isIdentity() or obj.Shape.isNull() \
+            or base.Shape.isNull() or base.Shape.Placement.isIdentity():
+        return False
+    flat = Part.Shape(base.Shape)
+    flat.Placement = App.Placement()
+    mine = _points(obj.Shape)
+    return _same_points(mine, _points(flat)) and not _same_points(mine, _points(base.Shape))
+
+
+def note_saved(doc):
+    """Once for each document, when it was opened or before its first rebuild: 0.5.4 turned a part begun on the Front or
+    Right Plane at some steps, and the part was drawn on and used as it lay. Put right by a rebuild, it would turn without
+    a message, and a cut drawn on a plane would miss it. So such a step stays as it was saved (switch SavedTurnedStays)."""
+    held = _noted.get(doc.Name)
+    if held is not None and held[0] is doc:
+        for obj in doc.Objects if held[1] and _turned_stays() else ():
+            if obj.ID in held[1] and TURNED not in obj.PropertiesList:
+                _mark(obj)      # set within a step that was undone or cancelled, or File > Revert read the file again
+        return
+    turned = set()
+    _noted[doc.Name] = doc, turned
+    if not _turned_stays():
+        return
+    labels = []
+    for obj in doc.findObjects("PartDesign::FeaturePython"):
+        try:
+            if getattr(obj, TURNED, False) or _saved_flat(obj):
+                _mark(obj)
+                turned.add(obj.ID)
+                labels.append(obj.Label)
+        except Exception as err:
+            _fw_log("simplefeature.py:note_saved", err)
+    if labels:
+        App.Console.PrintWarning("FreeCAD: %s: an earlier version turned the part at %s. It stays as it was saved. To put it "
+                                 "right, delete the step and insert it again.\n" % (doc.Label, ", ".join(sorted(labels))))
+
+
+def _mark(obj):
+    """The mark is no change of the user's: the file does not ask to be saved for it."""
+    gdoc = Gui.getDocument(obj.Document.Name) if App.GuiUp else None
+    changed = gdoc is not None and gdoc.Modified
+    if TURNED not in obj.PropertiesList:
+        obj.addProperty("App::PropertyBool", TURNED, "Base", "Saved turned by an earlier version, and kept so", 4 | 8)
+    if not getattr(obj, TURNED):
+        setattr(obj, TURNED, True)
+    if gdoc is not None and not changed:
+        gdoc.Modified = False
+
+
+def lost_fillet_pick(obj):
+    """A stale topological name must never resolve to a different face by index."""
+    kind = getattr(obj, "SWStyleKind", "")
+    if kind == "FullRoundFillet":
+        names = ("SideFace1", "CenterFace", "SideFace2")
+    elif kind == "FaceFillet":
+        names = ("FaceSet1", "FaceSet2", "HelpPoint")
+        if getattr(obj, "Method", "") == "Hold Line":
+            names += ("HoldLine",)
+    else:
+        return None
+    for name in names:
+        for source, subs in getattr(obj, name, ()):
+            if source is None or any("?" in sub for sub in subs):
+                return name
+    return None
+
+
+LEAVES_OTHERS = "FwLeavesOthers"      # on features made since this fix: an older file is rebuilt as it was saved
+
+
+def _others_kept():
+    """Switch FeatureLeavesOtherBodies (Mod/FreeWorks, on)."""
+    return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("FeatureLeavesOtherBodies", True)
+
+
+def _measures(solid):
+    return ((len(solid.Faces), len(solid.Edges), len(solid.Vertexes)), solid.Volume, solid.Area, solid.Length,
+            solid.CenterOfMass)
+
+
+def _same_corners(solid, other):
+    cells = set()                   # each corner of other on a grid, rounded up and down
+    for v in other.Vertexes:
+        x, y, z = (math.floor(c * 1e4) for c in v.Point)
+        cells.update((i, j, k) for i in (x, x + 1) for j in (y, y + 1) for k in (z, z + 1))
+    return all(tuple(round(c * 1e4) for c in v.Point) in cells for v in solid.Vertexes)
+
+
+def _unchanged(solids, before):
+    """For each of solids the one of before it is, or is a copy of, else None. A copy counts: a remembered result
+    (fcache) holds copies, so the same feature would join the faces in one rebuild and leave them in the next."""
+    out = [next((b for b in before if s.isSame(b)), None) for s in solids]
+    if None not in out or not before:
+        return out
+    known = [(b, _measures(b)) for b in before if not any(b is k for k in out)]
+    for i, s in enumerate(solids):
+        if out[i] is not None:
+            continue
+        counts, volume, area, length, middle = _measures(s)
+        for b, (counts_b, volume_b, area_b, length_b, middle_b) in known:
+            if (counts == counts_b and abs(volume - volume_b) <= 1e-8 * abs(volume_b)
+                    and abs(area - area_b) <= 1e-8 * area_b and abs(length - length_b) <= 1e-8 * length_b
+                    and (middle - middle_b).Length <= 1e-8 * max(length_b, 1.0) and _same_corners(s, b)):
+                out[i] = b
+                break
+    return out
+
+
+def _faces_joined(obj, result, base, join=Part.Shape.removeSplitter):
+    """The result with its flush faces joined, by join. A body the feature did not change stays as it is: joined as well,
+    it lost its Split Line, and its name in Solid Bodies with it."""
+    if getattr(obj, LEAVES_OTHERS, False) and base is not None and not base.isNull():
+        solids = result.Solids
+        kept = _unchanged(solids, base.Solids) if len(solids) > 1 else []
+        if any(k is not None for k in kept):
+            return bodynames.compound([join(s) if k is None else k for s, k in zip(solids, kept)])
+    return join(result)
 
 
 class Feature:
@@ -351,6 +657,16 @@ class Feature:
         obj.SWStyleKind = spec.internal
         obj.setEditorMode("SWStyleKind", 2)
         self.setup(obj)
+        if getattr(self.spec(obj), "hides", False):
+            from . import surfacefeatures
+            surfacefeatures.begin(obj)
+        renew = getattr(self.spec(obj), "renew", None)      # what a feature has since a fix that changes its shape
+        if renew is not None:
+            renew(obj)
+        if self.spec(obj).refine and _others_kept():
+            obj.addProperty("App::PropertyBool", LEAVES_OTHERS, "Base", "Bodies this feature does not change keep their faces")
+            setattr(obj, LEAVES_OTHERS, True)
+            obj.setEditorMode(LEAVES_OTHERS, 2)
         obj.Proxy = self
 
     def spec(self, obj):
@@ -358,6 +674,12 @@ class Feature:
 
     def setup(self, obj, restoring=False):
         spec = self.spec(obj)
+        for name in getattr(spec, "signed", ()) if restoring else ():
+            try:
+                if name in obj.PropertiesList:
+                    _signed(obj, name)
+            except Exception as _fw_err:
+                _fw_log("simplefeature.py:signed", _fw_err)
         for field in spec.fields:
             if field.kind == "button":
                 continue
@@ -381,12 +703,23 @@ class Feature:
                 if current in field.values:
                     setattr(obj, field.name, current)
 
+    def mustExecute(self, obj):
+        from . import ownframe
+        return lost_fillet_pick(obj) is not None and obj.isValid() or ownframe.left_behind(obj)
+
     def execute(self, obj):
+        lost = lost_fillet_pick(obj)
+        if lost:
+            message = "Missing fillet reference in %s. Edit the fillet and reselect it." % lost
+            _why_failed[_key(obj)] = message
+            obj.Shape = Part.Shape()
+            obj.AddSubShape = Part.Shape()
+            raise RuntimeError(message)
         base = obj.BaseFeature.Shape if obj.BaseFeature is not None else Part.Shape()
         spec = self.spec(obj)
         if spec.needs_body and (base is None or base.isNull()):
             raise RuntimeError("%s needs a part" % spec.title)
-        from . import pickwait
+        from . import ownframe, pickwait
         try:
             ckey = None
             if spec.cache:
@@ -396,7 +729,8 @@ class Feature:
             if ckey is not None and hit is not None:
                 result, tool = hit
             else:
-                result, tool = spec.compute(obj, base)
+                with ownframe.reading(obj):
+                    result, tool = spec.compute(obj, base)
                 if ckey is not None and result is not None:
                     # keyed on the inputs as the build leaves them (a build may set a property)
                     fcache.put(fcache.key(obj, base), result, tool)
@@ -404,27 +738,40 @@ class Feature:
             if not pickwait.waits(obj, error):
                 _why_failed[_key(obj)] = str(error)
                 raise
-            store(obj, base if base is not None else Part.Shape())    # the PM waits for its picks
+            store(obj, _waiting_shape(obj, base))        # the PM waits for its picks
             return
         pickwait.done(obj)
         _why_failed.pop(_key(obj), None)
         if result is None:
-            store(obj, base)
+            _nothing.add(_key(obj))
+            store(obj, _waiting_shape(obj, base))
             return
+        _nothing.discard(_key(obj))
         if not result.isNull() and spec.refine:
-            try:
-                result = result.removeSplitter()
-            except Exception as _fw_err:
-                _fw_log("simplefeature.py:242", _fw_err)
-        if result.isNull() or (not _valid(result) and _base_valid(base)):
+            result = merged(obj, base, result)
+        good = not result.isNull() and _valid(result)
+        if not good:
+            fixed = mended(obj, result)
+            if fixed is not None:
+                result, good = fixed, True
+        if result.isNull() or (not good and _base_valid(base)):
             # a part that came in already broken (FreeCAD's Shell leaves some so) is not this
             # feature's error: SolidWorks flags only the feature that fails
             raise RuntimeError("%s could not be made with these settings" % spec.title)
         solids = result.Solids
-        store(obj, solids[0] if len(solids) == 1 else (Part.makeCompound(solids) if solids else result), tool)
+        store(obj, solids[0] if len(solids) == 1 else (bodynames.compound(solids) if solids else result), tool)
+        ownframe.stands(obj)
+
+    def onChanged(self, obj, prop):
+        if prop == "Suppressed" and hasattr(obj, "FwTaken"):
+            from . import surfacefeatures
+            surfacefeatures.switched(obj)
 
     def onDocumentRestored(self, obj):
         self.setup(obj, restoring=True)
+        if lost_fillet_pick(obj):
+            obj.Shape = Part.Shape()
+            obj.AddSubShape = Part.Shape()
         obj.Proxy = self
         hook = getattr(SPECS.get(getattr(obj, "SWStyleKind", "")), "restored", None)
         if hook is not None:        # a feature that settles links once the whole file is read
@@ -482,13 +829,39 @@ class View:
             _fw_log("simplefeature.py:298", _fw_err)
         return ":/icons/%s.svg" % spec.pixmap
 
+    def onDelete(self, vobj, subelements):
+        """The surfaces the feature had taken in show again when it is deleted (SolidWorks)."""
+        try:
+            if hasattr(vobj.Object, "FwTaken") or vobj.Object.SWStyleKind in (
+                    "ExtendSurface", "FilledSurface", "ReplaceFace", "ReplaceFaceSurface"):
+                from . import surfacefeatures
+                surfacefeatures.give_back(vobj.Object)
+        except Exception as _fw_err:
+            _fw_log("simplefeature.onDelete", _fw_err)
+        return True
+
     def claimChildren(self):
-        return []
+        """The sketches the feature is made from stand under it in the tree (SolidWorks), for the pick fields its
+        spec names. FreeCAD asks before attach() when a saved part opens."""
+        obj = getattr(self, "Object", None)
+        out = []
+        if obj is None:
+            return out
+        spec = self._spec()
+        for name in getattr(spec, "absorbs", ()):
+            value = getattr(obj, name, None)
+            for item in value if isinstance(value, (list, tuple)) else [value]:
+                source = item[0] if isinstance(item, (list, tuple)) and item else item
+                if getattr(source, "TypeId", "") == "Sketcher::SketchObject" and source not in out:
+                    out.append(source)
+        return out
 
     def setEdit(self, vobj, mode=0):
         if mode != 0:
             return None
         spec = self._spec(vobj)
+        if spec and spec.opener and spec.opener(vobj.Object):
+            return False            # its own page opens next, without FreeCAD's edit mode
         Gui.Control.showDialog(((spec and spec.panel) or Panel)(vobj.Object))
         return True
 
@@ -500,7 +873,8 @@ class View:
         ctx = _context()
         obj = vobj.Object
         if ctx is not None and obj.Document is ctx[2].Document and obj.Document is not App.ActiveDocument:
-            return _open_in_context(ctx, obj)      # a part edited in the assembly: its PM opens through the component
+            from . import asmincontext
+            return asmincontext.open_edit(ctx[0], ctx[1], obj)     # a part edited in the assembly: through the component
         Gui.ActiveDocument.setEdit(obj.Name)
         return True
 
@@ -513,6 +887,8 @@ class View:
 
 _LINES = ("App::Line", "PartDesign::Line")
 _PLANES = ("App::Plane", "PartDesign::Plane")
+DATUMS = _LINES + _PLANES + ("Part::DatumPlane", "Part::DatumLine", "PartDesign::CoordinateSystem",
+                             "Part::LocalCoordinateSystem", "App::Origin")
 
 
 def _under_preview(obj, element):
@@ -546,6 +922,9 @@ def _under_preview(obj, element):
 def _accepts(field, element, holder=None):
     """Whole objects ("" in field.what) or elements whose name starts with one of field.what.
     SolidWorks: an axis counts as an edge pick and a plane as a face pick (Pattern Axis = an axis)."""
+    fits = getattr(field, "fits", None)     # the box's own say (Thicken: a solid picked whole in the tree is no surface)
+    if fits is not None and holder is not None and not fits(holder, element):
+        return False
     if element == "":
         if holder is not None and "Edge" in field.what and getattr(holder, "TypeId", "") in _LINES:
             return True
@@ -553,6 +932,15 @@ def _accepts(field, element, holder=None):
             return True
         return "" in field.what
     return any(w and element.startswith(w) for w in field.what)
+
+
+def surface_pick(holder, element):
+    """Field.fits of a box for surfaces: a surface body, or a face. A plane has a face too, but is no surface."""
+    return bool(element) or (_surface_only(holder) and getattr(holder, "TypeId", "") not in DATUMS)
+
+
+def plane_or_surface_pick(holder, element):
+    return surface_pick(holder, element) or getattr(holder, "TypeId", "") in _PLANES
 
 
 def group_rows(value):
@@ -606,9 +994,9 @@ def _pick_text(item):
     return ["%s.%s" % (source.Label, s) if s else source.Label for s in subs]
 
 
-def base_element(obj, element):
-    """The name, in obj's BaseFeature, of the element of obj's shape called element, or None."""
-    base = obj.BaseFeature
+def base_element(obj, element, base=None):
+    """The name, in obj's BaseFeature (or in base), of the element of obj's shape called element, or None."""
+    base = base or obj.BaseFeature
     if base is None or not element:
         return None
     try:
@@ -627,6 +1015,48 @@ def base_element(obj, element):
     else:
         return None
     return "%s%d" % (kind, found[0] + 1) if found else None
+
+
+def _grown_element(obj, element, base=None):
+    """base_element for a face or straight / round edge the feature itself has made larger or smaller (Thicken with
+    Merge result lets the side faces grow): the one element of the BaseFeature on the same plane, cylinder,
+    line or circle that shares a piece with it. None when there is none, or more than one."""
+    base = base or obj.BaseFeature
+    if base is None or not element.startswith(("Face", "Edge")):
+        return None
+    try:
+        mine = obj.Shape.getElement(element)
+        kind, found = mine.ShapeType, []
+        for i, other in enumerate(base.Shape.Faces if kind == "Face" else base.Shape.Edges, 1):
+            if not other.BoundBox.intersect(mine.BoundBox) or not _same_carrier(mine, other, kind):
+                continue
+            part = mine.common(other)
+            if (part.Area if kind == "Face" else part.Length) > 1e-6:
+                found.append(i)
+    except Exception as err:
+        _fw_log("simplefeature.py:grown element", err)
+        return None
+    return "%s%d" % (kind, found[0]) if len(found) == 1 else None
+
+
+def _same_carrier(a, b, kind):
+    """True when two faces lie on one plane or cylinder, or two edges on one line or circle."""
+    a, b = (a.Surface, b.Surface) if kind == "Face" else (a.Curve, b.Curve)
+    if type(a) is not type(b):
+        return False
+    def on_axis(p, q, way):
+        return (p - q).cross(way).Length < 1e-6
+    if isinstance(a, Part.Plane):
+        return a.Axis.cross(b.Axis).Length < 1e-9 and abs((a.Position - b.Position).dot(a.Axis)) < 1e-7
+    if isinstance(a, Part.Cylinder):
+        return (abs(a.Radius - b.Radius) < 1e-7 and a.Axis.cross(b.Axis).Length < 1e-9
+                and on_axis(a.Center, b.Center, a.Axis))
+    if isinstance(a, Part.Line):
+        return a.Direction.cross(b.Direction).Length < 1e-9 and on_axis(a.Location, b.Location, a.Direction)
+    if isinstance(a, Part.Circle):
+        return (abs(a.Radius - b.Radius) < 1e-7 and a.Axis.cross(b.Axis).Length < 1e-9
+                and (a.Center - b.Center).Length < 1e-7)
+    return False
 
 
 class _IconRow(QtWidgets.QWidget):
@@ -707,6 +1137,7 @@ class _RadioColumn(_IconRow):
 
 
 _why_failed = {}     # (doc, name) -> what the last build of the feature said when it failed
+_nothing = set()     # (doc, name) of the features whose last build had not enough picks to make anything
 
 
 def _key(obj):
@@ -740,6 +1171,7 @@ def _fw_retyped(spin):
 
 
 _made = set()       # (doc, name) of features a page made and has not OK'd yet
+_made_by = {}       # the same: the title of the Undo step that made it
 _focus_next = [None]    # the box the next page starts in (a button on another page that opened it)
 
 
@@ -755,6 +1187,11 @@ def drop_made(doc, name):
     obj = doc.getObject(name)
     from . import pickwait
     pickwait.forget(doc.Name, name)     # a later feature given the same name does not inherit its wait text
+    title = _made_by.pop((doc.Name, name), None)
+    if made and obj is not None and title:      # a pattern's page closes that step and opens one of its own: without
+        from . import asmincontext              # this Ctrl+Z after Cancel brought the cancelled pattern back
+        if asmincontext.take_back(doc, name, title):
+            obj = None
     if made and obj is not None:
         try:
             for parent in obj.InList:
@@ -780,13 +1217,19 @@ class Panel:
         # page's changes and Undo after OK took out the feature itself. An edit is one undo step now.
         try:
             doc = obj.Document
+            from . import straystep
+            straystep.close()
             if (doc.Name, obj.Name) not in _made and not doc.HasPendingTransaction:
                 doc.openTransaction("Edit %s" % obj.Label)
         except Exception as error:
             App.Console.PrintLog("FreeCAD: edit transaction: %r\n" % (error,))
+        renew = getattr(self.spec, "renew", None)
+        if renew is not None and renew(obj):        # made by an older version: the present way from now on
+            obj.Document.recompute()
         self.widgets = {}
         self.lists = {}
         self.active = None
+        self._fw_groups = {}        # each group of the page: its fields
         boxes, order = {}, []
         for field in self.spec.fields:
             title = field.box or self.spec.title
@@ -796,11 +1239,14 @@ class Panel:
                 QtWidgets.QFormLayout(box)
                 boxes[title] = box
                 order.append(box)
+            self._fw_groups.setdefault(title, (boxes[title], []))[1].append(field)
             self._add(boxes[title].layout(), field)
         self.error = QtWidgets.QLabel("")
         self.error.setWordWrap(True)
         self.error.setStyleSheet(_error_css())
-        order[-1].layout().addRow(self.error)
+        # at the foot of the page, in a group that is always there (a hidden group would hide why OK is refused)
+        foot = [box for box, fields in self._fw_groups.values() if any(f.shown is None for f in fields)]
+        (foot or order)[-1].layout().addRow(self.error)
         # the last box keeps its own height: the task pane gave it the spare room, so its pick
         # heading sat far below the box title with an empty gap (Wrap's Pull Direction)
         order[-1].setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Maximum)
@@ -845,6 +1291,8 @@ class Panel:
         if first is not None:
             self._activate(first)
         self._show()
+        for ms in (0, 150):         # the task pane puts its groups round the page's boxes after this
+            QtCore.QTimer.singleShot(ms, lambda page=self: _widgets_alive(page) and page._groups())
         Gui.Selection.clearSelection()
         Gui.Selection.addObserver(self)
         try:
@@ -925,6 +1373,7 @@ class Panel:
             widget.setRange(field.low if field.low is not None else 1, field.high if field.high is not None else 10000)
             widget.setValue(int(value))
             widget.setKeyboardTracking(False)
+            self._note_typed(widget)
             widget.valueChanged.connect(self._changed)
             form.addRow(field.label, widget)
         elif field.kind == "skip":
@@ -944,8 +1393,7 @@ class Panel:
             self.lists[field.name] = widget
         elif field.kind == "text" and getattr(field, "grid", None):
             # pkg465: SolidWorks' point table (Table Driven Pattern): Point | X | Y, point 0 filled in
-            widget = PointGrid(str(value), list(field.grid))
-            widget.setToolTip(field.tip or field.label)
+            widget = PointGrid(str(value), list(field.grid), self.obj.Document)
             widget.textChanged.connect(self._text_later)
             form.addRow(widget)
         elif field.kind == "text":
@@ -975,6 +1423,8 @@ class Panel:
             except Exception as _fw_err:
                 App.Console.PrintLog("FreeCAD: field name: %r\n" % (_fw_err,))
         self.widgets[field.name] = widget
+        if isinstance(widget, (QtWidgets.QSpinBox, QtWidgets.QDoubleSpinBox)):
+            widget._fw_shown = widget.value()       # what the box started with (_note_typed)
 
     def _beside_last(self, form, field):
         """Puts SolidWorks' Reverse Direction button to the left of the last row's value box
@@ -1008,18 +1458,34 @@ class Panel:
             return False
 
     def _spin(self, field, value, kind):
-        spin = QtWidgets.QDoubleSpinBox()
+        if kind == "float":
+            from .pmspin import TrimSpin
+            spin = TrimSpin()       # "1.000", and a finer factor in full (0.03937, 1.0035)
+            spin.shown = 3
+        else:
+            spin = QtWidgets.QDoubleSpinBox()
         low = field.low if field.low is not None else (0.0 if kind in ("length",) else -100000.0)
         spin.setRange(low, field.high if field.high is not None else 100000.0)
-        spin.setDecimals(3 if kind == "float" else 2)
+        # the value keeps its own digits (10.125 mm, 9.5254 mm); a length or an angle still shows the part's
+        # decimals (pmlength). Two decimals here rounded every other value of the feature when one was changed.
+        spin.setDecimals(8 if kind == "float" else 10)
         spin.setSuffix({"length": " mm", "distance": " mm", "angle": " deg"}.get(kind, ""))
         spin.setValue(value)
         # the value is taken when Enter, Tab or a click elsewhere ends the typing (arrows at once): a
         # rebuild on each key took "1" of "180" and the rest of the typing was lost (Sweep's Twist value)
         spin.setKeyboardTracking(False)
+        self._note_typed(spin)
         spin.valueChanged.connect(self._changed_soon)
         spin.setToolTip(field.tip or field.label)
         return spin
+
+    def _note_typed(self, spin):
+        """Only a box that was changed is written to the feature: one the user changed (_fw_typed, also back to the
+        number it once showed), or one the page filled in without a signal (it no longer holds _fw_shown)."""
+        def note(_value, panel=self, box=spin):
+            if not panel.busy:
+                box._fw_typed = True
+        spin.valueChanged.connect(note)
 
     def _focus_filter(self, name, click=False):
         panel = self
@@ -1053,8 +1519,13 @@ class Panel:
         sites = getattr(self.spec, "skip_sites", None)
         if field is None or sites is None:
             return []
-        gone = self._skip_set(field)
-        return [(key, point, key in gone) for key, point in sites(self.obj)]
+        gone, frame = self._skip_set(field), self._frame()
+        return [(key, frame.multVec(point), key in gone) for key, point in sites(self.obj)]
+
+    def _frame(self):
+        """Where the part being edited stands in the view: it can be moved or turned."""
+        from . import asmincontext
+        return asmincontext.body_frame(self.obj.getParentGeoFeatureGroup())
 
     def _skip_dots(self):
         dots = getattr(self, "_dots", None)
@@ -1156,6 +1627,9 @@ class Panel:
                 gone = set(grouped[row])
                 pairs = [p for i, p in enumerate(pairs) if i not in gone]
             elif 0 <= row < len(pairs):
+                removed = getattr(self.spec, "removed", None)
+                if removed is not None:         # what the feature keeps beside this pick goes with it
+                    removed(self.obj, name, row)
                 pairs.pop(row)
             setattr(self.obj, name, [(so, [e]) for so, e in pairs])
         self._activate(name)
@@ -1228,9 +1702,10 @@ class Panel:
                     if self._alive() is None:
                         return
                     Gui.Selection.clearSelection()
-                    if not self._skip_hit(name, sub, at):
+                    here = self._frame().inverse().multVec(at)
+                    if not self._skip_hit(name, sub, here):
                         return      # a click on another body or feature skips nothing (review b9)
-                    key = self._skip_near(at)
+                    key = self._skip_near(here)
                     if key is not None:
                         self._skip_toggle(key)
                 QtCore.QTimer.singleShot(0, skip_here)
@@ -1293,13 +1768,41 @@ class Panel:
                 if under is None:
                     return
                 holder, element = under
+            elif field.what == "Feature" and element.startswith("Face"):
+                # numbered on the part with the copies: its own number on the part before them
+                from . import mirrorpm
+                under = mirrorpm.element_before(self.obj, mirrorpm.body_of_obj(self.obj), holder, element)
+                if under is None:
+                    mirrorpm.copy_only()
+                    return
+                holder, element = under
             else:
-                mapped = base_element(self.obj, element) if field.what not in WHOLE else None
+                mapped = (base_element(self.obj, element) or _grown_element(self.obj, element)
+                          if field.what not in WHOLE else None)
                 if mapped is None and field.what not in WHOLE:
                     return
                 holder, element = self.obj.BaseFeature, mapped or element
             if holder is None:
                 return
+        solid = holder.isDerivedFrom("PartDesign::Feature")         # else a sketch, a plane, a curve or a surface
+        whole = not element and field.what != "Object"
+        # a first feature, or a surface beside the part, may use what stands further down but isn't made from it
+        after = holder.TypeId != "PartDesign::Body" and (self._made_of_it(holder) or self._comes_after(holder) and (
+            self.obj.BaseFeature is not None or whole and field.what == "Feature"))
+        if after and (whole or not solid):
+            # rebuilt after this feature (SolidWorks rolls back to the feature being edited); it was taken for
+            # the feature before this one: a later sketch put a boss in the Reference sketch box, and a click on a
+            # later sketch's line put the boss's edge of the same number into the Loft's Centerline box
+            self._say_after(holder)
+            return
+        if after and solid and element and field.what != "Object":
+            # The part shows its last feature while an earlier one is edited, and that numbers the faces and edges
+            # its own way: the same place on the part before this feature, never the same number
+            under = self._before_this(holder, element, field)
+            if under is None:
+                self._say_after(holder, element)
+                return
+            holder, element = under
         # Elements of the part so far are taken from the feature before this one
         if holder.TypeId == "PartDesign::Body" or (self.obj.BaseFeature is not None and holder in
                                                    self._later_or_self()):
@@ -1316,14 +1819,22 @@ class Panel:
                 field = [f for f in self.spec.fields if f.name == name][0]
                 self._activate(name)
         Gui.Selection.clearSelection()
+        if field.name in getattr(self.spec, "no_datums", ()) and holder.TypeId in DATUMS:
+            return              # a plane or an axis is no profile and no path (Sweep, Loft)
         if (field.name in getattr(self.spec, "whole_surfaces", ()) and element.startswith("Face")
                 and "" in field.what and _surface_only(holder)):
             element = ""        # SolidWorks: a click on a surface body takes the whole surface (Thicken)
         if field.what in WHOLE:
             if field.what == "Feature" and field.name == "Features" and element.startswith(("Face", "Edge")):
-                holder = _face_maker(holder, element, self.obj)     # pkg464
+                holder = _face_maker(holder, element, self.obj, field)     # pkg464
             if not _kind_ok(field, holder):
                 return      # a box for one kind of object (Wrap's Source Sketch) takes nothing else (SolidWorks)
+            if field.name == "Features":
+                from . import smcopies
+                if smcopies.refused(holder):
+                    return
+                if smcopies.is_option(holder):
+                    holder = smcopies.cut_of(holder)    # it has no row: the cut stands for both
             if field.what == "Object" and holder.TypeId.startswith("PartDesign::") and holder.TypeId != "PartDesign::Body":
                 holder = holder.getParentGeoFeatureGroup() or holder
             current = getattr(self.obj, field.name)
@@ -1331,6 +1842,9 @@ class Panel:
                 items = list(current or [])
                 items = [i for i in items if i != holder] if holder in items else items + [holder]
                 setattr(self.obj, field.name, items)
+                relisted = getattr(self.spec, "relisted", None)
+                if relisted is not None:
+                    relisted(self.obj, field.name)
             else:
                 taken = None if current == holder else holder
                 setattr(self.obj, field.name, taken)
@@ -1339,20 +1853,33 @@ class Panel:
         else:
             if not _accepts(field, element, holder):
                 return
+            alone = not field.many
+            take = getattr(self.spec, "take", None)
+            if take is not None:
+                # the Spec may turn a pick into what its box holds (Fill Boundary: a sketch's line stands for the
+                # sketch), let it take the place of the others, or leave it
+                taken = take(self.obj, field.name, holder, element)
+                if taken is None:
+                    return
+                element, alone = taken[0], alone or taken[1]
             pairs = []
             for source, subs in getattr(self.obj, field.name) or []:
                 for s in (subs if isinstance(subs, (list, tuple)) else [subs]):
                     pairs.append((source, s))
             key = (holder, element)
+            same = getattr(field, "same", None)     # a box of bodies: another face of a body in it stands for that body
+            if same is not None and key not in pairs:
+                key = same(self.obj, pairs, key) or key
             added = key not in pairs
             if key in pairs:
                 pairs.remove(key)
-            elif field.many:
+            elif not alone:
                 pairs.append(key)
             else:
                 pairs = [key]
             setattr(self.obj, field.name, [(s, [e]) for s, e in pairs])
-            if added and not field.many:
+            if added and (not field.many or (field.name in getattr(self.spec, "hand_on", ())
+                                             and not element.startswith("Edge"))):
                 self._advance(field)
         self._changed()
 
@@ -1366,6 +1893,45 @@ class Panel:
             if not getattr(self.obj, nxt.name):
                 self._activate(nxt.name)
                 return
+
+    def _made_of_it(self, holder):
+        """True when holder is made from this feature (a curve on its edges): picking it would be a loop."""
+        try:
+            return self.obj in holder.OutListRecursive
+        except Exception:           # FreeCAD: there is a loop already
+            return False
+
+    def _comes_after(self, holder):
+        """True when holder is rebuilt after this feature: further down the part, or made from it."""
+        return holder != self.obj and (holder in self._later_or_self() or self._made_of_it(holder))
+
+    def _before_this(self, holder, element, field):
+        """An element of a later feature's shape as (object, element) of the part before this one; None: not there."""
+        base = self.obj.BaseFeature
+        if base is None or holder not in self._later_or_self():
+            return None
+        if field.what == "Feature":
+            from . import mirrorpm
+            return mirrorpm.element_before(self.obj, mirrorpm.body_of_obj(self.obj), holder, element)
+        name = base_element(holder, element, base) or _grown_element(holder, element, base)
+        return (base, name) if name else None
+
+    def _say_after(self, holder, element=""):
+        """The status bar: why a click put nothing into the box."""
+        Gui.Selection.clearSelection()
+        made = holder
+        if element:                 # the feature that made this face, not the last one of the part
+            try:
+                from . import contextbar
+                made = contextbar.owner_feature(holder, element) or holder
+            except Exception as _fw_err:
+                _fw_log("simplefeature.py:later face", _fw_err)
+        text = ("%s comes after %s. Select something before it." % (made.Label, self.obj.Label)
+                if self._comes_after(made) else "Select something before %s." % self.obj.Label)
+        try:
+            Gui.getMainWindow().statusBar().showMessage(text, 4000)
+        except Exception as _fw_err:
+            _fw_log("simplefeature.py:later pick", _fw_err)
 
     def _later_or_self(self):
         body = self.obj.getParentGeoFeatureGroup()
@@ -1395,10 +1961,27 @@ class Panel:
     def _run(self, field):
         try:
             if field.action is not None:
-                field.action(self.obj)
-                self._sync_grids()
+                try:
+                    field.action(self.obj)
+                finally:                    # a file of points can be read and still have something to say
+                    self._sync_grids()
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: %s: %s\n" % (field.label, error))
+            self._tell(str(error))
+
+    def _tell(self, text):
+        """The page's own message, at its foot, scrolled into view (SolidWorks shows why OK was refused where it can
+        be read)."""
+        self.error.setText(text)
+        self.error.setVisible(True)
+        try:
+            w = self.error.parentWidget()
+            while w is not None and not isinstance(w, QtWidgets.QScrollArea):
+                w = w.parentWidget()
+            if w is not None:
+                from . import safe_later as _sl; _sl.later(0, lambda a=w, e=self.error: a.ensureWidgetVisible(e), self, "error")
+        except Exception as _fw_err:
+            App.Console.PrintLog("FreeCAD: message: %r\n" % (_fw_err,))
 
     def _changed_soon(self, *args):
         """A typed value is taken when the typing ends (Enter, Tab, a click in the next box), inside
@@ -1431,6 +2014,9 @@ class Panel:
         obj = self.obj
         for field in self.spec.fields:
             widget = self.widgets[field.name]
+            trim = getattr(field, "trim", None)     # a box that takes certain picks together only (Thicken: two points)
+            if trim is not None:
+                _trim(obj, field.name, trim)
             if field.kind in ("pick", "info", "button", "skip"):
                 continue
             if field.kind == "bool":
@@ -1443,8 +2029,9 @@ class Panel:
                 setattr(obj, field.name, App.Vector(*(w.value() for w in widget)))
             elif field.kind == "text":
                 setattr(obj, field.name, widget.toPlainText())
-            else:
+            elif getattr(widget, "_fw_typed", False) or widget.value() != getattr(widget, "_fw_shown", None):
                 put_value(obj, field.name, widget.value())
+                widget._fw_shown, widget._fw_typed = widget.value(), False
         obj.Document.recompute()
         self._sync_grids()
         if getattr(self, "_fw_closed", False) or not _widgets_alive(self):
@@ -1493,8 +2080,8 @@ class Panel:
                     if label is not None:
                         label.setVisible(on)
                 heading = getattr(self, "headings", {}).get(field.name)
-                if heading is not None:
-                    heading.setVisible(on)
+                if heading is not None:         # not under a group title that says the same
+                    heading.setVisible(on and bool(field.label) and field.label != field.box)
         active = [f for f in self.spec.fields if f.name == getattr(self, "active", None)]
         if active and not _on(active[0], obj):
             # a switch hid the box taking the clicks (Split Line's Type): the first shown empty box takes them
@@ -1507,12 +2094,25 @@ class Panel:
         self.error.setVisible(bad)
         if getattr(self, "_dots", None) is not None:
             self._skip_dots()
+        self._groups()
         hook = getattr(self.spec, "after_show", None)
         if hook is not None:
             try:
                 hook(self)
             except Exception as _fw_err:
                 _fw_log("simplefeature.py:after_show", _fw_err)
+
+    def _groups(self):
+        """Hides the groups that have nothing in them that applies now, title and all, and shows the others."""
+        if getattr(self, "_fw_closed", False):
+            return
+        for box, fields in self._fw_groups.values():
+            group = box.parentWidget()
+            while group is not None and not group.inherits("QSint::ActionGroup"):
+                group = group.parentWidget()
+            on = any(_on(f, self.obj) for f in fields)
+            if group is not None and group.isHidden() == on:
+                group.setVisible(on)
 
     def getStandardButtons(self):
         return QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
@@ -1524,9 +2124,26 @@ class Panel:
             obj = self.obj
             if "ShowPreview" not in obj.PropertiesList or getattr(obj, "ViewObject", None) is None:
                 return
-            obj.ViewObject.Visibility = bool(obj.ShowPreview) if on is None else on
+            shown = bool(obj.ShowPreview) if on is None else on
+            obj.ViewObject.Visibility = shown
+            self._show_before(on is None and not shown)
         except Exception as _fw_err:
             _fw_log("simplefeature.py:962", _fw_err)
+
+    def _show_before(self, show):
+        """Preview off while the page is open: the part as it was before this feature stays on screen, to look at
+        and pick from (its view is hidden while this feature stands on it, so the whole part went away)."""
+        before = getattr(self.obj, "BaseFeature", None)
+        view = getattr(before, "ViewObject", None)
+        if view is None:
+            return
+        if show:
+            if getattr(self, "_before_was", None) is None:
+                self._before_was = bool(view.Visibility)
+            view.Visibility = True
+        elif getattr(self, "_before_was", None) is not None:
+            view.Visibility = self._before_was
+            self._before_was = None
 
     def _shown_after(self):
         """Once the page closes the result shows, unless a later feature carries the part on: an
@@ -1569,8 +2186,12 @@ class Panel:
             _fw_log("simplefeature.py:close-tip", _fw_err)
 
     def _fw_before_commit(self):
-        """Optional work after input validation while the edit can still be cancelled."""
-        pass
+        """Optional work after input validation while the edit can still be cancelled. False: OK is refused
+        (the page says why in self.error)."""
+        used = getattr(self.spec, "taken_in", None)
+        if used is not None and hasattr(self.obj, "FwTaken"):
+            from . import surfacefeatures
+            surfacefeatures.take(self.obj, used(self.obj))
 
     def accept(self):
         doc = self.obj.Document
@@ -1588,7 +2209,12 @@ class Panel:
                         x.interpretText()
                 except Exception as _fw_err:
                     App.Console.PrintLog("FreeCAD: typed value: %r\n" % (_fw_err,))
-        if getattr(self, "_fw_change_due", False):
+        # text and table cells wait until the typing pauses: OK within that time closed the page without them
+        typed = getattr(self, "_text_timer", None)
+        waits = typed is not None and typed.isActive()
+        if waits:
+            typed.stop()
+        if waits or getattr(self, "_fw_change_due", False):
             self._changed()     # a value taken just now whose rebuild has not run yet
         doc.recompute()
         missing = [f.label for f in self.spec.fields if f.kind == "pick" and not f.optional
@@ -1601,22 +2227,14 @@ class Panel:
                 need = self.spec.need(self.obj)
             except Exception as _fw_err:
                 App.Console.PrintLog("FreeCAD: need: %r\n" % (_fw_err,))
+        if not missing and not need:
+            need = _still_waits(self.obj, self.spec)
         if "Invalid" in self.obj.State or missing or need:
-            self.error.setText(why_failed(self.obj) if "Invalid" in self.obj.State
-                               else ("Pick: %s" % ", ".join(missing)) if missing else need)
-            self.error.setVisible(True)
-            try:
-                # the message sits at the foot of the page: scroll it into view, as SolidWorks shows
-                # why OK was refused where it can be read
-                w = self.error.parentWidget()
-                while w is not None and not isinstance(w, QtWidgets.QScrollArea):
-                    w = w.parentWidget()
-                if w is not None:
-                    from . import safe_later as _sl; _sl.later(0, lambda a=w, e=self.error: a.ensureWidgetVisible(e), self, "error")
-            except Exception as _fw_err:
-                App.Console.PrintLog("FreeCAD: message: %r\n" % (_fw_err,))
+            self._tell(why_failed(self.obj) if "Invalid" in self.obj.State
+                       else ("Pick: %s" % ", ".join(missing)) if missing else need)
             return False
-        self._fw_before_commit()
+        if self._fw_before_commit() is False:
+            return False
         doc.commitTransaction()
         _made.discard((doc.Name, self.obj.Name))
         self._close()
@@ -1631,20 +2249,27 @@ class Panel:
             body = next((p for p in self.obj.InList if p.TypeId == "PartDesign::Body"), None) if made else None
         except Exception:
             body = None
-        doc.abortTransaction()
         adopted = _adopted.pop((doc.Name, name), None)
-        if made and body is not None and adopted == body.Name and _undo_adopt(doc, body, name):
+        solid = body.BaseFeature if made and body is not None and adopted == body.Name else None
+        started = body.Name if body is not None else ""
+        from . import asmincontext
+        asmincontext.cancel(doc)
+        if started and solid is None and doc.getObject(started) is None:
+            body = None         # the part's first body, made with this feature
+        elif solid is not None and doc.getObject(adopted) is None:
+            body = None         # the part made around the solid went with the step; what is shown does not come back by itself
+            try:
+                if solid.ViewObject is not None and not solid.ViewObject.Visibility:     # set again, a group hides it
+                    solid.ViewObject.Visibility = True
+            except ReferenceError:
+                pass            # the copy of a repeated solid went too
+        elif solid is not None and _undo_adopt(doc, body, name, self.spec.title):
             body = None
         elif made and adopted is None and doc.getObject(name) is not None:
             # pkg441: the page's own step was closed on the way (Wrap, Flex, Split, Intersect, Scale), so
             # Cancel took the feature out as a second "Delete" step and Ctrl+Z brought it back. SolidWorks:
             # Cancel leaves nothing to undo, so the page's own step is undone instead
-            try:
-                names = list(doc.UndoNames)
-                if names and names[0] == self.spec.title:
-                    doc.undo()
-            except Exception as _fw_err:
-                _fw_log("simplefeature.py:cancel-undo", _fw_err)
+            asmincontext.take_back(doc, name, self.spec.title)
         # SolidWorks: Cancel on a new feature leaves nothing. A pick or a page step can close the
         # opening transaction early (Full Round Fillet: Esc kept the feature), so a feature this page
         # made and the abort did not take out is taken out here
@@ -1659,10 +2284,30 @@ class Panel:
 _adopted = {}        # {(doc, feature): body} a body made for a first feature on a plain solid
 
 
-def _undo_adopt(doc, body, name):
+def _no_redo(doc, obj):
+    """Cancel undid a step, and Redo offered it. FreeCAD empties that list at the first change of a new step: one is
+    made on obj (any other object when it went with the step) and taken back, which leaves no step of its own."""
+    try:
+        if not doc.RedoCount or doc.HasPendingTransaction:
+            return
+        there = doc.Objects
+        obj = obj if obj in there else next(iter(there), None)
+        if obj is None:
+            return
+        doc.openTransaction("Cancel")
+        try:
+            obj.Label2 = obj.Label2 + " "
+        finally:
+            doc.abortTransaction()
+    except Exception as _fw_err:
+        _fw_log("simplefeature.py:no redo", _fw_err)
+
+
+def _undo_adopt(doc, body, name, title="Body"):
     """SolidWorks: Cancel leaves nothing. The body adopt() made around the plain solid for this feature goes
-    again by undoing its own "Body" step (the solid's visibility, placement and links as they were, no new
-    undo step), when the body holds nothing else; else it is taken out by hand."""
+    again by undoing the step it was made in (its own "Body" step, or the one of the feature with this title: the solid's
+    visibility, placement and links as they were, no new undo step), when the body holds nothing else; else it is taken
+    out by hand."""
     try:
         from . import teardown
         if not teardown.doc_alive(doc):
@@ -1670,16 +2315,22 @@ def _undo_adopt(doc, body, name):
     except Exception as _fw_err:
         _fw_log("simplefeature.py:alive", _fw_err)
     try:
-        if [o for o in body.Group if o.TypeId != "PartDesign::FeatureBase" and o.Name != name]:
+        from . import solidbody
+        more = {o.Name for o in body.Group if o.TypeId != "PartDesign::FeatureBase" and o.Name != name}
+        if more - solidbody.came_along(body):
             return False
-        if doc.UndoNames and doc.UndoNames[0] == "Body":
+        if doc.UndoNames and doc.UndoNames[0] in ("Body", title):
+            solid = body.BaseFeature
             doc.undo()
+            _no_redo(doc, solid)
             feat = doc.getObject(name)
             if feat is not None:            # made outside the aborted step: it was left on its own
                 doc.removeObject(name)
                 _made.discard((doc.Name, name))
             doc.recompute()
             return True
+        if more:
+            return False
         solid = body.BaseFeature
         feat = doc.getObject(name)
         doc.openTransaction("Cancel")
@@ -1696,6 +2347,23 @@ def _undo_adopt(doc, body, name):
     except Exception as _fw_err:
         _fw_log("simplefeature.py:undo_adopt", _fw_err)
         return False
+
+
+def _still_waits(obj, spec):
+    """What the feature needs before it makes anything, "" when it does. A pick that only one of the page's choices
+    needs (a sweep's profile, Scale about a coordinate system) is marked optional: the page waits for it without a
+    word, and OK made a feature that did nothing."""
+    from . import pickwait
+    if not pickwait.message(obj) and _key(obj) not in _nothing:
+        return ""
+    obj.touch()             # asked again: it may have been said about a closed file of the same name
+    obj.Document.recompute()
+    if pickwait.message(obj) or _key(obj) not in _nothing:
+        return pickwait.message(obj)
+    first = next((f for f in spec.fields if f.kind == "pick" and _on(f, obj)), None)
+    if first is not None and not getattr(obj, first.name):
+        return "Pick: %s" % first.label
+    return "There are not enough picks to make the feature yet"
 
 
 def _show_tip(body):
@@ -1751,6 +2419,7 @@ STARTS_BODY = {"SWStyle_Thicken"}
 # SolidWorks' Insert > Part works in an empty part too (the usual start of a derived part): it makes the
 # part's first body instead of being greyed
 STARTS_EMPTY = {"SWStyle_InsertPart"}
+STARTS_OWN = set()          # Freeshape cages: a part without a body gets one for them, also beside an imported solid
 
 
 def _starts_body(spec):
@@ -1776,24 +2445,31 @@ def _loose_surface(doc):
 def make(spec, doc=None, picks=None, edit=True, **values):
     """A new feature in the active body; picks = {field: [(obj, "Face1"), ...] or obj}.
     While a part is edited in an assembly it goes in that part, and its PM opens through the component."""
-    ctx = _context() if edit and App.GuiUp else None
-    if ctx is not None:
-        obj = _make(spec, ctx[2].Document, picks, False, **values)
-        if obj is not None:
-            _open_in_context(ctx, obj)
-        return obj
+    if edit and App.GuiUp and _context() is not None:
+        from . import asmincontext
+        doc = asmincontext.begin(doc)
     return _make(spec, doc, picks, edit, **values)
 
 
 def _make(spec, doc=None, picks=None, edit=True, **values):
     doc = doc or App.ActiveDocument
     body = body_of(doc) if doc is not None else None
+    held = False
     if body is None and doc is not None:
         from . import solidbody          # first feature on a Part or imported solid: it becomes the body's base
-        body = solidbody.adopt(doc)
+        own = spec.command in STARTS_OWN and not any(o.TypeId == "PartDesign::Body" for o in doc.Objects)
+        solid = None if own else solidbody.loose_solid(doc)
+        if solid is not None:
+            held = True                  # in the feature's own step: SolidWorks takes both back with one Undo
+            doc.openTransaction(spec.title)
+            body = solidbody.adopt(doc, solid, step=False)
+            picks = solidbody.picks_on(body, picks)
         if body is not None and edit:
             _adopted[doc.Name] = body.Name   # Cancel on this first feature takes the new body out too
-        if body is None and (_starts_body(spec) and _loose_surface(doc) or spec.command in STARTS_EMPTY):
+        if body is None and (own or _starts_body(spec) and _loose_surface(doc) or spec.command in STARTS_EMPTY):
+            if not held:
+                held = True
+                doc.openTransaction(spec.title)
             body = doc.addObject("PartDesign::Body", "Body")      # the part's first solid body
             try:
                 Gui.ActiveDocument.ActiveView.setActiveObject("pdbody", body)
@@ -1801,12 +2477,18 @@ def _make(spec, doc=None, picks=None, edit=True, **values):
                 _fw_log("simplefeature.py:1086", _fw_err)
     if body is None or (spec.needs_body and body.Tip is None and getattr(body, "BaseFeature", None) is None):
         App.Console.PrintWarning("FreeCAD: %s needs a body with a solid\n" % spec.title)
+        if held:
+            doc.abortTransaction()
         return None
-    doc.openTransaction(spec.title)
+    if not held:
+        doc.openTransaction(spec.title)
     obj = body.newObject(spec.type, spec.internal)
     Feature(obj, spec)
+    from . import ownframe
+    ownframe.made_at(obj, body)
     if edit:
         _made.add((doc.Name, obj.Name))       # Cancel takes it out even if its transaction was closed on the way
+        _made_by[doc.Name, obj.Name] = spec.title
         if _adopted.get(doc.Name) == body.Name:
             _adopted[(doc.Name, obj.Name)] = _adopted.pop(doc.Name)
     else:
@@ -1816,27 +2498,35 @@ def _make(spec, doc=None, picks=None, edit=True, **values):
     obj.Label = naming.next_label(doc, spec.label)
     for name, value in (picks or {}).items():
         field = [f for f in spec.fields if f.name == name][0]
-        if field.what in WHOLE:
-            setattr(obj, name, value)
-        else:
-            setattr(obj, name, [(o, [e]) for o, e in value])
+        try:
+            setattr(obj, name, value if field.what in WHOLE else [(o, [e]) for o, e in value])
+        except (TypeError, ValueError) as _fw_err:      # refused: the page opens with the box empty, no half-made feature
+            _fw_log("simplefeature.py:pick refused", _fw_err)
     for name, value in values.items():
         setattr(obj, name, value)
     from . import pickwait
     with pickwait.opening(obj, edit and App.GuiUp):     # its PM opens next: empty picks wait for it
-        doc.recompute()
+        _first_build(obj, spec, edit)
     if edit and App.GuiUp:
         Gui.Selection.clearSelection()
         if _in_command():
             # FreeCAD 1.1 crashed in setEditingViewProvider when a pattern's PM opened inside the toolbar
             # command with a seed feature and its edge picked first: open it once the command has returned
-            gdoc = Gui.ActiveDocument
-            QtCore.QTimer.singleShot(0, lambda: _late_edit(gdoc, obj))
+            QtCore.QTimer.singleShot(0, lambda: _late_edit(obj))
         else:
-            Gui.ActiveDocument.setEdit(obj.Name)
+            _open_page(obj)
     else:
         doc.commitTransaction()
     return obj
+
+
+def _first_build(obj, spec, edit):
+    """The rebuild before the page opens: a page with a quicker rebuild of its own (bodyspeed.QuickPanel) makes it."""
+    own = getattr(spec.panel, "first_build", None) if edit and App.GuiUp else None
+    if own is not None:
+        own(obj)
+    else:
+        obj.Document.recompute()
 
 
 def _in_command():
@@ -1844,10 +2534,15 @@ def _in_command():
     return any(f.function == "Activated" for f in inspect.stack(0)[2:12])
 
 
-def _late_edit(gdoc, obj):
+def _open_page(obj):
+    from . import asmincontext
+    return asmincontext.open_page(obj)
+
+
+def _late_edit(obj):
     try:
         if obj.Document is not None and obj.Document.getObject(obj.Name) is obj:
-            gdoc.setEdit(obj.Name)
+            _open_page(obj)
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: the PM did not open (%s)\n" % error)
 
@@ -1868,7 +2563,7 @@ _NOT_SEEDS = ("Sketcher::", "PartDesign::Plane", "PartDesign::Line", "PartDesign
 def preselected(spec):
     """Picks for the first pick field from what was selected before the command; while a part is
     edited in an assembly, other components picked whole go in as references in the part."""
-    out = _preselected(spec)
+    out = _whole_surfaces(spec, _preselected(spec))
     if _context() is None:
         return out
     first = spec.first_pick or next((f.name for f in spec.fields if f.kind == "pick"), None)
@@ -1887,6 +2582,26 @@ def preselected(spec):
     return out
 
 
+def _whole_surfaces(spec, picks):
+    """A face of a surface body picked before the command stands for the whole body, as a click in the page does."""
+    for name in getattr(spec, "whole_surfaces", ()):
+        if picks and picks.get(name):
+            picks[name] = list(dict.fromkeys((o, "" if s.startswith("Face") and _surface_only(o) else s)
+                                             for o, s in picks[name]))
+    return picks
+
+
+def _row_picked(seed):
+    """The feature whose row was clicked in the tree, for Features to Pattern. A feature with others after it shows
+    as faces of the last one, and those went into the boxes in its place."""
+    from . import fmtree
+    row = fmtree.history_row()
+    if (row is not None and row.Document is App.ActiveDocument and row.TypeId.startswith("PartDesign::")
+            and not row.TypeId.startswith(_NOT_SEEDS) and _kind_ok(seed, row)):
+        return row
+    return None
+
+
 def _preselected(spec):
     first = spec.first_pick or next((f.name for f in spec.fields if f.kind == "pick"), None)
     if first is None:
@@ -1895,9 +2610,12 @@ def _preselected(spec):
     out = []
     seed = next((f for f in spec.fields if f.name == "Features" and f.kind == "pick" and f.name != first), None)
     surface = next((f for f in spec.fields if f.name == "Replacement" and f.kind == "pick" and f.name != first), None)
+    row = _row_picked(seed) if seed is not None else None
+    if row is not None:
+        return {seed.name: [row] if seed.many else row}
     surfaces = []
     seeds = []      # pkg122: a feature picked whole in the tree goes to Features to Pattern (SolidWorks)
-    for sel in Gui.Selection.getSelectionEx("", 0):
+    for sel in _picked_before():
         doc = sel.Object.Document
         for sub in sel.SubElementNames or [""]:
             path = sub.split(".")
@@ -1927,7 +2645,9 @@ def _preselected(spec):
                     # Replace Face: a face of a surface body is the replacement, not a target (SolidWorks)
                     surfaces.append((holder, element))
                     continue
-                out.append((holder, element))
+                taken = spec.take(None, field.name, holder, element) if getattr(spec, "take", None) else (element,)
+                if taken is not None and (holder, taken[0]) not in out:
+                    out.append((holder, taken[0]))
     if surfaces:
         extra = {surface.name: surfaces if surface.many else surfaces[:1]}
         if not out:
@@ -1935,14 +2655,28 @@ def _preselected(spec):
     else:
         extra = {}
     if not out:
-        return {seed.name: seeds if seed.many else seeds[0]} if seeds else {}
+        result = {seed.name: seeds if seed.many else seeds[0]} if seeds else {}
+        if seed is not None and field.what in WHOLE:
+            _route_rest(spec, field, result)        # nothing for the sketch box: a face still has its own
+        return result
     result = {first: out if field.many else out[0]} if field.what in WHOLE else {first: out if field.many else out[:1]}
     then = getattr(field, "split_to", None)
     if then and field.what not in WHOLE and len(out) > 1:
-        result = {first: out[:1], then: out[1:]}     # Face Fillet: the first face is Set 1, the rest Set 2
+        if isinstance(then, tuple):                  # Full Round: three faces are one for each set
+            if len(out) == len(then) + 1:
+                result = {name: [pick] for name, pick in zip((first,) + then, out)}
+        else:
+            result = {first: out[:1], then: out[1:]}     # Face Fillet: the first face is Set 1, the rest Set 2
     _route_rest(spec, field, result)
+    sort = getattr(spec, "picked_before", None)
+    if sort is not None:
+        try:
+            result = sort(out)
+        except Exception as _fw_err:
+            _fw_log("simplefeature.py:picked before", _fw_err)
     if seeds:
-        result[seed.name] = seeds if seed.many else seeds[0]
+        result[seed.name] = result.get(seed.name, []) + [s for s in seeds if s not in result.get(seed.name, [])] \
+            if seed.many else seeds[0]
     result.update(extra)
     return result
 
@@ -1971,10 +2705,11 @@ def _route_rest(spec, first, result):
     if first.what not in WHOLE:
         return
     stub = _Defaults(spec)
-    rest = [f for f in spec.fields if f.kind == "pick" and f is not first and f.what not in WHOLE and _on(f, stub)]
+    rest = [f for f in spec.fields if f.kind == "pick" and f is not first and f.what not in WHOLE and _on(f, stub)
+            and not getattr(f, "clicks_only", False)]
     if not rest:
         return
-    for sel in Gui.Selection.getSelectionEx("", 0):
+    for sel in _picked_before():
         doc = sel.Object.Document
         for sub in sel.SubElementNames or [""]:
             path = sub.split(".")
@@ -2001,6 +2736,9 @@ def _route_rest(spec, first, result):
                  if not any(n for n in s.SubElementNames)]
         if whole and result[first.name] not in whole:
             result[first.name] = whole[0]
+        elif not whole and first.optional and any(
+                isinstance(v, list) and any(p[0] is result[first.name] for p in v) for v in result.values()):
+            del result[first.name]      # Split Line with only a face picked: the solid is no sketch to project
 
 
 class Command:
@@ -2043,10 +2781,10 @@ def _widgets_alive(panel):
     return True
 
 
-def register(spec):
+def register(spec, command=Command):
     try:
         if spec.command not in Gui.listCommands():
-            Gui.addCommand(spec.command, Command(spec))
+            Gui.addCommand(spec.command, command(spec))
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: %s command not added (%s)\n" % (spec.title, error))
 

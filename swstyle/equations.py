@@ -385,9 +385,14 @@ def _same(a, b):
     return x == y or x.startswith(y + ".") or y.startswith(x + ".")
 
 
-def _cycle(doc, start):
-    """True when the equation at start leads back to itself, through dimensions or variables (SolidWorks: circular)."""
+def _cycle(doc, start, trial=None):
+    """True when the equation at start leads back to itself, through dimensions or variables (SolidWorks: circular).
+    trial: the expression to look at in place of the one there."""
     g = _graph(doc)
+    if trial is not None:
+        for k in [k for k in g if _same(k, start)]:
+            del g[k]
+        g[start] = _refs(doc, doc.getObject(start[0]), trial)
     keys = list(g)
     seen, todo = set(), [k for k in keys if _same(k, start)]
     while todo:
@@ -409,7 +414,10 @@ def _refused(name, error):
     if m:
         why = "\"%s\" is not a global variable, dimension or function" % m.group(1)
     elif "parse" in text.lower() or type(error).__name__ == "ParserError":
-        why = "there is a syntax error in it"
+        from . import formulanames
+        unit = formulanames.unread(text)
+        why = "FreeCAD reads %s as a unit. Rename that dimension first, for example to %s_" % (unit, unit) if unit else \
+            "there is a syntax error in it"
     else:
         why = text or "it cannot be solved"
     return "The equation for \"%s\" was not accepted: %s" % (name, why)
@@ -421,7 +429,12 @@ def _checked_target(obj, path):
     if getattr(obj, "TypeId", "") != "Sketcher::SketchObject":
         return path
     key = _link_path(obj, path)
-    if key.startswith("Constraints.") and not key[len("Constraints."):].isidentifier():
+    from . import formulanames
+    name = key[len("Constraints."):]
+    if key.startswith("Constraints.") and name.isidentifier() and not formulanames.fits(obj, name):
+        raise ValueError("FreeCAD reads %s as a unit. Rename this dimension before linking it, for example to %s."
+                         % (name, formulanames.fitting(obj, name)))
+    if key.startswith("Constraints.") and not name.isidentifier():
         raise ValueError("Rename this dimension before linking it. Use a name such as Wall_Gap "
                          "so FreeCAD can restore its formula when the file reopens.")
     return key if key.startswith("Constraints.") else path
@@ -454,9 +467,25 @@ def _check_dimension_result(obj, path, result):
         raise ValueError("The formula must give a positive distance.")
 
 
+def _own_dimension(obj, path):
+    """The Modify box hands a feature's own dimension over dressed as a sketch with one relation
+    (featuredimshow._Adapter): the feature and its property."""
+    feature, prop = getattr(obj, "feature", None), getattr(obj, "prop", None)
+    return (feature, prop) if feature is not None and isinstance(prop, str) else (obj, path)
+
+
+class Refused(ValueError):
+    """An equation that was not taken: the dimension is as it was."""
+
+
+LATER = ("The equation for \"%s\" was not accepted: it uses a size of a feature that is built from this one. "
+         "Make a global variable and use it for both.")
+
+
 def accept_expression(doc, obj, path, expr, name):
     """Puts an equation on a dimension the SolidWorks way: one that cannot be solved (an unknown name, a syntax
     error, a circular reference) is refused and the old equation stays."""
+    obj, path = _own_dimension(obj, path)
     if not expr:
         obj.setExpression(path, None)
         return
@@ -469,18 +498,21 @@ def accept_expression(doc, obj, path, expr, name):
         result = obj.evalExpression(expr)
         _check_dimension_result(obj, target, result)
     except Exception as error:
-        raise ValueError(_refused(name, error))
+        raise Refused(_refused(name, error))
     old = next((e for p, e in obj.ExpressionEngine if p.lstrip(".") == path.lstrip(".")), None)
     try:
         obj.setExpression(path, expr)
     except Exception as error:
         if "cycl" not in str(error).lower():
-            raise ValueError(_refused(name, error))
+            raise Refused(_refused(name, error))
+        round_trip = _cycle(doc, (obj.Name, target.lstrip(".")), expr)
         obj.setExpression(path, old)
-        raise ValueError("The equation for \"%s\" was not accepted: it refers back to itself (a circular reference)" % name)
+        if not round_trip:
+            raise Refused(LATER % name)
+        raise Refused("The equation for \"%s\" was not accepted: it refers back to itself (a circular reference)" % name)
     if _cycle(doc, (obj.Name, target.lstrip("."))):
         obj.setExpression(path, old)
-        raise ValueError("The equation for \"%s\" was not accepted: it refers back to itself (a circular reference)" % name)
+        raise Refused("The equation for \"%s\" was not accepted: it refers back to itself (a circular reference)" % name)
 
 def shown_value(got):
     """A global variable's Evaluates to: a length or angle in the part's units (2in in an inch part)."""
@@ -682,11 +714,14 @@ def shown_dim(obj, prop):
             return True
         t = obj.TypeId
         if t in ("PartDesign::Pad", "PartDesign::Pocket"):
+            from . import bossthrough
+            if bossthrough.owns(obj, p):
+                return False
             two = getattr(obj, "SideType", "") == "Two sides" or getattr(obj, "Type", "") == "TwoLengths"
             if p == "Length":
                 return getattr(obj, "Type", "Length") in ("Length", "TwoLengths")
             if p == "Length2":
-                return two
+                return two and getattr(obj, "Type2", "Length") == "Length"
         if t == "PartDesign::Chamfer" and p == "Size2":
             return getattr(obj, "ChamferType", "") == "Two distances"
         if t == "PartDesign::Hole" and p == "Depth":
@@ -730,6 +765,9 @@ def extra_dims(obj, make=True):
             return refplane.plane_dims(obj, make)
         if t in NO_DIMS:
             return []
+        if t in ("PartDesign::LinearPattern", "PartDesign::PolarPattern") and getattr(obj, "Mode", "") == "Spacing":
+            # the total size is not in use: an equation on it would change nothing
+            return ["Offset"] + [p for p in FEATURE_DIMS[t] if p not in ("Length", "Angle")]
         proxy = getattr(obj, "Proxy", None)
         helix = "refgeom2:Helix" in str(getattr(obj, "FreeWorksClass", "")) or (
             type(proxy).__name__ == "Helix" and type(proxy).__module__.endswith("refgeom2"))
@@ -821,7 +859,7 @@ def sw_name(obj, path):
             return "D%d@%s" % (extra.index(p) + 1, obj.Label)      # refdims-fix01
         if p.startswith("SWPlaneD") and p[8:].isdigit():
             return "D%s@%s" % (p[8:], obj.Label)
-    props = FEATURE_DIMS.get(obj.TypeId, ())
+    props = () if extra else FEATURE_DIMS.get(obj.TypeId, ())
     if p in props:
         return "D%d@%s" % (props.index(p) + 1, obj.Label)
     return "%s@%s" % (p, obj.Label)
@@ -840,6 +878,7 @@ FILE_PROPERTIES_LIST = ("SW-Mass", "SW-FlattenedMass", "SW-Density", "SW-Volume"
                         "SW-Lxx", "SW-Lxy", "SW-Lxz", "SW-Lyx", "SW-Lyy", "SW-Lyz", "SW-Lzx", "SW-Lzy", "SW-Lzz")
 _INERTIA = {"x": 1, "y": 2, "z": 3}
 MEASURE = "Measure..."
+EXACT = ".FwExact["          # an expression with the numbers of equationmass
 
 
 def _measured_body(doc):
@@ -875,9 +914,10 @@ def file_property_ready(doc, name):
         return False
 
 
-def file_property(doc, name):
+def file_property(doc, name, exact=True):
     """SolidWorks' File Properties in an equation ($PRP:"SW-Mass"): a live FreeCAD expression on the
-    part's body (g, mm, mm^2, mm^3, g/mm^3: the part's MMGS values)."""
+    part's body (g, mm, mm^2, mm^3, g/mm^3: the part's MMGS values). exact: with what FreeCAD's own numbers are off by
+    (see equationmass); without, as equations were written before."""
     body = _measured_body(doc)
     if body is None:
         return None
@@ -887,7 +927,8 @@ def file_property(doc, name):
         from . import material
         row = material.row(doc)
         if row is not None and float(row.Density or 0) > 0:
-            density = "<<%s>>.Density" % row.Label
+            # a density without a material: the row is called "Material <not specified>", which << >> can't hold
+            density = "%s.Density" % (row.Name if ">" in row.Label else "<<%s>>" % row.Label)
     except Exception as _fw_err:
         _fw_log("equations.py:297", _fw_err)
     inertia = name in ("SW-Px", "SW-Py", "SW-Pz") or name.startswith("SW-L") and len(name) == 6
@@ -902,22 +943,102 @@ def file_property(doc, name):
     if name in ("SW-Px", "SW-Py", "SW-Pz"):
         try:
             k = float(App.ActiveDocument.getObject(body.Name).evalExpression("(%s * 1e-6)" % density)) \
-                if "<<" in density else float(density) * 1e-6
-            moments = sorted(solid.PrincipalProperties["Moments"])
+                if "Density" in density else float(density) * 1e-6
+            moments = _principal(solid)
             return "%.12g" % (moments["xyz".index(name[-1].lower())] * k)
         except Exception as _fw_err:
             _fw_log("equations.py:principal", _fw_err)
             return None
+    from . import equationmass
+    off = "<<%s>>.%s[%%d]" % (body.Label, equationmass.NAME)
     if name.startswith("SW-L") and len(name) == 6 and name[4] in "xyz" and name[5] in "xyz":
         i, j = _INERTIA[name[4]], _INERTIA[name[5]]
         sign = "" if i == j else "-"        # SOLIDWORKS' products of inertia: +integral(xy dm); FreeCAD's tensor holds minus
-        return "(%s%s.MatrixOfInertia.A%d%d * %s * 1e-6)" % (sign, b, i, j, density)
+        moment = "%s.MatrixOfInertia.A%d%d" % (b, i, j)
+        if exact:
+            moment = "(%s + %s)" % (moment, off % equationmass.moment(i, j))
+        return "(%s%s * %s * 1e-6)" % (sign, moment, density)
     if name == "SW-FlattenedMass":
         name = "SW-Mass"            # a part that is not sheet metal: the same as its mass (SOLIDWORKS)
-    return {"SW-Volume": "%s.Volume" % b, "SW-SurfaceArea": "%s.Area" % b,
-            "SW-Mass": "(%s.Volume * %s * 1e-6)" % (b, density), "SW-Density": "(%s * 1e-6)" % density,
-            "SW-CenterofMassX": "%s.CenterOfMass.x" % b, "SW-CenterofMassY": "%s.CenterOfMass.y" % b,
-            "SW-CenterofMassZ": "%s.CenterOfMass.z" % b}.get(name)
+    volume, area = "%s.Volume" % b, "%s.Area" % b
+    center = ["%s.CenterOfMass.%s" % (b, axis) for axis in "xyz"]
+    if exact:
+        volume = "%s * %s" % (volume, off % equationmass.VOLUME)
+        area = "%s * %s" % (area, off % equationmass.AREA)
+        center = ["(%s + %s)" % (text, off % (equationmass.CENTER + k)) for k, text in enumerate(center)]
+    return {"SW-Volume": "(%s)" % volume if exact else volume, "SW-SurfaceArea": "(%s)" % area if exact else area,
+            "SW-Mass": "(%s * %s * 1e-6)" % (volume, density), "SW-Density": "(%s * 1e-6)" % density,
+            "SW-CenterofMassX": center[0], "SW-CenterofMassY": center[1], "SW-CenterofMassZ": center[2]}.get(name)
+
+
+def _principal(solid):
+    """The three principal moments of inertia at the center of mass (mm^5), the smallest first."""
+    import numpy
+    from . import exactmass
+    own = exactmass.of(solid)
+    if own is solid:
+        return sorted(solid.PrincipalProperties["Moments"])
+    m = own.MatrixOfInertia
+    return numpy.linalg.eigvalsh([[m.A11, m.A12, m.A13], [m.A21, m.A22, m.A23], [m.A31, m.A32, m.A33]]).tolist()
+
+
+def _linked_property(doc, name):
+    """file_property for an equation that is entered: the body gets what the expression reads."""
+    text = file_property(doc, name)
+    if text and EXACT in text:
+        from . import equationmass
+        equationmass.ensure(_measured_body(doc))
+    return text
+
+
+# the longer texts first: the mass and the moments hold the density's and the mass the volume's (SW-FlattenedMass: the mass)
+_BY_LENGTH = ("SW-Mass",) + tuple(n for n in FILE_PROPERTIES if n.startswith("SW-L")) + \
+    ("SW-Density", "SW-Volume", "SW-SurfaceArea", "SW-CenterofMassX", "SW-CenterofMassY", "SW-CenterofMassZ")
+
+
+def _file_properties_out(doc, expr, made=None):
+    """The expression with each File Property in it, also as older versions wrote it, as made(name), or $PRP:"SW-Mass"."""
+    if ".Shape" not in expr and "1e-" not in expr:
+        return expr
+    made = made or (lambda name: '$PRP:"%s"' % name)
+    marks = []
+    for name in _BY_LENGTH:
+        for exact in (True, False):
+            text = file_property(doc, name, exact)
+            if not text:
+                continue
+            bare = text[1:-1] if text.startswith("(") else text
+            for form in (text, bare, text.replace("1e-6", "1e-06"), bare.replace("1e-6", "1e-06")):
+                if form in expr:
+                    expr = expr.replace(form, "\x00%d\x00" % len(marks))
+                    marks.append(made(name))
+    return re.sub("\x00(\\d+)\x00", lambda m: marks[int(m.group(1))], expr)
+
+
+def renew_file_properties(doc):
+    """Equations from an older version that read the part's volume, area, center of mass or moments of inertia: with the
+    right numbers from now on. (How many changed.)"""
+    n = 0
+
+    def new(expr):
+        if ".Shape" not in expr or EXACT in expr:
+            return expr
+        return _file_properties_out(doc, expr, lambda name: _linked_property(doc, name))
+    for o, path, expr in equations(doc):
+        text = new(expr)
+        if text != expr:
+            try:
+                o.setExpression(path, text)
+                n += 1
+            except Exception as _fw_err:
+                _fw_log("equations.py:renew", _fw_err)
+    s = sheet(doc)
+    for r, _name, raw in _rows(s) if s is not None else ():
+        text = new(raw) if raw.startswith("=") else raw
+        if text != raw:
+            s.set("B%d" % r, text)
+            n += 1
+    return n
 
 
 def measure_selection():
@@ -1220,7 +1341,8 @@ def _set_dimension_value(obj, path, text):
         obj.setExpression(key, None)
     try:
         if index is not None:
-            obj.setDatum(index, q)
+            from .fwsketch import modifybox
+            modifybox.set_datum(obj, index, q, obj.Constraints[index].Type)
         else:
             setattr(obj, prop, value)
     except Exception:
@@ -1264,9 +1386,9 @@ def to_freecad(doc, text, units=None, target=None, missing=None, _cells=None):
     sym, _k = _doc_length(doc)
     out = _lengths_in(text.strip().lstrip("="), sym)
     sole = _SOLE.fullmatch(out) is not None
-    out = re.sub(r'\$PRP:"([^"]+)"', lambda m: file_property(doc, m.group(1)) or m.group(0), out)
+    out = re.sub(r'\$PRP:"([^"]+)"', lambda m: _linked_property(doc, m.group(1)) or m.group(0), out)
     # recentvals r2: SolidWorks' File Properties pick in a value box writes the link as "SW-Mass" (no $PRP:)
-    out = re.sub(r'"(SW-[A-Za-z]+)"', lambda m: (file_property(doc, m.group(1)) or m.group(0))
+    out = re.sub(r'"(SW-[A-Za-z]+)"', lambda m: (_linked_property(doc, m.group(1)) or m.group(0))
                  if m.group(1) in FILE_PROPERTIES_LIST else m.group(0), out)
     out = _lower_functions(out)
     out = re.sub(r'"suppressed"', "1", out, flags=re.I)
@@ -1522,15 +1644,7 @@ def to_sw(doc, expr, units=None, owner=None, _display=None):
     expr = _units_out(expr, sym)
     if re.fullmatch(r"[+-]?%s" % _NUM, expr):
         return expr
-    for name in FILE_PROPERTIES:            # SW-Mass and SW-Density first: they hold SW-Volume's text (SW-FlattenedMass last: same text as SW-Mass)
-        fc = file_property(doc, name)
-        if not fc:
-            continue
-        bare = fc[1:-1] if fc.startswith("(") else fc
-        for form in (fc, bare, fc.replace("1e-6", "1e-06"), bare.replace("1e-6", "1e-06")):
-            if form in expr:
-                expr = expr.replace(form, '$PRP:"%s"' % name)
-                break
+    expr = _file_properties_out(doc, expr)
     out = re.sub(r"\b%s\.(\w+)" % SHEET,
                  lambda m: '"%s"' % (m.group(1)[len(SAFE):] if m.group(1).startswith(SAFE) else m.group(1)), expr)
     # inside the Equations sheet a variable names another by its bare alias (Depth = Width / 4):
@@ -1913,6 +2027,7 @@ def linked_to(doc, name):
 
 def new_link_name(obj, path, name):
     """Validate a proposed link before changing a dimension or its expression."""
+    obj, path = _own_dimension(obj, path)
     _checked_target(obj, path)
     name = name.strip()
     if not _alias_ok(name):
@@ -1934,6 +2049,7 @@ def link_value(obj, path, name):
     """Puts the dimension obj.path on the linked value name: a new name takes this dimension's
     value, an existing one gives the dimension its value. Works across sketches and features
     (the value is a global variable of the Equations folder, flagged as linked)."""
+    obj, path = _own_dimension(obj, path)
     doc = obj.Document
     name = name.strip()
     if new_link_name(obj, path, name):
@@ -1979,6 +2095,7 @@ def _stored_link_path(obj, path):
 
 
 def linked_name(obj, path):
+    obj, path = _own_dimension(obj, path)
     key = _link_path(obj, path)
     for actual, expr in getattr(obj, "ExpressionEngine", []) or []:
         if not expr or not expr.startswith(SHEET + ".") or _link_path(obj, actual) != key:
@@ -1990,6 +2107,63 @@ def linked_name(obj, path):
             if alias in (name, SAFE + name) and alias_of(doc, name) == alias:
                 return name
     return None
+
+
+HELD = "An equation sets this size. Double-click its value to change the equation."
+
+
+def let_go(obj, path):
+    """For a drag on a dimension, once its Undo step is open. None when an equation sets the size: it cannot be
+    dragged (HELD says so). Else what to call when the drag ends, before the step closes: a linked value is let go
+    while the drag runs and then takes the size dragged to, so every dimension on it follows; so does a value of the
+    configuration table, for the configuration shown."""
+    obj, path = _own_dimension(obj, path)
+    key = _link_path(obj, path)
+    held = next(((p, e) for p, e in getattr(obj, "ExpressionEngine", []) or [] if _link_path(obj, p) == key), None)
+    if held is None:
+        return lambda: None
+    link = linked_name(obj, path)
+    if link is None:
+        from . import configmanager
+        return _out_of_table(obj, key, held) if configmanager.is_link(obj.Document, held[1]) else None
+    obj.setExpression(held[0], None)
+
+    def back():
+        size = _number(obj, key)
+        obj.setExpression(*held)
+        set_variable(obj.Document, link, size)
+    return back
+
+
+def _out_of_table(obj, key, held):
+    """let_go for a value of the configuration table: what to call puts the size into the shown configuration's cell and
+    the link back, else the dimension would keep that size in every configuration."""
+    from . import configs
+    before = configs._number(_number(obj, key))
+    obj.setExpression(held[0], None)
+
+    def back():
+        size, doc = configs._number(_number(obj, key)), obj.Document
+        if abs(size - before) > 1e-9:
+            from . import configmanager, dtoptions
+            if dtoptions.allow_edit(doc, False) == "table":
+                table = configmanager.table(doc)
+                configs.set_cell(table, held[1].strip().split(".", 1)[1], size, [table.active()])
+        obj.setExpression(*held)
+        doc.recompute()
+    return back
+
+
+def set_plain(obj, path, setter):
+    """A plain value typed for a dimension (setter puts it in): it takes the place of an equation there, and on a
+    linked value it is the new shared value (as in the Modify box)."""
+    back = let_go(obj, path)
+    if back is None:
+        obj, path = _own_dimension(obj, path)
+        obj.setExpression(_stored_link_path(obj, path), None)
+    setter()
+    if back is not None:
+        back()
 
 
 def dimensions(doc):
@@ -3073,6 +3247,7 @@ if Gui is not None:
 
         def accept(self):
             self._tx()
+            renew_file_properties(self.doc)
             linked = self.link_path.text().strip() if self.link.isChecked() else ""
             set_linked_file(self.doc, linked)
             if linked:

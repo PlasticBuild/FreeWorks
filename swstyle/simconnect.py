@@ -247,6 +247,9 @@ def _shim():
     cls = msg.MeshSetsGetter
     if getattr(cls, "_fw_contact_shim", False):
         return True
+    from . import fcupdate
+    if not fcupdate.fits("Contact and bonded sets of a study"):
+        return False
     for name, slave, master in (("get_constraints_contact_faces", "ContactSlaveFaces", "ContactMasterFaces"),
                                 ("get_constraints_tie_faces", "TieSlaveFaces", "TieMasterFaces")):
         orig = getattr(cls, name, None)
@@ -269,6 +272,7 @@ def _shim():
                     femobj[_master] = _one_side(self.femmesh, femobj[_master], obj, m_sub)
                 except Exception as _fw_err:
                     _fw_log("simconnect.py:shim", _fw_err)
+                    fcupdate.stop_if_changed("Contact and bonded sets of a study", _fw_err)
         setattr(cls, name, wrapped)
     cls._fw_contact_shim = True
     return True

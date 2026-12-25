@@ -8,7 +8,7 @@ way: {"top", "assemblies": {normcased path: tree}, "errors", "native": {...}}.
 
 import os
 
-from . import bcinfo, components, container, mateslist
+from . import bcinfo, components, container, matesides, mateslist
 from . import records as R
 from .. import review053
 
@@ -130,6 +130,7 @@ def _mate_rows(arch, version=17000):
                 row["error"] = head["message"] or "the mate has a rebuild error"
             if d.path_blob is not None:
                 row["path_blob"] = list(d.path_blob)       # (offset, packed length) in the MatesList stream
+            row["solved"] = matesides.read(ml, d.offset, d.end)     # for making the joints: matesides.used()
             row["native"] = {"offset": d.offset, "value_offset": d.value_offset, "value2_offset": d.value2_offset,
                              "tolerance_offset": d.tolerance_offset, "align_offset": head["align_offset"]}
         else:
@@ -137,7 +138,7 @@ def _mate_rows(arch, version=17000):
         if m.cls in LIMIT_CLASSES:
             row["limit"] = True
         missing = [e for e in row["entities"] if e.get("ref") is None]
-        if missing:
+        if missing and not matesides.complete(row):
             notes.append("%s: %d of %d sides have no stored geometry" % (m.name, len(missing), len(row["entities"])))
         rows.append(row)
     return rows, notes
@@ -283,6 +284,13 @@ def _features(path, arch):
     return out, notes
 
 
+def _inside(comp):
+    """Where the components of a flexible subassembly stand in it. Only the assembly that uses it knows: the subassembly's own file
+    keeps the places it had when it was last open by itself."""
+    return {c.name: {"matrix": components.to_matrix_mm(c.transform), "hidden": c.hidden or c.suppressed, "inside": _inside(c)}
+            for c in comp.children if c.transform is not None}
+
+
 def _components(arch, path, version, comps, occ):
     out, notes = [], []
     for c in comps:
@@ -303,6 +311,8 @@ def _components(arch, path, version, comps, occ):
                "matrix": components.to_matrix_mm(c.transform), "transform_si": c.transform,
                "fixed": fixed, "hidden": c.hidden, "suppressed": c.suppressed, "flexible": c.flexible,
                "instance": c.instance, "config": c.config, "sw_id": c.sw_id}
+        if c.flexible:
+            row["inside"] = _inside(c)
         if review053.on("assemblies"):
             # Keep the stored path for diagnostics only when resolution failed.
             # The binary occurrence and XML reference must describe the same item.
@@ -323,8 +333,17 @@ def _components(arch, path, version, comps, occ):
     return out, notes
 
 
+def _patterns(arch, rows, occ):
+    from . import patterns
+    try:
+        return patterns.read(arch, rows, occ)
+    except Exception as exc:
+        return [], ["Component patterns not read (%s); their copies are components of their own" % exc]
+
+
 def read_one(path):
     arch = container.read(path)
+    components.as_zero(arch)
     xml = arch.get(components.TREE)
     if xml is None:
         raise ValueError("no component tree found in the assembly")
@@ -334,9 +353,10 @@ def read_one(path):
     rows, notes = _components(arch, path, version, comps, occ)
     mates, mnotes = _mate_rows(arch, version)
     feats, fnotes = _features(path, arch)
+    pats, pnotes = _patterns(arch, rows, occ)
     return {"file": os.path.abspath(path), "version": version, "components": rows, "mates": mates,
-            "mate_folders": [], "comp_folders": [], "patterns": [], "features": feats,
-            "notes": notes + mnotes + fnotes,
+            "mate_folders": [], "comp_folders": [], "patterns": pats, "features": feats,
+            "notes": notes + mnotes + fnotes + pnotes,
             **({"model_stamp": components.model_stamp(arch.get("ModelStamps"))} if review053.on("assemblies") else {})}, comps
 
 

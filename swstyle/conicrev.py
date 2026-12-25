@@ -85,15 +85,15 @@ def round_edge(edge, faces):
 
 
 def piece(solid, edge, faces, d_first, d_second, profile, rho, conic_radius, symmetric_radius=None,
-          chamfer_angle=0.0, overflow="Default"):
+          chamfer_angle=0.0, overflow="Default", past=0.0):
     from . import conicfillet as cf
     if type(edge.Curve).__name__ in ("Line", "LineSegment"):
         return ORIGINAL["piece"](solid, edge, faces, d_first, d_second, profile, rho, conic_radius,
-                                 symmetric_radius, chamfer_angle, overflow)
+                                 symmetric_radius, chamfer_angle, overflow, past)
     ring = round_edge(edge, faces)
     if ring is None:
         return ORIGINAL["piece"](solid, edge, faces, d_first, d_second, profile, rho, conic_radius,
-                                 symmetric_radius, chamfer_angle, overflow)       # its own message
+                                 symmetric_radius, chamfer_angle, overflow, past)       # its own message
     import Part
     centre, axis, p_start, sweep = ring
     t = edge.tangentAt(edge.FirstParameter)

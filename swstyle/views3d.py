@@ -76,7 +76,8 @@ def _picture(doc, name):
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, "%s_%s.png" % (doc.Name, "".join(c if c.isalnum() else "_" for c in name)))
     try:
-        v.saveImage(path, 160, 120, "Current")
+        from . import viewpicture
+        viewpicture.save(v, path, 160, 120, "Current")
     except Exception as _fw_err:
         _fw_log("views3d.py:81", _fw_err)
         return ""

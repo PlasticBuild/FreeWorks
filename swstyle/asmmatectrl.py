@@ -528,7 +528,8 @@ class MateControllerPanel:
             set_values(self.asm, values)
             try:
                 Gui.updateGui()
-                view.saveImage(os.path.join(folder, "MateController_%04d.png" % (i + 1)), 640, 480, "Current")
+                from . import viewpicture
+                viewpicture.save(view, os.path.join(folder, "MateController_%04d.png" % (i + 1)), 640, 480, "Current")
                 saved += 1
             except Exception as error:
                 App.Console.PrintWarning("FreeCAD: save animation frame %d: %s\n" % (i + 1, error))

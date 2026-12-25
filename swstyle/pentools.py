@@ -417,6 +417,7 @@ def _page_class():
             return False
 
     class PenPage(sketchtoolpm.ToolPage):
+        TAKES_PICKS = True      # a running sketch tool ends when it opens (sketchtoolpm.end_running_tool)
         TITLE = TITLE
         PIXMAP = "Sketcher_CreateBSpline"
 
@@ -654,11 +655,13 @@ def _page_class():
         def _pm_trim(self, hits):
             # the piece each crossing is on, last first so earlier ids stay put
             def work():
-                done = []
-                for g, q in sorted(hits, key=lambda h: -h[0]):
-                    if g < len(self.sketch.Geometry):
-                        from . import trimmodes
-                        trimmodes.trim_native(self.sketch, g, V(q[0], q[1], 0))
+                from . import trimmodes
+                done, sk = [], self.sketch
+                for lasting, g, q in [(sk.getGeometryId(g), g, q) for g, q in sorted(hits, key=lambda h: -h[0])
+                                      if g < sk.GeometryCount]:
+                    now = trimmodes._at(sk, lasting)        # a cut spline renumbers the sketch
+                    if now is not None:
+                        trimmodes.trim_native(sk, now, V(q[0], q[1], 0))
                         done.append(g)
                 return done
             return self.pm_apply("Trim", work, "Power Modify: trimmed.")

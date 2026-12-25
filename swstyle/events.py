@@ -25,6 +25,8 @@ _PRE = set()            # names that run ahead of every other handler (a guard t
 _filter = None
 _FRONT = [None, frozenset()]    # (handler, its types): the sketch tools' handlers, run ahead of everything here (053j)
 _FRONT_FAILED = [False]
+_LAST = [None, frozenset()]     # (handler, its types): runs when nobody else wanted the event (fwsketch/tallpick.py)
+_PASSING = [0]          # that handler is handing the event on itself: it has been through all of ours already
 _DEPTH = [0]            # application-filter deliveries of ours running now (053j r2: J1/J2)
 _LATER = []             # work that changes Qt's application filter list, run once no delivery of ours is running
 _LATER_SET = [False]
@@ -35,7 +37,7 @@ class _LiveTypes:
     __slots__ = ()
 
     def __contains__(self, t):
-        return t in _BY_TYPE or t in _FRONT[1]
+        return t in _BY_TYPE or t in _FRONT[1] or t in _LAST[1]
 
 
 class _Dispatcher(QtCore.QObject):
@@ -54,6 +56,8 @@ class _Dispatcher(QtCore.QObject):
         if not isinstance(event, QtCore.QEvent):
             return False        # a stale PySide wrapper (QLayoutItem etc.) can arrive here
         kind = event.type()
+        if _PASSING[0] and kind in _LAST[1]:
+            return False
         front = _FRONT[0]
         if front is not None and kind in _FRONT[1]:
             # what the sketch tools' own filter did when it ran right ahead of this one
@@ -70,7 +74,7 @@ class _Dispatcher(QtCore.QObject):
                 return True
         handlers = _BY_TYPE.get(kind)
         if not handlers or not valid(obj):
-            return False
+            return self._last(obj, event, kind)
         for entry in tuple(handlers):
             if _filter is not self or not valid(self):
                 break
@@ -99,7 +103,20 @@ class _Dispatcher(QtCore.QObject):
                     _CONSUMED.add(key)
                     App.Console.PrintLog("FreeCAD events: %s consumed %s\n" % key)
                 return True
-        return False
+        return self._last(obj, event, kind)
+
+    @staticmethod
+    def _last(obj, event, kind):
+        last = _LAST[0]
+        if last is None or kind not in _LAST[1] or not valid(obj):
+            return False
+        try:
+            return bool(last(obj, event))
+        except Exception as error:
+            if "last" not in _FAILED:
+                _FAILED.add("last")
+                App.Console.PrintWarning("FreeCAD event handler (last): %s\n" % error)
+            return False
 
 
 def install():
@@ -196,6 +213,24 @@ def set_front(handler, types=()):
 
 def front():
     return _FRONT[0]
+
+
+def set_last(handler, types=()):
+    """handler(obj, event) -> bool runs for these types once no other handler wanted the event (None: none). It may hand
+    the event on itself with pass_on() and return True."""
+    _LAST[1] = frozenset(types) if handler is not None else frozenset()
+    _LAST[0] = handler
+    if handler is not None:
+        install()
+
+
+def pass_on(obj, event):
+    """Delivers the event to obj now, past the handlers here, which have all had it."""
+    _PASSING[0] += 1
+    try:
+        return QtCore.QCoreApplication.sendEvent(obj, event)
+    finally:
+        _PASSING[0] -= 1
 
 
 def to_front():

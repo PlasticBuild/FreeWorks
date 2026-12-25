@@ -15,7 +15,7 @@ hidden and a SolidWorks-shaped control drives them:
 
 install(view) is idempotent; propertymanager calls it on every refresh of the panel.
 """
-from . import editobj
+from . import bossthrough, editobj, nextside2, otherbody, throughboth
 
 _FW_SEEN = set()
 
@@ -272,6 +272,15 @@ def _vertex_plane(obj, prop="UpToFace"):
     return None
 
 
+def _own_plane(fields):
+    """The vertex plane these fields made and whose vertex was taken out of the box again: the next vertex uses it."""
+    plane = fields.vertex_plane
+    try:
+        return plane if plane is not None and plane.Document is not None else None
+    except ReferenceError:
+        return None
+
+
 def _drop_vertex_plane(obj, plane):
     """A vertex plane the extrude no longer goes up to is taken out of the tree (ChatGPT EX6-T1:
     "Up To Vertex plane" stayed after Blind was chosen)."""
@@ -320,6 +329,52 @@ def repair_axis(obj):
         return True
     except Exception:
         return False
+
+
+def _follow_profile(obj):
+    """OK in FreeCAD's panel writes the direction list made when the panel opened, so an extrude on
+    its thin or Selected Contours profile names the sketch behind it again and fails at the next
+    rebuild (26.3: "Cannot transform null shape"). Put right before the rebuild, files saved so too."""
+    if obj.TypeId not in ("PartDesign::Pad", "PartDesign::Pocket"):
+        return
+    axis = getattr(obj, "ReferenceAxis", None)
+    profile = getattr(obj, "Profile", None)
+    if not axis or not axis[1] or axis[1][0] not in SKETCH_AXES or not profile or profile[0] is None:
+        return
+    if axis[0] != profile[0] and axis[0] == getattr(profile[0], "Sketch", None):
+        repair_axis(obj)
+
+
+class _AxisKeeper:
+    """Keeps repair_axis() true. On OK, FreeCAD's panel writes the sketch the page opened with as the direction's
+    reference, also when Flip side to cut, Thin Feature or Selected Contours gave the extrude another profile since.
+    FreeCAD 26.3 keeps the solid, but the next rebuild fails ("Cannot transform null shape"): after a Redo, an edit
+    earlier in the tree, or reopening the file."""
+    TYPES = ("PartDesign::Pad", "PartDesign::Pocket")
+
+    def slotChangedObject(self, obj, prop):
+        if prop != "ReferenceAxis":
+            return
+        try:
+            doc = obj.Document
+            if doc.Restoring or doc.Transacting:
+                return
+            from . import spareprofile
+            if not spareprofile.follow(obj) and obj.TypeId in self.TYPES:
+                repair_axis(obj)
+        except Exception as _fw_err:
+            _fw_log("pmfields.py:axis keeper", _fw_err)
+
+    def slotBeforeRecomputeDocument(self, doc):
+        """Parts saved with the wrong reference on a flipped cut (_follow_profile does Thin Feature and Selected Contours)."""
+        try:
+            from . import flipside
+            for obj in doc.findObjects("PartDesign::Pocket"):
+                profile = getattr(obj, "Profile", None)
+                if profile and profile[0] is not None and flipside.PROP in profile[0].PropertiesList:
+                    repair_axis(obj)
+        except Exception as _fw_err:
+            _fw_log("pmfields.py:axis keeper", _fw_err)
 
 
 def reattach_sketch(sketch):
@@ -406,9 +461,9 @@ def _direction(obj, faces):
     return d.normalize() if d.Length > 1e-12 else None
 
 
-def _hits(obj):
+def _hits(obj, back=False):
     """[(point, direction, distance, "Face<n>")]: where each sample of the profile first meets the
-    part before obj along the extrude; [] when it meets nothing."""
+    part before obj along the extrude (back: along its Direction 2); [] when it meets nothing."""
     import Part
     base = getattr(obj, "BaseFeature", None)
     if base is None or base.Shape.isNull():
@@ -417,6 +472,8 @@ def _hits(obj):
     d = _direction(obj, faces)
     if not faces or d is None:
         return []
+    if back:
+        d = d * -1
     shape = base.Shape
     reach = shape.BoundBox.DiagonalLength * 2 + 1
     out = []
@@ -446,17 +503,17 @@ def _hits(obj):
     return out
 
 
-def next_face(obj):
+def next_face(obj, back=False):
     """The face of the part before obj that its profile meets first along the extrude ("Face<n>"), or None."""
-    hits = _hits(obj)
+    hits = _hits(obj, back)
     return min(hits, key=lambda h: h[2])[3] if hits else None
 
 
-def next_depth(obj):
+def next_depth(obj, back=False):
     """A Blind depth that ends the extrude Up To Next: as far as the farthest first meeting, when what
     lies past the nearer meetings up to that depth is all the part's own material (a boss) or all
     empty (a cut), so the result is the same; else None."""
-    hits = _hits(obj)
+    hits = _hits(obj, back)
     if not hits:
         return None
     depth = max(h[2] for h in hits)
@@ -487,6 +544,10 @@ def mark_up_to_next(obj, on):
 def _set_next(obj):
     """Up To Next for the part as it is now: a Blind depth when that gives the same solid, else up to
     the first face met. True when obj changed."""
+    from . import weldnext
+    new = weldnext.update(obj)          # a structural member comes before the solid
+    if new is not None:
+        return new
     depth = next_depth(obj)
     if depth is not None:
         if obj.Type == "Length" and abs(float(obj.Length) - depth) < 1e-6:
@@ -507,7 +568,8 @@ def _set_next(obj):
 
 def up_to_next(obj):
     """Make obj go Up To Next the SolidWorks way when FreeCAD's "To first" finds nothing. True when changed."""
-    if not _hits(obj):
+    from . import weldnext
+    if not _hits(obj) and not (weldnext.may_end(obj) and weldnext.find(obj)):
         return False
     _set_next(obj)
     mark_up_to_next(obj, True)
@@ -527,9 +589,34 @@ class _AxisWatch:
     saved with one) and a sketch whose face is gone, then recomputes again. FreeCAD reports a
     failed object only through the document's recompute, so the document is scanned then."""
 
+    def slotBeforeRecomputeDocument(self, doc):
+        # Run in the owning recompute. Never queue writes to a later transaction.
+        for obj in doc.Objects:
+            try:
+                _follow_profile(obj)
+            except Exception as err:
+                _fw_log("pmfields.py:direction update", err)
+            try:
+                _follow_distance(obj)
+            except Exception as err:
+                _fw_log("pmfields.py:offset update", err)
+
+    def slotRecomputedObject(self, obj):
+        # The target face or the profile has just been rebuilt and the extrude comes next in the same
+        # rebuild: convert its distance now, or it would stop at the old face angle until another rebuild.
+        for user in obj.InList:
+            if user.TypeId in ("PartDesign::Pad", "PartDesign::Pocket"):
+                try:
+                    _follow_distance(user)
+                except Exception as err:
+                    _fw_log("pmfields.py:offset follow", err)
+
     def slotRecomputedDocument(self, doc):
         try:
             fixed = []
+            from . import rollbackhold, weldnext
+            if doc.Name in rollbackhold.building:
+                return      # an extrude tried while the tree is built from a file: not the user's, and the search takes seconds
             for o in doc.Objects:
                 if "Invalid" not in o.State:
                     continue
@@ -553,7 +640,7 @@ class _AxisWatch:
                     if reattach_sketch(o):
                         fixed.append(o)
             for o in doc.Objects:
-                if is_up_to_next(o) and "Invalid" not in o.State and o not in fixed:
+                if is_up_to_next(o) and "Invalid" not in o.State and o not in fixed and not weldnext.waits(o):
                     if _follow_next(o):
                         fixed.append(o)
             if fixed:
@@ -590,9 +677,9 @@ def watch_axes():
         return
     try:
         import FreeCAD as App
-        watcher = _AxisWatch()
-        App.addDocumentObserver(watcher)
-        _axis_watch.append(watcher)
+        for watcher in (_AxisKeeper(), _AxisWatch()):
+            App.addDocumentObserver(watcher)
+            _axis_watch.append(watcher)
     except Exception as _fw_err:
         _fw_log("pmfields.py:505", _fw_err)
 
@@ -615,6 +702,10 @@ class ExtrudeFields(QtCore.QObject):
         except Exception as _fw_err:
             _fw_log("pmfields.py:524", _fw_err)
         self.vertex_plane = _vertex_plane(self.obj) if self.obj is not None else None
+        self.both = self.cut and throughboth.is_on(self.obj)        # Through All - Both, stored as two directions
+        self.depths_were = {}
+        self.was_symmetric = self.cut and throughboth.symmetric(self.obj)
+        self.mode2_was = 0
         if self.obj is not None:
             repair_axis(self.obj)
         panel = mode.parentWidget()
@@ -638,6 +729,7 @@ class ExtrudeFields(QtCore.QObject):
         else:
             grid.addWidget(self.second, grid.rowCount(), 0, 1, 2)
         view = panel.window()
+        self.mode2 = view.findChild(QtWidgets.QComboBox, "changeMode2")
         self.offset = view.findChild(QtWidgets.QAbstractSpinBox, "offsetEdit")
         self.offset_label = view.findChild(QtWidgets.QLabel, "labelOffset")
         self.face_line = view.findChild(QtWidgets.QLineEdit, "lineFaceName")
@@ -649,6 +741,9 @@ class ExtrudeFields(QtCore.QObject):
             self.side2 = Side2Fields(self, view)
         except Exception as _fw_err:
             _fw_log("pmfields.py:side2", _fw_err)
+        if not self.cut:
+            bossthrough.listen(self._depths_followed)
+            self.destroyed.connect(lambda *a, call=self._depths_followed: bossthrough.unlisten(call))
         self.sync()
         self.end.activated.connect(self._end_picked)
         self.second.toggled.connect(self._second_toggled)
@@ -664,17 +759,121 @@ class ExtrudeFields(QtCore.QObject):
         if self.cut:
             wanted = CUT_ITEMS
         elif self.first:
-            wanted = FIRST_ITEMS
+            from . import weldnext
+            wanted = FIRST_ITEMS if self.cut or not weldnext.before(self.obj) else \
+                ["Blind", "Up To Next"] + FIRST_ITEMS[1:]       # a structural member can be next
         else:
             wanted = BOSS_ITEMS
         have = [native_name(self.mode, i) for i in range(self.mode.count())]
         return [item for item in wanted if FREECAD_MODE[item] in have]
 
+    def both_ways(self):
+        """Whether the page stands on a Through All - Both that is stored as two directions."""
+        if not self.cut:
+            return self.sides.currentIndex() == TWO and native_name(self.mode) == "Blind" and bossthrough.both(self.obj)
+        return (self.both and self.sides.currentIndex() == TWO and native_name(self.mode) == "Through All"
+                and self.mode2 is not None and _alive(self.mode2) and native_name(self.mode2) == "Through All")
+
+    def _depth_box(self, n):
+        box = self.mode.window().findChild(QtWidgets.QAbstractSpinBox, "lengthEdit2" if n == 2 else "lengthEdit")
+        return box if box is not None and _alive(box) else None
+
+    def _depths_followed(self, obj):
+        """A boss that goes Through All got other depths: FreeCAD's hidden boxes show them, for OK writes what they hold."""
+        if not _alive(self.mode) or obj != self.obj:
+            return
+        view = self.mode.window()
+        for name, prop, on in (("lengthEdit", "Length", bossthrough.has(obj, 1)), ("lengthEdit2", "Length2", bossthrough.has(obj, 2)),
+                               ("taperEdit2", "TaperAngle2", bossthrough.both(obj))):
+            box = view.findChild(QtWidgets.QAbstractSpinBox, name) if on else None
+            if box is not None and _alive(box):
+                was = box.blockSignals(True)
+                try:
+                    box.setProperty("rawValue", float(getattr(obj, prop)))
+                finally:
+                    box.blockSignals(was)
+
+    def set_boss_through(self, n, on, two=False):
+        """Direction n of a boss goes Through All (two: both do), or ends in another way again: one rebuild for all of it."""
+        if two or n == 2:
+            from . import weldnext
+            weldnext.drop(self.obj, 2)
+        update = self.mode.window().findChild(QtWidgets.QCheckBox, "checkBoxUpdateView")
+        held = update is not None and update.isChecked()
+        if held:
+            update.setChecked(False)
+        try:
+            obj = self.obj
+            if on:
+                for k in (1, 2) if two else (n,):
+                    box = self._depth_box(k)
+                    if box is not None and not bossthrough.has(obj, k):
+                        self.depths_were[k] = box.property("rawValue")
+                if two or self.sides.currentIndex() == SYMMETRIC:
+                    self.sides.setCurrentIndex(TWO if two else ONE)
+                mode = self.mode2 if n == 2 else self.mode
+                for combo in (self.mode, self.mode2) if two else (mode,):
+                    combo.setCurrentIndex(max(native_index(combo, "Blind"), 0))
+                if two:
+                    bossthrough.mark(obj, "both")
+                else:
+                    if bossthrough.ways(obj) == "both":
+                        bossthrough.mark(obj, "")
+                    bossthrough.set_way(obj, n, True)
+                bossthrough.follow(obj)
+                self._depths_followed(obj)
+            else:
+                shared = bossthrough.ways(obj) == "both"
+                gone = [k for k in ((1, 2) if shared else (n,)) if bossthrough.has(obj, k)]
+                if shared:
+                    bossthrough.mark(obj, "")
+                    self.sides.setCurrentIndex(ONE)
+                    taper = self.mode.window().findChild(QtWidgets.QAbstractSpinBox, "taperEdit2")
+                    if taper is not None and _alive(taper):
+                        taper.setProperty("rawValue", 0.0)
+                else:
+                    bossthrough.set_way(obj, n, False)
+                for k in gone:
+                    box = self._depth_box(k)
+                    if box is not None and k in self.depths_were:
+                        box.setProperty("rawValue", self.depths_were[k])     # the depth of before, as SOLIDWORKS offers it
+        finally:
+            if held and _alive(update):
+                update.setChecked(True)
+
+    def _set_both(self, on):
+        """Through All - Both as two directions, or one direction again, with one rebuild for all of it."""
+        update = self.mode.window().findChild(QtWidgets.QCheckBox, "checkBoxUpdateView")
+        held = update is not None and update.isChecked()
+        if held:
+            update.setChecked(False)        # FreeCAD waits with the rebuild
+        try:
+            if on:
+                if not self.both:
+                    self.mode2_was = max(self.mode2.currentIndex(), 0)
+                self.both = True
+                throughboth.mark(self.obj, True)
+                self._set_mode("Through All")
+                self.mode2.setCurrentIndex(native_index(self.mode2, "Through All"))
+                self.sides.setCurrentIndex(TWO)
+            else:
+                self.both = False
+                throughboth.mark(self.obj, False)
+                self.sides.setCurrentIndex(ONE)
+                self.mode2.setCurrentIndex(self.mode2_was)
+        finally:
+            if held and _alive(update):
+                update.setChecked(True)
+
     def current(self):
         text = native_name(self.mode)
+        if self.both_ways():
+            return "Through All - Both"
         symmetric = self.sides.currentIndex() == SYMMETRIC
         if symmetric and text == "Blind":
             return MID_PLANE
+        if text == "Blind" and bossthrough.has(self.obj, 1):
+            return "Through All"
         if text == "Blind" and self.choice in (None, "Up To Next") and is_up_to_next(self.obj):
             return "Up To Next"
         if symmetric and text == "Through All":
@@ -701,12 +900,22 @@ class ExtrudeFields(QtCore.QObject):
         if current in items:
             self.end.setCurrentIndex(items.index(current))
         self.end.blockSignals(False)
-        symmetric = self.sides.currentIndex() == SYMMETRIC
+        symmetric = self.sides.currentIndex() == SYMMETRIC or self.both_ways()
         self.second.blockSignals(True)
-        self.second.setChecked(self.sides.currentIndex() == TWO)
+        self.second.setChecked(self.sides.currentIndex() == TWO and not symmetric)
         self.second.setEnabled(True)
         self.second.setVisible(not symmetric)   # Mid Plane, Through All - Both: no Direction 2 (SolidWorks; not a grey box)
         self.second.blockSignals(False)
+        view = self.mode.window()
+        for name in ("line1", "line2"):         # FreeCAD's rules beside its own titles of the two directions
+            line = view.findChild(QtWidgets.QFrame, name)
+            if line is not None and _alive(line):
+                line.hide()
+        from . import pmlayout
+        fold = self.second.property(pmlayout.CHEVRON)
+        if isinstance(fold, QtWidgets.QWidget) and _alive(fold):
+            fold.setVisible(not symmetric)      # the arrow of the Direction 2 title goes with it
+            pmlayout.set_chevron(fold, self.second.isChecked())
         show_offset = current == "Offset From Surface"
         row = getattr(self, "offset_row", None)
         if row is not None and row.holder is not None:
@@ -715,12 +924,12 @@ class ExtrudeFields(QtCore.QObject):
             for widget in (self.offset, self.offset_label):
                 if widget is not None and _alive(widget):
                     widget.setVisible(show_offset)
-        if native_name(self.mode) == "Blind" and not symmetric:
+        if native_name(self.mode) == "Blind" and self.sides.currentIndex() != SYMMETRIC:
             view = self.mode.window()
             for kind, name in ((QtWidgets.QAbstractSpinBox, "lengthEdit"), (QtWidgets.QLabel, "labelLength")):
                 widget = view.findChild(kind, name)
                 if widget is not None and _alive(widget):
-                    widget.setVisible(current != "Up To Next")     # Up To Next has no depth
+                    widget.setVisible(current not in ("Up To Next", "Through All", "Through All - Both"))     # no depth
         self._sync_face_box(current)
         body_box = getattr(self, "body_box", None)
         if body_box is not None:
@@ -740,15 +949,28 @@ class ExtrudeFields(QtCore.QObject):
         if self.obj is not None and item != "Up To Next" and is_up_to_next(self.obj):
             mark_up_to_next(self.obj, False)
         symmetric = item in (MID_PLANE, "Through All - Both")
-        if symmetric:
+        both = (item == "Through All - Both" and self.obj is not None and self.mode2 is not None and _alive(self.mode2)
+                and native_index(self.mode2, "Through All") >= 0 and throughboth.can_be(self.obj, self.was_symmetric))
+        if self.both and not both:
+            self._set_both(False)
+        boss = item in ("Through All", "Through All - Both") and not self.cut and self.mode2 is not None \
+            and _alive(self.mode2) and bossthrough.can_be(self.obj, 1, item != "Through All")
+        if not self.cut and (bossthrough.has(self.obj, 1) or bossthrough.both(self.obj)) \
+                and (not boss or bossthrough.both(self.obj) != (item != "Through All")):
+            self.set_boss_through(1, False)
+        if boss:
+            self.set_boss_through(1, True, item != "Through All")
+        elif both:
+            self._set_both(True)
+        elif symmetric:
             self._set_mode(FREECAD_MODE[item])
             self.sides.setCurrentIndex(SYMMETRIC)
         else:
             if self.sides.currentIndex() == SYMMETRIC:
                 self.sides.setCurrentIndex(TWO if self.second.isChecked() else ONE)
             self._set_mode(FREECAD_MODE[item])
-        if item == "Up To Surface" and self.offset is not None and _alive(self.offset):
-            try:
+        if item != "Offset From Surface" and self.offset is not None and _alive(self.offset):
+            try:                        # Up To Vertex and Up To Body take FreeCAD's offset too, and show no field for it
                 self.offset.setProperty("rawValue", 0.0)
             except Exception as _fw_err:
                 _fw_log("pmfields.py:639", _fw_err)
@@ -765,7 +987,17 @@ class ExtrudeFields(QtCore.QObject):
                 if ref and ref[0] is self.vertex_plane:
                     self.obj.UpToFace = None
                 QtCore.QTimer.singleShot(0, lambda: self._drop_plane())
+        if item in ("Up To Surface", "Offset From Surface") and not (self.obj is not None and getattr(self.obj, "UpToFace", None)):
+            self._claim()
+        elif item not in PICKING:
+            _hand_on(self)
         self.sync()
+
+    def _claim(self):
+        """This box takes the next pick (SolidWorks: one box is active at a time)."""
+        _rest(self)
+        self.face_hold = False
+        self.face_active = True
 
     def _check_next(self):
         """FreeCAD's "To first" found nothing (a ring over a hole): Up To Next as the depth that ends
@@ -774,11 +1006,15 @@ class ExtrudeFields(QtCore.QObject):
             obj = self.obj
             if obj is None or not _alive(self.mode) or native_name(self.mode) != "Up To Next":
                 return
-            if "Invalid" not in obj.State or "No faces found" not in obj.getStatusString():
+            from . import weldnext
+            member = weldnext.find(obj)
+            if not member and ("Invalid" not in obj.State or "No faces found" not in obj.getStatusString()):
                 return
-            depth = next_depth(obj)
+            depth = max(member["at"]) if member else next_depth(obj)
             if depth is None:
                 return
+            if member:
+                weldnext.give(obj, member)
             mark_up_to_next(obj, True)
             self.choice = "Up To Next"
             self._set_mode("Blind")
@@ -813,10 +1049,7 @@ class ExtrudeFields(QtCore.QObject):
     # Up To Vertex: the next vertex picked makes a hidden plane through it, parallel to the
     # sketch, and the extrude goes up to that plane (it follows the vertex when the part changes)
     def _watch_vertex(self):
-        side2 = getattr(self, "side2", None)
-        if side2 is not None:
-            side2.face_active = False
-            side2.watching = False
+        _rest(self)
         self.face_hold = False
         if self.watching:
             return
@@ -867,7 +1100,7 @@ class ExtrudeFields(QtCore.QObject):
         # a vertex, or an edge (SolidWorks takes its end nearest the click: ChatGPT EX6-R2)
         if not element.startswith(("Vertex", "Edge")):
             return
-        QtCore.QTimer.singleShot(0, lambda: self._vertex_picked(doc, name, sub, point))
+        QtCore.QTimer.singleShot(0, lambda: self.watching and _page_up(self) and self._vertex_picked(doc, name, sub, point))
 
     def _vertex_picked(self, doc_name, name, sub, click=None):
         import FreeCAD as App
@@ -906,13 +1139,16 @@ class ExtrudeFields(QtCore.QObject):
             return
         sketch = obj.Profile[0] if isinstance(obj.Profile, (list, tuple)) else obj.Profile
         rotation = sketch.getGlobalPlacement().Rotation if sketch is not None else App.Rotation()
-        plane = _vertex_plane(obj)
+        pick = otherbody.here(obj, source, "Vertex%d" % (match[0] + 1))
+        if pick[0] is None:
+            return
+        plane = _vertex_plane(obj) or _own_plane(self)
         if plane is None:
             plane = doc.addObject("PartDesign::Plane", VERTEX_PLANE)
             body.insertObject(plane, obj, False)
             plane.Label = "Up To Vertex plane"
         plane.MapMode = "Translate"
-        plane.AttachmentSupport = [(source, "Vertex%d" % (match[0] + 1))]
+        plane.AttachmentSupport = [pick]
         plane.AttachmentOffset = App.Placement(App.Vector(0, 0, 0), rotation)
         plane.recompute()
         try:
@@ -928,6 +1164,7 @@ class ExtrudeFields(QtCore.QObject):
         Gui.Selection.clearSelection()
         doc.recompute()
         self._stop_watching()
+        _next_box(self)
         self.sync()
 
     def _second_toggled(self, on):
@@ -949,26 +1186,7 @@ class ExtrudeFields(QtCore.QObject):
         box.setObjectName("SWStyle_UpToFaceBox")
         box.setFixedHeight(26)
         box.setToolTip("Face/Plane: click the face or plane the extrude goes up to")
-        lay = holder.layout()
-        placed = False
-        if lay is not None:
-            for i in range(lay.count()):
-                item = lay.itemAt(i)
-                sub = item.layout() if item is not None else None
-                if item is not None and (item.widget() is line or (sub is not None and sub.indexOf(line) >= 0)):
-                    if isinstance(lay, QtWidgets.QBoxLayout):
-                        lay.insertWidget(i, box)
-                        placed = True
-                    break
-            if not placed and isinstance(lay, QtWidgets.QGridLayout):
-                idx = lay.indexOf(line)
-                if idx >= 0:
-                    r, c, _rs, _cs = lay.getItemPosition(idx)
-                    lay.addWidget(box, r, 0, 1, max(lay.columnCount(), 1))
-                    placed = True
-            if not placed and isinstance(lay, QtWidgets.QBoxLayout):
-                lay.addWidget(box)
-                placed = True
+        _into_direction(view, "", line, box)
         self.face_box = box
         for w in (line, view.findChild(QtWidgets.QToolButton, "buttonFace"), view.findChild(QtWidgets.QPushButton, "buttonFace"),
                   view.findChild(QtWidgets.QLabel, "labelFace")):
@@ -1001,19 +1219,17 @@ class ExtrudeFields(QtCore.QObject):
                     _fw_log("pmfields.py:879", _fw_err)
                 return
             if owner.face_active and owner.current() in ("Up To Surface", "Offset From Surface"):
-                QtCore.QTimer.singleShot(0, lambda: owner._face_picked(doc, name, sub))
+                QtCore.QTimer.singleShot(0, lambda: owner.face_active and _page_up(owner) and owner._face_picked(doc, name, sub))
 
     def eventFilter(self, watched, event):
         try:
             if self.face_box is not None and _alive(self.face_box) and watched is self.face_box.viewport() and \
                     event.type() == QtCore.QEvent.MouseButtonPress:
-                self.face_active = True
-                self.face_hold = False
-                side2 = getattr(self, "side2", None)
-                if side2 is not None:
-                    side2.face_active = False
-                    side2.watching = False
-                self._sync_face_box(self.current())
+                if self.current() == "Up To Vertex":
+                    self._watch_vertex()
+                else:
+                    self._claim()
+                self.sync()
         except RuntimeError as _fw_err:
             _fw_log("pmfields.py:891", _fw_err)
         return False
@@ -1039,15 +1255,22 @@ class ExtrudeFields(QtCore.QObject):
         if holder.TypeId == "PartDesign::Body" or (body is not None and holder in body.Group and holder.isDerivedFrom("PartDesign::Feature")
                                                    and body.Group.index(holder) >= body.Group.index(obj)):
             holder = obj.BaseFeature or holder
-        obj.UpToFace = (holder, ["" if plane else element])
+        name = holder.Label + ("" if plane else ":" + element)
+        holder, element = otherbody.here(obj, holder, "" if plane else element)
+        if holder is None:
+            Gui.Selection.clearSelection()
+            return
+        obj.UpToFace = (holder, [element])
         if self.face_line is not None and _alive(self.face_line):
             from . import pmboxes
-            self.face_line.setText(pmboxes.sw_name(holder.Label + ("" if plane else ":" + element)))      # pick-450: SolidWorks' Face<1>
+            self.face_line.setText(pmboxes.sw_name(name))      # pick-450: SolidWorks' Face<1>
             self.face_line.setProperty("FeatureName", holder.Name)
-            self.face_line.setProperty("FaceName", "" if plane else element)
+            self.face_line.setProperty("FaceName", element)
+        otherbody.tidy(obj)
         self.face_active = False
         Gui.Selection.clearSelection()
         doc.recompute()
+        _next_box(self)
         self.sync()
 
     def _clear_face(self):
@@ -1058,7 +1281,10 @@ class ExtrudeFields(QtCore.QObject):
             self.face_line.setText("")
             self.face_line.setProperty("FeatureName", "")
             self.face_line.setProperty("FaceName", "")
-        self.face_active = True
+        if self.current() == "Up To Vertex":
+            self._watch_vertex()
+        else:
+            self._claim()
         self.sync()
 
     def _sync_face_box(self, current):
@@ -1113,6 +1339,91 @@ def _insert_before(anchor, new):
     return True
 
 
+def _into_direction(view, suffix, anchor, new):
+    """Puts what an end condition asks for (its face, vertex or body, then the offset) in the depth's row, which
+    those end conditions do not show: under the direction box and above Merge result and Draft, as in SOLIDWORKS.
+    In anchor's place when the panel has no such row."""
+    length = view.findChild(QtWidgets.QAbstractSpinBox, "lengthEdit" + suffix)
+    panel = length.parentWidget() if length is not None else None
+    grid = _holder(panel.layout(), length) if panel is not None else None
+    if not isinstance(grid, QtWidgets.QGridLayout):
+        return _insert_before(anchor, new)
+    name = "SWStyle_EndRows" + suffix
+    rows = panel.findChild(QtWidgets.QVBoxLayout, name)
+    if rows is None:
+        rows = QtWidgets.QVBoxLayout()
+        rows.setObjectName(name)
+        rows.setSpacing(max(grid.verticalSpacing(), 0))
+        grid.addLayout(rows, _grid_cell(grid, length)[0], 0, 1, max(grid.columnCount(), 1))
+    new.setParent(panel)
+    rows.addWidget(new)
+    return True
+
+
+def _page_up(fields):
+    """The page of these fields is still open. A pick waits for a running rebuild to end, and OK or Cancel can come
+    first: it must not change the feature behind a closed page."""
+    one = getattr(fields, "owner", None) or fields
+    return _alive(one.end) and _edited() is one.obj
+
+
+PICKING = ("Up To Surface", "Offset From Surface", "Up To Vertex", "Up To Body")      # end conditions with a box
+
+
+def _hand_on(fields):
+    """This direction's end condition has no box any more: it stops waiting for a pick, and the other direction's box
+    takes the next one when it is still empty."""
+    _rest(fields)
+    _next_box(fields)
+
+
+def _rest(fields):
+    """No end condition box of either direction waits for a pick any more. The one that takes the next pick is set
+    right after this: SolidWorks has one active box at a time."""
+    one = getattr(fields, "owner", None) or fields
+    two = getattr(one, "side2", None)
+    one.face_active = False
+    one.face_hold = True
+    try:
+        one._stop_watching()
+    except Exception as _fw_err:
+        _fw_log("pmfields.py:rest", _fw_err)
+    if two is not None:
+        two.face_active = two.watching = False
+    for me in (one, two):
+        if getattr(me, "body_box", None) is not None:
+            me.body_box.armed = False
+    try:        # FreeCAD's own Select Face of the other direction would take the click too
+        button = one.end.window().findChild(QtWidgets.QAbstractButton, "buttonFace2" if fields is one else "buttonFace")
+        if button is not None and button.isCheckable() and button.isChecked():
+            button.click()
+    except RuntimeError as _fw_err:
+        _fw_log("pmfields.py:rest button", _fw_err)
+
+
+def _next_box(fields):
+    """A pick was taken: an end condition box that is still empty takes the next one."""
+    one = getattr(fields, "owner", None) or fields
+    two = getattr(one, "side2", None)
+    one.face_hold = False
+    for me, prop in ((one, "UpToFace"), (two, "UpToFace2")):
+        if me is None or not _alive(me.end) or (me is two and not two._on()):
+            continue
+        current = me.current()
+        if current == "Up To Body":
+            if me.body_box is not None and me.body_box.target() is None:
+                me.body_box.arm()
+                return
+        elif current in me.FACE_ITEMS and not getattr(me.obj, prop, None):
+            if current != "Up To Vertex":
+                me._claim()
+            elif me is one:
+                me._watch_vertex()
+            else:
+                me._watch()
+            return
+
+
 def _face_ref(obj, name, sub):
     """(feature, element, is_plane) a face or plane click stands for, as Up To Surface takes it."""
     doc = obj.Document
@@ -1146,7 +1457,8 @@ def _ref_text(ref):
             names = [n for _o, ns in support for n in (ns if isinstance(ns, (list, tuple)) else [ns]) if n]
             if names and names[0].startswith("Vertex"):
                 return names[0]
-        return sub.split(".")[-1] if sub else ref[0].Label
+        picked = otherbody.source(ref[0])
+        return sub.split(".")[-1] if sub and not otherbody.is_plane(picked) else picked.Label
     return ""
 
 
@@ -1161,15 +1473,10 @@ def first_face(obj, target, side2=False):
     face = Part.makeFace(wires, "Part::FaceMakerBullseye") if wires else None
     if face is None or face.isNull():
         return None
-    if getattr(obj, "UseCustomVector", False) and App.Vector(obj.Direction).Length > 1e-9:
-        d = App.Vector(obj.Direction)
-    else:
-        d = sketch.getGlobalPlacement().Rotation.multVec(App.Vector(0, 0, 1))
-    d.normalize()
-    if getattr(obj, "Reversed", False):
-        d = d * -1
-    if side2:
-        d = d * -1
+    from . import upbody
+    d = upbody.own_direction(obj, side2)        # a cut goes the other way than a boss
+    if d is None:
+        return None
     body = obj.getParentGeoFeatureGroup()
     shape = target.Shape
     try:
@@ -1180,29 +1487,34 @@ def first_face(obj, target, side2=False):
             shape.transformShape(inv.toMatrix(), True)
     except Exception as _fw_err:
         _fw_log("pmfields.py:first_face placement", _fw_err)
-    reach = shape.BoundBox.DiagonalLength + face.BoundBox.DiagonalLength + abs(face.CenterOfMass.dot(d)) + 1000.0
-    prism = face.extrude(d * reach)
-    origin = face.CenterOfMass
-    best = None
-    for i, f in enumerate(shape.Faces, 1):
-        try:
-            if f.BoundBox.intersect(prism.BoundBox) is False:
+    origin = face.CenterOfGravity           # a sketch with two outlines is a Compound, which has no CenterOfMass
+    reach = shape.BoundBox.DiagonalLength + face.BoundBox.DiagonalLength + abs(origin.dot(d)) + 1000.0
+    # Direction 1 goes to the picked body, whichever side it is on, as Up To Surface and Up To Vertex do: with Reverse
+    # Direction on, a body on the other side is met going the other way
+    for way in ((d,) if side2 else (d, -d)):
+        prism = face.extrude(way * reach)
+        best = None
+        for i, f in enumerate(shape.Faces, 1):
+            try:
+                if f.BoundBox.intersect(prism.BoundBox) is False:
+                    continue
+                hit = prism.common(f)
+                if hit.isNull() or hit.Area < 1e-7:
+                    continue
+                gap = (hit.CenterOfGravity - origin).dot(way)
+            except Exception:
                 continue
-            hit = prism.common(f)
-            if hit.isNull() or hit.Area < 1e-7:
-                continue
-            gap = (hit.CenterOfMass - origin).dot(d)
-        except Exception:
-            continue
-        if gap > 1e-7 and (best is None or gap < best[0]):
-            best = (gap, "Face%d" % i)
-    return best[1] if best else None
+            if gap > 1e-7 and (best is None or gap < best[0]):
+                best = (gap, "Face%d" % i)
+        if best:
+            return best[1]
+    return None
 
 
 # ---- Offset From Surface: Translate surface (SW) ---------------------------------------------
 # FreeCAD moves the up-to face along the extrude direction by the offset (ProfileBased::
 # addOffsetToFace). SOLIDWORKS does that only with "Translate surface" on; by default the end is
-# the face offset along its own normal. With Mod/FreeWorks PMTrueOffset on (off by default), the
+# the face offset along its own normal. With Mod/FreeWorks PMTrueOffset on (default), the
 # PM shows Translate surface; off, a flat face's offset d is written to FreeCAD as d / |cos|
 # (cos = face normal . extrude direction), which puts the end where a true offset puts it.
 TRUE_OFFSET = "PMTrueOffset"
@@ -1212,19 +1524,34 @@ TRANSLATE_PROP = "SWTranslateSurface"
 def true_offset_on():
     try:
         import FreeCAD as App
-        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(TRUE_OFFSET, False)
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(TRUE_OFFSET, True)
     except Exception:
         return False
 
 
 def translates(obj, suffix=""):
-    """Translate surface on? A feature from before (no setting kept) went by FreeCAD's translate."""
-    return bool(getattr(obj, TRANSLATE_PROP + suffix, True))
+    """Translate surface on? A feature from before (no setting kept) went by FreeCAD's translate, and one up to a round
+    face did so whatever its setting said."""
+    from . import uptoends
+    if getattr(obj, TRANSLATE_PROP + suffix, True):
+        return True
+    return not getattr(obj, uptoends.EXACT + suffix, False) and is_round(_up_to_face(obj, suffix))
+
+
+def is_round(face):
+    from . import uptoends
+    return face is not None and face.Surface.TypeId in uptoends.ROUND
 
 
 def set_translates(obj, suffix, on):
     if obj is None:
         return
+    from . import uptoends
+    name = uptoends.EXACT + suffix
+    if name not in obj.PropertiesList:
+        obj.addProperty("App::PropertyBool", name, "Offset From Surface",
+                        "Without Translate surface the end runs parallel to a round face too", 0, False, True)
+    setattr(obj, name, True)
     name = TRANSLATE_PROP + suffix
     if name not in obj.PropertiesList:
         obj.addProperty("App::PropertyBool", name, "Offset From Surface",
@@ -1281,7 +1608,7 @@ def extrude_direction(obj):
 def offset_factor(obj, suffix=""):
     """FreeCAD's offset per SW offset distance: 1 / |cos| for a true offset from a flat face that
     is not square to the extrude direction, else 1 (Translate surface, a curved face, or unknown)."""
-    if obj is None or not true_offset_on() or translates(obj, suffix):
+    if obj is None or translates(obj, suffix):
         return 1.0
     normal = flat_normal(_up_to_face(obj, suffix))
     direction = extrude_direction(obj)
@@ -1292,6 +1619,101 @@ def offset_factor(obj, suffix=""):
         return 1.0          # the face runs along the extrude direction: no end there to offset
     return 1.0 / c
 
+
+# Persist only the conversion used for an explicitly edited planar offset.
+# Unmarked distances in existing parts keep their original axial meaning.
+_NORMAL_SCALE = "SWNormalOffsetScale"
+
+
+def _next_direction(obj):
+    """The direction the next rebuild extrudes along. Direction still holds the last one, which is old
+    when the profile's plane was turned. In the body's own coordinates, like Direction and the target face."""
+    try:
+        axis = getattr(obj, "ReferenceAxis", None)
+        sketch = obj.Profile[0]
+        if not obj.UseCustomVector and sketch.TypeId == "Sketcher::SketchObject" and (
+                not axis or axis[0] is None or (axis[0] == sketch and list(axis[1]) == ["N_Axis"])):
+            import FreeCAD as App
+            return sketch.Placement.Rotation.multVec(App.Vector(0, 0, 1))
+    except Exception as err:
+        _fw_log("pmfields.py:offset direction", err)
+    return extrude_direction(obj)
+
+
+def _planar_scale(obj, suffix):
+    import math
+    ref = getattr(obj, "UpToFace" + suffix, None)
+    if not ref or ref[0] is None or not ref[0].isValid():
+        return None
+    names = ref[1]
+    if len(names) > 1 or any("?" in name for name in names):
+        return None
+    if not names and len(ref[0].Shape.Faces) != 1:
+        return None
+    normal = flat_normal(_up_to_face(obj, suffix))
+    direction = _next_direction(obj)
+    if normal is None or direction is None or normal.Length < 1e-12 or direction.Length < 1e-12:
+        return None
+    c = abs(normal.dot(direction)) / (normal.Length * direction.Length)
+    return 1.0 / c if math.isfinite(c) and c >= 1e-3 else None
+
+
+def _remember_scale(obj, suffix, scale):
+    name = _NORMAL_SCALE + suffix
+    if name not in obj.PropertiesList:
+        obj.addProperty("App::PropertyFloat", name, "Offset From Surface",
+                        "Axial distance per unit of normal distance at the last rebuild", 1)
+        obj.setEditorMode(name, 2)
+    if abs(getattr(obj, name) - scale) > 1e-12:
+        setattr(obj, name, scale)
+
+
+def _distance_update(obj, suffix, *, apply=False):
+    """Return True for a managed distance still needing a rebuild."""
+    import math
+    previous = getattr(obj, _NORMAL_SCALE + suffix, None)
+    if previous is None or translates(obj, suffix) or getattr(obj, "Type" + suffix, "") != "UpToFace":
+        return False
+    if suffix and str(getattr(obj, "SideType", "")) != "Two sides":
+        return False
+    name = "Offset" + suffix
+    current = float(getattr(obj, name))
+    if abs(current) < 1e-12:
+        return False
+    scale = _planar_scale(obj, suffix)
+    if scale is None or not math.isfinite(previous) or previous < 1.0 - 1e-10:
+        return True
+    if abs(scale - previous) <= 1e-11 * scale:
+        return False
+    if apply and not any(k == name for k, _ in obj.ExpressionEngine):
+        setattr(obj, name, (current / previous) * scale)
+        _remember_scale(obj, suffix, scale)
+    return True
+
+
+def _follow_distance(obj):
+    if obj.TypeId not in ("PartDesign::Pad", "PartDesign::Pocket"):
+        return
+    if not hasattr(obj, _NORMAL_SCALE) and not hasattr(obj, _NORMAL_SCALE + "2"):
+        return
+    if _edited() == obj:
+        return
+    for suffix in ("", "2"):
+        _distance_update(obj, suffix, apply=True)
+
+
+def check_distance(obj):
+    for suffix in ("", "2"):
+        if not hasattr(obj, _NORMAL_SCALE + suffix) or translates(obj, suffix):
+            continue
+        if getattr(obj, "Type" + suffix, "") != "UpToFace":
+            continue
+        if suffix and str(getattr(obj, "SideType", "")) != "Two sides":
+            continue
+        ref = getattr(obj, "UpToFace" + suffix, None)
+        if ("Touched" in obj.State or not obj.isValid() or not ref or ref[0] is None
+                or "Touched" in ref[0].State or _distance_update(obj, suffix)):
+            raise RuntimeError("Cannot export %s. Check the offset face and rebuild." % obj.Label)
 
 class OffsetRow(QtCore.QObject):
     """SolidWorks' Offset Distance with Reverse offset under the face box (Offset From Surface),
@@ -1328,7 +1750,7 @@ class OffsetRow(QtCore.QObject):
         lay.addWidget(self.reverse)
         lay.addWidget(self.translate)
         self.translate.setVisible(False)
-        if not _insert_before(native, holder):
+        if not _into_direction(native.window(), suffix, native, holder):
             holder.deleteLater()
             return
         self.holder = holder
@@ -1348,21 +1770,34 @@ class OffsetRow(QtCore.QObject):
             _fw_log("pmfields.py:offset factor", _fw_err)
             return 1.0
 
+    def _way(self):
+        """-1.0 for a feature from an older file whose positive offset stops short of its face."""
+        try:
+            from . import uptoends
+            return uptoends.offset_way(self._obj(), 2 if self.suffix else 1)
+        except Exception as _fw_err:
+            _fw_log("pmfields.py:offset way", _fw_err)
+            return 1.0
+
     def _translate_toggled(self, on):
         try:
             set_translates(self._obj(), self.suffix, on)
+            if is_round(_up_to_face(self._obj(), self.suffix)):
+                self._obj().recompute()         # the distance is the same number, so FreeCAD's field does not do it
         except Exception as _fw_err:
             _fw_log("pmfields.py:translate", _fw_err)
         self.write()
 
     def _sync_translate(self, shown):
-        """Translate surface: shown with PMTrueOffset on, for a flat face (or none picked yet).
+        """Translate surface: shown with PMTrueOffset on, for a flat or round face (or none picked yet).
         A new Offset From Surface (no offset yet) starts with it off, as in SOLIDWORKS."""
         obj = self._obj()
-        on = bool(shown) and obj is not None and true_offset_on()
+        # A saved mode travels with the part, independent of the opening profile.
+        on = bool(shown) and obj is not None and (
+            true_offset_on() or TRANSLATE_PROP + self.suffix in obj.PropertiesList)
         if on:
             face = _up_to_face(obj, self.suffix)
-            on = face is None or flat_normal(face) is not None
+            on = face is None or flat_normal(face) is not None or is_round(face)
         if on and TRANSLATE_PROP + self.suffix not in obj.PropertiesList and abs(self._value()) < 1e-12:
             try:
                 set_translates(obj, self.suffix, False)
@@ -1384,7 +1819,7 @@ class OffsetRow(QtCore.QObject):
             return 0.0
 
     def read(self):
-        v = -self._value() / self._factor()
+        v = -self._value() * self._way() / self._factor()
         for w, val in ((self.spin, abs(v)), (self.reverse, v < -1e-12)):
             w.blockSignals(True)
             if w is self.spin:
@@ -1394,7 +1829,12 @@ class OffsetRow(QtCore.QObject):
             w.blockSignals(False)
 
     def write(self):
-        want = self.spin.value() * (1.0 if self.reverse.isChecked() else -1.0) * self._factor()
+        want = self.spin.value() * (1.0 if self.reverse.isChecked() else -1.0) * self._way() * self._factor()
+        obj = self._obj()
+        if obj is not None and abs(want) > 1e-12 and not translates(obj, self.suffix):
+            scale = _planar_scale(obj, self.suffix)
+            if scale is not None and not any(k == "Offset" + self.suffix for k, _ in obj.ExpressionEngine):
+                _remember_scale(obj, self.suffix, scale)
         if abs(self._value() - want) > 1e-9:
             if isinstance(self.native, QtWidgets.QDoubleSpinBox):
                 self.native.setValue(want)
@@ -1409,7 +1849,7 @@ class OffsetRow(QtCore.QObject):
                 w.hide()
         if shown and not (self.spin.hasFocus() or self.holder.isVisible()):
             self.read()
-        elif shown and true_offset_on():
+        elif shown and (true_offset_on() or not translates(self._obj(), self.suffix)):
             self.write()        # the face or the direction changed: keep the offset distance
         try:
             self._sync_translate(shown)
@@ -1440,7 +1880,7 @@ class BodyBox(QtCore.QObject):
         box.setObjectName("SWStyle_UpToBodyBox" + suffix)
         box.setFixedHeight(26)
         box.setToolTip("Solid/Surface Body: click the body the extrude goes up to")
-        if not _insert_before(anchor, box):
+        if not _into_direction(view, suffix, anchor, box):
             box.deleteLater()
             return
         self.box = box
@@ -1482,26 +1922,23 @@ class BodyBox(QtCore.QObject):
         return None
 
     def text(self):
-        t = self.target()
-        return t.Label if t is not None else ""
+        t = otherbody.source(self.target())
+        return (getattr(t, "Tip", None) or t).Label if t is not None else ""
 
     def arm(self):
+        _rest(self.owner)
         self.armed = True
-        for other in self._others():
-            other.armed = False
+        try:        # FreeCAD goes on taking faces for the other direction until another pick of its own begins
+            if self.button is not None and _alive(self.button) and self.button.isCheckable() and not self.button.isChecked():
+                self.button.click()
+                self.button.click()
+        except RuntimeError as _fw_err:
+            _fw_log("pmfields.py:bodybox end face pick", _fw_err)
         try:
             import FreeCADGui as Gui
             Gui.Selection.clearSelection()
         except Exception as _fw_err:
             _fw_log("pmfields.py:bodybox clear sel", _fw_err)
-
-    def _others(self):
-        out = []
-        for o in (getattr(self.owner, "body_box", None), getattr(getattr(self.owner, "owner", None), "body_box", None),
-                  getattr(getattr(self.owner, "side2", None), "body_box", None)):
-            if o is not None and o is not self:
-                out.append(o)
-        return out
 
     def arm_if_empty(self):
         if self._alive() and self.box.isVisible() and self.target() is None:
@@ -1515,6 +1952,11 @@ class BodyBox(QtCore.QObject):
         if face is None:
             import FreeCAD as App
             App.Console.PrintWarning("FreeCAD: Up To Body: the extrude does not reach %s\n" % target.Label)
+            try:
+                import FreeCADGui as Gui
+                Gui.getMainWindow().statusBar().showMessage("The extrude does not reach %s. Select another body." % target.Label, 8000)
+            except Exception as _fw_err:
+                _fw_log("pmfields.py:bodybox message", _fw_err)
             return False
         setattr(obj, self.prop, [(target, [face])])
         if self.line is not None and _alive(self.line):
@@ -1524,6 +1966,7 @@ class BodyBox(QtCore.QObject):
             self.list.addItem(face)
         self.armed = False
         obj.Document.recompute()
+        _next_box(self.owner)
         return True
 
     def clear(self):
@@ -1554,7 +1997,7 @@ class BodyBox(QtCore.QObject):
                     _fw_log("pmfields.py:bodybox unobserve", _fw_err)
                 return
             if me.armed and me.box.isVisible():
-                QtCore.QTimer.singleShot(0, lambda: me._picked(name, sub))
+                QtCore.QTimer.singleShot(0, lambda: me.armed and _page_up(me.owner) and me._picked(name, sub))
 
     def _picked(self, name, sub):
         import FreeCADGui as Gui
@@ -1573,7 +2016,11 @@ class BodyBox(QtCore.QObject):
         elif body is not None and holder in body.Group and body.Group.index(holder) >= body.Group.index(obj):
             holder = obj.BaseFeature or holder
         try:
-            self.put(holder)
+            # another body is picked as it is now, and named so in the box
+            holder = otherbody.whole(obj, holder)
+            if holder is not None:
+                self.put(holder)
+                otherbody.tidy(obj)
         except Exception as error:
             import FreeCAD as App
             App.Console.PrintWarning("FreeCAD: Up To Body: %s\n" % error)
@@ -1668,7 +2115,7 @@ class Side2Fields(QtCore.QObject):
             box = QtWidgets.QListWidget(self.face_line.parentWidget())
             box.setObjectName("SWStyle_UpToFaceBox2")
             box.setFixedHeight(26)
-            if _insert_before(self.face_line, box):
+            if _into_direction(view, "2", self.face_line, box):
                 self.face_box = box
                 box.hide()
                 box.viewport().installEventFilter(self)
@@ -1694,18 +2141,29 @@ class Side2Fields(QtCore.QObject):
         except Exception as _fw_err:
             _fw_log("pmfields.py:side2 observer", _fw_err)
         self.end.activated.connect(self._picked)
-        self.mode.currentIndexChanged.connect(lambda *a: self.sync())
+        nextside2.listen(self._next_followed)
+        self.end.destroyed.connect(lambda *a, call=self._next_followed: nextside2.unlisten(call))
+        # FreeCAD shows its own fields of both directions again on this change: Direction 1 is put right with it
+        self.mode.currentIndexChanged.connect(lambda *a: owner.sync() if _alive(owner) else None)
 
     def _on(self):
-        return _alive(self.owner.sides) and self.owner.sides.currentIndex() == TWO
+        return _alive(self.owner.sides) and self.owner.sides.currentIndex() == TWO and not self.owner.both_ways()
 
     def items(self):
-        wanted = FIRST_ITEMS2 if (self.owner.first and not self.owner.cut) else ITEMS2
+        from . import weldnext
+        wanted = ITEMS2 if self.owner.cut or not self.owner.first else FIRST_ITEMS2 if not weldnext.before(self.obj) else \
+            ["Blind", "Up To Next"] + FIRST_ITEMS2[1:]          # a structural member can be next
         have = [native_name(self.mode, i) for i in range(self.mode.count())]
         return [item for item in wanted if FREECAD_MODE[item] in have]
 
     def current(self):
         text = native_name(self.mode)
+        if text == "Blind" and bossthrough.has(self.obj, 2):
+            return "Through All"
+        if text in ("Blind", "Up To Surface") and self.choice in (None, "Up To Next"):
+            from . import weldnext
+            if nextside2.has(self.obj) or weldnext.kept(self.obj, 2):
+                return "Up To Next"
         if text != "Up To Surface":
             return text
         if self.choice in self.FACE_ITEMS:
@@ -1724,7 +2182,19 @@ class Side2Fields(QtCore.QObject):
     def _picked(self, index):
         item = self.end.itemText(index)
         self.choice = item
-        self._set_mode(FREECAD_MODE[item])
+        if item == "Up To Next":
+            QtCore.QTimer.singleShot(300, self._check_next)
+        else:
+            from . import weldnext
+            weldnext.drop(self.obj, 2)
+            nextside2.mark(self.obj, False)
+        boss = item == "Through All" and not self.owner.cut and bossthrough.can_be(self.obj, 2)
+        if not boss and bossthrough.has(self.obj, 2):
+            self.owner.set_boss_through(2, False)
+        if boss:
+            self.owner.set_boss_through(2, True)
+        else:
+            self._set_mode(FREECAD_MODE[item])
         if item != "Offset From Surface" and self.offset is not None and _alive(self.offset):
             try:
                 self.offset.setProperty("rawValue", 0.0)
@@ -1745,17 +2215,53 @@ class Side2Fields(QtCore.QObject):
             self._claim()
         if item == "Up To Body":
             QtCore.QTimer.singleShot(0, self.body_box.arm_if_empty)
+        elif item not in PICKING:
+            _hand_on(self)
         self.sync()
+
+    def _check_next(self):
+        """A structural member is next: Direction 2 as the depth that ends there, in the page's own field so that OK keeps it."""
+        try:
+            # (it may show a depth or a face by now, nextside2: a member can be nearer)
+            if not _alive(self.mode) or self.current() != "Up To Next":
+                return
+            from . import weldnext
+            member = weldnext.find(self.obj, 2)
+            if not member:
+                return
+            weldnext.give(self.obj, member, 2)
+            self._set_mode("Blind")
+            self.owner._depth_box(2).setProperty("rawValue", max(member["at"]))
+            self.obj.Document.recompute()
+            self.sync()
+        except Exception as error:
+            import FreeCAD as App
+            App.Console.PrintWarning("FreeCAD: Up To Next: %s\n" % error)
+
+    def _next_followed(self, obj):
+        """Up To Next got another depth or face: FreeCAD's hidden fields show it, for OK writes what they hold."""
+        if obj != self.obj or not _alive(self.mode):
+            return
+        box = self.mode.window().findChild(QtWidgets.QAbstractSpinBox, "lengthEdit2")
+        index = native_index(self.mode, "Blind" if obj.Type2 == "Length" else "Up To Surface")
+        if index < 0 or box is None or not _alive(box):
+            return
+        was = self.mode.blockSignals(True), box.blockSignals(True)
+        try:
+            if obj.Type2 == "Length":
+                box.setProperty("rawValue", float(obj.Length2))
+            else:
+                holder, names = obj.UpToFace2
+                self._line(holder.Label + ":" + names[0], holder.Name, names[0])
+            self.mode.setCurrentIndex(index)
+        finally:
+            self.mode.blockSignals(was[0])
+            box.blockSignals(was[1])
 
     def _claim(self):
         """This box takes the next pick (SolidWorks: one box is active at a time)."""
+        _rest(self)
         self.face_active = True
-        self.owner.face_active = False
-        self.owner.face_hold = True
-        try:
-            self.owner._stop_watching()
-        except Exception as _fw_err:
-            _fw_log("pmfields.py:side2 claim", _fw_err)
 
     def _drop_plane(self):
         plane, self.vertex_plane = self.vertex_plane, None
@@ -1808,9 +2314,9 @@ class Side2Fields(QtCore.QObject):
             cur = me.current()
             element = sub.split(".")[-1]
             if cur == "Up To Vertex" and me.watching and element.startswith(("Vertex", "Edge")):
-                QtCore.QTimer.singleShot(0, lambda: me._vertex_picked(name, sub, point))
+                QtCore.QTimer.singleShot(0, lambda: me.watching and _page_up(me) and me._vertex_picked(name, sub, point))
             elif cur in ("Up To Surface", "Offset From Surface") and me.face_active:
-                QtCore.QTimer.singleShot(0, lambda: me._face_picked(name, sub))
+                QtCore.QTimer.singleShot(0, lambda: me.face_active and _page_up(me) and me._face_picked(name, sub))
 
     def _face_picked(self, name, sub):
         import FreeCADGui as Gui
@@ -1818,12 +2324,18 @@ class Side2Fields(QtCore.QObject):
         if ref is None:
             return
         holder, element, plane = ref
+        name = holder.Label + (":" + element if element else "")
+        holder, element = otherbody.here(self.obj, holder, element)
+        if holder is None:
+            Gui.Selection.clearSelection()
+            return
         self.obj.UpToFace2 = (holder, [element])
-        self._line(holder.Label + (":" + element if element else ""), holder.Name, element)
+        self._line(name, holder.Name, element)
+        otherbody.tidy(self.obj)
         self.face_active = False
-        self.owner.face_hold = False
         Gui.Selection.clearSelection()
         self.obj.Document.recompute()
+        _next_box(self)
         self.sync()
 
     def _vertex_picked(self, name, sub, click=None):
@@ -1860,13 +2372,16 @@ class Side2Fields(QtCore.QObject):
             return
         sketch = obj.Profile[0] if isinstance(obj.Profile, (list, tuple)) else obj.Profile
         rotation = sketch.getGlobalPlacement().Rotation if sketch is not None else App.Rotation()
-        plane = _vertex_plane(obj, "UpToFace2")
+        pick = otherbody.here(obj, source, "Vertex%d" % (match[0] + 1))
+        if pick[0] is None:
+            return
+        plane = _vertex_plane(obj, "UpToFace2") or _own_plane(self)
         if plane is None:
             plane = doc.addObject("PartDesign::Plane", VERTEX_PLANE2)
             body.insertObject(plane, obj, False)
             plane.Label = "Up To Vertex plane"
         plane.MapMode = "Translate"
-        plane.AttachmentSupport = [(source, "Vertex%d" % (match[0] + 1))]
+        plane.AttachmentSupport = [pick]
         plane.AttachmentOffset = App.Placement(App.Vector(0, 0, 0), rotation)
         plane.recompute()
         try:
@@ -1877,9 +2392,9 @@ class Side2Fields(QtCore.QObject):
         self.vertex_plane = plane
         self._line(plane.Label, plane.Name, "")
         self.watching = False
-        self.owner.face_hold = False
         Gui.Selection.clearSelection()
         doc.recompute()
+        _next_box(self)
         self.sync()
 
     def _clear_face(self):
@@ -1924,6 +2439,11 @@ class Side2Fields(QtCore.QObject):
             w = self.view.findChild(QtWidgets.QWidget, name)
             if w is not None and _alive(w) and not w.isHidden():
                 w.hide()
+        if native_name(self.mode) == "Blind":
+            for name in ("lengthEdit2", "labelLength2"):
+                w = self.view.findChild(QtWidgets.QWidget, name)
+                if w is not None and _alive(w):
+                    set_shown(w, on and cur not in ("Up To Next", "Through All"))      # no depth
         if self.offset_row.holder is not None:
             self.offset_row.sync(on and cur == "Offset From Surface")
         else:

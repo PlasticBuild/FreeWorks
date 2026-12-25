@@ -38,7 +38,7 @@ from PySide import QtCore, QtGui, QtWidgets
 
 DIM_LINE, EXT_LINE = "SWHideDimLine", "SWHideExtLine"
 BREAK, BREAK_GAP = "SWBreakLines", "SWBreakGap"
-_RAW = {}                  # dimension name -> (the sub-paths TechDraw drew, the signature of the path we set)
+_RAW = {}                  # key(dimension) -> (the sub-paths TechDraw drew, the signature of the path we set)
 PATH_TYPE = 65553          # TechDraw's QGIDimLines
 ARROW_TYPE = 65545         # QGIArrow
 _TIMER = []                # the slow fallback timer (runs while some dimension hides a line)
@@ -50,7 +50,7 @@ _PENDING = [False]
 # dimension's lines solid only, so the drawn path is cut into dashes here, as Break Lines cuts it (the same redraw:
 # on change, recompute, selection and the slow timer). SWDimLineStyle / SWExtLineStyle, "" = Solid.
 # Off: the styles are neither shown in the PM nor drawn.
-DIM_LINE_STYLES = False
+DIM_LINE_STYLES = True
 DIM_STYLE, EXT_STYLE = "SWDimLineStyle", "SWExtLineStyle"
 LINE_STYLES = ("Solid", "Dashed", "Phantom", "Chain", "Center", "Stitch")
 DASH_MM = {"Solid": (), "Dashed": (2.0, 1.0), "Phantom": (6.0, 1.0, 1.0, 1.0, 1.0, 1.0), "Chain": (6.0, 1.0, 1.0, 1.0),
@@ -59,7 +59,8 @@ REZ = 10.0                 # TechDraw's scene units per sheet mm
 
 # Shapers: other modules that redraw a dimension's lines in this same pass (drawradleader: bent leader length,
 # Foreshortened, second outside arrow). Each has wants(dim) -> bool and shape(dim, item, path_item, segs, arrows)
-# -> segs; it gets TechDraw's sub-paths, before Hide, line styles and Break Lines, and may move the arrowheads.
+# -> segs; it gets TechDraw's sub-paths, before Hide, line styles and Break Lines, and may move the arrowheads. And
+# clear(dim): what it drew itself goes.
 SHAPERS = []
 
 
@@ -203,42 +204,22 @@ def _is_dim_line(seg, tips):
     return any(math.hypot(ex - ax, ey - ay) < 1.5 for ex, ey in ends for ax, ay in tips)
 
 
-def filter_path(path, tips, hide_dim, hide_ext):
-    """The path without the hidden sub-paths, or None when nothing is to go."""
-    segs = _segments(path)
-    keep, gone = [], False
-    for seg in segs:
-        dimline = _is_dim_line(seg, tips)
-        if (dimline and hide_dim) or (not dimline and hide_ext):
-            gone = True
-            continue
-        keep.append(seg)
-    if not gone:
-        return None
-    p = QtGui.QPainterPath()
-    for seg in keep:
-        i = 0
-        while i < len(seg):
-            t, x, y = seg[i]
-            if t == 0:
-                p.moveTo(x, y)
-            elif t == 1:
-                p.lineTo(x, y)
-            elif t == 2 and i + 2 < len(seg):
-                p.cubicTo(x, y, seg[i + 1][1], seg[i + 1][2], seg[i + 2][1], seg[i + 2][2])
-                i += 2
-            i += 1
-    return p
+def key(dim):
+    return dim.Document.Name, dim.Name
 
 
-def _scenes():
+def _scenes(doc):
+    """The drawn sheets of doc. (Only its own: another open drawing can have a dimension of the same name.)"""
+    from . import tdscene
     out = []
-    for gv in Gui.getMainWindow().findChildren(QtWidgets.QGraphicsView):
+    for page in doc.Objects:
+        if page.TypeId != "TechDraw::DrawPage":
+            continue
         try:
-            sc = gv.scene()
+            sc = tdscene.scene_for_page(page)
         except Exception:
             continue
-        if sc is not None and sc not in out:
+        if sc is not None:
             out.append(sc)
     return out
 
@@ -317,7 +298,7 @@ def _build(segs):
 
 
 def _raw(name, item):
-    """The sub-paths TechDraw drew for this dimension's line item (ours replaced: the ones we kept)."""
+    """The sub-paths TechDraw drew for this dimension's (name: its key) line item (ours replaced: the ones we kept)."""
     path = item.path()
     keep = _RAW.get(name)
     if keep is not None and keep[1] == _signature(path):
@@ -440,108 +421,127 @@ def apply_all():
     _BUSY[0] = True
     n = 0
     try:
-        want, alldims, objs = {}, set(), {}
+        work = []
         for doc in App.listDocuments().values():
-            for o in doc.Objects:
-                if o.TypeId == "TechDraw::DrawViewDimension":
-                    alldims.add(o.Name)
+            want, objs = {}, {}
             for o in _dims(doc):
                 objs[o.Name] = o
                 want[o.Name] = (hidden(o, DIM_LINE), hidden(o, EXT_LINE), breaks(o),
                                 break_gap(o) if breaks(o) else 0.0, _arrows_only(o) if breaks(o) else False,
                                 line_style(o, DIM_STYLE), line_style(o, EXT_STYLE))
-        _keep_timer(bool(want))
-        if not want:
-            return 0
-        for sc in _scenes():
-            items = [it for it in sc.items() if it.data(1) in alldims]
-            cut_lines, cut_arrows = {}, {}           # dimension name -> its lines / arrowheads, in scene mm*10
-            cut_text = {}                            # dimension name -> its text boxes (scene)
-            if any(w[2] for w in want.values()):
-                for it in items:
-                    name = it.data(1)
-                    try:
-                        cut_text[name] = _text_rects(it)
-                    except Exception as _fw_err:
-                        _fw_log("drawdimlines.py:352", _fw_err)
-                    for c in it.childItems() or []:
-                        if c.type() == PATH_TYPE:
-                            cut_lines.setdefault(name, []).extend(
-                                ((c.mapToScene(QtCore.QPointF(*a)).toTuple(), c.mapToScene(QtCore.QPointF(*b)).toTuple())
-                                 for a, b in _lines(_raw(name, c))))
-                        elif c.type() == ARROW_TYPE and c.isVisible():
-                            r = c.mapRectToScene(c.boundingRect())
-                            cut_arrows.setdefault(name, []).extend(
-                                [(r.topLeft().toTuple(), r.bottomRight().toTuple()),
-                                 (r.topRight().toTuple(), r.bottomLeft().toTuple())])
+            if want:
+                work.append((doc, want, objs))
+        _keep_timer(bool(work))
+        _whole_again({(doc.Name, name) for doc, want, _objs in work for name in want})
+        for doc, want, objs in work:
+            n += _apply(doc, want, objs)
+    finally:
+        _BUSY[0] = False
+    return n
+
+
+def _whole_again(cut):
+    """The dimensions we cut and that have nothing cut any more, by Undo for one: TechDraw draws them again."""
+    for k in [k for k in _RAW if k not in cut]:
+        if _RAW[k][1] is None:                  # only read, for another dimension's gaps
+            del _RAW[k]
+            continue
+        doc = App.listDocuments().get(k[0])
+        dim = doc.getObject(k[1]) if doc is not None else None
+        if dim is not None and (doc.Recomputing or doc.Transacting):
+            QtCore.QTimer.singleShot(200, _later)
+            continue
+        del _RAW[k]
+        if dim is not None:
+            for s in SHAPERS:
+                s.clear(dim)
+            dim.recompute()
+
+
+def _apply(doc, want, objs):
+    n = 0
+    alldims = {o.Name for o in doc.Objects if o.TypeId == "TechDraw::DrawViewDimension"}
+    for sc in _scenes(doc):
+        items = [it for it in sc.items() if it.data(1) in alldims]
+        cut_lines, cut_arrows = {}, {}           # dimension name -> its lines / arrowheads, in scene mm*10
+        cut_text = {}                            # dimension name -> its text boxes (scene)
+        if any(w[2] for w in want.values()):
             for it in items:
                 name = it.data(1)
-                if name not in want or it.childItems() is None:
+                try:
+                    cut_text[name] = _text_rects(it)
+                except Exception as _fw_err:
+                    _fw_log("drawdimlines.py:352", _fw_err)
+                for c in it.childItems() or []:
+                    if c.type() == PATH_TYPE:
+                        cut_lines.setdefault(name, []).extend(
+                            ((c.mapToScene(QtCore.QPointF(*a)).toTuple(), c.mapToScene(QtCore.QPointF(*b)).toTuple())
+                             for a, b in _lines(_raw((doc.Name, name), c))))
+                    elif c.type() == ARROW_TYPE and c.isVisible():
+                        r = c.mapRectToScene(c.boundingRect())
+                        cut_arrows.setdefault(name, []).extend(
+                            [(r.topLeft().toTuple(), r.bottomRight().toTuple()),
+                             (r.topRight().toTuple(), r.bottomLeft().toTuple())])
+        for it in items:
+            name = it.data(1)
+            if name not in want or it.childItems() is None:
+                continue
+            hd, he, br, gap, arrows_only, ds, es = want[name]
+            dashed = ds != "Solid" or es != "Solid"
+            shapers = [s for s in SHAPERS if _wants(s, objs[name])]
+            kids = it.childItems()
+            arrows = [c for c in kids if c.type() == ARROW_TYPE]
+            tips = [(c.pos().x(), c.pos().y()) for c in arrows]
+            for c in kids:
+                if c.type() != PATH_TYPE:
                     continue
-                hd, he, br, gap, arrows_only, ds, es = want[name]
-                dashed = ds != "Solid" or es != "Solid"
-                shapers = [s for s in SHAPERS if _wants(s, objs[name])]
-                kids = it.childItems()
-                arrows = [c for c in kids if c.type() == ARROW_TYPE]
-                tips = [(c.pos().x(), c.pos().y()) for c in arrows]
-                for c in kids:
-                    if c.type() != PATH_TYPE:
-                        continue
-                    if not br and not dashed and not shapers:
-                        p = filter_path(c.path(), tips, hd, he)
-                        if p is not None:
-                            c.setPath(p)
-                            n += 1
-                        continue
-                    raw = _raw(name, c)
-                    shaped = raw
-                    for s in shapers:
-                        try:
-                            shaped = s.shape(objs[name], it, c, shaped, arrows)
-                        except Exception as _fw_err:
-                            _fw_log("drawdimlines.py:shaper", _fw_err)
-                    if shapers:
-                        tips = [(a.pos().x(), a.pos().y()) for a in arrows]     # a shaper may move them
-                    segs = [seg for seg in shaped if not ((_is_dim_line(seg, tips) and hd) or
-                                                      (not _is_dim_line(seg, tips) and he))]
-                    if dashed:
-                        segs = styled(segs, tips, ds, es)
-                    if not br:
-                        new = _build(segs)
-                        if _signature(new) != _signature(c.path()) or new.elementCount() != c.path().elementCount():
-                            c.setPath(new)
-                            n += 1
-                        _RAW[name] = (raw, _signature(c.path()))
-                        continue
-                    src = cut_arrows if arrows_only else cut_lines
-                    cutters = []
-                    for other, lines in src.items():
-                        if other == name:
-                            continue
-                        for a, b in lines:
-                            cutters.append((c.mapFromScene(QtCore.QPointF(*a)).toTuple(),
-                                            c.mapFromScene(QtCore.QPointF(*b)).toTuple()))
-                    broken = break_subpaths([list(x) for x in segs], cutters, gap * 10.0)
-                    if not arrows_only:          # SolidWorks 2026: around the other dimensions' text too
-                        rects = []
-                        for other, boxes in cut_text.items():
-                            if other == name:
-                                continue
-                            for b in boxes:
-                                q = c.mapFromScene(b).boundingRect()
-                                g = gap * 10.0 / 2.0
-                                rects.append((q.left() - g, q.top() - g, q.right() + g, q.bottom() + g))
-                        broken = _clip_out(broken, rects)
-                    new = _build(broken)
+                raw = _raw((doc.Name, name), c)
+                shaped = raw
+                for s in shapers:
+                    try:
+                        shaped = s.shape(objs[name], it, c, shaped, arrows)
+                    except Exception as _fw_err:
+                        _fw_log("drawdimlines.py:shaper", _fw_err)
+                if shapers:
+                    tips = [(a.pos().x(), a.pos().y()) for a in arrows]     # a shaper may move them
+                segs = [seg for seg in shaped if not ((_is_dim_line(seg, tips) and hd) or
+                                                  (not _is_dim_line(seg, tips) and he))]
+                if dashed:
+                    segs = styled(segs, tips, ds, es)
+                if not br:
+                    new = _build(segs)
                     if _signature(new) != _signature(c.path()) or new.elementCount() != c.path().elementCount():
                         c.setPath(new)
                         n += 1
-                    _RAW[name] = (raw, _signature(c.path()))
-                for c in arrows:
-                    if c.isVisible() == hd:
-                        c.setVisible(not hd)
-    finally:
-        _BUSY[0] = False
+                    _RAW[(doc.Name, name)] = (raw, _signature(c.path()))
+                    continue
+                src = cut_arrows if arrows_only else cut_lines
+                cutters = []
+                for other, lines in src.items():
+                    if other == name:
+                        continue
+                    for a, b in lines:
+                        cutters.append((c.mapFromScene(QtCore.QPointF(*a)).toTuple(),
+                                        c.mapFromScene(QtCore.QPointF(*b)).toTuple()))
+                broken = break_subpaths([list(x) for x in segs], cutters, gap * 10.0)
+                if not arrows_only:          # SolidWorks 2026: around the other dimensions' text too
+                    rects = []
+                    for other, boxes in cut_text.items():
+                        if other == name:
+                            continue
+                        for b in boxes:
+                            q = c.mapFromScene(b).boundingRect()
+                            g = gap * 10.0 / 2.0
+                            rects.append((q.left() - g, q.top() - g, q.right() + g, q.bottom() + g))
+                    broken = _clip_out(broken, rects)
+                new = _build(broken)
+                if _signature(new) != _signature(c.path()) or new.elementCount() != c.path().elementCount():
+                    c.setPath(new)
+                    n += 1
+                _RAW[(doc.Name, name)] = (raw, _signature(c.path()))
+            for c in arrows:
+                if c.isVisible() == hd:
+                    c.setVisible(not hd)
     return n
 
 

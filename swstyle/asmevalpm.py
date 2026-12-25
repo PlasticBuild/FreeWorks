@@ -102,7 +102,7 @@ class _Picks:
         pass
 
     def _observe(self):
-        Gui.Selection.addObserver(self)
+        Gui.Selection.addObserver(self, 0)      # 0: the pick as the assembly sees it, not as the part's own file does
 
     def _unobserve(self):
         try:
@@ -202,6 +202,7 @@ class ClearancePanel(_Picks, _Look):
         pm = _pm()
         self.asm = asm
         self.found = []
+        self.skipped = []
         self.picked = []
         self._look_init()
         sel, lay = pm._box("Selected Items", "Clearance Verification", "ASSEMBLIES_CLEARANCE_VERIFICATION")
@@ -295,7 +296,7 @@ class ClearancePanel(_Picks, _Look):
         selection_box_menu(self.selected, lambda: self.picked, self._items, "FW_ClearanceSelectedMenu")
         results_menu(self, self.results, "FW_ClearanceResultsMenu",
                      lambda k: comp_shapes([self.found[k]["a"], self.found[k]["b"]]) if k is not None else [])
-        for s in Gui.Selection.getSelectionEx(asm.Document.Name):
+        for s in Gui.Selection.getSelectionEx(asm.Document.Name, 0):
             for sub in (s.SubElementNames or ("",)):
                 c = self._component_of(s.ObjectName, sub)
                 if c is not None:
@@ -308,7 +309,7 @@ class ClearancePanel(_Picks, _Look):
         return getattr(self, "by_face", None) is not None and self.by_face.isChecked()
 
     def _type_changed(self):
-        self.picked, self.face_picks, self.found = [], [], []
+        self.picked, self.face_picks, self.found, self.skipped = [], [], [], []
         self.results.clear()
         self.summary.setText("")
         self._clear()
@@ -320,9 +321,22 @@ class ClearancePanel(_Picks, _Look):
         if doc != self.asm.Document.Name:
             return
         comp = self._component_of(name, sub)
-        leaf = (sub or "").split(".")[-1]
-        if comp is not None and leaf.startswith("Face") and leaf[4:].isdigit():
+        leaf = self._face_of(comp, name, sub)
+        if leaf:
             QtCore.QTimer.singleShot(0, lambda: self.pick_face(comp, leaf))
+
+    def _face_of(self, comp, name, sub):
+        """The picked face counted over the component's whole shape ("Face12"): a part of several bodies and a
+        subassembly count each body's or part's faces from 1."""
+        if comp is None or not (sub or "").split(".")[-1].startswith("Face"):
+            return None
+        root = self.asm.Document.getObject(name)
+        face = root.getSubObject(sub)
+        from . import asmevaluate as ae
+        for i, f in enumerate(ae._shape(comp).Faces):
+            if abs(f.Area - face.Area) < 1e-6 and f.CenterOfMass.isEqual(face.CenterOfMass, 1e-6):
+                return "Face%d" % (i + 1)
+        return None
 
     def pick_face(self, comp, face):
         if (comp, face) in self.face_picks:
@@ -360,8 +374,9 @@ class ClearancePanel(_Picks, _Look):
         if self.faces_mode():
             return self._compute_faces()
         mode = "rest" if self.rest.isChecked() and self.picked else "all"
+        self.skipped = []
         rows = ae.clearances(self.asm, self.picked, self.minimum.value(), mode, self.ignore_equal.isChecked(),
-                             self.subassemblies.isChecked())
+                             self.subassemblies.isChecked(), self.skipped)
         from . import asmtools
         self.found = []
         for a, b, d in rows:
@@ -379,8 +394,9 @@ class ClearancePanel(_Picks, _Look):
         from . import asmevaluate as ae
         from . import asmtools
         mode = "rest" if self.rest.isChecked() and self.face_picks else "all"
+        self.skipped = []
         rows = ae.face_clearances(self.asm, self.face_picks, self.minimum.value(), mode, self.ignore_equal.isChecked(),
-                                  self.subassemblies.isChecked())
+                                  self.subassemblies.isChecked(), self.skipped)
         self.found = []
         for a, fa, b, fb, d, p, q in rows:
             la = "%s@%s" % (fa, ae._label(a))
@@ -446,8 +462,11 @@ class ClearancePanel(_Picks, _Look):
             self.results.addTopLevelItem(fasteners)
         self.results.expandAll()
         live = [f for f in self.found if f["key"] not in ignored(self.asm)]
-        self.summary.setText("No clearances under %.2fmm" % self.minimum.value() if not live else
-                             "%d clearance%s under %.2fmm." % (len(live), "" if len(live) == 1 else "s", self.minimum.value()))
+        # (a pair that touches has no clearance to list, but "No clearances" alone would read as "nothing is close")
+        from . import asmevaluate as ae
+        more = ae.left_out(self.skipped)
+        self.summary.setText(("No clearances under %.2fmm" % self.minimum.value() + ("." if more else "") if not live else
+                              "%d clearance%s under %.2fmm." % (len(live), "" if len(live) == 1 else "s", self.minimum.value())) + more)
         self.ignore.setVisible(False)
         self._show()
 
@@ -524,8 +543,7 @@ def zoom_to(shapes):
         cube.width, cube.height, cube.depth = max(box.XLength, 1e-3), max(box.YLength, 1e-3), max(box.ZLength, 1e-3)
         sep.addChild(tr)
         sep.addChild(cube)
-        w, h = view.getSize()
-        cam.viewAll(sep, coin.SbViewportRegion(max(int(w), 1), max(int(h), 1)), 1.1)
+        cam.viewAll(sep, coin.SbViewportRegion(100, 100), 1.1)      # right for every shape of view (viewpixel.fit)
         return True
     except Exception as error:
         App.Console.PrintLog("FreeCAD: zoom to selection: %s\n" % error)

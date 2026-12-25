@@ -246,12 +246,14 @@ def surface_finishes(data):
         if texts is None or cls not in (None, "moSFSymbol_c"):
             continue
         key = struct.pack("<d", 1.0)
-        at = data.find(b"\x01\x00\x01\x00\x00\x00", end, min(stop, end + 900))
+        straight, bent = (data.find(k + b"\x00\x01\x00\x00\x00", end, min(stop, end + 900)) for k in (b"\x01", b"\x02"))
+        at = max(straight, bent)
         pos = _f(data, at + 6, 3) if at > 0 else None
         if pos is None or not _on_sheet(pos[:2]) or data.rfind(key, end, at) < 0:
             continue
         out.append({"name": name, "kind": "surface_finish", "record": s, "texts": texts,
-                    "position": (pos[0], pos[1]), "attach": head["sheet"], "attach_model": head["model"]})
+                    "position": (pos[0], pos[1]), "attach": head["sheet"], "attach_model": head["model"],
+                    "bent": bent > straight})
     return out
 
 
@@ -284,12 +286,16 @@ def gtols(data):
         if head is None:
             continue
         stop = _next_record(data, e)
-        pos, at = _tail_position(data, head["after"], min(stop, head["after"] + 2500), 3)
+        pos, at = _tail_position(data, head["after"], min(stop, head["after"] + 4000), 3)
         if pos is None:
             continue
-        items = [t for p, t in _strings(data, head["after"], at) if t]
+        items = [t for p, t in _strings(data, head["after"], at) if t and not re.match(r"<[A-Za-z]+>$", t)]   # (a style's name)
         if not items:
             continue
+        code = next((k for k, t in enumerate(items) if re.match(r"<IGTOL-\w+>$", t)), None)
+        if code is not None:                    # (an older file: names of its view and font come first)
+            from .annshow import GTOL_CODES
+            items = [GTOL_CODES.get(items[code][7:-1], "12"), *items[code + 1:]]
         symbol = items[0] if items[0].isdigit() else None
         rest = items[1:] if symbol else items
         out.append({"name": name, "kind": "gtol", "record": s, "symbol": symbol, "tolerance": rest[0] if rest else "",
@@ -298,36 +304,55 @@ def gtols(data):
 
 
 def _walked_balloons(data):
-    """Names of every balloon by its class in the object walk; empty when the drawing does not walk."""
+    """{name: where its upper text is stored (None: not found)} of every balloon by its class in the object walk;
+    empty when the drawing does not walk."""
     if b"moBalloonNoteData_c" not in data:
-        return set()
+        return {}
     try:
         from .symedit import symbols
-        found, _r, _a = symbols(data)
+        found, r, a = symbols(data)
     except Exception:   # a drawing the walk does not read yet: only the declaring record is known
-        return set()
-    return {n for n, (_d, _i, kind) in found.items() if kind == "balloon"}
+        return {}
+    texts = sorted(at for cls, at in r.objects.values() if cls == "moGenericText_c")
+    out = {}
+    for name, (disp, _i, kind) in found.items():
+        if kind == "balloon":
+            out[name] = next((at + 2 for at in texts if a.tag_at[disp] <= at < r.ends[disp]), None)
+    return out
 
 
-def balloons(data, notes):
-    """Notes that are balloons: their leader end (sheet), by matching the note record that follows the head."""
+def balloons(data, notes, known=None):
+    """Notes that are balloons: their leader end (sheet), by matching the note record that follows the head. ``known``: those
+    of a drawing read by its objects (walked.read)."""
     out = []
     by_record = sorted(notes, key=lambda n: n.get("record") or 0)
-    walked = _walked_balloons(data)
+    walked = {} if known else _walked_balloons(data)
     for name, s, e, cls in _records(data):
         # the record that declares the balloon class is one; a later balloon names its class by a reference,
         # which the object walk resolves (ann-ladder-03 A11: two balloons each, the iso one was a plain note)
-        if cls != "moBalloonNoteData_c" and name not in walked:
+        this = known.get(e) if known else None
+        if this is None and (known or cls != "moBalloonNoteData_c" and name not in walked):
             continue
         head = _head(data, e)
         if head is None:
             continue
         stop = _next_record(data, e)
         note = next((n for n in by_record if n.get("record") is not None and e < n["record"] < stop), None)
-        if note is None or note["record"] - e > 1500:
+        # A balloon given its own text in FreeWorks still has the old one in the searchable text, so the reader
+        # finds the old one again in the balloon's lower text, which has no place on the sheet, or not at all.
+        at = this["text_at"] if this else walked.get(name)
+        own = _cstr(data, at) if at is not None and e < at < stop else None
+        if own and own[0] and (note is None or note["record"] != at):
+            xy = _f(data, own[1], 2)
+            if xy and _on_sheet(xy) and any(xy):
+                if note is None:
+                    note = {}
+                note.update(text=own[0], record=at, position=tuple(xy), exact=True)
+        if not note or not this and note["record"] - e > 1500:
             continue
         out.append({"name": name, "kind": "balloon", "record": s, "text": note["text"], "position": note["position"],
-                    "attach": head["sheet"], "note_record": note["record"]})
+                    "attach": head["sheet"], "note_record": note["record"],
+                    **{k: bool(this and this[k]) for k in ("hidden", "on_face", "stacked")}})
     return out
 
 
@@ -338,6 +363,9 @@ def note_leaders(data, notes):
     repeats one sheet point as both). Measured on the annotation ladder A04-A10 (one leader note and two
     sheet notes in each), against SOLIDWORKS's leader end points."""
     by_record = sorted((n for n in notes if n.get("record") is not None), key=lambda n: n["record"])
+    for n in by_record:
+        if n.get("leaders"):                # read from its object (walked.notes)
+            n["attach"] = n["leaders"][0][:2]
     for name, s, e, cls in _records(data):
         if cls not in (None, "moNoteData_c"):
             continue
@@ -349,7 +377,7 @@ def note_leaders(data, notes):
             continue
         stop = _next_record(data, e)
         note = next((n for n in by_record if e < n["record"] < stop), None)
-        if note is None or note.get("attach") is not None:
+        if note is None or note.get("attach") is not None or "leaders" in note:
             continue
         note["attach"] = sheet
         note["detail_item"] = name
@@ -406,9 +434,11 @@ def tables(data, sheet_of=None):
     return out
 
 
-def symbols(data, notes, sheet_of=None):
-    """All annotation symbols and tables read here, each with its record offset and sheet."""
-    found = surface_finishes(data) + datum_tags(data) + gtols(data) + balloons(data, notes)
+def symbols(data, notes, sheet_of=None, seen=None):
+    """All annotation symbols and tables read here, each with its record offset and sheet. ``seen``: walked.read's."""
+    seen = seen or {"balloons": None, "marks": {}}
+    found = surface_finishes(data) + datum_tags(data) + gtols(data) + balloons(data, notes, seen["balloons"])
     for a in found:
+        a.update(seen["marks"].get(a["record"], {}))
         a["sheet"] = sheet_of(a["record"]) if sheet_of else None
     return found, tables(data, sheet_of)

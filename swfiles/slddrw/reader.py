@@ -16,13 +16,14 @@ checked against a second stored copy. When a check fails the value is reported a
 """
 
 import math
+import os
 import re
 import struct
 from pathlib import Path, PureWindowsPath
 from xml.etree import ElementTree
 
 from ..sldasm import container
-from . import annotations, viewkinds
+from . import annotations, viewkinds, walked
 
 DEFINITION = "Contents/Definition"
 KEYWORDS = "swXmlContents/KeyWords"
@@ -342,6 +343,44 @@ def _stored_paper(data, near):
     return None
 
 
+def _objects_on():
+    """Views, sheets and notes from the drawing's own objects (walked.py). Off: Mod/FreeWorks/SolidWorksFiles
+    DrawingReadObjects = false, or env FW_DRW_OBJECTS=0."""
+    env = os.environ.get("FW_DRW_OBJECTS")
+    if env is not None:
+        return env != "0"
+    try:
+        from .. import params
+        return params().GetBool("DrawingReadObjects", True)
+    except Exception:
+        return True
+
+
+def _measured(data):
+    """The drawing has only the layouts our edits were tested on (renumber.walk reads it end to end)."""
+    from .mfc import renumber
+    try:
+        renumber.walk(data)
+        return True
+    except Exception:
+        return False
+
+
+def _drawn_scales(views, streams_get):
+    """The scale of views that have none on record, from the stored lines that name them. They got the sheet's, and stood at
+    half or twice their size."""
+    from . import storedlines
+    try:
+        drawn = {n: b["ratio"] for b in storedlines.read(streams_get(storedlines.STREAM) or b"\0\0\0\0") if b
+                 for n in storedlines.names_of(b)}
+    except storedlines.Unread:
+        return
+    for v in views:
+        ratio = drawn.get(v["name"])
+        if ratio and ratio > 0:
+            v["scale"] = 1 / ratio
+
+
 def read_streams(streams_get, source=""):
     """``streams_get(name) -> bytes|None``. Returns the drawing layout dict."""
     data = streams_get(DEFINITION)
@@ -352,10 +391,14 @@ def read_streams(streams_get, source=""):
         raise DrawingError("Not a SOLIDWORKS drawing (no drawing record)")
     kw = _keywords(raw_kw)
     warnings = []
+    seen = walked.layout(data) if _objects_on() else None
+    measured = seen is not None and _measured(data)
     order, active_index = _sheet_order(streams_get(SHEET_NAMES))
     sheets = []
     for sheet in kw.findall("Sheet"):
         name = sheet.attrib.get("Name", "")
+        if (seen or _objects_on()) and sheet.attrib.get("Type") == "Sheet Format":
+            continue        # a sheet's border and title block, not a sheet
         paper_name, code = _paper(sheet)
         num = float(sheet.findtext("ScaleNumerator") or 1)
         den = float(sheet.findtext("ScaleDenominator") or 1)
@@ -370,10 +413,12 @@ def read_streams(streams_get, source=""):
     active = order[active_index] if order and active_index is not None and active_index < len(order) else (
         sheets[0]["name"] if sheets else None)
 
+    if seen:
+        walked.sheet_setup(seen, sheets)
     # physical sheet regions: each sheet object's name CString (moDrSheet record) in Definition
     sheet_at = _view_record_starts(data, [s["name"] for s in sheets])
     for s in sheets:
-        s["record"] = sheet_at.get(s["name"])
+        s["record"] = s.get("record") or sheet_at.get(s["name"])
         if s["size"] is None:
             # user-defined paper: (height, width) pair stored with each model view; fill in below
             s["size"] = None
@@ -399,7 +444,8 @@ def read_streams(streams_get, source=""):
                         + [at for at, _ in regions] + [len(data)]))
     by_sheet = {s["name"]: s for s in sheets}
     strings = _cstrings(data)
-    view_out = []
+    said, warnings = warnings, []
+    view_out, unsure = [], []
     for s in sheets:
         width, height = s["size"] or (1.2, 0.9)
         for v in s["views"]:
@@ -477,6 +523,7 @@ def read_streams(streams_get, source=""):
                     rec["direction"], rec["x_direction"] = ORIENTATIONS["*Front"]
             if rec["scale"] is None:
                 rec["scale"] = s["scale"]
+                unsure.append(rec)
             if rec["position"] is None:
                 warnings.append("View %r: position not found; centred on the sheet" % v["name"])
                 rec["position"] = (width / 2, height / 2)
@@ -489,9 +536,15 @@ def read_streams(streams_get, source=""):
         if rec["kind"] == "projected" and rec["record"] is not None and rec["name"] in aliases \
                 and rec["name"].lower().startswith("section"):
             rec["kind"] = "section"
+    if unsure:                              # their own scale was not found: the one their lines were drawn with
+        _drawn_scales(unsure, streams_get)
     viewkinds.attach(view_out, data, kw, warnings)
+    if seen:
+        settled = walked.correct(seen, sheets, view_out, measured)
+        warnings = [m for m in warnings if not any(m.startswith("View %r:" % n) for n in settled)]
+    warnings = said + warnings
     for rec in view_out:
-        if rec["kind"] == "alternate":
+        if rec["kind"] == "alternate" and not (rec.get("by") and rec["parent"]):
             host = next((o for o in view_out if o["name"] not in overlays and o["record"] is not None
                          and rec["record"] is not None and o["record"] < rec["record"]
                          and o["sheet"] == rec["sheet"]
@@ -504,7 +557,7 @@ def read_streams(streams_get, source=""):
                 rec[k] = host[k]
             rec["model_paths"] = host.get("model_paths", [])
     for rec in view_out:
-        if rec["kind"] == "projected" and rec["position"]:
+        if rec["kind"] == "projected" and rec["position"] and not rec.get("by"):
             px, py = rec["position"]
             cands = [o for o in view_out if o["sheet"] == rec["sheet"] and o["kind"] == "model" and o["position"]]
             # a projected view looks at its parent from the side: aligned on the sheet, directions at 90 deg
@@ -531,7 +584,16 @@ def read_streams(streams_get, source=""):
     notes, used = [], {}
     blank = 0
     labels = None
-    for node in kw.findall("Note"):
+    own = seen and not measured
+    if own:
+        notes = walked.notes(seen, {r["record"]: r["name"] for r in view_out})
+        for note in notes:
+            if note["sheet"] in by_sheet:
+                by_sheet[note["sheet"]]["notes"].append(note)
+        if not seen["complete"]:                        # the rest by its text, as in a drawing that can't be walked
+            warnings.append("This drawing holds something that can't be read yet. Some notes, dimensions, tables or views may "
+                            "be missing")
+    for node in kw.findall("Note") if not own or not seen["complete"] else ():
         text = node.text or ""
         if not text:
             blank += 1   # fidelity R5: said in a warning below, not dropped silently
@@ -539,6 +601,8 @@ def read_streams(streams_get, source=""):
         if not text.strip() and data.find(_cstring_bytes(text)) < 0:   # a detail / section view's label
             if labels is None:
                 labels = _view_labels(data)
+                if own:
+                    labels = [lb for lb in labels if walked.unread(seen, lb[2], len(sheets))]
             k = next((i for i, lb in enumerate(labels) if lb[1] == text), None)
             if k is not None:
                 _t, _b, at, shown = labels.pop(k)
@@ -553,13 +617,18 @@ def read_streams(streams_get, source=""):
         pattern = _cstring_bytes(text)
         hit = data.find(pattern, used.get(text, -1) + 1)
         first = hit
-        while hit >= 0 and used.get(text) is not None:
+        while hit >= 0 and (used.get(text) is not None or own):
+            if own and not walked.unread(seen, hit, len(sheets)):
+                hit = data.find(pattern, hit + 1)
+                continue
             xy = _f(data, hit + len(pattern), 2)
             # (0, 0) is a balloon's empty lower text repeating its upper one (ann-ladder A12: a third
             # balloon "1" on sheet 2 took the second balloon's lower text at the sheet origin)
             if xy and all(c == 0 or 1e-6 < c <= 1.5 for c in xy) and any(xy):
                 break
             hit = data.find(pattern, hit + 1)
+        if hit < 0 and own:                             # (one message for all of them, above)
+            continue
         if hit < 0:
             warnings.append("Note %r: record not found" % text if first < 0 and text not in used
                             else "Note %r: a further note with this text was not found" % text)
@@ -568,15 +637,15 @@ def read_streams(streams_get, source=""):
         xy = _f(data, hit + len(pattern), 2)
         ok = xy and all(0 <= c <= 1.5 for c in xy)
         sheet = sheet_of(hit) or active
-        note = {"text": text, "position": tuple(xy) if ok else None, "record": hit, "sheet": sheet,
-                "exact": bool(ok)}
+        note = {"text": text if measured else walked.shown_text(text), "position": tuple(xy) if ok else None,
+                "record": hit, "sheet": sheet, "exact": bool(ok)}
         notes.append(note)
         if sheet in by_sheet:
             by_sheet[sheet]["notes"].append(note)
-        if not ok:
+        if not ok and not own:
             warnings.append("Note %r: position not readable" % text)
 
-    if blank:
+    if blank and not own:
         warnings.append("%d note%s without plain text (a symbol, picture or empty note) %s not shown"
                         % (blank, "s" if blank > 1 else "", "are" if blank > 1 else "is"))
 
@@ -586,22 +655,35 @@ def read_streams(streams_get, source=""):
             import inspect
             skipped = []
             try:
-                takes = "skipped" in inspect.signature(dimension_reader).parameters
+                takes = inspect.signature(dimension_reader).parameters
             except (TypeError, ValueError):
-                takes = False
-            dims = list(dimension_reader(data, raw_kw, skipped) if takes else dimension_reader(data, raw_kw))
+                takes = ()
+            found = walked.dimensions(seen, {r["record"]: r["name"] for r in view_out}) if own else []
+            if own and (found or seen["complete"]) and "objects" in takes:
+                dims = list(dimension_reader(data, raw_kw, skipped, objects=found))
+            else:
+                dims = list(dimension_reader(data, raw_kw, skipped) if "skipped" in takes
+                            else dimension_reader(data, raw_kw))
             warnings.extend(skipped)
             # fidelity R2: every dimension object in the archive must be shown or named in a warning
             try:
                 from .mfc import renumber
-                walked = renumber.walk(data)
+                try:
+                    r = renumber.walk(data) if measured or not seen else seen["walk"]
+                except Exception:
+                    if not seen:
+                        raise
+                    r = seen["walk"]
                 # a section view's cut feature keeps its own end-condition dimensions (moSection_c > moEndSpec_c:
                 # distance / angle) with no value record and the label at 0, 0, i.e. not placed on the sheet
-                # (drwcensus r4: all 20 in the 296-drawing census), so they are not counted as dimensions not shown
-                inside = [(at, walked.ends[i]) for i, (c, at) in walked.objects.items() if c == "moEndSpec_c"]
-                total = sum(1 for c, at in walked.objects.values()
+                # (drwcensus r4: all 20 in the 296-drawing census), so they are not counted as dimensions not shown;
+                # nor are those a hole table keeps the places of its holes in
+                inside = [(at, r.ends[i]) for i, (c, at) in r.objects.items()
+                          if c in ("moEndSpec_c", "moHoleTableData_c") and i in r.ends]
+                pictured = set((seen or {}).get("pictured", ()))        # (shown as they were in the DWG: sheetart)
+                total = sum(1 for c, at in r.objects.values()
                             if re.fullmatch(r"mo(Display[A-Za-z]*Dim|[A-Za-z]*DisplayDim)_c", c)
-                            and not any(s <= at < e for s, e in inside))
+                            and not any(s <= at < e for s, e in inside) and at not in pictured)
             except Exception:
                 total = None   # layout not walkable: the decoder's own list is all there is
             if total is not None and total > len(dims) + len(skipped):
@@ -616,14 +698,16 @@ def read_streams(streams_get, source=""):
 
     try:
         marks = annotations.assign_views(annotations.center_marks(data, lambda at: sheet_of(at) or active), view_out)
+        drawn = {v["name"]: v["drawn"].get("marks", ()) for v in view_out if v.get("drawn")}
+        marks = [m for m in marks if m["name"] not in drawn.get(m["view"], ())]     # (these are among the lines drawn)
     except Exception as exc:  # optional extra; keep the drawing openable
         marks = []
         warnings.append("Center marks not read: %s" % exc)
 
     try:
-        symbols, tables = annotations.symbols(data, notes, lambda at: sheet_of(at) or active)
+        symbols, tables = annotations.symbols(data, notes, lambda at: sheet_of(at) or active, seen)
         balloon_notes = {a.get("note_record") for a in symbols if a["kind"] == "balloon"}
-        annotations.note_leaders(data, [n for n in notes if n.get("record") not in balloon_notes])
+        annotations.note_leaders(data, [n for n in notes if n.get("record") not in balloon_notes and not n.get("tag")])
         n_owners = annotations.assign_views([dict(n, position=n["attach"]) for n in notes if n.get("attach")],
                                             view_out)
         for n, o in zip([n for n in notes if n.get("attach")], n_owners):
@@ -634,9 +718,15 @@ def read_streams(streams_get, source=""):
     except Exception as exc:  # optional extra; keep the drawing openable
         symbols, tables = [], []
         warnings.append("Symbols and tables not read: %s" % exc)
+    if seen:            # tables read from their objects have their very sizes, letters and place
+        named = {t["name"] for t in seen["tables"]}
+        lost = seen["no_table"] - sum(t["name"] not in named for t in tables)
+        tables = seen["tables"] + [t for t in tables if t["name"] not in named]
+        if lost > 0:
+            warnings.append("%s of this drawing can't be shown yet" % ("One table" if lost == 1 else "%d tables" % lost))
 
     center_lines = []
-    if b"moCenterLineBetweenLines_c" in data:  # only drawings that hold one pay for the full walk
+    if b"moCenterLineBetweenLines_c" in data and not any(v.get("drawn") for v in view_out):  # (else they are drawn there)
         try:
             from . import centerlines
             center_lines = centerlines.read(data, view_out)
@@ -648,6 +738,7 @@ def read_streams(streams_get, source=""):
     return {"source": source, "name": kw.attrib.get("Name", ""), "sheets": sheets, "active_sheet": active,
             "views": view_out, "notes": notes, "dimensions": dims, "center_marks": marks, "symbols": symbols,
             "tables": tables, "center_lines": center_lines, "references": refs,
+            "standard": seen["standard"] if seen else None, "look": seen["look"] if seen else {}, "measured": measured or not seen,
             "warnings": warnings}
 
 

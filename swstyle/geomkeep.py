@@ -51,6 +51,57 @@ def like(old, new):
     return new
 
 
+def numbers(sketch):
+    """The ids of the sketch's solid entities, for hand_on()."""
+    return {sketch.getGeometryId(i) for i in range(sketch.GeometryCount) if not sketch.getConstruction(i)}
+
+
+def hand_on(sketch, solid, pairs=None):
+    """Rounding a corner that is kept leaves a construction line in place of each side and draws the side again, shorter:
+    the construction line had kept the side's id, and the faces and edges of the part are named after it. So a fillet, a
+    later sketch or a mate on that side was lost. The side gets its own id back.
+
+    solid is numbers() from before the change. pairs, a list, is given (construction line, side) of each. Returns how many ids were given back."""
+    geos, count = sketch.Geometry, 0
+    ids = [sketch.getGeometryId(i) for i in range(len(geos))]
+    drawn = [i for i in range(len(geos)) if ids[i] not in solid and not sketch.getConstruction(i)]
+    for old, number in enumerate(ids):
+        if number not in solid or not sketch.getConstruction(old):
+            continue
+        sides = [i for i in drawn if _part_of(geos[old], geos[i])]
+        if sides:
+            side = max(sides, key=lambda i: geos[i].length())
+            sketch.setGeometryIds([(old, ids[side]), (side, number)])
+            drawn.remove(side)
+            if pairs is not None:
+                pairs.append((old, side))
+            count += 1
+    if count:
+        from . import keepnumbers
+        keepnumbers.seen(sketch)        # the line drawn last no longer has the highest number
+    return count
+
+
+def _part_of(old, new, tol=1e-4):
+    """new lies on the same line or circle as old, and inside it or end to end with it."""
+    if old.TypeId != new.TypeId or not hasattr(new, "StartPoint"):
+        return False
+    ends = (new.StartPoint, new.EndPoint)
+    if isinstance(old, Part.LineSegment):
+        along = old.EndPoint - old.StartPoint
+        if along.Length < tol or any((p - old.StartPoint).cross(along).Length > tol * along.Length for p in ends):
+            return False
+    elif isinstance(old, Part.ArcOfCircle):
+        if (old.Center - new.Center).Length > tol or abs(old.Radius - new.Radius) > tol:
+            return False
+    else:
+        return False
+    if any((p - q).Length < tol for p in ends for q in (old.StartPoint, old.EndPoint)):
+        return True
+    shape = old.toShape()
+    return all(shape.distToShape(Part.Vertex(p))[0] < tol for p in ends)
+
+
 # The sketch kernel has no infinite line. Record the explicit choice on
 # the simulated segment itself, so a long finite part is never mistaken
 # for one. Geometry extensions follow undo, save and sketch reordering.

@@ -274,7 +274,7 @@ def pattern_missing(feat):
         src = v.get(key)
         if key == "src2" and not (v.get("count2", 1) > 1 and src):
             continue
-        if src and asmpattern.driving_shape(src) is None:
+        if src and asmpattern.driving_shape(src, feat.Document) is None:
             out.append(key)
     return out
 
@@ -341,7 +341,7 @@ def repair_pattern(feat):
     """Auto Repair a driven component pattern: each lost pick put back on its curve, wire or
     sketch. Returns [(key, old sub, new sub)]."""
     import json
-    from . import asmcpattern
+    from . import asmcpattern, asmpattern
     kind = getattr(feat, asmcpattern.KIND_PROP, "")
     v = asmcpattern.data(feat)
     done = []
@@ -349,7 +349,7 @@ def repair_pattern(feat):
         src = list(v[key])
         prefix, elem = _split(src[2])
         try:
-            top = App.getDocument(src[0]).getObject(src[1])
+            top = asmpattern.driving_top(src, feat.Document)
             path = top.getSubObjectList(prefix) if prefix else [top]
             container = top.getSubObject(prefix) if prefix else top.Shape
         except Exception:

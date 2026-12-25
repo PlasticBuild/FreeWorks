@@ -169,13 +169,23 @@ def _rolled_back(obj):
 def _mend(doc, obj):
     """A feature that only lost an element name (FreeCAD renames edges when a feature is put in
     above it): the edge is found again before asking, as SolidWorks never shows that error.
-    True when it tried."""
+    A fillet or chamfer that FreeCAD refused may be made another way (seamturn.made_again, up to
+    half a second after the rebuild): that comes before the question too. True when it tried."""
     try:
         from . import rebuildretry, persistrefs
-        lost = rebuildretry.lost_names(doc)
-        if obj.TypeId == SKETCH or obj not in lost:
-            return False
+        if obj.TypeId == SKETCH:        # its face got another name (a boss that has two directions now)
+            if not any("?" in sub for _on, subs in obj.AttachmentSupport for sub in subs):
+                return False
+            persistrefs.after_rebuild(doc)
+            return True
+        lost, dress = rebuildretry.lost_names(doc), obj.TypeId in ("PartDesign::Fillet", "PartDesign::Chamfer")
         key = (doc.Name, obj.Name)
+        if obj not in lost:
+            if not dress or key in _told:
+                return False
+            rebuildretry.retry(doc)
+            rebuildretry.carry_on(doc)
+            return True
         if _tried.get(key) == (rebuildretry._sign(lost), _EDITS[0]):
             return False        # tried on this very model and it did not mend: not again every rebuild
         persistrefs.after_rebuild(doc)
@@ -186,6 +196,8 @@ def _mend(doc, obj):
             _tried[key] = (rebuildretry._sign(lost), _EDITS[0])
         else:
             _tried.pop(key, None)
+            if dress and feature_problem(obj):
+                rebuildretry.carry_on(doc)
         return True
     except Exception:
         return False
@@ -206,9 +218,10 @@ def _trouble(obj, kind):
 
 def _still_wrong(doc):
     """Forget the features that rebuild again: when one fails later, that is a new error."""
+    from . import weattach
     for key in [k for k in _told if k[0] == doc.Name]:
         obj = doc.getObject(key[1])
-        if obj is None or not feature_problem(obj):
+        if obj is None or not feature_problem(obj) and not weattach.is_lost(obj):
             _told.pop(key, None)
 
 
@@ -228,12 +241,17 @@ def after_recompute(doc, names):
     except Exception as _fw_err:
         _fw_log("stoprepair.py:207", _fw_err)
     _still_wrong(doc)
-    order = {o.Name: i for i, o in enumerate(doc.Objects)}
+    order = {o.Name: o.ID for o in doc.Objects}         # (Undo puts what it brings back at the end of the list)
+    from . import multishell, weattach
+    faceless = [o for o, _why in weattach.lost(doc)]
+    names = {n for n in names if not weattach.is_stay(doc.getObject(n))} | {o.Name for o in faceless}
     for name in sorted(names, key=lambda n: order.get(n, 0)):     # the first error in the tree asks
         sketch = doc.getObject(name)
         if sketch is None or _rolled_back(sketch):
             continue
-        kind = feature_problem(sketch)
+        if multishell.stopped(sketch):
+            return None         # the person has just stopped it, and what comes after it waits for it: nothing to repair
+        kind = "an error" if weattach.is_lost(sketch) else feature_problem(sketch)
         if kind and _mend(doc, sketch):
             kind = feature_problem(sketch)
         if kind and built_on(sketch):
@@ -243,6 +261,8 @@ def after_recompute(doc, names):
             trouble = _trouble(sketch, kind)
             if _told.get((doc.Name, name)) == trouble:
                 continue
+            for o in faceless if sketch in faceless else ():       # one question for a member that is gone
+                _told[(doc.Name, o.Name)] = _trouble(o, "an error")
             _told[(doc.Name, name)] = trouble
             if ask(sketch, kind):
                 stop_and_repair(sketch)

@@ -13,7 +13,8 @@ Use:
     ...
     path = dlg.show(owner_hwnd)     # None when cancelled
 Callbacks (on_type, on_button, on_check, on_item) run while the box is up; dlg.set_visible(),
-dlg.set_folder(), dlg.set_type() and dlg.close() can be called from them.
+dlg.set_folder(), dlg.set_type(), dlg.set_file_name() and dlg.close() can be called from them.
+on_overwrite(path) runs before Windows asks to replace path: True takes the name without that question.
 """
 
 import ctypes
@@ -38,6 +39,7 @@ FOS_ALLOWMULTISELECT = 0x200
 FOS_FILEMUSTEXIST = 0x1000
 CDCS_ENABLED_VISIBLE = 3
 CDCS_INACTIVE = 0
+FDEOR_ACCEPT = 1             # OnOverwrite: take the name without a question
 
 
 class GUID(Structure):
@@ -165,7 +167,7 @@ class _Sink(object):
             ev[3](lambda this, dlg: self._safe(self.owner._selection)),
             ev[4](lambda this, dlg, item, resp: E_NOTIMPL),
             ev[5](lambda this, dlg: self._safe(self.owner._type_change)),
-            ev[6](lambda this, dlg, item, resp: E_NOTIMPL)]
+            ev[6](lambda this, dlg, item, resp: self._overwrite(item, resp))]
         control = self._fns[:3] + [
             ct[0](lambda this, c, cid, item: self._safe(self.owner._item, cid, item)),
             ct[1](lambda this, c, cid: self._safe(self.owner._button, cid)),
@@ -185,6 +187,15 @@ class _Sink(object):
         except Exception as error:      # never let an exception cross into the Windows box
             self.owner.errors.append(error)
         return S_OK
+
+    def _overwrite(self, item, resp):
+        try:
+            if resp and self.owner._overwrite(_item_path(c_void_p(item))):
+                ctypes.cast(resp, POINTER(c_int))[0] = FDEOR_ACCEPT
+                return S_OK
+        except Exception as error:
+            self.owner.errors.append(error)
+        return E_NOTIMPL        # Windows asks
 
     def _query(self, this, riid, out):
         try:
@@ -221,7 +232,7 @@ class _Gone(object):
     def _nothing(self, *_args):
         return None
 
-    _file_ok = _folder_change = _type_change = _button = _check = _item = _selection = _nothing
+    _file_ok = _folder_change = _type_change = _button = _check = _item = _selection = _overwrite = _nothing
 
 
 _GONE = _Gone()
@@ -241,7 +252,7 @@ class SaveDialog(object):
         self.default_ext = default_ext
         self._controls = []             # ("edit", id, label, text) ... added when shown
         self.on_type = self.on_button = self.on_check = self.on_item = self.on_ok = self.on_shown = None
-        self.on_selection = None
+        self.on_selection = self.on_overwrite = None
         self.result_paths = []
         self.errors = []
         self._dlg = self._cust = None
@@ -380,6 +391,11 @@ class SaveDialog(object):
                 finally:
                     _release(item)
 
+    def set_file_name(self, name):
+        self.file_name = name
+        if self._dlg:
+            _hr(self._dlg, _SET_FILE_NAME, (c_wchar_p,), name)
+
     def file_name_text(self):
         if not self._dlg:
             return self.file_name
@@ -422,6 +438,9 @@ class SaveDialog(object):
     def _selection(self):
         if self.on_selection:
             self.on_selection(self.current_path())
+
+    def _overwrite(self, path):
+        return bool(self.on_overwrite and self.on_overwrite(path))
 
     def _file_ok(self):
         self._values = self._snapshot()
@@ -551,7 +570,7 @@ class SaveDialog(object):
             if sink is not None:
                 sink.owner = _GONE      # keep the tables, let go of this box and its callbacks
             self.on_type = self.on_button = self.on_check = self.on_item = self.on_ok = self.on_shown = None
-            self.on_selection = None
+            self.on_selection = self.on_overwrite = None
             if dlg:
                 if cookie.value:
                     _hr(dlg, _UNADVISE, (c_ulong,), cookie.value)

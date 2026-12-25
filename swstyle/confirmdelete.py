@@ -32,9 +32,13 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import os
+
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
+
+from . import refpattern
 
 COMMAND = "Std_Delete"
 PARAMS = "User parameter:BaseApp/Preferences/Mod/FreeWorks/ConfirmDelete"
@@ -44,7 +48,7 @@ BODY = "PartDesign::Body"
 SKETCHER_TEXT = ("This item has dimensions on it or is referenced outside the sketch. "
                  "Do you want to delete it anyway?")
 # links that only say where a feature sits in the body, not what it is built from
-ORDER_LINKS = ("BaseFeature", "Group", "Tip", "Origin", "_GroupTouched")
+ORDER_LINKS = ("BaseFeature", "Group", "Tip", "Origin", "_GroupTouched", refpattern.COPIES)
 
 _passing = [False]      # our own call of FreeCAD's Delete
 LAST = []               # the last dialog, for checks
@@ -100,7 +104,8 @@ def users(target):
             continue
         if links_to(obj, target):
             out.append(obj)
-    return out
+    # a pattern links to the planes, axes and points it made (ORDER_LINKS), which are built from it
+    return out + [c for c in getattr(target, refpattern.COPIES, None) or [] if c is not None]
 
 
 def dependents(target):
@@ -115,10 +120,18 @@ def dependents(target):
                 continue
             seen.add(obj.Name)
             todo.append(obj)
-            if _helper(obj):
-                continue
+            if _helper(obj) or refpattern.pattern_of(obj) is not None:
+                continue                # (a patterned plane is no item of its own: it goes with its pattern)
             out.append((obj, cur))
     return out
+
+
+def children(target):
+    """dependents(target) as SolidWorks has them: not the features that only came after it (deletekeep)."""
+    from . import deletekeep, wedelete
+    if wedelete.can_ask(target):
+        return wedelete.children(target)
+    return wedelete.tidy(target, deletekeep.children(target))
 
 
 def _feature_users(sketch):
@@ -149,6 +162,11 @@ def absorbed(feature, shared_too=False):
             if _helper(o) and getattr(o, "Sketch", None) is not None:
                 o = o.Sketch
             if o.TypeId == SKETCH and o not in out and (shared_too or not shared(o, feature)):
+                out.append(o)
+    if hasattr(feature, "FwTaken"):             # a surface or curve of FreeWorks: the sketches under it in the tree
+        for name in feature.FwTaken:
+            o = feature.Document.getObject(name)
+            if o is not None and o.TypeId == SKETCH and o not in out and (shared_too or not shared(o, feature)):
                 out.append(o)
     return out
 
@@ -222,7 +240,7 @@ class ConfirmDelete(QtWidgets.QDialog):
         self.setObjectName("SWConfirmDelete")
         p = params()
         self.absorbed = absorbed(item)
-        self.children = dependents(item)
+        self.children = children(item)
         row = QtWidgets.QHBoxLayout(self)
         left = QtWidgets.QVBoxLayout()
         left.addWidget(QtWidgets.QLabel("Delete the following item?"))
@@ -295,15 +313,18 @@ class ConfirmDelete(QtWidgets.QDialog):
         tree = self.advanced.isChecked()
         self.list.setRootIsDecorated(tree)
         made = {}
-        if self.child_box.isChecked():
-            for obj, used in self.children:
-                parent = made.get(used.Name) if tree else None
-                item = QtWidgets.QTreeWidgetItem([entry(obj)])
-                if parent is not None:
-                    parent.addChild(item)
-                else:
-                    self.list.addTopLevelItem(item)
-                made[obj.Name] = item
+        from . import wedelete
+        # a structure system's members go with it, also without its child features
+        rows = self.children if self.child_box.isChecked() else \
+            [row for row in self.children if row[1] is self.item and wedelete.is_system(self.item)]
+        for obj, used in rows:
+            parent = made.get(used.Name) if tree else None
+            item = QtWidgets.QTreeWidgetItem([entry(obj)])
+            if parent is not None:
+                parent.addChild(item)
+            else:
+                self.list.addTopLevelItem(item)
+            made[obj.Name] = item
         if self.absorbed_box.isChecked():
             for obj in self.absorbed:
                 if obj.Name not in made:
@@ -366,12 +387,15 @@ def remove(objects):
         if not progress:
             order += pending
             break
-    for obj in order:
-        if doc.getObject(obj.Name) is None:
+    for name in [o.Name for o in order]:
+        obj = doc.getObject(name)       # (it can be gone: a helper goes with its feature)
+        if obj is None:
             continue
         for helper in [u for u in obj.InList if _helper(u)]:
             if not [o for o in helper.InList if o.TypeId != BODY and o.Name not in names]:
                 _drop(helper)
+        for joint in [u for u in obj.InList if getattr(u, "ObjectToGround", None) == obj]:
+            _drop(joint)        # FreeCAD's own hold on an attached sketch in an assembly: left behind, it held nothing
         _drop(obj)
 
 
@@ -411,7 +435,7 @@ def delete_features(objects):
             ask = p.GetBool("FeatureAsk", True)
         gone.append(obj)
         if p.GetBool("DeleteChildren", True):
-            gone += [o for o, _u in dependents(obj) if o not in gone]
+            gone += [o for o, _u in children(obj) if o not in gone]
         for sketch in absorbed(obj):
             if p.GetBool("DeleteAbsorbed", False):
                 if sketch not in gone:
@@ -427,16 +451,27 @@ def delete_features(objects):
                     gone.append(sketch)
     if not gone:
         return True
+    # a boss that is not merged has a helper of its own. Left behind, it was taken away after this step was closed, which
+    # made a second step: one Undo then brought back the helper only, and the part stayed broken
+    gone += [h for o in list(gone) for h in o.InList
+             if type(getattr(h, "Proxy", None)).__name__ == "NoMerge" and h.Source == o and h not in gone]
+    from . import deletekeep, wedelete
     doc.openTransaction("Delete")
     bodies = {b.Name for b in (body_of(o) for o in gone) if b is not None}
     try:
+        gone = wedelete.remove(gone)
         if p.GetBool("DeleteEquations", False):
             for o, path, _expr in dangling_equations(gone):
                 try:
                     o.setExpression(path, None)      # the value it had stays, as SolidWorks
                 except Exception as error:
                     App.Console.PrintLog("FreeCAD: delete equation %s%s: %s\n" % (o.Name, path, error))
+        kept = deletekeep.plan(gone)
+        deletekeep.retarget(kept)        # what stays gets its picks on the solid below
+        memo = deletekeep.remember(gone)
         remove(gone)
+        deletekeep.retarget(kept)        # (FreeCAD moves the chain as it takes features out)
+        deletekeep.follow(memo, doc)
         # the feature that is now last shows the part: FreeCAD leaves it hidden (it was hidden
         # under the deleted one), so the whole part seemed gone (ChatGPT 62-1109 item 6)
         for name in bodies:
@@ -447,6 +482,7 @@ def delete_features(objects):
         for sketch in shown:
             if doc.getObject(sketch.Name) is not None and App.GuiUp:
                 sketch.ViewObject.Visibility = True
+        wedelete.settle(doc)
     finally:
         doc.commitTransaction()
     doc.recompute()
@@ -553,9 +589,32 @@ def _picked_flagged(sketch):
     return False
 
 
+def _pick_whole_texts(sketch):
+    """A picked curve or point of a sketch text stands for the text: its other curves are picked too, so Delete takes the
+    text and not one stroke of a letter."""
+    from . import textwhole
+    if not textwhole.has_text(sketch):
+        return
+    for sel in Gui.Selection.getSelectionEx("", 0):
+        for sub in sel.SubElementNames:
+            leaf, geo = _sketch_leaf(sub), None
+            if leaf[4:].isdigit() and leaf.startswith("Edge"):
+                geo = int(leaf[4:]) - 1
+            elif leaf[6:].isdigit() and leaf.startswith("Vertex"):
+                geo = sketch.getGeoVertexIndex(int(leaf[6:]) - 1)[0]
+            if geo is None or not 0 <= geo < sketch.GeometryCount:
+                continue
+            whole = textwhole.members(sketch, [geo])
+            if len(whole) > 1:
+                front = sub.split(";")[0] if ";" in sub else sub[:sub.rfind(".") + 1]     # "Sketch.;g1.edge1", "Sketch.Edge1"
+                for g in whole if leaf.startswith("Vertex") else whole[1:]:
+                    Gui.Selection.addSelection(sel.DocumentName, sel.ObjectName, front + "Edge%d" % (g + 1))
+
+
 def delete_in_sketch(sketch):
     """Asks about the picked entities that have dimensions or outside users. True when it
     handled the Delete (asked, and then ran FreeCAD's Delete on what goes, or nothing)."""
+    _pick_whole_texts(sketch)
     if not params().GetBool("SketcherAsk", True):
         return False
     picks = []      # (object name, sub name as picked, element)
@@ -598,6 +657,29 @@ def delete_in_sketch(sketch):
     return True
 
 
+def _picked_relation(sketch):
+    """Every constraint of the relations whose glyphs are picked, when one of them is held by several (the Patterned of a
+    sketch pattern or a polygon). FreeCAD's own Delete takes out the one behind the glyph and leaves the rest. None when
+    anything else is picked too, or for plain relations and dimensions: those go FreeCAD's way."""
+    try:
+        leaves = [_sketch_leaf(sub) for sel in Gui.Selection.getSelectionEx("", 0) for sub in (sel.SubElementNames or ("",))]
+        if not leaves or not all(e.startswith("Constraint") and e[10:].isdigit() for e in leaves):
+            return None
+        picked = {int(e[10:]) - 1 for e in leaves}
+        from . import relationspm
+        rows = [ix for ix, _name in relationspm.existing_relations(sketch, [], everything=True, merged=True) if picked & set(ix)]
+        return sorted(picked.union(*rows)) if any(len(ix) > 1 for ix in rows) else None
+    except Exception as _fw_err:
+        _fw_log("confirmdelete.py: _picked_relation", _fw_err)
+        return None
+
+
+def _delete_relation(sketch, indices):
+    from . import relationspm
+    Gui.Selection.clearSelection()
+    relationspm.delete_relations(sketch, indices)
+
+
 def _reselect(doc, picks):
     Gui.Selection.clearSelection()
     for obj, sub, _e in picks:
@@ -609,11 +691,24 @@ def _reselect(doc, picks):
 
 # ---- taking over FreeCAD's Delete -------------------------------------------------------------
 
+def _maker(obj, element):
+    """The feature that made a picked face, edge or vertex of a part (the picked feature itself when that is not known),
+    the sketch for a picked line of it, None for anything else."""
+    if obj.TypeId == SKETCH:
+        return obj
+    from . import contextbar
+    if not contextbar._solid_feature(obj):
+        return None
+    return contextbar.picked_feature(obj, element) or obj
+
+
 def _feature_picks():
-    """The picked part features and sketches (whole objects), or None when FreeCAD's own Delete
-    fits better (faces picked, objects outside a body, a body itself...)."""
-    from . import fmtree
-    row = fmtree.history_row()
+    """The picked part features and sketches, or None when FreeCAD's own Delete fits better (objects outside a body, a
+    body itself...). A picked face, edge or vertex stands for the feature that made it, as in SolidWorks: FreeCAD's own
+    Delete took the body's last feature for it, without a question."""
+    from . import fmtree, wedelete
+    # a row clicked in the tree lights up its faces: some of them (a draft's, a pattern's) are other features' faces
+    row = fmtree.history_row() or fmtree.highlighted_feature(Gui.Selection.getSelectionEx())
     if row is not None:
         return [row]
     out = []
@@ -622,13 +717,17 @@ def _feature_picks():
         obj = sel.Object
         for s in subs:
             last = s.split(".")[-1]
+            obj = (sel.Object.getSubObjectList(s) or [sel.Object])[-1]
+            if obj.Document is not sel.Object.Document:
+                return None             # a part's feature, picked in an assembly: _not_here() answers
             if last:
-                return None
-            for part in s.split("."):
-                found = obj.Document.getObject(part)
-                if found is not None:
-                    obj = found
-        if obj.TypeId == BODY or body_of(obj) is None or _helper(obj):
+                obj = wedelete.feature_of(obj, last) or _maker(obj, last)
+                if obj is None:
+                    return None
+                if obj not in out and s != subs[-1]:
+                    out.append(obj)
+        obj = wedelete.feature_of(obj) or obj
+        if obj.TypeId == BODY or _helper(obj) or body_of(obj) is None and not wedelete.can_ask(obj):
             return None
         if obj.TypeId in ("App::Origin", "App::Line", "App::Plane", "App::Point"):
             return None
@@ -649,13 +748,60 @@ def handle():
                 return True
         except Exception as _fw_err:
             _fw_log("confirmdelete.py: split point", _fw_err)
+        relation = _picked_relation(sketch)
+        if relation:
+            _delete_relation(sketch, relation)
+            return True
         return delete_in_sketch(sketch)
+    from . import patterndelete
+    if patterndelete.handle():      # faces of a pattern's copies: those copies, or the pattern
+        return True
+    try:        # a drawing's center marks, centerlines and sketch entities (FreeCAD's own delete can't be undone)
+        from . import drawlinedel
+        if drawlinedel.from_menu():
+            return True
+        from . import drawkeys      # its views and annotations
+        if drawkeys.from_menu():
+            return True
+    except Exception as _fw_err:
+        _fw_log("confirmdelete.py: drawing lines", _fw_err)
     if Gui.ActiveDocument.getInEdit() is not None or Gui.Control.activeDialog():
         return False
+    from . import wedelete
+    if wedelete.rows_only():
+        return _never(T_ROW)
     picks = _feature_picks()
     if not picks:
         return False
     return delete_features(picks)
+
+
+T_PAGE_OPEN = "Finish or cancel the open command first, then delete."
+T_ELSEWHERE = "This belongs to %s. Open that file to delete it."
+T_ROW = "A cut list item goes away with its bodies. Delete the feature that makes them."
+
+
+def _never(text):
+    Gui.getMainWindow().statusBar().showMessage(text, 6000)
+    return True
+
+
+def _not_here():
+    """True when FreeCAD's own Delete must not run on the picks (the status bar says why):
+    - A PropertyManager is open. Delete belongs to its boxes then, as in SolidWorks. FreeCAD's Delete took the feature of a
+      picked face out of the part. Sketches and drawing sheets, whose pages open for a picked item, go on as before.
+    - A pick lies in another file (a part of the assembly in front): that file would change without a word."""
+    if _editing_sketch() is not None:
+        return False
+    here = App.ActiveDocument
+    for sel in Gui.Selection.getSelectionEx("", 0):
+        if sel.Object.isDerivedFrom("TechDraw::DrawPage") or sel.Object.isDerivedFrom("TechDraw::DrawView"):
+            return False
+        for sub in sel.SubElementNames:
+            owner = ((sel.Object.getSubObjectList(sub) if sub else None) or [sel.Object])[-1]
+            if owner.Document is not here:
+                return _never(T_ELSEWHERE % (os.path.basename(owner.Document.FileName) or owner.Document.Label))
+    return _never(T_PAGE_OPEN) if Gui.Control.activeDialog() else False
 
 
 def _freecad_delete():
@@ -671,7 +817,7 @@ def _delete(*args):
     if _passing[0]:
         return
     try:
-        if handle():
+        if handle() or _not_here():
             return
     except Exception as error:
         App.Console.PrintWarning("FreeCAD Confirm Delete: %s\n" % error)
@@ -684,7 +830,8 @@ _state = {"action": None}
 # ---- the Delete key in a sketch's 3D view (sketchdelkey r1) ----------------------------------
 # In sketch edit FreeCAD 26.3's Sketcher takes the Delete key in the 3D view itself (its own key handler, not
 # Std_Delete), so the Sketcher Confirm Delete above never ran for a key press. A key filter on that view's viewport
-# (never app-wide) takes Delete only when a picked entity needs the question; anything else goes on to Sketcher.
+# (never app-wide) takes Delete only when a picked entity needs the question or a picked glyph stands for a relation
+# of several constraints; anything else goes on to Sketcher.
 # Switch: Mod/FreeWorks/ConfirmDelete SketcherDeleteKey (default True).
 
 def _key_on():
@@ -703,10 +850,12 @@ class _SketchDeleteKey(QtCore.QObject):
             if event.key() != QtCore.Qt.Key_Delete or event.modifiers() not in (QtCore.Qt.NoModifier,
                                                                                 QtCore.Qt.KeypadModifier):
                 return False
-            if not _key_on() or _passing[0]:
+            if _passing[0]:
                 return False
             sketch = _editing_sketch()
-            if sketch is None or not _picked_flagged(sketch):
+            if sketch is not None:
+                _pick_whole_texts(sketch)
+            if sketch is None or not (_key_on() and _picked_flagged(sketch) or _picked_relation(sketch)):
                 return False
             # 26.3's viewer hands Delete to Sketcher already on the ShortcutOverride that comes before the key
             # press, so both are taken here; the question is asked once.
@@ -724,7 +873,11 @@ class _SketchDeleteKey(QtCore.QObject):
                 if doc is None or current is None or (current.Document.Name, current.Name) != name:
                     return
                 try:
-                    delete_in_sketch(current)
+                    relation = _picked_relation(current)
+                    if relation:
+                        _delete_relation(current, relation)
+                    else:
+                        delete_in_sketch(current)
                 except Exception as error:
                     App.Console.PrintWarning("FreeCAD Confirm Delete: %s\n" % error)
             QtCore.QTimer.singleShot(0, ask)

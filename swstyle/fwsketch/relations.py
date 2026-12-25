@@ -38,11 +38,13 @@ _NAMES = {"Symmetric": "Midpoint", "MidpointOf": "Midpoint", "PointOnObject": "O
 
 
 class Suggestion:
-    __slots__ = ("type", "geo", "pos", "ellipse_tangent_jump")
+    __slots__ = ("type", "geo", "pos", "ellipse_tangent_jump", "middle", "at_start")
 
-    def __init__(self, type, geo=I.GEO_UNDEF, pos=I.NONE, *, ellipse_tangent_jump=False):
+    def __init__(self, type, geo=I.GEO_UNDEF, pos=I.NONE, *, ellipse_tangent_jump=False, middle=False):
         self.type, self.geo, self.pos = type, geo, pos
         self.ellipse_tangent_jump = ellipse_tangent_jump
+        self.at_start = False       # Tangent of a line at its start, which another relation holds on the curve
+        self.middle = middle        # On edge at an arc's middle: it becomes Midpoint (helpers.py), so that symbol shows
 
     def __repr__(self):
         return "Suggestion(%s, %s, %s)" % (self.type, self.geo, self.pos)
@@ -52,6 +54,19 @@ class Suggestion:
 
 
 GENERAL_GROUP = "User parameter:BaseApp/Preferences/Mod/Sketcher/General"
+NO_CURVE_PERP_OPTION = "FwNoCurvePerpendicular"
+
+
+def no_curve_perpendicular():
+    """SolidWorks' Perpendicular holds two lines only (its relation table), so
+    a line square to a circle or arc gets no Perpendicular: ending on the curve on its radius it is On edge
+    only, leaving a point of the curve along its radius the curve's centre goes On the line (as SolidWorks
+    keeps a line leaving an arc's end along its radius, sw-snap-01 s05; G13: no Perpendicular)."""
+    try:
+        import FreeCAD as App
+        return App.ParamGet(GENERAL_GROUP).GetBool(NO_CURVE_PERP_OPTION, False)
+    except Exception:
+        return False
 _box_pending = [False]
 
 
@@ -195,7 +210,8 @@ def _tilted(g):
         return False
 
 
-POINT_PULL_MM = 0.1     # an end on an existing point gets H/V only when that point is this close to level
+HELD_PULL_MM = 1e-3     # an end held by a point or curve that is already there gets H/V only when it is level to this
+HOLDS = ("Coincident", "PointOnObject", "Symmetric", "MidpointOf")     # relations that hold an end on what is there
 AXIS_RELATIONS = False   # True: an end snapped onto the hidden origin axes gets On (FreeCAD)
 
 
@@ -203,6 +219,7 @@ def from_decision(snapper, d, target, direction):
     """Suggestions for the snap decision d, or None when the decision says nothing specific
     (snapping to objects off, or a curve target on a sketch curve)."""
     vertex = target in (VERTEX, VERTEX_NO_TANGENCY)
+    straight = G.length(direction) > 1e-8       # the new element is a line from the last click to this point
     out = []
     if vertex and snapper.p.alignment_adds_relation:
         for geo, pos, horizontal in d.aligned_points:
@@ -213,7 +230,8 @@ def from_decision(snapper, d, target, direction):
     elif w == S.MIDPOINT:
         if vertex:
             g = snapper.geometry(d.geo)
-            out.append(Suggestion("Symmetric" if type(g) is Part.LineSegment else "PointOnObject", d.geo))
+            out.append(Suggestion("Symmetric", d.geo) if type(g) is Part.LineSegment else
+                       Suggestion("PointOnObject", d.geo, middle=type(g) is Part.ArcOfCircle and d.geo >= 0))
         else:
             _add_tangent_if_touching(snapper, out, d.geo, direction, d.position)
     elif w == S.QUADRANT:
@@ -248,9 +266,8 @@ def from_decision(snapper, d, target, direction):
             out.append(Suggestion("MidpointOf", d.geo, d.pos))
     elif w in (S.SKETCH_CURVE, S.AXIS, S.AXIS_GRID):
         if not vertex:
-            if S.is_model_geo(d.geo):
-                _add_tangent(snapper, out, d.geo, direction)
-                return out
+            if S.is_part_edge(d.geo):
+                return out      # resolve_model() adds no Tangent to a model edge: no symbol for one either
             # a circle's rim placed on a sketch curve where it touches it (radius square to a line, centres in
             # line with a circle): Tangent, as at a midpoint or quadrant; anywhere else nothing specific
             _add_tangent_if_touching(snapper, out, d.geo, direction, d.position)
@@ -269,14 +286,23 @@ def from_decision(snapper, d, target, direction):
     elif w == S.TANGENT_POINT:
         if vertex:
             out.append(Suggestion("PointOnObject", d.geo))
-            if not S.is_model_geo(d.geo):
+            if not straight:
+                pass        # no line runs to this point (a rectangle's corner, a spline's end): only on the curve
+            elif not S.is_part_edge(d.geo):
                 # on a model edge SolidWorks keeps the end on the edge (Coincident) and adds no
                 # Tangent, even where the line meets it tangent (tester E14B-03, rib line to a crown)
                 out.append(Suggestion("Tangent", d.geo, ellipse_tangent_jump=d.ellipse_tangent_jump))
     elif w == S.NORMAL_POINT:
         if vertex:
             out.append(Suggestion("PointOnObject", d.geo))
-            out.append(Suggestion("Perpendicular", d.geo))
+            if not straight:
+                pass        # as at a tangent point: Perpendicular would turn or move the curve
+            elif not (no_curve_perpendicular() and type(snapper.geometry(d.geo)) is not Part.LineSegment):
+                out.append(Suggestion("Perpendicular", d.geo))
+            elif not snapper.axis_band(direction):
+                # FwNoCurvePerpendicular, SW GUI read 03 R1: a slanted line ending on a curve along its radius
+                # gets the curve's centre On the line (a level or plumb one has the H/V to the centre, G13)
+                out.append(Suggestion("CenterOnLine", d.geo))
         else:
             # a circle's rim on the foot of the perpendicular from its centre: the circle touches the curve
             # there, so it is Tangent to it (as at a line's midpoint or a circle's quadrant)
@@ -293,10 +319,24 @@ def alignment(snapper, direction):
     if g is not None:
         t = {G.PARALLEL: "Parallel", G.PERPENDICULAR: "Perpendicular", G.ARC_TANGENT: "Tangent",
              G.ARC_RADIAL: "Perpendicular"}.get(g.kind)
+        if g.kind == G.ARC_RADIAL and no_curve_perpendicular():
+            return [Suggestion("CenterOnLine", g.geo)]     # FwNoCurvePerpendicular: the centre On the line
         if t:
             return [Suggestion(t, g.geo)]
     band = snapper.axis_band(direction)
     return [Suggestion(band)] if band else []
+
+
+def _on_line(g, position):
+    """True when position lies on the line g or on its extension."""
+    if type(g) is not Part.LineSegment:
+        return False
+    a, b = g.StartPoint, g.EndPoint
+    n = math.hypot(b.x - a.x, b.y - a.y)
+    if n < 1e-9:
+        return False
+    off = abs((b.x - a.x) * (position[1] - a.y) - (b.y - a.y) * (position[0] - a.x)) / n
+    return off <= 1e-6 * (1.0 + n)
 
 
 def seek(snapper, position, direction, target):
@@ -312,16 +352,18 @@ def seek(snapper, position, direction, target):
             out.extend(found)
     if G.length(direction) > 1e-8 and target != CURVE:
         found = alignment(snapper, direction)
-        if found and d is not None and d.winner == S.SKETCH_POINT and found[0].type in ("Horizontal", "Vertical"):
-            # the end is on a point that is already there: Horizontal/Vertical would move that point,
-            # so the end must be level (plumb) within the screen band and never more than POINT_PULL_MM
-            # off, whatever the zoom (snap review 11-19, T7d: zoomed out it pulled a point 5 mm)
+        if found and found[0].type in ("Horizontal", "Vertical") and \
+                (any(s.type in HOLDS for s in out) or (d is not None and d.winner == S.SKETCH_POINT)):
+            # the end is held by what is already there (a point, or On a curve): Horizontal/Vertical would
+            # have to move that, so the end must be level (plumb) already, whatever the zoom (snap review
+            # 11-19, T7d: zoomed out it pulled a point 5 mm; random sessions 12-22: an end on an arc's flank,
+            # 0.2 mm off level, pushed the arc and all that hung on it)
             off = abs(direction[1]) if found[0].type == "Horizontal" else abs(direction[0])
-            limit = POINT_PULL_MM
-            if snapper.pixel_size > 0.0:
-                limit = min(limit, snapper.p.band_pixels * snapper.pixel_size)
-            if off > limit:
+            if off > HELD_PULL_MM:
                 found = []
+        if found and found[0].type == "Parallel" and any(s.type in HOLDS for s in out) and \
+                _on_line(snapper.geometry(found[0].geo), position):
+            found = []      # drawn along the line itself: both ends are held on it, Parallel says the same again
         out.extend(found)
     unique = []
     for s in out:
@@ -333,70 +375,225 @@ def seek(snapper, position, direction, target):
 # --- cleaning up between the two ends of a line ------------------------------------------------
 def _circle_of(geometry_of, sug):
     for s in sug:
-        if s.type in ("PointOnObject", "Tangent") and s.pos == I.NONE and s.geo != I.GEO_UNDEF:
+        if s.type in ("PointOnObject", "Tangent") and s.pos == I.NONE and s.geo != I.GEO_UNDEF \
+                and not S.is_part_edge(s.geo):          # no automatic Tangent to a part's edge
             g = geometry_of(s.geo)
             if isinstance(g, (Part.Circle, Part.ArcOfCircle)):
                 return s.geo
     return I.GEO_UNDEF
 
 
-def prefer_tangent_between_circles(sketch, geometry_of, sug1, sug2):
+def _own_hv(s):
+    """The new line's own Horizontal or Vertical (not one to a point)."""
+    return s.type in ("Horizontal", "Vertical") and s.geo == I.GEO_UNDEF and s.pos == I.NONE
+
+
+def _on_arc(g, p):
+    """True when p, a point of g's circle, is on g itself."""
+    if not isinstance(g, Part.ArcOfCircle):
+        return True
+    try:
+        return Part.Vertex(App.Vector(p[0], p[1], 0)).distToShape(g.toShape())[0] <= 1e-6 * (1.0 + g.Radius)
+    except Exception:
+        return False
+
+
+def _common_tangent(g1, g2, start, end):
+    """The line tangent to the circles or arcs g1 and g2 that is nearest to start-end, as its two points of
+    contact, or None."""
+    c1, c2 = I.point_of(g1, I.MID), I.point_of(g2, I.MID)
+    u = (c2[0] - c1[0], c2[1] - c1[1])
+    d = G.length(u)
+    if d < 1e-7:
+        return None
+    u = (u[0] / d, u[1] / d)
+    best = None
+    for s1, s2 in ((1, 1), (-1, -1), (1, -1), (-1, 1)):
+        m = (s2 * g2.Radius - s1 * g1.Radius) / d
+        if abs(m) >= 1.0:
+            continue
+        h = math.sqrt(1.0 - m * m)
+        for side in (h, -h):
+            n = (m * u[0] - side * u[1], m * u[1] + side * u[0])
+            a = (c1[0] - s1 * g1.Radius * n[0], c1[1] - s1 * g1.Radius * n[1])
+            b = (c2[0] - s2 * g2.Radius * n[0], c2[1] - s2 * g2.Radius * n[1])
+            away = G.length((a[0] - start[0], a[1] - start[1])) + G.length((b[0] - end[0], b[1] - end[1]))
+            if (best is None or away < best[0]) and _on_arc(g1, a) and _on_arc(g2, b):
+                best = (away, a, b)
+    return None if best is None else best[1:]
+
+
+def touching_radius(geometry_of, center, radius, suggestions):
+    """The radius of a circle about center that touches the line or circle its rim is Tangent to. The rim was
+    clicked up to 2 degrees beside the point of contact (TOUCH_SIN): with that radius the solver would move
+    the centre, and what it is tied to."""
+    touched = [s.geo for s in suggestions if s.type == "Tangent"]
+    g = geometry_of(touched[0]) if len(touched) == 1 else None
+    if type(g) is Part.LineSegment:
+        a, b = g.StartPoint, g.EndPoint
+        n = math.hypot(b.x - a.x, b.y - a.y)
+        if n < 1e-9:
+            return radius
+        exact = [abs((b.x - a.x) * (center[1] - a.y) - (b.y - a.y) * (center[0] - a.x)) / n]
+    elif isinstance(g, (Part.Circle, Part.ArcOfCircle)):
+        away = math.hypot(g.Center.x - center[0], g.Center.y - center[1])
+        exact = [abs(away - g.Radius), away + g.Radius]
+    else:
+        return radius
+    near = min(exact, key=lambda r: abs(r - radius))
+    return near if near > 1e-7 and abs(near - radius) <= 0.01 * radius else radius
+
+
+def prefer_tangent_between_circles(geometry_of, sug1, sug2, start, end, *, virtual_start=False, may_move=True):
     """SolidWorks (video C 11:41, patch 19): a line drawn from one circle to another, about
-    tangent to them, is tangent at both ends; where it leaves a circle within 15 degrees of the
-    tangent, that end gets Tangent instead of the Vertical/Horizontal to the centre a quadrant
+    tangent to both, is tangent at both ends: where it leaves the circles within 15 degrees of the
+    tangent, both ends get Tangent instead of the Vertical/Horizontal to the centre a quadrant
     snap would add. Package 22 (pivot bracket recording): a Horizontal or Vertical line that
-    starts or ends on one circle along it (at a quadrant) gets Horizontal + Tangent too, within
-    5 degrees. The line is the sketch's last geometry."""
-    line = sketch.Geometry[sketch.GeometryCount - 1] if sketch.GeometryCount else None
-    if not isinstance(line, Part.LineSegment):
-        return
+    starts or ends on a circle along it (at a quadrant) gets Horizontal + Tangent too, within
+    5 degrees. sug1 and sug2 belong to the line's ends start and end and are changed in place.
+    Returns the ends, moved onto the tangent where that is needed: a Tangent the line does not meet yet
+    would let the solver push the circles, which stay where they are in SolidWorks."""
+    unchanged = (start, end)
     circle1, circle2 = _circle_of(geometry_of, sug1), _circle_of(geometry_of, sug2)
-    two_circles = circle1 != I.GEO_UNDEF and circle2 != I.GEO_UNDEF and circle1 != circle2
-    horizontal_or_vertical = any(s.type in ("Horizontal", "Vertical") and s.geo == I.GEO_UNDEF and s.pos == I.NONE
-                                 for s in sug2)
-    if not two_circles and not (horizontal_or_vertical and circle1 != circle2):
-        return
-    start = (line.StartPoint.x, line.StartPoint.y)
-    end = (line.EndPoint.x, line.EndPoint.y)
     d = (end[0] - start[0], end[1] - start[1])
     n = G.length(d)
-    if n < 1e-7:
-        return
+    if n < 1e-7 or (circle1 == I.GEO_UNDEF and circle2 == I.GEO_UNDEF):
+        return unchanged
     d = (d[0] / n, d[1] / n)
-    tolerance = math.sin(math.radians(15.0 if two_circles else 5.0))
 
-    def prefer(sug, circle, point):
+    def held_elsewhere(sug, circle):
+        # at a crossing, or on another entity's point: the tangent point is elsewhere on the circle
+        return any(s.type in HOLDS and s.geo != circle for s in sug)
+
+    def leaves_by(circle, point):
+        """Sine of the angle between the line and the circle's tangent at point (1 when unknown)."""
         c = I.point_of(geometry_of(circle), I.MID)
         radial = (point[0] - c[0], point[1] - c[1])
         rn = G.length(radial)
-        if rn < 1e-7 or abs((radial[0] * d[0] + radial[1] * d[1]) / rn) > tolerance:
-            return
-        keep = not two_circles and S.quadrant_keeps_center() and \
+        return 1.0 if rn < 1e-7 else abs((radial[0] * d[0] + radial[1] * d[1]) / rn)
+
+    def tangent(sug, circle):
+        if not any(s.type == "Tangent" and s.geo == circle for s in sug):
+            sug.append(Suggestion("Tangent", circle))
+
+    def no_centre(sug, circle):
+        sug[:] = [s for s in sug if not (s.type in ("Horizontal", "Vertical") and s.geo == circle and s.pos == I.MID)]
+
+    own = [s for s in sug2 if _own_hv(s)]
+    # The previous segment owns a virtual start. A tangent added there cannot replace this line's H/V.
+    if circle1 not in (I.GEO_UNDEF, circle2) and circle2 != I.GEO_UNDEF and not virtual_start \
+            and not held_elsewhere(sug1, circle1) and not held_elsewhere(sug2, circle2):
+        near = math.sin(math.radians(15.0))
+        off = leaves_by(circle1, start), leaves_by(circle2, end)
+        if max(off) <= near and (may_move or max(off) <= 1e-7):
+            both = _common_tangent(geometry_of(circle1), geometry_of(circle2), start, end)
+            if both is not None:
+                a, b = both
+                for sug, circle in ((sug1, circle1), (sug2, circle2)):
+                    no_centre(sug, circle)
+                    tangent(sug, circle)
+                across = abs(b[1] - a[1]) if own and own[0].type == "Horizontal" else abs(b[0] - a[0])
+                if own and across > 1e-7 * (1.0 + n):
+                    sug2[:] = [s for s in sug2 if not _own_hv(s)]       # the tangent is not level: it would move a circle
+                return (a, b)
+    if not own:
+        return unchanged
+
+    along = 0 if own[0].type == "Horizontal" else 1
+    for sug, circle, point, other, first in ((sug1, circle1, start, sug2, True), (sug2, circle2, end, sug1, False)):
+        if circle == I.GEO_UNDEF or circle1 == circle2 or held_elsewhere(sug, circle) or (first and virtual_start):
+            continue
+        off = leaves_by(circle, point)
+        if off > math.sin(math.radians(5.0)):
+            continue
+        if off > 1e-7:
+            # beside the quadrant: the level line goes to the tangent there, when its other end is free to follow
+            if not may_move or any(s.type in HOLDS for s in other) or (virtual_start and not first):
+                continue
+            g = geometry_of(circle)
+            c = I.point_of(g, I.MID)
+            touch = [0.0, 0.0]
+            touch[along] = c[along]
+            touch[1 - along] = c[1 - along] + math.copysign(g.Radius, point[1 - along] - c[1 - along])
+            if not _on_arc(g, touch):
+                continue
+            shift = touch[1 - along] - point[1 - along]
+            start, end = [((p[0], p[1] + shift) if along == 0 else (p[0] + shift, p[1])) for p in (start, end)]
+            if first:
+                start = tuple(touch)
+            else:
+                end = tuple(touch)
+        keep = S.quadrant_keeps_center() and \
             any(s.type in ("Horizontal", "Vertical") and s.geo == circle and s.pos == I.MID for s in sug)
         if keep:
             # SolidWorks (sw-snap-01 s03): the quadrant's Vertical/Horizontal to the centre stays with
             # the Tangent; the line's own Horizontal/Vertical then says the same thing, so it goes
             # (FreeCAD would report it redundant)
-            sug2[:] = [s for s in sug2 if not (s.type in ("Horizontal", "Vertical") and s.geo == I.GEO_UNDEF
-                                               and s.pos == I.NONE)]
-            if not any(s.type == "Tangent" and s.geo == circle for s in sug):
-                sug.append(Suggestion("Tangent", circle))
-            return
-        sug[:] = [s for s in sug if not (s.type in ("Horizontal", "Vertical") and s.geo == circle and s.pos == I.MID)]
-        if not any(s.type == "Tangent" and s.geo == circle for s in sug):
-            sug.append(Suggestion("Tangent", circle))
-
-    if circle1 != I.GEO_UNDEF:
-        prefer(sug1, circle1, start)
-    if circle2 != I.GEO_UNDEF:
-        prefer(sug2, circle2, end)
+            sug2[:] = [s for s in sug2 if not _own_hv(s)]
+        else:
+            no_centre(sug, circle)
+        tangent(sug, circle)
+    return (start, end)
 
 
-def remove_redundant_hv(sketch, sug1, sug2, geometry_of=None):
+def _level_line(sketch, geo, kind):
+    """True when the line geo is held Horizontal (Vertical) by itself: a part's edge that is level, or a line of
+    the sketch with that relation."""
+    if S.is_part_edge(geo):
+        return True             # the new line lies along it and was found level
+    return any(c.Type == kind and c.First == geo and int(c.FirstPos) == I.NONE and c.Second == I.GEO_UNDEF
+               for c in sketch.Constraints)
+
+
+def _tangent_at_start(geometry_of, sug1, sug2, virtual_start):
+    """A line drawn along the tangent of the circle or arc it starts on: its end suggests the Tangent, but it
+    belongs to the start. Line and circle as wholes, with the start on the circle as well, say the same thing
+    twice for FreeCAD's solver, and the Tangent the pointer showed was left out."""
+    for s in list(sug2):
+        if s.type != "Tangent" or s.pos != I.NONE or not isinstance(geometry_of(s.geo), (Part.Circle, Part.ArcOfCircle)):
+            continue
+        if not any(h.geo == s.geo and (h.type == "PointOnObject" or h.type == "Coincident" and h.pos in START_OR_END)
+                   for h in sug1):
+            continue
+        if virtual_start or any(h.geo == s.geo and h.middle for h in sug1):     # the arc's middle keeps its own relation
+            s.at_start = True
+            continue
+        sug2.remove(s)
+        if not any(t.type == "Tangent" and t.geo == s.geo for t in sug1):
+            sug1.append(Suggestion("Tangent", s.geo))
+
+
+def line_relations(sketch, geometry_of, sug1, sug2, start, end, *, virtual_start=False, may_move=True, quiet=False):
+    """What a click adds to a new line from start to end, from what its two ends suggest (sug1 and sug2 are
+    changed in place). Returns the line's ends and the Horizontal or Vertical a Tangent stands for (SolidWorks
+    lists and shows it too; FreeCAD would call it redundant), or None."""
+    own = next((s for s in sug2 if _own_hv(s)), None)
+    _tangent_at_start(geometry_of, sug1, sug2, virtual_start)
+    ends = prefer_tangent_between_circles(geometry_of, sug1, sug2, start, end, virtual_start=virtual_start,
+                                          may_move=may_move)
+    stands_for = own if own is not None and not any(_own_hv(s) for s in sug2) else None
+    _drop_ellipse_direction(sketch, sug1, sug2)
+    remove_redundant_hv(sketch, sug1, sug2, geometry_of, ends[0], ends[1], quiet=quiet)
+    return ends[0], ends[1], stands_for
+
+
+def _drop_ellipse_direction(sketch, sug1, sug2):
+    """A line between two points of one ellipse (its center, a focus, an axis end) is held on the axis by both: Parallel or
+    Perpendicular to one of that ellipse's axes would say the same again, and FreeCAD refuses it."""
+    directions = [s for s in sug2 if s.type in ("Parallel", "Perpendicular")]
+    points = [next((s for s in sug if s.type == "Coincident"), None) for sug in (sug1, sug2)]
+    if not directions or None in points:
+        return
+    owner = {c.First: c.Second for c in sketch.Constraints if c.Type == "InternalAlignment"}
+    ellipses = [owner.get(s.geo, s.geo) for s in points]
+    if ellipses[0] == ellipses[1]:
+        sug2[:] = [s for s in sug2 if s not in directions or owner.get(s.geo) != ellipses[0]]
+
+
+def remove_redundant_hv(sketch, sug1, sug2, geometry_of=None, start=None, end=None, *, quiet=False):
     """A Horizontal/Vertical line from the origin or an axis keeps the H/V, not the relation to
-    the axis; a line fixed at both ends (externals, origin + axis) gets no H/V."""
-    if geometry_of is not None:
-        prefer_tangent_between_circles(sketch, geometry_of, sug1, sug2)
+    the axis; a line fixed at both ends (externals, origin + axis) gets no H/V, nor does one drawn
+    from start to end along a line that is level already. quiet: no note in the status bar."""
     hv = [s.type for s in sug2 if s.type in ("Horizontal", "Vertical")]
     if hv:
         # only the axis the line runs along: a Vertical line ending on the X axis keeps both
@@ -427,12 +624,32 @@ def remove_redundant_hv(sketch, sug1, sug2, geometry_of=None):
                 axis = s.geo in (-1, -2) and s.pos == I.NONE
         return ext, orig, axis
 
+    def _along_a_level_line():
+        """Both ends held on one line that is level by itself: the new line cannot be anything else."""
+        if geometry_of is None or start is None or not any(_own_hv(s) for s in sug2):
+            return False
+
+        def held_there(o, line):        # a point that cannot leave the line: tied to it, or fixed on a part's edge
+            return o.type in HOLDS and o.geo == line or \
+                o.type == "Coincident" and S.is_part_edge(line) and (S.is_part_edge(o.geo) or o.geo == I.ROOT)
+
+        for sug, other, far in ((sug1, sug2, end), (sug2, sug1, start)):
+            for s in sug:
+                if s.type in ("PointOnObject", "Symmetric") and s.pos == I.NONE and s.geo not in (I.GEO_UNDEF, I.H_AXIS, I.V_AXIS) \
+                        and any(held_there(o, s.geo) for o in other) and _on_line(geometry_of(s.geo), far) \
+                        and _level_line(sketch, s.geo, next(o.type for o in sug2 if _own_hv(o))):
+                    return True
+        return False
+
+    if not hv:
+        return
     e1, o1, a1 = detect(sug1)
     e2, o2, a2 = detect(sug2)
-    if (e1 and e2) or (o1 and a2) or (o2 and a1):
+    if (e1 and e2) or (o1 and a2) or (o2 and a1) or _along_a_level_line():
         for s in list(sug2):
             if s.type in ("Horizontal", "Vertical"):
-                note_skipped(s.type)
+                if not quiet:
+                    note_skipped(s.type)
                 sug2.remove(s)
 
 
@@ -462,6 +679,8 @@ class Pending:
         if t == "PointOnObject":
             return Sketcher.Constraint(t, self.first, self.first_pos, self.second)
         if t == "Tangent":
+            if self.third != I.GEO_UNDEF:
+                return Sketcher.Constraint("TangentViaPoint", self.first, self.second, self.third, self.third_pos)
             if self.first_pos != I.NONE and self.second_pos != I.NONE:
                 return Sketcher.Constraint(t, self.first, self.first_pos, self.second, self.second_pos)
             if self.first_pos != I.NONE:
@@ -499,8 +718,6 @@ def generate(pending, suggestions, geo1, pos1, geometry_of):
                 tan.first_pos, tan.second_pos = p1, pos2
             else:
                 pending.append(Pending("Coincident", g1, p1, geo2, pos2))
-        elif t == "CenterOnLine":
-            pending.append(Pending("PointOnObject", geo2, I.MID, g1))
         elif t == "PointOnObject":
             if p1 == I.NONE:
                 g1, geo2 = geo2, g1
@@ -514,6 +731,14 @@ def generate(pending, suggestions, geo1, pos1, geometry_of):
                 tan.first_pos = p1
             else:
                 pending.append(Pending("PointOnObject", g1, p1, geo2))
+        elif t == "CenterOnLine":
+            # FwNoCurvePerpendicular: the new line runs along the curve's radius: its centre On the line
+            if geo2 == I.GEO_UNDEF or g1 == I.GEO_UNDEF or geo2 == g1 \
+                    or type(geometry_of(g1)) is not Part.LineSegment:
+                continue
+            if not any(c.type == "PointOnObject" and c.first == geo2 and c.first_pos == I.MID and c.second == g1
+                       for c in pending):
+                pending.append(Pending("PointOnObject", geo2, I.MID, g1))
         elif t == "Symmetric":
             pending.append(Pending("Symmetric", geo2, I.START, geo2, I.END, g1, p1))
         elif t == "MidpointOf":
@@ -562,6 +787,9 @@ def generate(pending, suggestions, geo1, pos1, geometry_of):
                 if on_end is not None and _curve_tangent_on():
                     on_end.type = "Tangent"
                 continue  # otherwise it needs an intermediate element: left to FreeCAD's own tools
+            if s.at_start:
+                pending.append(Pending("Tangent", g1, I.NONE, geo2, I.NONE, g1, I.START))
+                continue
             coincident = next((c for c in pending if c.type == "Coincident" and c.first == g1 and c.second == geo2), None)
             on_object = next((c for c in pending if c.type == "PointOnObject" and c.involves(g1) and c.involves(geo2)), None)
             circles = (Part.Circle, Part.ArcOfCircle)
@@ -648,6 +876,66 @@ def _collapsed(sketch, sound):
     return False
 
 
+SIZE_OFF_MM = 1e-3
+
+
+def _sizes_off(sketch):
+    """Indexes of the driving lengths and radii that the geometry does not meet. The solver can say
+    "solved" for a relation that cannot hold: the sizes then stand a little off (0.01 to 0.2 mm)."""
+    out = set()
+    try:
+        geos = sketch.Geometry
+        for i, c in enumerate(sketch.Constraints):
+            if c.Type not in ("Distance", "DistanceX", "DistanceY", "Radius", "Diameter") or not c.Driving:
+                continue
+            try:
+                now = _size_now(sketch, geos, c)
+            except Exception:
+                continue        # not a size that is read here
+            if now is not None and abs(now - abs(c.Value)) > SIZE_OFF_MM:
+                out.add(i)
+    except Exception as error:
+        App.Console.PrintLog("fwsketch: sizes not read: %s\n" % error)
+    return out
+
+
+def _size_now(sketch, geos, c):
+    """The length or radius of size c as the geometry has it, None for a kind that is not read."""
+    if c.Type in ("Radius", "Diameter"):
+        g = geos[c.First] if 0 <= c.First < len(geos) else None
+        if not isinstance(g, (Part.Circle, Part.ArcOfCircle)):
+            return None
+        return g.Radius * (2.0 if c.Type == "Diameter" else 1.0)
+    if c.FirstPos == I.NONE:
+        if c.Second != I.GEO_UNDEF or not 0 <= c.First < len(geos) or not isinstance(geos[c.First], Part.LineSegment):
+            return None
+        a, b = geos[c.First].StartPoint, geos[c.First].EndPoint
+    elif c.SecondPos != I.NONE:
+        a, b = sketch.getPoint(c.First, c.FirstPos), sketch.getPoint(c.Second, c.SecondPos)
+    elif c.Second == I.GEO_UNDEF:
+        a, b = App.Vector(), sketch.getPoint(c.First, c.FirstPos)
+    elif c.Type == "Distance" and 0 <= c.Second < len(geos) and isinstance(geos[c.Second], Part.LineSegment):
+        line = geos[c.Second]
+        along = line.EndPoint - line.StartPoint
+        if along.Length <= COLLAPSE_MM:
+            return None
+        return abs((sketch.getPoint(c.First, c.FirstPos) - line.StartPoint).cross(along).z) / along.Length
+    else:
+        return None
+    return abs(b.x - a.x) if c.Type == "DistanceX" else abs(b.y - a.y) if c.Type == "DistanceY" else (b - a).Length
+
+
+def _settled(sketch, sizes_before):
+    """Solves until the sizes hold, four times at most: with a relation that can hold, the first solve can stop a little
+    short of the sizes too, and the next one gets there. Returns the last solve's answer."""
+    code = sketch.solve()
+    for _again in range(3):
+        if code < 0 or not _sizes_off(sketch) - sizes_before:
+            break
+        code = sketch.solve()
+    return code
+
+
 def _put_back(sketch, shape):
     """After a relation was taken out again: the geometry as it was before it went in (the solver may
     have moved it on the way: an arc closed to no sweep, a rectangle shrunk), then solved."""
@@ -693,6 +981,7 @@ def _add_pending(sketch, pending, avoid_redundant):
         sound = _sound_entities(sketch)
         shape_before = sketch.Geometry
         before = sketch.ConstraintCount
+        sizes_before = _sizes_off(sketch)
         try:
             sketch.addConstraint(c.to_constraint())
         except Exception as error:      # a pairing FreeCAD refuses outright: no relation, no fuss
@@ -700,7 +989,7 @@ def _add_pending(sketch, pending, avoid_redundant):
             continue
         if sketch.ConstraintCount == before:
             continue
-        code = sketch.solve()
+        code = _settled(sketch, sizes_before)
         index = before + 1  # the solver numbers constraints from 1
         # a relation FreeCAD cannot hold between these two entities (Perpendicular between a spline
         # and an arc as whole curves: "malformed", solve() -5) or one that breaks the solver (-1):
@@ -717,6 +1006,14 @@ def _add_pending(sketch, pending, avoid_redundant):
             sketch.delConstraint(before)
             _put_back(sketch, shape_before)
             App.Console.PrintLog("fwsketch: automatic %s left out: it shrinks an entity to a point\n" % c.type)
+            note_skipped(c.type, ask=True)
+            continue
+        if code >= 0 and _sizes_off(sketch) - sizes_before:
+            # it cannot hold together with the sizes (a corner dropped on the offset of its own outline):
+            # the solver calls it solved and leaves the sizes a little off. It goes, with the over-define note
+            sketch.delConstraint(before)
+            _put_back(sketch, shape_before)
+            App.Console.PrintLog("fwsketch: automatic %s left out: the sizes do not hold with it\n" % c.type)
             note_skipped(c.type, ask=True)
             continue
         redundant = index in sketch.RedundantConstraints or index in getattr(sketch, "PartiallyRedundantConstraints", [])
@@ -745,6 +1042,7 @@ def _add_all_at_once(sketch, pending):
         return False                 # a sketch with a problem already: the one-by-one way sorts it out
     sound = _sound_entities(sketch)
     shape_before = sketch.Geometry
+    sizes_before = _sizes_off(sketch)
     try:
         sketch.addConstraint([c.to_constraint() for c in pending])
     except Exception as error:
@@ -755,11 +1053,12 @@ def _add_all_at_once(sketch, pending):
             _put_back(sketch, shape_before)
         return False
     sketch.solve()
-    code = sketch.solve()            # read twice: right after an add one solve can still report the sketch as it was
+    code = _settled(sketch, sizes_before)   # read twice: right after an add one solve can still report the sketch as it was
     after = _readings(sketch)
     new = set(range(first + 1, first + len(pending) + 1))   # the solver numbers from 1
     if code not in (-1, -5) and after == before and not new & set().union(*after) \
-            and not getattr(sketch, "MalformedConstraints", []) and not _collapsed(sketch, sound):
+            and not getattr(sketch, "MalformedConstraints", []) and not _collapsed(sketch, sound) \
+            and not _sizes_off(sketch) - sizes_before:
         mark_solved(sketch)
         return True
     sketch.delConstraints(list(range(first, sketch.ConstraintCount)))

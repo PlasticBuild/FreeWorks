@@ -149,12 +149,13 @@ class PartingLineWindow(evaluate.ReportWindow):
         doc = App.ActiveDocument.Name if App.ActiveDocument else ""
         edges = []
         for obj in evaluate.visible_bodies():
-            kinds, line = analyse(obj.Shape, pull, self.angle.value())
+            shape = evaluate.in_place(obj).Shape
+            kinds, line = analyse(shape, pull, self.angle.value())
             self.found[obj.Name] = (kinds, line)
             for k in kinds:
                 counts[k] += 1
             self.colours.paint(obj, [evaluate.COLOURS[k] for k in kinds])
-            edges += [obj.Shape.Edges[k] for k in line]
+            edges += [shape.Edges[k] for k in line]
             rows_line += [(doc, obj.Name, "Edge%d" % (k + 1)) for k in line]
         self.lines.add(edges)
         rows = [((evaluate.LABELS[k], counts[k]), []) for k in ("positive", "negative", "requires", "straddle")]

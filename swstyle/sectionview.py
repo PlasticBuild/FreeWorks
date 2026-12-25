@@ -51,6 +51,7 @@ COMMAND = "SWStyle_SectionView"
 TITLE = "Section View"
 ICON = "I3DVIEW_SECT_VIEW"
 NODE_NAME = "SWSectionView"
+CLIP_NAME = NODE_NAME + "Clip"
 SECTION_BLUE = (0.0, 0.0, 1.0)          # SolidWorks' default section colour (Edit Color swatch)
 PLANE_FILL = (0.45, 0.45, 1.0)          # the translucent sheet while the panel is open
 PLANE_LINE = (0.1, 0.1, 0.85)
@@ -445,7 +446,7 @@ class Section:
         self.root.addChild(self.caps)
         self.root.addChild(self.handles)
         self.clip = coin.SoClipPlane()
-        self.clip.setName(NODE_NAME + "Clip")
+        self.clip.setName(CLIP_NAME)
         self._drag = None
         self._last = None
         # Coin's dragger callbacks run without Python's lock in FreeCAD 1.1 (a pivy callback there
@@ -456,7 +457,8 @@ class Section:
         self._cap_timer = QtCore.QTimer()
         self._cap_timer.setSingleShot(True)
         self._cap_timer.setInterval(40)
-        self._cap_timer.timeout.connect(self.update_caps)
+        from . import safetimer
+        self._cap_timer.timeout.connect(safetimer.calm(self.update_caps))
         self._attached = False
         self._size = 100.0
         self._center = App.Vector()
@@ -467,9 +469,12 @@ class Section:
         if self._attached:
             return
         graph = self.view.getSceneGraph()
-        graph.insertChild(self.root, 0)
-        graph.insertChild(self.clip, 1)
+        from . import scenebg
+        at = scenebg.place_after(graph)     # before it, the background would paint over a sketch that is open
+        graph.insertChild(self.root, at)
+        graph.insertChild(self.clip, at + 1)
         self._attached = True
+        self._open_sketch()
         self.update()
 
     def detach(self):
@@ -488,7 +493,13 @@ class Section:
         except Exception as _fw_err:
             _fw_log("sectionview.py:410", _fw_err)
         self._attached = False
+        self._open_sketch()
         _hidden_lines_again()
+
+    def _open_sketch(self):
+        """A sketch that is being edited is not cut."""
+        from .fwsketch import overpart
+        overpart.refresh(self.view)
 
     @property
     def attached(self):
@@ -809,6 +820,9 @@ class Section:
             self.on_drag()
 
     def _finish(self, key, dragger):
+        from . import safetimer
+        if safetimer.rebuilding():
+            return                      # asked again 30 ms later: the caps' cuts wait for the end of the rebuild
         self._drag = None
         self.update(caps_now=True)
         if self.on_drag is not None:
@@ -1172,7 +1186,8 @@ class Controller:
         self._model_timer = QtCore.QTimer()
         self._model_timer.setSingleShot(True)
         self._model_timer.setInterval(150)
-        self._model_timer.timeout.connect(self._model_update)
+        from . import safetimer
+        self._model_timer.timeout.connect(safetimer.calm(self._model_update))
 
     # -- state shown on the button
     def active(self):
@@ -1236,7 +1251,7 @@ class Controller:
         Gui.Control.showDialog(self.panel)
         Gui.Selection.clearSelection()
         self.sel_watch = _SelectionWatch(self)
-        Gui.Selection.addObserver(self.sel_watch)
+        Gui.Selection.addObserver(self.sel_watch, 0)    # 0: with the whole path, so that a component's face cuts where it sits
         self.sync_button()
 
     def _attach(self, view, settings):

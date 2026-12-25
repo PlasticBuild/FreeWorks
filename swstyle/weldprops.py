@@ -62,9 +62,16 @@ def item_label(doc, default_label, props, count):
 
 
 def on_new_weldment(doc):
-    """Create derived configurations: <active><As Machined> and <active><As Welded>."""
+    """Create derived configurations: <active><As Machined> and <active><As Welded>, in the step that
+    makes the weldment: one Undo, or Cancel on the first member's page, takes all of it back."""
     if not setting(doc, DERIVED, True):
         return []
+    from . import configmanager
+    with configmanager.joined(doc):
+        return _derived(doc)
+
+
+def _derived(doc):
     try:
         from . import configs, configmanager as cm
         had = cm.table(doc) is not None

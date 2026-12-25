@@ -12,6 +12,7 @@ components by reference designator. Export to ECAD writes the board and its comp
 height). Library: the package name -> model file table. CircuitWorks Options: what Build Model makes by default.
 """
 
+from . import viewpixel
 _FW_SEEN = set()
 
 
@@ -695,7 +696,7 @@ if Gui is not None:
                 QtWidgets.QMessageBox.warning(self, "Build Model", "The model could not be built: %s" % error)
                 return None
             try:
-                Gui.SendMsgToActiveView("ViewFit")
+                viewpixel.fit_active()
             except Exception as _fw_err:
                 _fw_log("circuitworks.py:fit", _fw_err)
             self.accept()
@@ -846,6 +847,9 @@ if Gui is not None:
         board, comps = guess_board(doc, sel or None)
         if board is None:
             _warn("Export to ECAD", "There is no board to export: a flat plate (the board) is needed.")
+            return None
+        from . import exportguard
+        if exportguard.blocked("Export to ECAD", [board] + list(comps)):
             return None
         if path is None:
             base = os.path.splitext(doc.FileName)[0] if doc.FileName else doc.Label

@@ -88,6 +88,17 @@ def _busy():
         return True
 
 
+def _on_handle(event):
+    """The press is on an Instant3D arrow or a dimension's handle or value: that drag is theirs. This
+    handler runs ahead of them, and it took the drag over as soon as the pointer had moved a few pixels."""
+    try:
+        from . import instant3d, featuredimshow
+        return bool(instant3d.on_any_handle(event)) or bool(featuredimshow.on_label(event))
+    except Exception as _fw_err:
+        _fw_log("featuredrag.py:on_handle", _fw_err)
+        return False
+
+
 def _on():
     try:
         from . import instant3d
@@ -260,7 +271,7 @@ class _Filter(QtCore.QObject):
                 # program or before the view had the focus): the keyboard's live state counts too.
                 mods = event.modifiers() | QtWidgets.QApplication.queryKeyboardModifiers() | _held_keys()
                 kind = "copy" if mods & (Qt.ControlModifier | Qt.AltModifier) else "move" if mods & Qt.ShiftModifier else "sketch"
-                busy = _busy()
+                busy = _busy() or _on_handle(event)
                 if event.button() == Qt.LeftButton and not busy:
                     self._candidate(obj, event.position(), kind)
                 _trace(kind=kind, mods=int(getattr(mods, "value", mods)), busy=busy,

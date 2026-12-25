@@ -31,7 +31,7 @@ KEYS = {"ScanRuler": "AI_ScanRuler", "Diotopo": "AI_Diotopo", "3D Slicer": "AI_S
 COMMAND = "SWStyle_AddInApp_"
 TITLES = {"ScanRuler": "ScanRuler (3D Scan Inspection)", "Diotopo": "Diotopo (Topology Optimization)",
           "3D Slicer": "3D Slicer"}
-TIPS = {"ScanRuler": "ScanRuler's commands: open it, send the selection, check for an update, release notes.",
+TIPS = {"ScanRuler": "Download or open ScanRuler, send the selection, check for an update, release notes.",
         "Diotopo": "Diotopo's commands: open it, its portable program, update, its folder, its project page.",
         "3D Slicer": "The slicers: Orca Slicer, Bambu Studio and PrusaSlicer, Slice, Preview, Export G-code, "
                      "Send Part, printers, full programs, updates and Slicer Apps."}
@@ -39,13 +39,13 @@ TIPS = {"ScanRuler": "ScanRuler's commands: open it, send the selection, check f
 
 # ---------------------------------------------------------------- which apps are on
 def _shown(app):
-    """The app has a button in Add-Ins: it is switched on (Tools > Add-Ins) and, for a download, downloaded."""
+    """The app has a button in Add-Ins: it is switched on (Tools > Add-Ins) and ScanRuler stays available for first download."""
     try:
         if app == "3D Slicer":
             from . import cmtabs
             return app not in cmtabs.hidden()
         from . import extapps
-        return extapps.tab_on(app) and extapps.installed(app)
+        return extapps.tab_on(app) and (app == "ScanRuler" or extapps.installed(app))
     except Exception as error:
         _fw_log("addinapps.py:_shown", error)
         return False

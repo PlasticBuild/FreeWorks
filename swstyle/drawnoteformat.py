@@ -15,7 +15,7 @@ Flag - Five Sided, Flag - Triangle, Underline and Square.
 Before this the note's formatting was only in the PM (Font..., the alignment buttons, the text box's right-click for
 Numbering), there was no Bullets or Stack, and the Border list stopped at six shapes.
 
-Off by default until the PC check passes: Preferences parameter "NoteFormattingToolbar" (Mod/FreeWorks/Drawings) =
+On by default. Switch: Preferences parameter "NoteFormattingToolbar" (Mod/FreeWorks/Drawings) =
 True, read when FreeCAD starts. install() (drawannot calls it when it loads) wraps NotePanel.build, accept and
 reject, and drawannot._frame, and adds the borders to drawannot.NOTE_BORDERS.
 
@@ -50,7 +50,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -363,7 +363,7 @@ def install(DA):
         return _frame0(shape, w, h, pad)
     DA._frame = _frame
     P = DA.NotePanel
-    build0, accept0, reject0 = P.build, P.accept, P.reject
+    build0, accept0, reject0, load0 = P.build, P.accept, P.reject, P.load_format
 
     def build(self, _build0=build0):
         out = _build0(self)
@@ -382,5 +382,12 @@ def install(DA):
         out = _reject0(self)
         close_toolbar(self)
         return out
-    P.build, P.accept, P.reject = build, accept, reject
+
+    def load_format(self, *a, _load0=load0, **kw):
+        out = _load0(self, *a, **kw)
+        bar = getattr(self, "_fw_format_bar", None)
+        if bar is not None and _alive(bar):
+            bar.sync()                              # a note opened for editing: its format shows at once
+        return out
+    P.build, P.accept, P.reject, P.load_format = build, accept, reject, load_format
     DA._fw_note_format = True

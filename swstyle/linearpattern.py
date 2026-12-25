@@ -35,10 +35,12 @@ from PySide import QtCore, QtWidgets
 from . import unitbox    # number boxes that take units and arithmetic (SolidWorks)
 
 from . import contextbar, dimtools, relationspm, sketchtoolpm
-from .sketchpattern import _COPYABLE, _search, anchor, drop_redundant
+from .sketchpattern import _COPYABLE, DROPPABLE_RIGID, GENERAL, _learn_template, _search, _search_resized, anchor, \
+    drop_redundant, learn_checked
 
 PARAMS = "User parameter:BaseApp/Preferences/Mod/FreeWorks/LinearSketchPattern"
 COMMAND = "SWStyle_LinearSketchPattern"
+RIGID_KEY = "FwLinearPatternRigid"      # off: only the copies of the first shape are held (0.5.4)
 
 
 def _params():
@@ -46,12 +48,21 @@ def _params():
 
 
 def _copy_relations(sketch, mapping, C):
+    from .fwsketch import patternties
     out = []
     for c in sketch.Constraints:
+        if patternties.is_pole(c) and c.First in mapping and c.Second in mapping:
+            out.append(patternties.alignment(c, mapping))
+            continue
         if c.Type not in _COPYABLE or (c.Name or "").startswith("SWBlock:"):    # a block's hidden hold (reviewer 11-19)
             continue
         refs = [x for x in (c.First, c.Second, c.Third) if x is not None and x > -2000]
         if not refs or any(x < 0 for x in refs) or any(x not in mapping for x in refs):
+            continue
+        touch = patternties.touching(sketch, c, mapping)
+        if touch is not None:
+            if touch:
+                out.append(C(*touch))
             continue
         args = [c.Type, mapping[c.First], c.FirstPos]
         if c.Second is not None and c.Second > -2000:
@@ -81,12 +92,42 @@ def sites(n1, s1, a1, n2, s2, a2):
             for i in range(max(1, n1)) for j in range(max(1, n2))}
 
 
+def _learn_rigid(sketch, entities, length, angle):
+    """What each copy goes without and the ties it needs (patternties.learn), found on one copy, moved in a direction no
+    line has by chance."""
+    import Part
+    from .fwsketch import patternties
+    C = dimtools._constraint
+    ag, apos = anchor(sketch, entities[0])
+
+    def skeleton(mapping):
+        """The line between the two anchors with its length and its angle."""
+        ends = [sketch.getPoint(g, apos) for g in (ag, mapping[ag])]
+        line = sketch.addGeometry(Part.LineSegment(*ends), True)
+        sketch.addConstraint([C("Coincident", line, 1, ag, apos), C("Coincident", line, 2, mapping[ag], apos),
+                              C("Distance", line, length), C("Angle", line, math.radians(angle))])
+        return None, (ag, apos), 0
+
+    place = App.Placement(App.Vector(length * math.cos(math.radians(angle)), length * math.sin(math.radians(angle)), 0),
+                          App.Rotation())
+    return patternties.learn(
+        sketch, entities, place,
+        lambda mapping, original: (_copy_relations(sketch, mapping, C), _equals(mapping, original)), skeleton,
+        lambda a, b: C("Angle", a, b, 0.0),
+        lambda first: _search_resized(sketch, first, DROPPABLE_RIGID, entities, []), lambda: place)
+
+
+def _equals(mapping, original):
+    from .fwsketch import patternties
+    return [dimtools._constraint("Equal", g, n) for g, n in mapping.items() if patternties.has_equal(original[g])]
+
+
 def make_pattern(sketch, entities, n1, s1, a1, n2=1, s2=0.0, a2=90.0, skip=(),
                  dim_x=True, dim_y=True, fix_x=False, dim_angle=False, _drop=None, _learn=False):
     """Adds the translated copies; returns {(i, j): [geo ids]} of the instances made."""
     import Part
     C = dimtools._constraint
-    from .fwsketch import helpers as _helpers
+    from .fwsketch import helpers as _helpers, patternties
     entities = _helpers.with_helpers(sketch, [g for g in entities if g >= 0])   # an arc slot's centre line comes along (reviewer 11-19)
     _first_geo = sketch.GeometryCount
     entities = [g for g in sorted(set(entities)) if g >= 0]
@@ -96,15 +137,30 @@ def make_pattern(sketch, entities, n1, s1, a1, n2=1, s2=0.0, a2=90.0, skip=(),
     if n1 > 1 and abs(s1) < 1e-9 or n2 > 1 and abs(s2) < 1e-9:
         raise ValueError("the spacing is zero")
     skip = {tuple(k) for k in skip} - {(0, 0)}
+    from . import textwhole
+    plain, texts = textwhole.apart(sketch, entities)
+    if texts:       # a text's copies are texts: relations between hundreds of letter curves took minutes
+        made = make_pattern(sketch, plain, n1, s1, a1, n2, s2, a2, skip, dim_x, dim_y, fix_x, dim_angle) if plain else {}
+        for key, (dx, dy) in sorted(sites(n1, s1, a1, n2, s2, a2).items()):
+            if key != (0, 0) and key not in skip:
+                made[key] = sorted(made.get(key, [])) + textwhole.copies(
+                    sketch, texts, App.Placement(App.Vector(dx, dy, 0), App.Rotation()))
+        return made
     first_new = len(sketch.Constraints)
+    names = patternties.Names(sketch)
     t1, t2 = min(n1, 3), min(n2, 2)
-    if _drop is None and not _learn and n1 * n2 > t1 * t2:
+    rigid = _drop is None and not _learn and App.ParamGet(GENERAL).GetBool(RIGID_KEY, False)
+    if rigid:
+        entities = patternties.with_poles(sketch, entities, n1 * n2 - 1 - len(skip))
+        # SolidWorks: every copy is the seed moved. What it takes to hold it there is found once, on one copy
+        _drop = learn_checked(sketch, [lambda tmp, a=a: _learn_rigid(tmp, entities, abs(s1) if n1 > 1 else abs(s2), a)
+                                       for a in (37.0, 53.0, 71.0, 19.0)], entities)
+    elif _drop is None and not _learn and n1 * n2 > t1 * t2:
         # every copy gets the same relations, so which of them are spare is learnt once on a
         # small trial grid in a hidden copy of the sketch and left out of every copy: the search
         # over the whole pattern took minutes on big grids (review 1119 pat2)
-        from .sketchpattern import _learn_template
         _drop = _learn_template(sketch, lambda tmp: make_pattern(
-            tmp, entities, t1, s1, a1, t2, s2, a2, (), dim_x, dim_y, fix_x, dim_angle, _learn=True))
+            tmp, entities, t1, s1, a1, t2, s2, a2, (), dim_x, dim_y, fix_x, dim_angle, _learn=True), entities)
     _drop = set(_drop or ())
     learn_key = (n1 - 1, n2 - 1)                 # the trial learns from its last copy
     tags, learnt = [], {}
@@ -113,7 +169,7 @@ def make_pattern(sketch, entities, n1, s1, a1, n2=1, s2=0.0, a2=90.0, skip=(),
     ag, apos = anchor(sketch, entities[0])
     a0 = sketch.getPoint(ag, apos)
     cons = []
-    made = {}
+    made, maps = {}, {}
     site_ref = {(0, 0): (ag, apos)}
     # a line with its own Horizontal or Vertical: the copy gets that relation, and a Parallel on
     # top would over-define the sketch (fix67)
@@ -137,6 +193,20 @@ def make_pattern(sketch, entities, n1, s1, a1, n2=1, s2=0.0, a2=90.0, skip=(),
         # keeps the seed's H/V (review 1119 pat1: a 3 x 2 rectangle pattern lost both Verticals
         # of one copy, which could then shear)
         rel = _copy_relations(sketch, mapping, C)
+        if rigid:
+            rel += _equals(mapping, original)
+            cons += [names.copy(c) for p, c in enumerate(rel) if ("r", p) not in _drop]
+            # a copy with the seed's Horizontal or Vertical has its direction; beside a spline the solver does not
+            # always see that a turn says the same
+            level = {c.First for p, c in enumerate(rel) if ("r", p) not in _drop
+                     and c.Type in ("Horizontal", "Vertical") and c.Second <= -2000}
+            # an Angle of 0, not Parallel: a short line that is only parallel can settle the other way round
+            cons += [names.tie(C("Angle", g, mapping[g], 0.0)) for q, g in enumerate(entities)
+                     if dimtools._kind(original[g]) == "line" and ("t", q) not in _drop and mapping[g] not in level]
+            made[key] = sorted(mapping.values())
+            maps[key] = mapping
+            site_ref[key] = (mapping[ag], apos)
+            continue
         for g, n in mapping.items():
             kind = dimtools._kind(original[g])
             if kind in ("line", "circle", "arc"):
@@ -148,9 +218,15 @@ def make_pattern(sketch, entities, n1, s1, a1, n2=1, s2=0.0, a2=90.0, skip=(),
                 continue
             if _learn and key == learn_key:
                 tags.append((len(cons), p))
-            cons.append(c)
+            cons.append(names.copy(c))
         made[key] = sorted(mapping.values())
         site_ref[key] = (mapping[ag], apos)
+    if maps:
+        ends = patternties.hold(sketch, [key[1] for key in _drop if key[0] == "tie"],
+                                lambda k, q: maps[k][entities[q]] if k else entities[q], list(maps), None,
+                                lambda a, b: cons.append(names.tie(C("Equal", a, b))),
+                                lambda a, b, k: cons.append(names.tie(C("Angle", a, b, 0.0))), names)
+        cons += ends
     base = len(sketch.Constraints)
     sketch.addConstraint(cons)
     learnt = {base + j: p for j, p in tags}
@@ -160,8 +236,8 @@ def make_pattern(sketch, entities, n1, s1, a1, n2=1, s2=0.0, a2=90.0, skip=(),
         (g1, p1), (g2, p2) = site_ref[k1], site_ref[k2]
         e1, e2 = sketch.getPoint(g1, p1), sketch.getPoint(g2, p2)
         line = sketch.addGeometry(Part.LineSegment(App.Vector(e1.x, e1.y, 0), App.Vector(e2.x, e2.y, 0)), True)
-        cons.append(C("Coincident", line, 1, g1, p1))
-        cons.append(C("Coincident", line, 2, g2, p2))
+        cons.append(names.line(C("Coincident", line, 1, g1, p1)))
+        cons.append(names.line(C("Coincident", line, 2, g2, p2)))
         return line
 
     first1 = first2 = None
@@ -171,15 +247,15 @@ def make_pattern(sketch, entities, n1, s1, a1, n2=1, s2=0.0, a2=90.0, skip=(),
             if first1 is None:
                 first1 = line
             else:
-                cons.append(C("Equal", first1, line))
-                cons.append(C("Parallel", first1, line))
+                cons.append(names.line(C("Equal", first1, line)))
+                cons.append(names.line(C("Parallel", first1, line)))
     for j in range(1, n2):               # the first column along Direction 2
         line = link((0, j - 1), (0, j))
         if first2 is None:
             first2 = line
         else:
-            cons.append(C("Equal", first2, line))
-            cons.append(C("Parallel", first2, line))
+            cons.append(names.line(C("Equal", first2, line)))
+            cons.append(names.line(C("Parallel", first2, line)))
     if first1 is not None:
         if dim_x:
             cons.append(C("Distance", first1, abs(s1)))
@@ -209,6 +285,7 @@ def make_pattern(sketch, entities, n1, s1, a1, n2=1, s2=0.0, a2=90.0, skip=(),
         return {learnt[i] for i in _search(sketch, first_new, ("Equal", "Parallel")) if i in learnt}
     drop_redundant(sketch, first_new)
     _helpers.hide_new(sketch, _first_geo)
+    patternties.hide(sketch, names)
     sketch.solve()
     return made
 
@@ -219,6 +296,7 @@ class LinearPatternPage(sketchtoolpm.ToolPage):
     PIXMAP = "Sketcher_RectangularArray"
     TRANSACTION = "Linear Sketch Pattern"
     KIND = "linear"
+    LOOK_PICKED = LOOK_NEW = True
     STATE = ("rev1", "s1", "dim_x", "n1", "count1", "a1", "fix_x", "rev2", "s2", "dim_y", "n2", "count2", "a2",
              "dim_angle")
 
@@ -297,24 +375,25 @@ class LinearPatternPage(sketchtoolpm.ToolPage):
         self._filling = False
         self.observer = sketchtoolpm.PickObserver(self)
         Gui.Selection.addObserver(self.observer)
-        for sub in relationspm.picked_subs(self.sketch):
-            self.picked(sub)
+        self._filling = True        # one preview of all the picks, not one after each
+        try:
+            for sub in relationspm.picked_subs(self.sketch):
+                self.picked(sub)
+        finally:
+            self._filling = False
+        if self.entities:
+            self.changed()
         from .sketchmove import _FreeClick
         self.free = _FreeClick(self)          # clicks in the view while Instances to Skip is active
         from .sketchpattern import _from_edit
         _from_edit(self)
 
-    def remake(self, rec):
-        st = rec["state"]
-        s1 = -st["s1"] if st["rev1"] else st["s1"]
-        s2 = -st["s2"] if st["rev2"] else st["s2"]
-        make_pattern(self.sketch, rec["seed"], st["n1"], s1, st["a1"], st["n2"], s2, st["a2"],
-                     [tuple(k) for k in st.get("skip", [])], st["dim_x"], st["dim_y"], st["fix_x"], st["dim_angle"])
-
-    def reject(self):
-        super().reject()
-        from . import patternedit
-        patternedit.restore(self)
+    def begin(self):
+        was = self._open
+        super().begin()
+        if not was:
+            from . import patternedit
+            patternedit.take_out(self)
 
     def _number(self, g, value, suffix, low, high, tip):
         box = unitbox.UnitSpinBox(g.body)
@@ -410,11 +489,13 @@ class LinearPatternPage(sketchtoolpm.ToolPage):
                                                               ("circle", "arc") else 1)
                 self.point_picked(self.sketch.getPoint(g, pos), item)
             return
-        if item.geo < 0 or item.geo in self.entities or item.geo >= self._original[0]:
+        from . import patternedit
+        geo = patternedit.outside(self, item.geo)
+        if geo is None or geo < 0 or geo in self.entities or geo >= self._original[0]:
             return
         if item.pos not in (relationspm.NONE,) and dimtools._kind(self.sketch.Geometry[item.geo]) != "point":
             return
-        self.entities.append(item.geo)
+        self.entities.append(geo)
         self.list.addItem(relationspm._entity_names(self.sketch.Geometry)[item.geo])
         self.changed()
 
@@ -503,11 +584,11 @@ class LinearPatternPage(sketchtoolpm.ToolPage):
             self.changed()
 
     # --- work ---------------------------------------------------------------------------------
-    def undo_work(self):
-        super().undo_work()
+    def undo_work(self, refresh=True):
+        super().undo_work(refresh)
         orig = getattr(self, "_original", None)
-        if orig is None:
-            return
+        if orig is None or getattr(self, "_edit_record", None) is not None:
+            return              # (editing: the old pattern is back, see patternedit.take_out)
         sk = self.sketch
         try:
             extra = list(range(orig[0], len(sk.Geometry)))
@@ -524,30 +605,43 @@ class LinearPatternPage(sketchtoolpm.ToolPage):
     def changed(self, *args):
         if self._filling:
             return
-        self.undo_work()
-        self.instances = {}
+        from . import patternedit
         n1, n2 = self.n1.value(), self.n2.value()
+        self.undo_work(refresh=not self.entities or n1 * n2 < 2 or patternedit.unchanged(self))   # else the new preview draws it
+        self.instances = {}
         valid = {k for k in self._offsets()}
         self.skip = [k for k in self.skip if k in valid]
         self._fill_skip()
         if not self.entities or n1 * n2 < 2:
             self.callout.setText("")
             self._show_view_callouts()
+            if self.entities and getattr(self, "_edit_record", None) is not None:
+                self.begin()        # (one instance only: the old copies go)
+                sketchtoolpm._refresh(self.sketch)
+            return
+        if patternedit.unchanged(self):
+            self.show_note("")
+            self._show_counts()     # the pattern in the sketch is the one the page shows
             return
         self.begin()
-        s1 = -self.s1.value() if self.rev1.isChecked() else self.s1.value()
-        s2 = -self.s2.value() if self.rev2.isChecked() else self.s2.value()
+        s1, s2, a1, a2 = (patternedit.value(self, name) for name in ("s1", "s2", "a1", "a2"))
+        s1 = -s1 if self.rev1.isChecked() else s1
+        s2 = -s2 if self.rev2.isChecked() else s2
         try:
-            self.instances = make_pattern(self.sketch, self.entities, n1, s1, self.a1.value(), n2, s2,
-                                          self.a2.value(), self.skip, self.dim_x.isChecked(),
+            self.instances = make_pattern(self.sketch, self.entities, n1, s1, a1, n2, s2,
+                                          a2, self.skip, self.dim_x.isChecked(),
                                           self.dim_y.isChecked(), self.fix_x.isChecked(),
                                           self.dim_angle.isChecked())
         except Exception as error:
             self.show_note("Could not pattern: %s" % error, True)
             return
-        sketchtoolpm._refresh(self.sketch)
+        sketchtoolpm.settle(self.sketch, True)      # make_pattern ends with a solve
         bad = list(self.sketch.ConflictingConstraints) + list(self.sketch.RedundantConstraints)
         self.show_note("The pattern over-defines the sketch." if bad else "", bool(bad))
+        self._show_counts()
+
+    def _show_counts(self):
+        n1, n2 = self.n1.value(), self.n2.value()
         parts = []
         if self.count1.isChecked():
             parts.append("Direction 1: %d" % n1)
@@ -585,6 +679,8 @@ class LinearPatternPage(sketchtoolpm.ToolPage):
 
     def finish(self):
         from . import patternedit
+        if patternedit.unchanged(self):
+            return
         patternedit.remember(self)
         p = _params()
         p.SetFloat("Spacing1", self.s1.value())

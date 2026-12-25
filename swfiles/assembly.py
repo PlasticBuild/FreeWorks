@@ -120,7 +120,12 @@ def _nested_child_siblings(root, leaves, path):
 def open_assembly(path, doc=None, read_tree_api=None, *, configuration=None):
     from . import openquiet
     with openquiet.window():    # openquiet r1: per-recompute look work runs once, after the open
-        return _open_assembly(path, doc, read_tree_api, configuration=configuration)
+        opened = _open_assembly(path, doc, read_tree_api, configuration=configuration)
+    held = opened or doc
+    if held is not None:
+        from . import partedits
+        partedits.remember(held)        # Save As names a part changed since then instead of leaving the change out
+    return opened
 
 
 def _open_assembly(path, doc=None, read_tree_api=None, *, configuration=None):
@@ -463,6 +468,7 @@ def _cached_open_part(doc, path, read_tree_api, configuration):
                 partcache.replay(doc, path, k, hit[0])
                 doc.recompute()
                 _merged_bodies(doc, hit[0])
+                partmod.attach_views(hit[0])
                 return hit
         except Exception as exc:
             App.Console.PrintLog("FreeCAD files: part cache not used for %s (%s)\n" % (os.path.basename(path), exc))
@@ -516,15 +522,24 @@ def _part_body(doc, path, read_tree_api, *, configuration=None):
         new = [o for o in doc.Objects if o.Name not in before]
     bodies = [o for o in new if o.TypeId == "PartDesign::Body"]
     name = os.path.splitext(os.path.basename(path))[0]
-    if len(bodies) == 1:
+    # not the shape a body starts from: without a window nothing hides it, and it would count twice
+    loose = [o for o in new if _loose_shape(o) and not set(o.InListRecursive) & set(bodies)]
+    if len(bodies) == 1 and not loose:
         bodies[0].Label = name
         partmod.mark_source_body(bodies[0], path)   # Save As can hand back the file itself while unchanged
         return bodies[0], how
     holder = doc.addObject("App::Part", "Part")
     holder.Label = name
-    for b in bodies:
+    for b in bodies + loose:
         holder.addObject(b)
     return holder, how
+
+
+def _loose_shape(o):
+    """A shape of the part outside any body: a part with solids and surfaces comes in as one object for each."""
+    return (o.isDerivedFrom("Part::Feature") and not o.isDerivedFrom("Part::Part2DObject")
+            and not o.isDerivedFrom("PartDesign::Body") and o.Visibility and bool(o.Shape.Faces)
+            and o.getParentGeoFeatureGroup() is None and o.getParentGroup() is None)
 
 
 def _make_assembly(doc, label):

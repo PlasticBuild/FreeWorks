@@ -13,7 +13,7 @@ Each drag draws through the symbol's own PM (drawannotedit.redraw_placed, as its
 once for the drag, never shown, its transaction dropped and the drag's own kept. A symbol placed before its
 settings were kept, or with No Leader, has no end to take: it drags whole as before.
 
-Off by default until the PC check passes: Preferences parameter "SymbolLeaderEndDrag" (Mod/FreeWorks/Drawings) =
+On by default. Switch: Preferences parameter "SymbolLeaderEndDrag" (Mod/FreeWorks/Drawings) =
 True, read live; the drag itself also needs drawleaderdrag's "LeaderEndDrag". install() (drawleaderdrag calls it
 from its own install) wraps drawleaderdrag's tip_of, set_tip and redraw and adds these kinds to its KINDS.
 """
@@ -42,7 +42,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -75,15 +75,15 @@ def panel_for(DA, s):
     if page is None:
         return None
     doc = s.Document
-    pending = bool(getattr(doc, "HasPendingTransaction", False))
+    drag = App.getActiveTransaction()          # (name, id) also while nothing has changed in it yet, else None
     pn = getattr(DA, AE.PANELS[s.SWAnnotation])(page)
     try:
         pn.clicks.stop()                       # never shown: no sheet clicks of its own
     except Exception as error:
         _fw_log("drawsymleader clicks", error)
     doc.abortTransaction()                     # its own (still empty) transaction
-    if pending:
-        doc.openTransaction("Move Leader")     # the drag's, which the PM's took over
+    if drag:
+        doc.openTransaction(drag[0])           # the drag's, which the PM's took over
     pn.editing = s
     pn.made = [s]
     controls = AE._controls(pn)
@@ -101,12 +101,12 @@ def panel_for(DA, s):
 def draw_to(DA, s, p):
     """The symbol drawn again with its leader end at sheet point p (its place, jogs and settings kept)."""
     from . import drawannotedit as AE
+    pn = panel_for(DA, s)              # first: opening the PM ends the drag's undo step, so a change before it is one more
+    if pn is None:
+        return False
     data = settings(s)
     data["tip"] = [float(p[0]), float(p[1])]
     setattr(s, SETTINGS, json.dumps(data))
-    pn = panel_for(DA, s)
-    if pn is None:
-        return False
     AE.redraw_placed(pn, s)
     return True
 

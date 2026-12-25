@@ -137,8 +137,8 @@ RELATIONS_SNAPS = ("Relations/Snaps", [
              "With Automatic relations off, a rectangle or parallelogram is placed with no Horizontal, "
              "Vertical, Parallel, Perpendicular or Equal on its sides. The corners still join"),
         Bool(SNAP, "FwAutoOffBareCenterPoint", True, "Center Rectangle's center point stays free with Automatic relations off",
-             "As SolidWorks: with Automatic relations off the center point gets no relation to the construction "
-             "diagonals. Off: it stays on them"),
+             "With Automatic relations off the center point gets no relation to the construction diagonals. "
+             "Off: it stays on them"),
         Bool(SNAP, "FwTangentArcAutomatic", True, "Tangent arc's tangency is an automatic relation",
              "Holding Ctrl at the tangent arc's end click leaves out its Tangent; the arc still starts "
              "at the end point", needs="FwCtrlSuppressesAllRelations", indent=True),
@@ -155,28 +155,31 @@ RELATIONS_SNAPS = ("Relations/Snaps", [
         Bool(SNAP, "FwPartialEllipseEnds", True, "Partial ellipse ends join what they are clicked on",
              "The start and the end of a partial ellipse get Coincident on a point, On a line or curve, and "
              "Midpoint on a line's middle, as an arc's ends do", needs="AutoConstraints", indent=True),
-        Bool(SNAP, "FwQuickSnaps3DQuadrant", False, "3D sketch Quick Snaps offer Quadrant",
+        Bool(SNAP, "FwQuickSnapWhenSnapOff", True, "Quick Snaps work with Enable snapping cleared",
+             "A Quick Snap snaps for the next entity even when Enable snapping is cleared. "
+             "Off: with snapping cleared a Quick Snap does nothing"),
+        Bool(SNAP, "FwQuickSnaps3DQuadrant", True, "3D sketch Quick Snaps offer Quadrant",
              "In a 3D sketch, the Quick Snaps menu has Quadrant Snap: over a circle or arc of the sketch or the "
              "model, the point goes to its nearest quadrant point"),
         Bool(SNAP, "FwQuickSnaps3DIntersection", False, "3D sketch Quick Snaps offer Intersection",
              "In a 3D sketch, the Quick Snaps menu has Intersection Snap: the point goes to where two lines, "
              "circles or arcs of the sketch meet in space, and is On both"),
-        Bool(SNAP, "FwQuickSnaps3DTanPerpPar", False, "3D sketch Quick Snaps offer Tangent, Perpendicular, Parallel",
+        Bool(SNAP, "FwQuickSnaps3DTanPerpPar", True, "3D sketch Quick Snaps offer Tangent, Perpendicular, Parallel",
              "In a 3D sketch, the Quick Snaps menu has Tangent, Perpendicular and Parallel Snap for the line being "
              "drawn: tangent to a circle or arc, perpendicular onto a line, or parallel to a line passed over"),
-        Bool(SNAP, "FwQuickSnaps3DAngle", False, "3D sketch Quick Snaps offer Angle",
+        Bool(SNAP, "FwQuickSnaps3DAngle", True, "3D sketch Quick Snaps offer Angle",
              "In a 3D sketch, the Quick Snaps menu has Angle Snap: the line being drawn turns in steps of the "
              "snap angle on the sketch plane in use. Snap only: no relation is added"),
-        Bool(SNAP, "FwQuickSnaps3DLength", False, "3D sketch Quick Snaps offer Length",
+        Bool(SNAP, "FwQuickSnaps3DLength", True, "3D sketch Quick Snaps offer Length",
              "In a 3D sketch, the Quick Snaps menu has Length Snap: the line being drawn keeps the pointer's "
              "direction and its length goes in steps of the grid spacing. Snap only: no relation is added"),
-        Bool(SNAP, "FwSnap3DOnSpline", False, "3D sketch points snap onto splines",
+        Bool(SNAP, "FwSnap3DOnSpline", True, "3D sketch points snap onto splines",
              "In a 3D sketch, a point placed on one of the sketch's splines lands on it and gets Coincident, "
              "and stays on it when the spline's points move"),
-        Bool(SNAP, "FwSnap3DArcMidpoint", False, "3D sketch points snap to arc midpoints",
+        Bool(SNAP, "FwSnap3DArcMidpoint", True, "3D sketch points snap to arc midpoints",
              "In a 3D sketch, a point placed at the middle of one of the sketch's arcs lands there and gets "
              "Midpoint (also with the Midpoint Quick Snap)"),
-        Bool(SNAP, "FwQuickSnaps3DModel", False, "3D sketch Quick Snaps snap to the model",
+        Bool(SNAP, "FwQuickSnaps3DModel", True, "3D sketch Quick Snaps snap to the model",
              "In a 3D sketch, Point, Midpoint, Center Point and Nearest Quick Snaps also work on model edges "
              "(end, middle, circle centre, on the edge), not only on the sketch's own entities"),
         Bool(SNAP, "FwSnapModelCurves", True, "Snap to model ellipse and spline edges",
@@ -290,28 +293,70 @@ SKETCH = ("Sketch", [
         Bool(GENERAL, "LineContextMenu", True,
              "Right-click in the Line tool shows its menu",
              "Select, End Chain and Switch to Arc. Off: a right-click ends the chain"),
-        Bool(GENERAL, "FwFilletConstrainedCorners", False,
+        Bool(GENERAL, "FwFilletConstrainedCorners", True,
              "Sketch Fillet keeps only constrained corners",
              "Keep constrained corners leaves a corner point only where the corner has dimensions or "
              "relations; cleared, a corner with dimensions or relations asks before they are deleted"),
+        Bool(GENERAL, "FwFilletSwRows", True,
+             "Relations list shows a sketch fillet's Radius and no kept corner",
+             "Display/Delete Relations lists a fillet's two Tangents and its Radius, and no relations for the "
+             "corner that is kept. Off: the Radius is a dimension only and the kept corner's relations are listed"),
+        Bool(GENERAL, "FwSlotSwRows", True,
+             "Relations list leaves out a slot's own relations",
+             "Only the relations that place a slot are listed (Horizontal on its centerline, its center on the "
+             "origin). Off: the Tangent, Equal, Concentric and Midpoint relations that shape it are listed too"),
+        Bool(GENERAL, "FwPolygonSwRows", True,
+             "Relations list shows a polygon in two rows",
+             "One Tangent (Coincident with a circumscribed circle) and one Patterned; deleting the Tangent frees the "
+             "construction circle and the polygon stays regular. Off: a Tangent for every side"),
+        Bool(GENERAL, "FwPatternSwRows", True,
+             "Relations list shows a sketch pattern as one Patterned",
+             "The copies of a Linear or Circular Sketch Pattern are tied to the original by one Patterned relation; "
+             "right-click it for Edit Pattern. Off: an Equal, Tangent or Parallel for every entity of every copy"),
+        Bool(GENERAL, "FwSketchOverPart", True,
+             "Draw the open sketch over the part",
+             "The sketch being edited shows through the part, with its dimensions, and a Section View does not cut it. "
+             "Off: what lies inside or behind the part is hidden"),
+        Bool(GENERAL, "FwSketchLinesOnly", True,
+             "A closed sketch shows its lines only",
+             "Its areas are not filled, and a click there picks the face behind the sketch. Off: they are filled and "
+             "take the click"),
         Bool(GENERAL, "FwFilletEqualChain", True,
              "Sketch Fillet ties each fillet Equal to the one before",
              "Filleting several corners at once makes each fillet Equal to the previous one (Equal1 to Equal2, "
              "Equal2 to Equal3). Off: every fillet is Equal to the first"),
-        Bool(GENERAL, "FwMirrorOnLineKept", False,
+        Bool(GENERAL, "FwNoCurvePerpendicular", True,
+             "Perpendicular relates two lines only",
+             "A line ending on a circle or arc along its radius gets the center On the line instead of a "
+             "Perpendicular to the curve. Off: it gets Perpendicular"),
+        Bool(GENERAL, "FwOffsetEndsHidden", True,
+             "Offset Entities adds no lines at the ends of an open chain",
+             "The lines that hold the open ends of an offset square are not drawn. Off: they are construction lines"),
+        Bool(GENERAL, "FwSketch3DCtrlClickPlane", True,
+             "3D sketch: Ctrl+click a plane to sketch on it",
+             "With a 3D sketch tool running, Ctrl+click on a plane, a flat face or a coordinate system draws on it "
+             "from then on. Off: Ctrl+click places a point there"),
+        Bool(GENERAL, "FwMirrorOnLineKept", True,
              "Mirror Entities takes points, keeps entities on the mirror line single",
              "Sketch points can be picked to mirror. A point or line lying on the mirror line is its own "
-             "mirror image: it is not doubled and stays on the line (also with Copy cleared)"),
-        Bool(GENERAL, "FwCircularPatternRigid", False,
+             "mirror image: it is not doubled (nor removed with Copy cleared)"),
+        Bool(GENERAL, "FwCircularPatternRigid", True,
              "Circular Sketch Pattern copies turn with the seed",
              "Each instance is the seed turned by the spacing angle: dragging the seed or a copy keeps "
              "every copy's turn, instead of letting a copy line swing about its own spoke"),
-        Bool(GENERAL, "FwMoveKeepFollows", False,
+        Bool(GENERAL, "FwLinearPatternRigid", True,
+             "Linear Sketch Pattern copies move with the seed",
+             "Every copy is the seed moved by the spacing, whatever is patterned: several shapes at once, arcs and "
+             "ellipses too. Off: only the copies of the first shape are held in place"),
+        Bool(GENERAL, "FwPatternSplinePoints", True,
+             "The copies of a patterned spline follow all of its points",
+             "Off: only the two ends of each copy are held, and its shape stays as it was when it was made"),
+        Bool(GENERAL, "FwMoveKeepFollows", True,
              "Move and Rotate Entities with Keep relations: the rest of the sketch follows",
              "The moved or rotated entities go exactly where they are sent; entities tied to them by a kept "
              "relation or dimension (On, Tangent, Parallel...) follow, instead of the solver meeting them halfway. "
              "A fixed entity never moves"),
-        Bool(GENERAL, "FwSolveMoveLeast", False,
+        Bool(GENERAL, "FwSolveMoveLeast", True,
              "Move only the newest geometry when a relation or dimension is applied",
              "A dimension edit or an added relation moves the most recently drawn entities and leaves the older "
              "ones where they are"),
@@ -327,11 +372,11 @@ SKETCH = ("Sketch", [
              "Coradial and Symmetric as one relation",
              "Display/Delete Relations lists Coradial on two arcs, and Symmetric on two lines and a centerline, as one "
              "relation each."),
-        Bool(GENERAL, "FwTrimKeepCollinear", False,
+        Bool(GENERAL, "FwTrimKeepCollinear", True,
              "Trim keeps the pieces of a line Collinear",
              "A line trimmed in its middle leaves two pieces related Collinear, as the arcs of a trimmed circle "
              "stay Coradial"),
-        Bool(GENERAL, "FwTrimCornerArcs", False,
+        Bool(GENERAL, "FwTrimCornerArcs", True,
              "Trim Corner takes arcs",
              "Corner in Trim Entities extends or trims a line and an arc, or two arcs, to where they meet, "
              "not only two lines"),
@@ -345,22 +390,22 @@ SKETCH = ("Sketch", [
         Bool(GENERAL, "FwSplitCircleDeleteJoins", _param(GENERAL).GetBool("FwSplitPointDeleteJoins", True),
              "Deleting a split point restores the circle",
              "Combine two complementary arcs when their split points have no extra relations"),
-        Bool(GENERAL, "FwSplitPointDeleteJoins", False,
+        Bool(GENERAL, "FwSplitPointDeleteJoins", True,
              "Deleting a split point combines lines and open arcs",
              "Combine two collinear segments or two arcs of an open curve at the selected point"),
         Bool(GENERAL, "FwJogLineDrag", False,
              "Jog Line: click, move the pointer, click",
              "Jog Line starts where the line is clicked; the pointer sets the jog's width and depth (previewed) "
              "and a second click places it. Off: a click centres a jog of the page's width and depth"),
-        Bool(GENERAL, "FwTangentArcCurveEnds", False,
+        Bool(GENERAL, "FwTangentArcCurveEnds", True,
              "Tangent Arc starts from spline and ellipse ends",
              "Tangent Arc also starts from the end of a spline or of an elliptical, parabolic or hyperbolic arc, "
              "tangent to it, and gets Tangent there"),
-        Bool(GENERAL, "FwVirtualSharpArcs", False,
+        Bool(GENERAL, "FwVirtualSharpArcs", True,
              "Virtual sharps between lines and arcs",
              "With a line and an arc, or two arcs, picked, Point adds a virtual sharp where they would meet if they "
              "ran on (the arcs round their circles), not only between two lines"),
-        Bool(GENERAL, "FwConstructionNeedsPick", False,
+        Bool(GENERAL, "FwConstructionNeedsPick", True,
              "Construction Geometry with nothing picked says what to do first",
              "Construction Geometry clicked in a sketch with nothing picked tells you to pick the entities first "
              "(it switched a hidden mode the sketch tools do not use, so nothing happened)"),
@@ -616,10 +661,49 @@ SW_SNAPS_ON = (
     "FwTangentSnapCurves", "FwThreePointArcTangent", "FwQuickParallelLevelLines",
     "FwAutoOffBareRectangle", "FwTangentArcAutomatic",   # SW GUI read 02 (G3/G5/G6, G10b)
     "FwAutoOffBareCenterPoint",   # autorel r1: SW GUI read 02 G5 (Center Rectangle, auto off: no centre relations)
+    "FwQuickSnapWhenSnapOff",     # SW GUI read 04 QS-2: a Quick Snap snaps with Enable snapping cleared
+    # SW GUI read 03 Q1: the 3D sketch Quick Snaps list
+    "FwQuickSnaps3DQuadrant", "FwQuickSnaps3DTanPerpPar", "FwQuickSnaps3DAngle", "FwQuickSnaps3DLength",
+    # 3D sketch points snap as 2D ones do: onto splines, arc midpoints and model edges. Off, Nearest, Midpoint,
+    # Point and Center Point in the 3D Quick Snaps list do nothing there
+    "FwSnap3DOnSpline", "FwSnap3DArcMidpoint", "FwQuickSnaps3DModel",
 )
-SW_GENERAL_ON = ("FwRelationsOneRow", "FwCenterRectOnDiagonals",
-                 "FwSlotAlignCenterline", "FwEllipseAxisEndCoincident",   # autorel r1: SW GUI read 02 G8/G25, G24
-                 "FwLineCloseKeepsTool", "FwFilletEqualChain")   # autorel r2: SW GUI read 03 T3, sw-snap-02 t15   # FwCenterRectOnDiagonals: SW GUI read 02 G23   # Sketch page rows that match SolidWorks, same rule
+SW_GENERAL_ON = (       # Sketch page rows that match SolidWorks, same rule
+    "FwRelationsOneRow",
+    "FwCenterRectOnDiagonals",      # SW GUI read 02 G23
+    "FwSlotAlignCenterline", "FwEllipseAxisEndCoincident",      # SW GUI read 02 G8/G25, G24
+    "FwLineCloseKeepsTool",         # SW GUI read 03 T3
+    "FwFilletEqualChain",           # sw-snap-02 t15, featcapr7 140 s04: Equal chain, the radius on the last fillet
+    "FwFilletConstrainedCorners",   # featcapr7 140 s01/s05: a plain corner keeps no point, a related one does
+    "FwNoCurvePerpendicular",       # SW GUI read 03 R1, 02 G13: no line-to-curve Perpendicular, center on the line
+    "FwPolygonEditPlaced",          # SW GUI read 03 P1
+    "FwPolygonSwRows",              # SW GUI read 02 G21, G21b
+    "FwSketchOverPart", "FwSketchLinesOnly",        # on-screen test against SolidWorks, 0.5.5 lesson 1 (F49, F61)
+    "FwPatternSwRows",              # Javelin 2023, How to Edit Sketch Patterns: one Patterned relation, Edit Pattern on it
+    "FwSlotSwRows",                 # SW GUI read 02 G8, G9, G25
+    "FwFilletSwRows",               # SW GUI read 02 G26, 03 F3
+    "FwOffsetEndsHidden",           # featcap-sk051c OF-1: an open offset adds no joining lines
+    "FwSolveMoveLeast",             # featcapr5 107, featcap-sk051c LP-1: a dimension edit keeps the start still
+    "FwTrimKeepCollinear",          # featcap-sktrim051 tm1-tm3: a line trimmed in its middle
+    "FwMirrorOnLineKept",           # featcap-skedit051 mo1/mo2
+    "FwCircularPatternRigid",       # featcap-skedit051-r2 CP-1: every copy Patterned to the seed
+    "FwLinearPatternRigid",         # the same for Linear Sketch Pattern
+    "FwPatternSplinePoints",        # the same for splines
+    "FwMoveKeepFollows",            # SW GUI read 04 MK-1
+    "FwArcMidpointRelation",        # SW GUI read 04 SP-1
+    # Smart Dimension help: Dimensions Between Concentric Circles, Locking Dimensions, Changing the Distance
+    # Measured (first and second arc condition), Fit Tolerances
+    "FwDimConcentricCircles", "FwDimRightClickLock", "FwDimSecondArcCondition", "FwDimFitTolerances",
+    # published descriptions of the tools, not read on screen: Trim Entities, Tangent Arcs, Combining Split Entities,
+    # Virtual Sharps, splines, Dynamic Mirror Entities, 3D sketch coordinate systems, Fully Define Sketch.
+    # FwJogLineDrag, FwRotateFollowPointer, FwRelationsModelFaces: no source found, off until a screen read
+    "FwTrimCornerArcs", "FwPowerTrimShiftExtend", "FwTangentArcCurveEnds",
+    "FwSplitPointDeleteJoins", "FwVirtualSharpArcs", "FwSplineAddControls", "FwSplineCurvatureControl",
+    "FwDynamicMirrorSymbols", "FwSketch3DCtrlClickPlane", "FwFullyDefineEllipses", "FwFullyDefineSplines",
+    "FwPatternDeletedInstances",    # off, Edit Pattern draws a deleted instance again
+    # no dead or misleading controls
+    "FwConstructionNeedsPick", "FwMalformedNotSolved",
+)
 
 
 def _sw_snaps_on():

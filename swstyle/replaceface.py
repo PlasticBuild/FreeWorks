@@ -25,8 +25,11 @@ import FreeCAD as App
 import FreeCADGui as Gui
 import Part
 
+from . import bodynames
+from . import ownframe
 from . import simplefeature as sf
 from .simplefeature import Field
+from .facemerge import tidy
 
 V = App.Vector
 COMMAND = "SWStyle_ReplaceFace"
@@ -126,12 +129,12 @@ def replace(body, face, surfaces):
     if keep is not None:
         result = result.fuse(face.copy().extrude(n * hi).common(keep))
     try:
-        result = result.removeSplitter()
+        result = tidy(result)
     except Exception as _fw_err:
         _fw_log("replaceface.py:130", _fw_err)
     if not result.Solids:
         raise RuntimeError("Nothing is left of the part")
-    return result.Solids[0] if len(result.Solids) == 1 else Part.makeCompound(result.Solids)
+    return result.Solids[0] if len(result.Solids) == 1 else bodynames.compound(result.Solids)
 
 
 def _away(shape, face):
@@ -211,7 +214,7 @@ def replace_surface(shape, face, surfaces):
     if len(shells) == 1:
         shell = shells[0]
         try:        # a wall and its carried-on piece are one face, as SolidWorks extends the face
-            merged = shell.removeSplitter()
+            merged = tidy(shell)
             if merged.isValid() and merged.ShapeType == "Shell" and abs(merged.Area - shell.Area) < 1e-6 * max(shell.Area, 1.0):
                 shell = merged
         except Exception as _fw_err:
@@ -232,7 +235,7 @@ def _compute_surface(obj, base):
     if not picked or not surfaces:
         return None, None
     source = picked[0][0]
-    result = Part.getShape(source)
+    result = ownframe.shape(source, obj)
     for o, face in picked:
         if o is not source:
             raise RuntimeError("Pick target faces of one surface body")
@@ -272,18 +275,30 @@ def _compute(obj, base):
     return result, None
 
 
+def taken_in(obj):
+    """The surface bodies the feature takes the place of: they are hidden (SolidWorks absorbs them)."""
+    found = [o for o, _ in sf.elements(obj, "Replacement")]
+    if obj.SWStyleKind == "ReplaceFaceSurface":
+        found += [o for o, _ in sf.elements(obj, "Targets")]     # the new body takes its place
+    return [o for o in found if o.getParentGeoFeatureGroup() is None]
+
+
 class Panel(sf.Panel):
     """The plain page; the check hides the replacement surface, which the part has taken in."""
 
+    def __init__(self, obj):
+        from . import surfacefeatures
+        super().__init__(obj)
+        surfacefeatures.begin(obj, taken_in(obj))       # an older file's feature; Cancel takes it back
+
+    def _fw_before_commit(self):
+        from . import surfacefeatures
+        surfacefeatures.take(self.obj, taken_in(self.obj))
+        return super()._fw_before_commit()
+
     def accept(self):
-        surfaces = [o for o, _ in sf.elements(self.obj, "Replacement")]
-        if getattr(self.obj, "SWStyleKind", "") == "ReplaceFaceSurface":
-            surfaces += [o for o, _ in sf.elements(self.obj, "Targets")]     # the new body takes its place
         if not super().accept():
             return False
-        for o in surfaces:
-            if o.ViewObject is not None and o.getParentGeoFeatureGroup() is None:
-                o.ViewObject.Visibility = False
         Gui.Selection.clearSelection()
         return True
 
@@ -297,6 +312,8 @@ SPEC = sf.Spec(
      Field("Replacement", "pick", "Replacement surface", what=("Face", ""), many=True,
            box="Replace Parameters", tip="The surface that takes their place: it must cover them")],
     _compute, panel=Panel)
+SPEC.hides = True
+SPEC.fields[1].fits = sf.surface_pick
 SPEC.whole_surfaces = ("Replacement",)     # a click on a surface body takes the body, as SolidWorks lists it
 
 # Replace Face on a surface body (SolidWorks runs it on surfaces too; look audit AJ3)
@@ -304,6 +321,7 @@ SURFACE_SPEC = sf.Spec(
     COMMAND, "Replace Face", "Replace Face", SPEC.tip, SPEC.icon, SPEC.pixmap, SPEC.fields, _compute_surface,
     panel=Panel, needs_body=False)
 SURFACE_SPEC.internal = "ReplaceFaceSurface"
+SURFACE_SPEC.hides = True
 SURFACE_SPEC.whole_surfaces = ("Replacement",)
 sf.SPECS["ReplaceFaceSurface"] = SURFACE_SPEC
 sf.SPECS[SPEC.internal] = SPEC

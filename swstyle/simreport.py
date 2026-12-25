@@ -519,7 +519,8 @@ def _shot(path, overlays=False):
                 QtWidgets.QApplication.processEvents()
                 if host.grab().save(path):
                     return os.path.basename(path)
-        Gui.ActiveDocument.ActiveView.saveImage(path, 1000, 640, "Current")
+        from . import viewpicture
+        viewpicture.save(Gui.ActiveDocument.ActiveView, path, 1000, 640, "Current")
         return os.path.basename(path)
     except Exception as _fw_err:
         _fw_log("simreport.py:shot", _fw_err)

@@ -6,7 +6,7 @@ The click puts the view where the preview shows it.
 Before this, the Auxiliary View PM showed nothing while the pointer moved (the Projected View PM already had its
 preview): the view appeared only at the click, and then jumped into line with its parent.
 
-Off by default until the PC check passes: Preferences parameter "AuxiliaryViewPreview" (Mod/FreeWorks/Drawings)
+On by default. Switch: Preferences parameter "AuxiliaryViewPreview" (Mod/FreeWorks/Drawings)
 = True.
 
 The preview is the outline of the view's box on the sheet (turned as the view will be unfolded), the same
@@ -34,7 +34,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -52,7 +52,7 @@ def placed_at(panel, p):
     if flip is not None and flip.isChecked():
         d, x = -d, -x
     turn, x = D.aux_turn(parent, panel.edge, d, x)
-    _pd, px, py = D.view_frame(parent)
+    _pd, px, py = D.shown_frame(parent)
     n = (d.dot(px), d.dot(py))
     L = math.hypot(n[0], n[1])
     if L < 1e-9:

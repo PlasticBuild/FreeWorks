@@ -410,6 +410,8 @@ def relation_text(s, k):
     if r.kind == "SymPlane":
         what = r.ref[1] if r.ref and r.ref[1] not in ("", "-") else ""
         return "Symmetric (%s)" % (_label(s.doc, r.ref[0]) + (" " + what if what else ""))
+    if r.kind == "AtRef" and r.ref and "#P" in r.ref[1]:
+        return "On Edge (%s of %s)" % (r.ref[1].split("#P")[0], _label(s.doc, r.ref[0]))
     if r.kind == "AtRef" and r.ref and "#Q" in r.ref[1]:
         return "Coincident (quadrant of %s of %s)" % (r.ref[1].split("#Q")[0], _label(s.doc, r.ref[0]))
     if r.kind == "AtRef" and r.ref and r.ref[1].endswith("#Mid"):
@@ -443,12 +445,20 @@ def _command_icon_pm(name):
 
 
 def _spin(parent, value, lo=-1e7, hi=1e7, angle=False):
+    """A size field: it keeps the size it was given, shows the document's decimals, and a length is shown and typed in
+    the document's unit (value() is in mm). A field of two decimals changed a size nobody had touched: 12.3457 became
+    12.35 when the field was left, and a typed 20.074 became 20.07."""
+    from . import pmlength
     w = QtWidgets.QDoubleSpinBox(parent)
-    w.setDecimals(2)
+    w.setDecimals(8)
     w.setRange(lo, 180.0 if angle and hi == 1e7 else hi)
     w.setSuffix("\u00b0" if angle else " mm")
     w.setKeyboardTracking(False)
     w.setValue(float(value))
+    try:
+        (pmlength.convert_angle if angle else pmlength.convert)(w)
+    except Exception as _fw_err:
+        _fw_log("sketch3dpm.py:size field", _fw_err)
     return w
 
 
@@ -1809,18 +1819,26 @@ def make_properties_page(session):
                 QtCore.QTimer.singleShot(0, lambda: self.s.reset_handles(e, [no - 1], name="Tangent Driving"))
 
         def _length_typed(self):
+            from . import sketch3d as K
             e = self.items[0][1]
+            if abs(self.length.value() - K.measured_length(self.s.pts, self.s.ents, e)) < 1e-7:
+                return              # the field was only left
             why = self.s.set_length(e, self.length.value())
             if why:
                 self.show_note(why, warning=True)
 
         def _radius_typed(self):
             e = self.items[0][1]
+            c, a = (self.s.pts[i] for i in self.s.ents[e].points[:2])
+            if abs(self.radius.value() - sum((a[k] - c[k]) ** 2 for k in range(3)) ** 0.5) < 1e-7:
+                return
             why = self.s.set_radius(e, self.radius.value())
             if why:
                 self.show_note(why, warning=True)
 
         def _value_typed(self):
+            if abs(self.value.value() - self.s.rels[self.items[0][1]].values[0]) < 1e-7:
+                return
             why = self.s.set_dimension(self.items[0][1], self.value.value())
             if why:
                 self.show_note(why, warning=True)
@@ -1972,14 +1990,14 @@ def model_addable(s, items, model):
     if not pts:
         return []
     if K.is_plane_pick(obj, sub):
-        out = [("OnPlane", "On Plane", [K.model_relation(s.doc, "OnPlane", p, obj.Name, sub or "-") for p in pts])]
-        pl = K.plane_of(s.doc, obj.Name, sub or "-")
+        out = [("OnPlane", "On Plane", [K.model_relation(s.obj, "OnPlane", p, obj.Name, sub or "-") for p in pts])]
+        pl = K.plane_of(s.obj, obj.Name, sub or "-")
         ref = (obj.Name, sub or "-")
         ents = [s.ents[i] for k, i in items if k == "E"]
         if pl is not None and len(items) == 1 and ents and ents[0].kind == "L":
             a, b = ents[0].points[:2]
             base, n = pl
-            x, y = plane_axes(s.doc, obj.Name, sub or "-", n)
+            x, y = plane_axes(s.obj, obj.Name, sub or "-", n)
             out += [("Parallel", "Parallel", S.Relation("PlaneParallel", [a, b], list(base) + list(n), ref)),
                     ("PlaneNormal", "Normal", S.Relation("PlaneNormal", [a, b], list(base) + list(n), ref)),
                     ("ParallelYZ", "Parallel YZ", S.Relation("ParallelYZ", [a, b], list(base) + list(n) + list(x), ref)),
@@ -1988,12 +2006,12 @@ def model_addable(s, items, model):
             out.append(("Symmetric", "Symmetric", S.Relation("SymPlane", pts, list(pl[0]) + list(pl[1]), ref)))
         return out
     if sub.startswith("Face"):
-        return [("OnSurface", "On Surface", [K.model_relation(s.doc, "OnSurface", p, obj.Name, sub) for p in pts])]
+        return [("OnSurface", "On Surface", [K.model_relation(s.obj, "OnSurface", p, obj.Name, sub) for p in pts])]
     if sub.startswith("Edge"):
-        return [("Coincident", "Coincident", [K.model_relation(s.doc, "OnEdge", p, obj.Name, sub) for p in pts])]
+        return [("Coincident", "Coincident", [K.model_relation(s.obj, "OnEdge", p, obj.Name, sub) for p in pts])]
     if sub.startswith("Vertex") and len(pts) == 1:
         try:
-            v = obj.Shape.getElement(sub).Point
+            v = s.shape_of(obj).getElement(sub).Point
         except Exception:
             return []
         return [("Coincident", "Coincident", [S.Relation("AtRef", [pts[0]], [v.x, v.y, v.z], (obj.Name, sub))])]
@@ -2029,25 +2047,9 @@ def spline_tangent(s, sp, other):
     return None
 
 
-def plane_axes(doc, name, element, n):
-    """(x, y) of a datum plane (its own X and Y) or a flat face (two axes at right angles in it)."""
-    o = doc.getObject(name)
-    try:
-        if element in ("", "-"):
-            pl = o.getGlobalPlacement() if hasattr(o, "getGlobalPlacement") else o.Placement
-            x, y = pl.Rotation.multVec(App.Vector(1, 0, 0)), pl.Rotation.multVec(App.Vector(0, 1, 0))
-            return (x.x, x.y, x.z), (y.x, y.y, y.z)
-    except Exception as _fw_err:
-        _fw_log("sketch3dpm.py:2046", _fw_err)
+def plane_axes(where, name, element, n):
     from . import sketch3d as K
-    cand = [a for a in ((1, 0, 0), (0, 1, 0), (0, 0, 1)) if abs(K._dot(a, n)) < 1e-9]
-    if len(cand) >= 2:
-        return cand[0], cand[1]
-    seed = (1, 0, 0) if abs(n[0]) < 0.9 else (0, 1, 0)
-    u = K._sub(seed, K._mul(n, K._dot(seed, n)))
-    u = K._mul(u, 1.0 / K._len(u))
-    v = (n[1] * u[2] - n[2] * u[1], n[2] * u[0] - n[0] * u[2], n[0] * u[1] - n[1] * u[0])
-    return u, v
+    return K._plane_axes(where, name, element, n)
 
 
 class _FixAll:
@@ -2125,7 +2127,8 @@ class ModifyBox(QtWidgets.QFrame):
     def apply(self):
         try:
             self.edit.interpretText()
-            if self.k < len(self.s.rels) and self.s.rels[self.k].kind in S.DIMENSIONS:
+            if self.k < len(self.s.rels) and self.s.rels[self.k].kind in S.DIMENSIONS and \
+                    abs(self.edit.value() - self.s.rels[self.k].values[0]) >= 1e-7:
                 why = self.s.set_dimension(self.k, self.edit.value())
                 if why:
                     self.s.status(why)

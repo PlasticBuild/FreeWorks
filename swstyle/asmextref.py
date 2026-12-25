@@ -43,7 +43,7 @@ def _part_of(comp):
     try:
         from . import asmfeature
         if asmfeature.is_body(target):
-            target = asmfeature.source(target) or target
+            target = asmfeature.in_file(target) or target
     except Exception:
         pass
     return target
@@ -453,6 +453,7 @@ def in_context_items(sketch, obj, name, detach=True):
     target = obj.getLinkedObject(True) if obj.TypeId == "App::Link" else obj
     binder = body.newObject("PartDesign::SubShapeBinder", "Binder")
     binder.Support = [(target, [name])]
+    binder.MakeFace = False     # else a circle, or any closed outline, among the edges becomes a face and the others go
     binder.Relative = True      # an edge or face: placed by follow_binders (not relative it lands off on a tilted part)
     _own_context(binder)
     binder.Label = "Reference (%s)" % obj.Label
@@ -763,7 +764,9 @@ def _holder(asm, binder, body):
     if want:
         got = asm.Document.getObject(want)
         if got is not None and got in comps:
-            return got
+            from . import asmcfginst
+            if body in (_part_of(got), got.getLinkedObject(True), asmcfginst.source(got)):
+                return got      # (else its name was given again, to the subassembly it went into)
     holder = next((c for c in comps if c.getLinkedObject(True) is body or _part_of(c) is body
                    or getattr(c, "LinkedObject", None) is body), None)
     if holder is not None and not want:
@@ -913,7 +916,8 @@ def _dropped(sk):
     if any(str(s).startswith("?") for _, subs in refs for s in subs):
         return True
     try:
-        return len(sk.ExternalGeo) > 2 + sum(len(subs) for _, subs in refs)
+        from .fwsketch import references
+        return any(owner.link is None for owner in references.owners(sk))
     except Exception as _fw_err:
         _fw_log("asmextref.py:536", _fw_err)
         return False
@@ -1253,6 +1257,58 @@ def _binds_elements(binder):
         return False
 
 
+_FOLLOWS = {}       # {(Uid of the part's file, a reference's ID): (Uid of the assembly's file, ID of the component it is on)}
+
+
+def _there(other, holder):
+    """Where a reference on other stands in holder's part."""
+    own = getattr(_part_of(other), "Placement", App.Placement())
+    return holder.Placement.inverse().multiply(other.Placement).multiply(own.inverse())
+
+
+def _in_a_subassembly(comps, files):
+    """A part of one of files is a component of a subassembly among comps, or of one in it."""
+    from . import asmcfginst
+    for sub in comps:
+        if ac.is_subassembly(sub):
+            inside = ac.sub_components(sub)
+            if any(getattr(asmcfginst.source(c), "Document", None) in files for c in inside) or _in_a_subassembly(inside, files):
+                return True
+    return False
+
+
+def _another_context(binder, asm, other, holder):
+    """The reference was made in another assembly, and other only has the name there that the referenced component has in
+    that one: in a subassembly saved to a file of its own, the sketch on it jumped. It stays where it is."""
+    was, path = _norm(getattr(binder, "FwContext", "")), _norm(asm.Document.FileName)
+    if was and path and was != path and path not in RENAMED.get(was, ()):
+        folder, name = os.path.split(path)
+        # (another name in another folder: a copy of the project, unless the one it was made in is open)
+        if name != os.path.basename(was) and (any(_norm(d.FileName) == was for d in App.listDocuments().values())
+                                              or folder == os.path.dirname(was) and os.path.exists(was)):
+            return True
+    if other is holder:
+        return True
+    from . import asmcfginst
+    parts = _part_of(other), other.getLinkedObject(True), asmcfginst.source(other)
+    files = {part.Document for part in parts if part is not None}
+    bound = {part.Document for part, _subs in binder.Support or [] if part is not None}
+    key, now = (binder.Document.Uid, binder.ID), (asm.Document.Uid, other.ID)
+    if not bound or bound & files:
+        _FOLLOWS[key] = now
+        return False
+    # The component of that name is of another part: made virtual or independent, or replaced, it goes on being followed;
+    # another component that was given the name isn't.
+    known = _FOLLOWS.get(key)
+    if known is not None and known[0] == now[0]:
+        return known[1] != now[1]
+    if ac.is_subassembly(other) or _in_a_subassembly(ac.components(asm), bound) \
+            or not binder.Placement.isSame(_there(other, holder), 1e-6):
+        return True
+    _FOLLOWS[key] = now         # (opened like that: it stands where the component is)
+    return False
+
+
 def follow_binders(asm):
     """In-context references made by Convert Entities: each placed, in its part, where the
     assembly has the other component now."""
@@ -1275,11 +1331,9 @@ def follow_binders(asm):
         other = doc.getObject(name)
         body = b.getParentGeoFeatureGroup()
         holder = _holder(asm, b, body)
-        if other is None or holder is None:
+        if other is None or holder is None or _another_context(b, asm, other, holder):
             continue
-        target = _part_of(other)
-        own = getattr(target, "Placement", App.Placement())
-        want = holder.Placement.inverse().multiply(other.Placement).multiply(own.inverse())
+        want = _there(other, holder)
         if not b.Relative and _binds_elements(b):
             b.Relative = True       # made before: a face or edge bound not relative sat off on a moved or tilted part
         _own_context(b)

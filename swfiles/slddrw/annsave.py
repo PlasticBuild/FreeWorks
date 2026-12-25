@@ -22,21 +22,39 @@ own saves, annladder050-r5).
 import json
 
 TOL = 1e-6  # view units (mm), for cosmetic edge end points
+NEAR = 0.02     # mm on the sheet: opened from a FreeCAD file again, center marks are put on their circles anew, and TechDraw
+#                 finds the middle of a view, which everything in it is measured from, only to about 0.006 mm
 
 
 def _edges(view):
-    """Cosmetic edges of a view as ((x1, y1), (x2, y2)). Matched by geometry, not by tag: TechDraw gives cosmetic
-    edges new tags when the FreeCAD document is saved and reopened."""
+    """Cosmetic edges of a view as ((x1, y1), (x2, y2)), of a circle or an arc the ends of its level diameter. Matched by
+    geometry, not by tag: TechDraw gives cosmetic edges new tags when the FreeCAD document is saved and reopened."""
     try:
-        return [((e.Start.x, e.Start.y), (e.End.x, e.End.y)) for e in view.CosmeticEdges]
+        edges, out, drawn = list(view.CosmeticEdges), [], None
+        for e in edges:
+            try:
+                radius = e.Radius
+            except Exception:       # a line has none
+                out.append(((e.Start.x, e.Start.y), (e.End.x, e.End.y)))
+                continue
+            if drawn is None:
+                from swstyle import cosmeticsafe
+                drawn = cosmeticsafe.names(view)
+            c, name = e.Center, drawn.get(e.Tag, "")
+            if name.startswith("Edge"):         # after reopening, Center has y the other way round, though it is drawn right
+                c = cosmeticsafe.flat(view, view.getEdgeByIndex(int(name[4:])).Curve.Center)
+            out.append(((c.x - radius, c.y), (c.x + radius, c.y)))
+        return out
     except Exception:
         return []
 
 
-def _same(edge, ends):
+def _same(edge, ends, tol=TOL):
     a, b = edge
     p, q = [tuple(e) for e in ends]
-    near = lambda u, v: abs(u[0] - v[0]) <= TOL and abs(u[1] - v[1]) <= TOL  # noqa: E731
+    near = lambda u, v: abs(u[0] - v[0]) <= tol and abs(u[1] - v[1]) <= tol  # noqa: E731
+    if p == q:      # a circle in a FreeCAD file from before 0.5.5: only its middle was noted
+        a = b = ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)
     return (near(a, p) and near(b, q)) or (near(a, q) and near(b, p))
 
 
@@ -106,6 +124,32 @@ def carry_list(layout, edits):
     return {name: (dx, dy) for name, (dx, dy) in (edits.get("carry") or {}).items()}
 
 
+def _points(view):
+    """Cosmetic points of a view as (x, y)."""
+    try:
+        return [(p.Point.x, p.Point.y) for p in view.CosmeticVertexes]
+    except Exception:
+        return []
+
+
+def record(doc, layout):
+    """The lines and points the drawing's own sketches and dimensions gave a view as it opened: v["lines_shown"] (without
+    the center marks', which are layout["center_marks"]) and v["points_shown"]. They are no edits on Save As."""
+    marks = {}
+    for cm in layout.get("center_marks", []):
+        marks.setdefault(cm.get("object"), []).extend(cm.get("ends") or [])
+    for v in layout.get("views", []):
+        view = doc.getObject(v.get("object") or "")
+        if view is None:
+            continue
+        lines = [e for e in _edges(view) if not any(_same(e, arm) for arm in marks.get(view.Name, []))]
+        points = _points(view)
+        if lines:
+            v["lines_shown"] = lines
+        if points:
+            v["points_shown"] = points
+
+
 def refusals(doc, layout, native_deletes=None, native_symbols=None, note_edits=None):
     """Plain sentences for every annotation change Save As cannot write yet (empty list = nothing refused).
     native_deletes: a list that takes the names of whole deleted center marks (and, with centerlines.delete_on(),
@@ -123,15 +167,26 @@ def refusals(doc, layout, native_deletes=None, native_symbols=None, note_edits=N
         view = doc.getObject(cm.get("object") or "")
         if view is not None and cm.get("ends"):
             marks.setdefault(view.Name, []).append(cm)
+    opened = {v["name"]: v for v in layout.get("views", [])}
     for name, view in views.items():
         if view is None:
             continue
         left = _edges(view)
+        tol = NEAR / (float(getattr(view, "Scale", 1) or 1))
         broken = []
+        gone = 0
+        for line in opened[name].get("lines_shown") or ():
+            i = next((k for k, e in enumerate(left) if _same(e, line, tol)), None)
+            if i is None:
+                gone += 1
+            else:
+                left.pop(i)
+        if gone:
+            out.append("%d line(s) drawn in %s were moved or deleted (not saved yet)" % (gone, name))
         for cm in marks.get(view.Name, []):
             hits = []
             for arm in cm["ends"]:
-                i = next((k for k, e in enumerate(left) if _same(e, arm)), None)
+                i = next((k for k, e in enumerate(left) if _same(e, arm, tol)), None)
                 if i is not None:
                     hits.append(left.pop(i))
             if len(hits) < len(cm["ends"]):
@@ -155,7 +210,8 @@ def refusals(doc, layout, native_deletes=None, native_symbols=None, note_edits=N
         out += _center_line_changes(view, name, [c for c in layout.get("center_lines", [])
                                                   if c.get("object") == view.Name and (c.get("tag") or c.get("edges_shown"))],
                                     native_deletes)
-        if list(getattr(view, "CosmeticVertexes", []) or []):
+        points = opened[name].get("points_shown") or ()
+        if any(not any(abs(x - p[0]) <= tol and abs(y - p[1]) <= tol for p in points) for x, y in _points(view)):
             out.append("cosmetic points were added to %s" % name)
     for a in layout.get("symbols", []) + layout.get("tables", []):
         if not a.get("object"):
@@ -187,6 +243,9 @@ def refusals(doc, layout, native_deletes=None, native_symbols=None, note_edits=N
             if a["kind"] == "revision" and revrowadd.add_on():
                 # texts typed in the row just below a revision table: a new revision row (revrowadd.py, its switch)
                 changed += [addr for addr in _row_below(a["cell_texts"]) if text(addr)]
+            beside = sorted(set(sheet.getNonEmptyCells()) - set(a["cell_texts"]) - set(changed))
+            if beside:
+                out.append("text was typed beside %s %s in cell %s" % (what, a["name"], ", ".join(beside)))
             if changed and native_symbols is not None and celledit.enabled():
                 native_symbols.setdefault("cells", []).append(
                     (a["kind"], a["name"], dict(a["cell_texts"]), {addr: text(addr) for addr in changed}))
@@ -218,7 +277,9 @@ def refusals(doc, layout, native_deletes=None, native_symbols=None, note_edits=N
         moved_view = rescaled = False
         vdx = vdy = 0.0
         if v is not None and view is not None and v.get("position") and v.get("scale"):
-            vdx, vdy = view.X.Value - v["position"][0] * 1000, view.Y.Value - v["position"][1] * 1000
+            from .fcbridge import _own_xy       # (a view can stand beside its stored point: where it was put, not moved)
+            now = _own_xy(view, v)
+            vdx, vdy = (now[0] - v["position"][0]) * 1000, (now[1] - v["position"][1]) * 1000
             moved_view = abs(vdx) > 1e-6 or abs(vdy) > 1e-6
             rescaled = abs(view.Scale - v["scale"]) > 1e-12
         carried = _carry_on() and native_symbols is not None and moved_view and not rescaled \
@@ -230,8 +291,7 @@ def refusals(doc, layout, native_deletes=None, native_symbols=None, note_edits=N
         carry_d = (vdx, vdy) if carried and a["kind"] != "balloon" else (0.0, 0.0)
         # in metres as SOLIDWORKS adds it: the view's new place less its old one (ann-witness-09, to the last bit
         # for most points)
-        carry_m = (view.X.Value / 1000 - v["position"][0], view.Y.Value / 1000 - v["position"][1]) \
-            if carried else (0.0, 0.0)
+        carry_m = (now[0] - v["position"][0], now[1] - v["position"][1]) if carried else (0.0, 0.0)
         if a.get("xy") and (abs(obj.X.Value - sx - a["xy"][0] - carry_d[0]) > 1e-6
                             or abs(obj.Y.Value - sy - a["xy"][1] - carry_d[1]) > 1e-6):
             if native_symbols is not None and a["kind"] in NATIVE_MOVE and a.get("position") and (
@@ -258,10 +318,13 @@ def refusals(doc, layout, native_deletes=None, native_symbols=None, note_edits=N
         elif moved_view or rescaled:
             out.append("view %s was moved or rescaled and it carries %s %s (moving symbols with their view is "
                        "not saved yet)" % (a["view"], what, a["name"]))
+    from . import cutlines
+    out += cutlines.refusals(doc, layout)
     for n in layout.get("notes", []):
-        if n.get("leader") and doc.getObject(n["leader"]) is None and doc.getObject(n.get("object") or "") is not None:
+        gone = [doc.getObject(name) is None for name in [n.get("leader")] + (n.get("leaders_too") or []) if name]
+        if any(gone) and doc.getObject(n.get("object") or "") is not None:
             from . import notefmt
-            if notefmt.ENABLED and note_edits is not None and n.get("text"):
+            if notefmt.ENABLED and note_edits is not None and n.get("text") and all(gone):
                 note_edits.setdefault(n["text"], {})["leader_off"] = True
             else:
                 out.append("the leader of note %r was deleted (not saved yet)" % (n.get("text") or "")[:20])

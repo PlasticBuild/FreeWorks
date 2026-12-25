@@ -16,6 +16,8 @@ history). When the face or edge was deleted (the hole taken away), the mate is n
 look-alike (another hole's bore): it keeps the lost reference, errors, and waits for a new pick or
 Auto Repair, as in SolidWorks."""
 
+import re
+
 _FW_SEEN = set()
 
 
@@ -63,7 +65,20 @@ def keep(asm):
     Returns the number moved."""
     if _pr() is None or asm is None:
         return 0
-    return sum(keep_joint(j) for j in list(ac.joint_items(asm)))
+    from . import asmtrail
+    n = 0
+    for j in list(ac.joint_items(asm)):
+        if (j.Document.Name, j.Name) in _PENDING and not _learn_restored(j):
+            continue                # (0.5.5) not known yet what its file says it was on
+        n += keep_joint(j)
+        if asmtrail.is_new(j):
+            asmtrail.store(j)       # (0.5.5) with the pick, in its undo step: Undo brings the old record back too
+            from . import asmfeature
+            asmfeature.store_picks(j)
+    return n
+
+
+_CUT_MARK = re.compile(r";:M;CUT(;:H-?[0-9a-fA-F]+):7(?=,)")
 
 
 def _lr():
@@ -79,6 +94,18 @@ _GONE = {}          # (F12b) same keys -> (copy info, part document name, subs a
 _SUBS = {}          # (F12 r3) same keys -> the reference's sub-names as last learned (put back when the copy returns)
 _PENDING = set()    # (F12 r3) (document, joint) restored from a file and not learned yet
 _setting = []       # (F12 r3) asmpersist itself is writing a reference
+
+
+def _same(lr, old, shape, sub, target):
+    """lostrefs.same, for a mate on a part an assembly cut goes through: the cut alone puts ";:M;CUT" into the name of
+    every face it touches, before the feature the face was born from. A face the cut newly touches, or no longer
+    touches, is still that face."""
+    verdict = lr.same(old, shape, sub)
+    if verdict is False and hasattr(target, "FwAsmCutBody"):
+        was, now = (lr.birth(_CUT_MARK.sub(r"\1", x or "", count=1)) for x in (old, lr.mapped(shape, sub)))
+        if was is not None and was == now and was not in lr._gone_at:
+            return True
+    return verdict
 
 
 def _learn_map(key, shape, name, subs=None, owner=None, digits=True):
@@ -99,7 +126,9 @@ _NODEFER = []
 def _learn_digits(key, shape, subs, owner):
     pr = _pr()
     try:
-        recs = [pr.copy_digits(owner, shape, pr._short(str(x).lstrip("?")), {}) if hasattr(pr, "copy_digits") else None
+        from . import asmtrail
+        cache = asmtrail._cache(owner)      # the same for all mates on the part, until it changes
+        recs = [pr.copy_digits(owner, shape, pr._short(str(x).lstrip("?")), cache) if hasattr(pr, "copy_digits") else None
                 for x in subs]
     except Exception:
         recs = []
@@ -168,14 +197,26 @@ def _set_followed(j, prop, comp, key, shape, target, g, h, new, why):
         bname = pr._short(new[-1] if len(new) > 1 else new[0])
         _MEMO[key] = (g, h, pr.signature(shape, bname), bname)
         _learn_map(key, shape, bname, list(new), target, digits=False)      # the digits stay the picked copy's
-        g0 = _GONE.pop(key, None)
-        _BACKTO.pop(key, None)
-        if g0 is not None and _lr() is not None:
-            _lr().back(g0[0][3], g0[1])
+        from . import asmtrail
+        asmtrail.relearn(key)
+        came_back(key)
         return 1
     except Exception as error:
         App.Console.PrintLog("FreeCAD: mate reference %s: %s\n" % (j.Label, error))
         return 0
+
+
+def tables():
+    """What the rules here know of a pick."""
+    return _MEMO, _MAPS, _COPIES, _SUBS, _CIDX, _REMOVED, _BACKTO, _GONE
+
+
+def came_back(key):
+    """The pattern copy the mate was on is there again."""
+    g0 = _GONE.pop(key, None)
+    _BACKTO.pop(key, None)
+    if g0 is not None and _lr() is not None:
+        _lr().back(g0[0][3], g0[1])
 
 
 def _learn_copy(key, shape, name, owner=None):
@@ -191,6 +232,12 @@ def _learn_copy(key, shape, name, owner=None):
 
 def _refuse(j, prop, comp, name, lost, cand, why_shape, key):
     """Not the same element: the mate keeps the lost reference (errors, as SolidWorks)."""
+    from . import asmtrail
+    if asmtrail._is_cut(j, prop):
+        # what is known here can be of the shape before the cut (Redo): the pick kept with the cut tells
+        from . import asmfeature
+        if asmfeature.bring_back(j, prop):
+            return 1
     lr = _lr()
     if lr is not None:
         lr.refuse("asmpersist", j.Label, prop, name, cand, why_shape)
@@ -212,7 +259,12 @@ def keep_joint(j, force=False):
     pr = _pr()
     if pr is None:
         return 0
-    from . import asmgen
+    from . import asmgen, asmtrail
+    if _any_undoing():
+        return 0                    # (0.5.5) half undone, names and shapes of two states: asmtrail.undone, undo_done
+    if any(o.TypeId == "Assembly::AssemblyLink" for g in j.InList if g.TypeId == "Assembly::JointGroup" for o in g.InList):
+        return 0                    # a flexible subassembly's copy of a mate: it has the picks of the mate in the file (asmcore)
+    asmtrail.put_back(j)
     n = 0
     doc = j.Document
     for prop in ("Reference1", "Reference2"):
@@ -238,14 +290,39 @@ def keep_joint(j, force=False):
                 continue
             if repaired is None:
                 continue  # The original patterned cell is gone. Do not pick a nearby hole.
+        if lost and asmtrail._is_cut(j, prop):
+            from . import asmfeature
+            back = asmfeature.bring_back(j, prop)
+            if back is not None:
+                n += back           # False: a cut of the assembly has taken it away, it waits for that cut to go
+                continue
+        key = (doc.Name, j.Name, prop)
+        if key in _REMOVED and not lost:
+            _REMOVED.pop(key, None)
+        if key in _REMOVED and lost:
+            target, shape = _part_shape(comp)
+            if shape is not None:
+                if getattr(target.Document, "Recomputing", False) and not _NODEFER:
+                    _DEFER.setdefault(target.Document.Name, set()).add((doc.Name, j.Name))
+                else:
+                    try:
+                        n += _restore_removed(j, int(prop[-1]) - 1, key, comp, shape, target, asmgen.gen(target.Document))
+                    except Exception as error:
+                        _fw_log("asmpersist.py:removed return", error)
+            continue
+        told = asmtrail.follow(j, prop)     # (0.5.5 reliable edits) by what the picked element is, where that tells
+        if told is not None:
+            n += told
+            continue
+        if len(set(subs)) > 1 and not hasattr(j, "JointType"):
+            continue            # a path of several edges: the rules below know one element
         if "." in name or name[:4] not in ("Face", "Edge", "Vert"):
             continue        # a path into a subassembly: FreeCAD follows it by name
         target = getattr(comp, "LinkedObject", None)
         if target is None:
             continue
-        key = (doc.Name, j.Name, prop)
         memo = _MEMO.get(key)
-        g = asmgen.gen(target.Document)
+        g = asmtrail._state(target)     # -1 while the part rebuilds: looked at again when it is through
         if not force and not lost and memo is not None and g >= 0 and memo[0] == g and memo[3] == name:
             continue        # the part did not change since
         target, shape = _part_shape(comp)
@@ -264,7 +341,14 @@ def keep_joint(j, force=False):
         if key in _CIDX and (memo is not None or key in _GONE):
             # (0.5.5) a pattern count changed: the mate stays on its copy (copy digits, as SOLIDWORKS); gone -> the
             # older rules refuse it (missing, visible)
-            fol = _digits_follow(_CIDX[key], _SUBS.get(key) or subs, shape, target, force=key in _GONE)
+            # Returning to the saved grid also returns to the saved counts.
+            # A rebuilt part can still have renamed the mate onto a different
+            # row. Check the saved instance before learning the renamed pick.
+            renamed = (memo is not None and memo[1] != h and key in _SUBS and _SUBS[key] != subs
+                       and any(isinstance(rec, (tuple, list)) and len(rec) >= 7
+                               and isinstance(rec[2], (tuple, list)) and len(rec[2]) > 1
+                               for rec in _CIDX[key]))
+            fol = _digits_follow(_CIDX[key], _SUBS.get(key) or subs, shape, target, force=key in _GONE or renamed)
             if fol not in (None, "gone"):
                 n += _set_followed(j, prop, comp, key, shape, target, g, h, fol, "")
                 continue
@@ -387,7 +471,7 @@ def keep_joint(j, force=False):
                 continue
         s = pr.score(memo[2], now) if now is not None else None
         old_map = _MAPS.get(key)
-        if lr is not None and now is not None and lr.same(old_map, shape, name) is False:
+        if lr is not None and now is not None and _same(lr, old_map, shape, name, target) is False:
             s = None            # 1096: the number now names another element, however alike
         agreed = s is not None and s <= pr.AGREE
         if agreed:
@@ -402,13 +486,13 @@ def keep_joint(j, force=False):
         else:
             new = pr.find(shape, memo[2])
         # (a part without element history: only the element still at the pick's place and size counts)
-        if new and lr is not None and not lr.allow(old_map, shape, new, agreed and new == name,
-                                                   "asmpersist", j.Label, prop, name):
+        if new and lr is not None and not _same(lr, old_map, shape, new, target) and not lr.allow(
+                old_map, shape, new, agreed and new == name, "asmpersist", j.Label, prop, name):
             # 1096: not the same element (or no history to prove it): never a look-alike
             n += _refuse(j, prop, comp, name, lost, new, "another element", key)
             continue
         if new is None and not lost and now is not None and lr is not None \
-                and lr.same(old_map, shape, name) is False:
+                and _same(lr, old_map, shape, name, target) is False:
             n += _refuse(j, prop, comp, name, lost, name, "another element under the same number", key)
             continue
         if new and (new != name or lost):
@@ -426,6 +510,8 @@ def keep_joint(j, force=False):
             except Exception as error:
                 App.Console.PrintLog("FreeCAD: mate reference %s: %s\n" % (j.Label, error))
         _MEMO[key] = (g, h, memo[2], name)     # no clear match: keep looking for the old one
+    n += asmtrail.follow_others(j)
+    asmtrail.remember(j)
     if n:
         try:
             # FreeCAD may have run the mate on the lost name already ("Broken link in"): run
@@ -454,7 +540,19 @@ class _Watch:
         else:
             self._native_grids.discard(doc.Name)
 
+    def slotBeforeRecomputeDocument(self, doc):
+        try:
+            from . import asmrebuild
+            asmrebuild.starts(doc)
+        except Exception as _fw_err:
+            _fw_log("asmpersist.py:rebuild starts", _fw_err)
+
     def slotRecomputedDocument(self, doc):
+        try:
+            from . import asmrebuild
+            asmrebuild.ended(doc)
+        except Exception as _fw_err:
+            _fw_log("asmpersist.py:rebuild ended", _fw_err)
         for dname, jname in sorted(_DEFER.pop(doc.Name, ())):
             try:
                 jd = App.getDocument(dname) if dname in App.listDocuments() else None
@@ -471,27 +569,67 @@ class _Watch:
             _schedule_pending()     # (F12 r4, G4) joints still waiting to be learned after a load
 
     def slotStartSaveDocument(self, doc, path):
+        from . import asmhold, asmtrail
+        for store in (_store_copy_counts, asmtrail.store_all, asmhold.store):
+            try:
+                store(doc)
+            except Exception as _fw_err:
+                _fw_log("asmpersist.py:%s" % store.__name__, _fw_err)
+
+    def slotUndoDocument(self, doc):
         try:
-            _store_copy_counts(doc)
+            from . import asmtrail
+            asmtrail.undo_done(doc)
         except Exception as _fw_err:
-            _fw_log("asmpersist.py:store_copy_counts", _fw_err)
+            _fw_log("asmpersist.py:undo", _fw_err)
+
+    slotRedoDocument = slotAbortTransaction = slotUndoDocument
+
+    def slotDeletedObject(self, obj):
+        try:
+            from . import asmdatumpick
+            asmdatumpick.deleting(obj)      # (0.5.5) a plane, axis or point that a mate is on
+        except Exception as _fw_err:
+            _fw_log("asmpersist.py:deleted", _fw_err)
 
     def slotDeletedDocument(self, doc):
+        from . import asmhold, asmrebuild, asmtrail
+        asmtrail.forget(doc=doc)
+        asmhold.forget(doc)
+        asmrebuild.forget(doc)
         self._native_grids.discard(doc.Name)
+        for key, (_, _, part_name) in list(_REMOVED.items()):
+            if key[0] == doc.Name or part_name == doc.Name:
+                _REMOVED.pop(key, None)
         # (F12b, H1) copy marks of a closed assembly or part must not reach a later document of that name
-        for k in [k for k in _COPIES if k[0] == doc.Name]:
-            _COPIES.pop(k, None)
-        for k in [k for k in _CIDX if k[0] == doc.Name]:
-            _CIDX.pop(k, None)
+        for table in (_MEMO, _MAPS, _SUBS, _COPIES, _CIDX, _BACKTO):
+            for key in [k for k in table if k[0] == doc.Name]:
+                table.pop(key, None)
+        _PENDING.difference_update([k for k in _PENDING if k[0] == doc.Name])
         _DEFER.pop(doc.Name, None)
+        for waiting in _DEFER.values():
+            waiting.difference_update([k for k in waiting if k[0] == doc.Name])
         for k in [k for k, g in _GONE.items() if k[0] == doc.Name or g[1] == doc.Name]:
             g = _GONE.pop(k)
             if _lr() is not None:
                 _lr().back(g[0][3], g[1])
 
+    def slotRecomputedObject(self, obj):
+        if ac.is_subassembly(obj):
+            try:
+                ac.names_from_here(obj)
+            except Exception as err:
+                _fw_log("asmpersist.py:names in a flexible subassembly", err)
+
     def slotChangedObject(self, obj, prop):
         if prop in ("Reference1", "Reference2") and hasattr(obj, "JointType"):
             _learn_on_set(obj, prop)
+        elif prop.startswith(("Fw", "CamPath", "Reference")) and hasattr(obj, "Reference1"):
+            from . import asmtrail
+            if prop in asmtrail.LINKS or prop in asmtrail.TEXTS or prop in ("Reference1", "Reference2"):
+                asmtrail.changed(obj, prop)     # (0.5.5) the picks a mate keeps besides FreeCAD's joint's own two
+            elif prop == asmtrail.PROP:
+                asmtrail.text_back(obj)
         if prop == "Reference1" and hasattr(obj, "FwNativeMateSupport"):
             from . import asmgen
             from swfiles.native_assembly_mate_restore import detach_grid_pick
@@ -503,7 +641,7 @@ class _Watch:
             return
         # A restored FCStd already contains the native cell binding, even if
         # this process has not imported an assembly or learned any shape memo.
-        if not _MEMO and (obj.TypeId != "PartDesign::Body" or obj.Document.Name not in self._native_grids
+        if not _MEMO and not _REMOVED and (obj.TypeId != "PartDesign::Body" or obj.Document.Name not in self._native_grids
                           or App.isRestoring()):
             return
         try:
@@ -514,6 +652,8 @@ class _Watch:
                     if (hasattr(j, "Reference1") and hasattr(j, "JointType")
                             and (link.Document is not obj.Document or hasattr(j, "FwNativeMateSupport"))):
                         keep_joint(j, force=True)
+            from . import asmtrail
+            asmtrail.shape_changed(obj)
         except Exception as error:
             App.Console.PrintLog("FreeCAD: mate references: %s\n" % error)
 
@@ -529,6 +669,17 @@ def _any_rebuilding():
         return True
 
 
+def opening(doc=None):
+    """A file is being opened. Not an Undo or Redo in an assembly with subassemblies: FreeCAD reads a small hidden document
+    meanwhile (asmundo), and App.isRestoring() says so then as well."""
+    from . import asmundo
+    return App.isRestoring() and not asmundo.reading() or getattr(doc, "Restoring", False)
+
+
+def _any_undoing():
+    return any(getattr(d, "Transacting", False) for d in App.listDocuments().values())
+
+
 def _learn_on_set(joint, prop):
     """(F12 r3, review G1) Learn a mate reference when it is set, not first at a solve: a mate made with
     stock Assembly tools, or opened from a file, is then known before its part changes. A reference set while a
@@ -537,15 +688,23 @@ def _learn_on_set(joint, prop):
         return
     try:
         doc = joint.Document
-        if App.isRestoring() or getattr(doc, "Restoring", False):
+        if opening(doc):
             _PENDING.add((doc.Name, joint.Name))
             _schedule_pending()
             return
+        from . import asmtrail
+        if getattr(doc, "Transacting", False):
+            asmtrail.undone(joint, prop)
         if _any_rebuilding() or _lost(getattr(joint, prop, None)):
             return
-        if getattr(doc, "Transacting", False):
+        if _any_undoing():
             return      # (F12 r4, N1) Undo/Redo puts an older reference back: not a pick; keep_joint checks it
+                        # (0.5.5: in the part too, FreeCAD then renames the mate's reference)
+        if asmtrail.renamed(joint, prop):
+            return      # (0.5.5) written by FreeCAD for a shape set without a rebuild: looked at when the part tells
         key = (doc.Name, joint.Name, prop)
+        asmtrail.picked(joint, prop)
+        _REMOVED.pop(key, None)
         for d in (_MEMO, _MAPS, _COPIES, _SUBS):
             d.pop(key, None)
         g = _GONE.pop(key, None)
@@ -581,15 +740,8 @@ def _learn_pending(tries):
         if j is None:
             _PENDING.discard((dn, jn))
             continue
-        if App.isRestoring() or getattr(doc, "Restoring", False) or _any_rebuilding():
+        if not _learn_restored(j):
             wait = True
-            continue
-        try:
-            _check_saved_jcs(j)
-            keep_joint(j)
-        except Exception as error:
-            _fw_log("asmpersist.py:learn_pending", error)
-        _PENDING.discard((dn, jn))
     if wait and tries > 0:
         # (F12 r4, G4) keep waiting while documents load or rebuild (about 5 min); slotRecomputedDocument also
         # learns what is still pending
@@ -599,6 +751,24 @@ def _learn_pending(tries):
             QtCore.QTimer.singleShot(100, lambda: _learn_pending(tries - 1))
         except Exception:
             _timer.clear()
+
+
+def _learn_restored(j):
+    """One joint from a file: first what the file says it was on (a part can have changed since), then as it is now.
+    False: not yet, documents are still loading or rebuilding."""
+    if App.isRestoring() or getattr(j.Document, "Restoring", False) or _any_rebuilding():
+        return False
+    _PENDING.discard((j.Document.Name, j.Name))
+    try:
+        from . import asmhold, asmtrail
+        asmhold.read(j)
+        asmtrail.loaded(j)
+        _check_saved_jcs(j)
+        keep_joint(j)
+        asmhold.note(j)
+    except Exception as error:
+        _fw_log("asmpersist.py:learn_pending", error)
+    return True
 
 
 _BACKTO = {}    # (F12 N2) key -> (went it was refused with, count saved with the mate, [(sub kind, copy family, spot)])
@@ -779,6 +949,7 @@ def _check_saved_jcs(j):
     where the named element is now, and the element is a pattern copy, the copy the mate was on is not proven:
     the mate shows the missing reference (Report line) instead of being learned. Elements that are not pattern
     copies follow as before (a hole moved while the assembly was closed)."""
+    from . import asmtrail
     pr, lr = _pr(), _lr()
     if pr is None or lr is None or not hasattr(getattr(j, "Proxy", None), "findPlacement"):
         return
@@ -788,8 +959,30 @@ def _check_saved_jcs(j):
             continue
         comp, subs = ref[0], list(ref[1])
         key0 = (j.Document.Name, j.Name, prop)
+        import json
+        try:
+            data = json.loads(getattr(j, DIGITS)[index] or "{}") if DIGITS in j.PropertiesList else {}
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+        if "missing" in data and _lost(ref):
+            _remember_missing(j, index, key0, data["missing"], True)
+            continue
+        if asmtrail.sure(key0) and asmtrail.follow(j, prop) is not None:
+            continue            # what the pick is in its copy tells more than the copy's number
         back = _from_digits(j, index, prop, comp)
-        if back is not None and back != "gone":
+        if back == "gone":
+            # A different row can now occupy the very same position, even
+            # when the total count is unchanged. The saved instance wins.
+            name = pr._short(str(subs[-1]).lstrip("?"))
+            lost = any(str(sub).startswith("?") for sub in subs)
+            _refuse(j, prop, comp, name, lost, name,
+                    "the saved pattern instance no longer exists", key0)
+            if not lost and "origin" in data:
+                _remember_missing(j, index, key0, data, False)
+            continue
+        if back is not None:
             target, shape = _part_shape(comp)
             if _set_followed(j, prop, comp, key0, shape, target, -1, pr._hash(shape), back,
                              " (the part changed while the assembly was closed)"):
@@ -1178,6 +1371,102 @@ DIGITS = "FwCopyDigits"     # (0.5.5) hidden on a joint: per Reference1/2 a JSON
                             # digits (persistrefs.copy_digits) of each element, the JCS and names they were saved with
 
 
+_REMOVED = {}
+
+
+def _mate_source(j, index, recs):
+    """Only a face and vertex on the same two-direction, single-seed body tip."""
+    comp = getattr(j, "Reference%d" % (index + 1))[0]
+    body, _ = _part_shape(comp)
+    if (body is None or body.TypeId != "PartDesign::Body" or body.Document is j.Document
+            or hasattr(j, "FwNativeMateSupport") or getattr(j, "Detach%d" % (index + 1), False)):
+        return None
+    pattern = body.Tip
+    if (pattern is None or pattern.TypeId != "PartDesign::LinearPattern" or len(pattern.Originals) != 1
+            or len(recs) != 2 or any(not r or len(r) != 8 or r[0] != pattern.Name or len(r[2]) != 2 for r in recs)
+            or recs[0][:4] != recs[1][:4]
+            or pattern.Originals[0].Document is not body.Document or comp.Document is not j.Document):
+        return None
+    objects = (j, comp, body, pattern, pattern.Originals[0])
+    if not all(o.ID > 0 and o.Document.Uid and str(o.Document.Uid).strip("0-{}") for o in objects):
+        return None
+    return [index, [[str(o.Document.Uid), o.Name, o.ID, o.TypeId] for o in objects]], objects
+
+
+def _remember_missing(j, index, key, data, reopening):
+    """Carry only a freshly proven removal, never an arbitrary missing selection."""
+    try:
+        ref = getattr(j, key[2])
+        lost = list(ref[1])
+        names, recs = data["names"], data["recs"]
+        source = _mate_source(j, index, recs)
+        if (not source or data.get("origin") != source[0] or len(names) != 2
+                or not names[0].startswith("Face") or not names[1].startswith("Vertex")
+                or len(lost) != 2 or not all(s.startswith("?") for s in lost)
+                or data["jcs"] != _jcs_print(getattr(j, "Placement%d" % (index + 1)))
+                or _file_subs(j, key[2]) != (lost if reopening else names)
+                or (reopening and data.get("lost") != lost)):
+            return
+        _REMOVED[key] = (source[1], dict(data, lost=lost), source[1][2].Document.Name)
+    except Exception as error:
+        _fw_log("asmpersist.py:removed source", error)
+
+
+def _missing_record(j, index, key):
+    if key not in _REMOVED:
+        return None
+    try:
+        import json
+        objects, data, _ = _REMOVED[key]
+        stored = json.loads(getattr(j, DIGITS)[index])
+        if stored.get("missing", dict(stored, lost=data["lost"])) != data:
+            return None
+        source = _mate_source(j, index, data["recs"])
+        if (source and source[0] == data["origin"] and all(a is b for a, b in zip(source[1], objects))
+                and data["jcs"] == _jcs_print(getattr(j, "Placement%d" % (index + 1)))
+                and list(getattr(j, key[2])[1]) == data["lost"]):
+            return data
+    except Exception as error:
+        _fw_log("asmpersist.py:removed identity", error)
+    return None
+
+
+def _restore_removed(j, index, key, comp, shape, target, g):
+    import json
+    data = _missing_record(j, index, key)
+    pr = _pr()
+    if not data or not pr.follow_on() or not target.isValid() or not target.Tip.isValid():
+        return 0
+    recs = data["recs"]
+    if any(pr.digits_changed(r, target) for r in recs):
+        return 0
+    new = _digits_follow(recs, data["names"], shape, target, force=True)
+    if not new or new == "gone":
+        return 0
+    saved = getattr(j, "Placement%d" % (index + 1))
+    now = j.Proxy.findPlacement(j, (comp, new), index)
+    if ((now.Base - saved.Base).Length > 1e-7 or not now.Rotation.isSame(saved.Rotation, 1e-7)
+            or not all(data.get("hist") or [None])
+            or [_hist_key(pr._mapped(shape, pr._short(s))) for s in new] != data["hist"]):
+        return 0
+    cache = {}
+    actual = [pr.copy_digits(target, shape, pr._short(s), cache) for s in new]
+    if json.loads(json.dumps(actual)) != recs:
+        return 0
+    if _set_followed(j, key[2], comp, key, shape, target, g, pr._hash(shape), new, ""):
+        _CIDX[key] = recs
+        _REMOVED.pop(key, None)
+        return 1
+    return 0
+
+
+def _missing_text(j, index):
+    import json
+    key = (j.Document.Name, j.Name, "Reference%d" % (index + 1))
+    data = _missing_record(j, index, key)
+    return json.dumps({"missing": data}) if data else ""
+
+
 def _digits_text(j, index):
     import json
     pr = _pr()
@@ -1200,7 +1489,14 @@ def _digits_text(j, index):
     # (multi-row) the history names the subs have now, without FreeCAD's id numbers: an assembly saved again by stock
     # FreeCAD keeps them as long as nobody picked another element (FreeCAD renames by them)
     hist = [_hist_key(pr._mapped(shape, pr._short(str(x)))) for x in ref[1]]
-    return json.dumps({"jcs": jcs, "names": [str(x) for x in ref[1]], "recs": recs, "hist": hist})
+    data = {"jcs": jcs, "names": [str(x) for x in ref[1]], "recs": recs, "hist": hist}
+    try:
+        source = _mate_source(j, index, recs)
+        if source:
+            data["origin"] = source[0]
+    except Exception as error:
+        _fw_log("asmpersist.py:save origin", error)
+    return json.dumps(data)
 
 
 def _saved_digits(j, index):
@@ -1273,12 +1569,12 @@ def _store_copy_counts(doc):
             j.setPropertyStatus(RANKS, ["Hidden", "Output", "NoRecompute"])
         if list(getattr(j, RANKS)) != ranks:
             setattr(j, RANKS, ranks)
-        digits = [_digits_text(j, 0) if counts[0] else "", _digits_text(j, 1) if counts[1] else ""]
+        digits = [_digits_text(j, i) if counts[i] else _missing_text(j, i) for i in (0, 1)]
         if DIGITS not in j.PropertiesList:
             if not any(digits):
                 continue
             j.addProperty("App::PropertyStringList", DIGITS, "FreeWorks",
-                          "Which pattern copy Reference1/2 were on when saved, by copy number in each direction (0.5.5)")
+                          "Which pattern copy Reference1/2 were on when saved, by copy number in each direction (0.6.0)")
             j.setPropertyStatus(DIGITS, ["Hidden", "Output", "NoRecompute"])
         if list(getattr(j, DIGITS)) != digits:
             setattr(j, DIGITS, digits)
@@ -1299,7 +1595,8 @@ def _catch_lost():
     goes back on its face first, as SolidWorks' mate keeps its face, and runs on that."""
     import JointObject
     cls = JointObject.Joint
-    if getattr(cls, "_fw_lost", False):
+    from . import fcupdate
+    if getattr(cls, "_fw_lost", False) or not fcupdate.fits("Mates find a lost face again"):
         return
     original = cls.onChanged
 
@@ -1334,17 +1631,36 @@ def install():
         App.Console.PrintLog("FreeCAD: mate references: %s\n" % error)
 
 
+def forget_key(k):
+    """What is known of one reference: (document, mate, property)."""
+    for d in (_MEMO, _MAPS, _COPIES, _SUBS, _CIDX, _REMOVED):
+        d.pop(k, None)
+    g = _GONE.pop(k, None)
+    if g is not None and _lr() is not None:
+        _lr().back(g[0][3], g[1])
+
+
+def matched(joint, prop):
+    """An assembly cut or hole gave the part under a mate another shape and found the picked element in it by its
+    geometry (asmfeature): what is known of the reference is of the shape before, and is learned anew."""
+    from . import asmtrail
+    key = (joint.Document.Name, joint.Name, prop)
+    if _lost(getattr(joint, prop, None)):
+        return
+    forget_key(key)
+    asmtrail._BACK.discard(key)
+    asmtrail.relearn(key)
+
+
 def forget(joint=None):
+    from . import asmtrail
+    asmtrail.forget(joint)
+    for key in list(_REMOVED):
+        if joint is None or key[:2] == (joint.Document.Name, joint.Name):
+            _REMOVED.pop(key, None)
     if joint is None:
         _MEMO.clear()
         _MAPS.clear()
         return
     for k in [k for k in _MEMO if k[1] == joint.Name and k[0] == joint.Document.Name]:
-        _MEMO.pop(k, None)
-        _MAPS.pop(k, None)
-        _COPIES.pop(k, None)
-        _SUBS.pop(k, None)
-        _CIDX.pop(k, None)
-        g = _GONE.pop(k, None)
-        if g is not None and _lr() is not None:
-            _lr().back(g[0][3], g[1])
+        forget_key(k)

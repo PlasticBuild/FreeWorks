@@ -11,7 +11,7 @@ folds it back. While flat, the sheet metal features grey out except Corners, as 
 The fixed face is the Base Flange's face on its sketch plane (SolidWorks' default fixed face), or
 the fixed face picked in Convert to Sheet Metal / Insert Bends. The bend allowance is that
 feature's Bend Allowance setting (K-Factor, Bend Allowance, Bend Deduction or Bend Table), turned into a
-K-Factor by smbendtable.k_of.
+K-Factor for each bend by smbendtable.k_at.
 """
 
 _FW_SEEN = set()
@@ -26,19 +26,21 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import math
 import os
 
 import FreeCAD as App
 import FreeCADGui as Gui
 import Part
 
-from . import checkstate, naming
+from . import checkstate, naming, smbendtable, smcopies
 
 COMMAND = "SWStyle_SMFlatten"
 EXIT_COMMAND = "SWStyle_SMExitFlatten"
 LABEL = "Flat-Pattern"
 GROUP = "Flat-Pattern"
 DASHDOT = "Dashdot"
+OVERLAP = "the part does not unfold. Two of its walls would lie on each other when flat."
 
 
 # the features a sheet metal part starts from: Base Flange, Convert to Sheet Metal, Insert Bends
@@ -76,6 +78,51 @@ def _body(doc=None):
     return next((o for o in doc.Objects if o.TypeId == "PartDesign::Body" and root(o) is not None), None)
 
 
+def _part_place(fp):
+    """The part's place, in the coordinates the Flat-Pattern is placed in."""
+    try:
+        holder = fp.getGlobalPlacement().multiply(fp.Placement.inverse())
+        return holder.inverse().multiply(fp.Body.getGlobalPlacement())
+    except Exception as _fw_err:
+        _fw_log("smflatten.py:part_place", _fw_err)
+        return App.Placement()
+
+
+def place(fp):
+    """Where the flat was put when it was last made (nowhere special in files from before it followed the part)."""
+    return fp.FlatPlace if "FlatPlace" in fp.PropertiesList else App.Placement()
+
+
+def _follow_part(fp):
+    """Note the part's place for the flat about to be made."""
+    if "FlatPlace" not in fp.PropertiesList:
+        fp.addProperty("App::PropertyPlacement", "FlatPlace", GROUP, "Place of the part the flat was made for")
+        fp.setEditorMode("FlatPlace", 2)
+    now = _part_place(fp)
+    if not fp.FlatPlace.isSame(now, 1e-12):
+        fp.FlatPlace = now
+
+
+def put(fp, obj, shape):
+    """Give obj (the Flat-Pattern or a child of it) a shape made in the part's own coordinates, and place it with
+    the part."""
+    obj.Shape = shape
+    at = place(fp)
+    if not at.isIdentity():
+        obj.Placement = at.multiply(shape.Placement)
+
+
+def local(fp, obj=None):
+    """The shape of the Flat-Pattern (or of a child of it) in the part's own coordinates."""
+    shape = (obj or fp).Shape
+    at = place(fp)
+    if at.isIdentity() or shape.isNull():
+        return shape
+    shape = shape.copy()
+    shape.Placement = at.inverse().multiply(shape.Placement)
+    return shape
+
+
 def is_flat(doc=None):
     fp = flat_pattern(_body(doc))
     return fp is not None and fp.SWFlattened
@@ -98,13 +145,24 @@ def _plane_face(shape, normal, point):
     return best
 
 
+def _level_face(shape, normal, point):
+    """The planar face that looks along normal and is the nearest to point's level: where a face is that an edit moved
+    up or down."""
+    level = [(round(abs((f.CenterOfMass - point).dot(normal)), 6), -f.Area, i) for i, f in enumerate(shape.Faces, 1)
+             if f.Surface.TypeId == "Part::GeomPlane" and f.normalAt(0, 0).dot(normal) > 1 - 1e-7]
+    return "Face%d" % min(level)[2] if level else None
+
+
 def fixed_face(base, tip):
     """The face of tip on the Base Flange's fixed face: its biggest planar face on the sketch plane
     (the other side when none lies there)."""
     if "FixedNormal" in base.PropertiesList:
-        return _plane_face(tip.Shape, base.FixedNormal, base.FixedPoint)
+        return _plane_face(tip.Shape, base.FixedNormal, base.FixedPoint) \
+            or _level_face(tip.Shape, base.FixedNormal, base.FixedPoint)
     sketch = getattr(base, "BendSketch", None)
-    plane = sketch.getGlobalPlacement() if sketch is not None else App.Placement()
+    # in the body's own coordinates, as the shapes here (a turned body kept a flange fixed instead of the sheet)
+    plane = App.Placement() if sketch is None else sketch.Placement \
+        if sketch.getParentGeoFeatureGroup() is not None else sketch.getGlobalPlacement()
     origin = plane.Base
     faces = [f for f in base.Shape.Faces if f.Surface.TypeId == "Part::GeomPlane"]
     if not faces:
@@ -143,6 +201,11 @@ def own_flat(base):
     """(flat solid, bend lines, flat face) when the part's first feature develops itself flat, else None."""
     flat = getattr(getattr(base, "Proxy", None), "flat", None) if base is not None else None
     return flat(base) if callable(flat) else None
+
+
+def sheet_shape(body):
+    """The part's shape as the flat pattern sees it: without welds, gussets and formed features."""
+    return _without_welds(body, body.Tip).Shape
 
 
 class _Part:
@@ -210,52 +273,158 @@ def _same_cylinder(a, b):
     return (d - a.Axis * d.dot(a.Axis)).Length < 1e-5
 
 
-def custom_bends(body, k):
-    """[(cylinder surface, K)] of the bends made by a feature with its own K-Factor (an Edge Flange,
-    Hem or Miter Flange with Custom Bend Allowance): the round faces it adds to its base."""
-    out = []
-    for feature in body.Group:
-        own = getattr(feature, "kfactor", None)
-        if own is None or abs(float(own) - k) < 1e-9:
+def _coaxial(a, b):
+    """Two cylinder surfaces on one axis line."""
+    if type(a).__name__ != "Cylinder" or abs(abs(a.Axis.dot(b.Axis)) - 1) > 1e-9:
+        return False
+    d = a.Center - b.Center
+    return (d - b.Axis * d.dot(b.Axis)).Length < 1e-5
+
+
+def own_allowance(feature, part_k):
+    """True when a flange has its own Custom Bend Allowance. part_k: the K-Factor on the part's first feature; the
+    others hold that one."""
+    k = getattr(feature, "kfactor", None)
+    if k is None and "SWCustomType" in feature.PropertiesList:
+        k = getattr(feature, "KFactor", None)       # Miter Flange, Jog
+    if k is None or float(k) < 0:
+        return False
+    if "SWCustomOn" in feature.PropertiesList:
+        return bool(feature.SWCustomOn)
+    return abs(float(k) - part_k) > 1e-9
+
+
+def _carried(feature, faces, old):
+    """[(face of the base, face of feature)]: the round faces that a Sketched Bend or Jog only carried along with the
+    wall it turned. faces, old: the round faces of feature and of its base."""
+    line = getattr(getattr(feature, "BendLine", None), "Shape", None)
+    if line is None or not line.Edges:
+        return []
+    a, b = (v.Point for v in (line.Edges[0].Vertexes[0], line.Edges[0].Vertexes[-1]))
+    way = (b - a).normalize()
+
+    def off(face):
+        d = face.Surface.Center - a
+        return (d - way * d.dot(way)).Length + 1e3 * (1 - abs(way.dot(face.Surface.Axis)))
+    # the wall turns about the line: each face keeps its size and its place along the line
+    place = lambda f: (round((f.CenterOfMass - a).dot(way), 2), off(f))
+    left = [f for f in faces if not any(_same_cylinder(f.Surface, o.Surface) for o in old)]
+    gone, out = [o for o in old if not any(_same_cylinder(f.Surface, o.Surface) for f in faces)], []
+    while gone:
+        size = lambda f, o=gone[0]: (abs(f.Surface.Radius - o.Surface.Radius) < 1e-5
+                                     and abs(f.Area - o.Area) < 1e-3 + 1e-6 * o.Area)
+        were, now = [o for o in gone if size(o)], [f for f in left if size(f)]
+        gone = [o for o in gone if not size(o)]
+        now = sorted(now, key=off)[-len(were):]         # the nearest ones are the feature's own bends
+        if len(now) == len(were):
+            out += zip(sorted(were, key=place), sorted(now, key=place))
+        left = [f for f in left if not any(f is x for x in now)]
+    return out
+
+
+def custom_bends(body):
+    """[(cylinder surface, feature)] of the bends made by a feature with its own Custom Bend Allowance."""
+    part = root(body)
+    part_k = float(getattr(part, "SWKFactor", 0.5))
+    features = [o for o in body.Group if o is not part]
+    if not any(own_allowance(o, part_k) for o in features):
+        return []
+    out, copied = [], None
+    for feature in features:
+        own = own_allowance(feature, part_k)
+        if not own and not (out and hasattr(feature, "BendLine")):
             continue
+        copied = smcopies.copies(body) if copied is None else copied
         try:
             before = feature.BaseFeature.Shape if feature.BaseFeature is not None else Part.Shape()
-            old = [f.Surface for f in before.Faces if type(f.Surface).__name__ == "Cylinder"]
-            for f in feature.Shape.Faces:
-                s = f.Surface
-                if type(s).__name__ == "Cylinder" and not any(_same_cylinder(s, o) for o in old):
-                    out.append((s, float(own)))
-        except Exception:
+            old = [f for f in before.Faces if type(f.Surface).__name__ == "Cylinder"]
+            faces = [f for f in feature.Shape.Faces if type(f.Surface).__name__ == "Cylinder"]
+            carried = _carried(feature, faces, old)
+            out += [(now.Surface, o) for was, now in carried for surface, o in list(out)
+                    if _same_cylinder(was.Surface, surface)]
+            for f in faces if own else ():
+                if any(_same_cylinder(f.Surface, o.Surface) for o in old) or any(f is now for _was, now in carried):
+                    continue
+                out.append((f.Surface, feature))
+                out += [(smcopies.put(f, at).Surface, feature) for o, at, _by in copied if o is feature]
+        except Exception as error:
+            _fw_log("smflatten.py:custom_bends", error)
             continue
     return out
 
 
 class _custom_k:
-    """SolidWorks: a flange's Custom Bend Allowance overrides the part's K-Factor for its own bends
-    in the flat pattern. The unfolder asks each bend node for its K: those bends get their own."""
+    """SolidWorks: a bend table, a bend allowance or a bend deduction is a value for one bend, so each bend of the flat
+    pattern gets its own, and a flange's Custom Bend Allowance overrides the part's for its own bends. The unfolder asks
+    each bend node for its K."""
 
     def __init__(self, body, k, shape):
-        self.bends = custom_bends(body, k) if body is not None else []
-        self.shape = shape
-        self.saved = None
+        self.bends, self.k = custom_bends(body) if body is not None else [], k
+        self.shape, self.body = shape, body
+        self.part = root(body) if body is not None else None
+        self.thickness = float(getattr(self.part, "Thickness", 0) or 0)
+        self.each = self.part is not None and smbendtable.values_of(self.part)[0] != "K-Factor"
+        self.saved = self.rounds = None
+
+    def _angle(self, face):
+        """The angle of the whole bend that a round face belongs to (degrees); a cut can have left a part of it."""
+        if self.rounds is None:
+            shapes = [self.shape] + [o.Shape for o in self.body.Group if o.isDerivedFrom("PartDesign::Feature")]
+            self.rounds = [(f.Surface, f.ParameterRange) for s in shapes for f in s.Faces
+                           if type(f.Surface).__name__ == "Cylinder"]
+        u0, u1, v0, v1 = face.ParameterRange
+        middle, half, best = face.Surface.value((u0 + u1) / 2, (v0 + v1) / 2), (u1 - u0) / 2, u1 - u0
+        for surface, (a, b, low, high) in self.rounds:
+            if b - a <= best + 1e-7 or b - a > 6.28 or not _coaxial(surface, face.Surface):
+                continue
+            u, v = surface.parameter(middle)
+            u += 2 * math.pi * round(((a + b) / 2 - u) / (2 * math.pi))
+            if low - 1e-5 <= v <= high + 1e-5 and u - half >= a - 1e-6 and u + half <= b + 1e-6:
+                best = b - a
+        return math.degrees(best)
+
+    def of(self, face, inner=None):
+        """The K-Factor of a round face of the part. inner: the bend's inside radius."""
+        feature = next((o for surface, o in self.bends if _coaxial(face.Surface, surface)), None)
+        source = feature if feature is not None else self.part
+        if source is None or (feature is None and not self.each):
+            return self.k
+        kind, k = smbendtable.values_of(source, feature is not None)[:2]
+        if kind == "K-Factor":
+            return k
+        if inner is None:
+            u0, u1, v0, v1 = face.ParameterRange
+            u, v = (u0 + u1) / 2, (v0 + v1) / 2
+            away = face.valueAt(u, v) - face.Surface.Center
+            inner = face.Surface.Radius - (self.thickness if face.normalAt(u, v).dot(away) > 0 else 0.0)
+        return smbendtable.k_at(source, self._angle(face), max(inner, 0.0), self.thickness, feature is not None)
+
+    def bend(self, pair):
+        """The K-Factor of one of smunfold.bends_of's bends."""
+        inner, outer = pair
+        return self.of(outer[0], inner[0].Surface.Radius if inner else 0.0)
+
+    def check(self):
+        """Raises the ValueError of a bend whose table or deduction has no value for it."""
+        if self.each or self.bends:
+            from . import smunfold
+            for inner, outer in smunfold.bends_of(self.shape):
+                r = inner[0].Surface.Radius if inner else 0.0
+                if abs(outer[0].Surface.Radius - r - self.thickness) < 1e-4 and self._angle(outer[0]) < 359.9:
+                    self.bend((inner, outer))
 
     def __enter__(self):
-        if not self.bends:
+        if not self.bends and not self.each:
             return self
         import SheetMetalUnfolder as smu
         node = smu.Simple_node
         self.saved = node.__dict__.get("k_Factor")
-        bends, shape, original = self.bends, self.shape, self.saved
+        shape, original = self.shape, self.saved
 
         def k_factor(this):
             try:
-                face = shape.Faces[this.idx]
-                for surface, own in bends:
-                    if type(face.Surface).__name__ == "Cylinder" and \
-                            abs(abs(face.Surface.Axis.dot(surface.Axis)) - 1) < 1e-9:
-                        d = face.Surface.Center - surface.Center
-                        if (d - surface.Axis * d.dot(surface.Axis)).Length < 1e-5:
-                            return own if smu.KFACTORSTANDARD == "ansi" else own / 2
+                own = self.of(shape.Faces[this.idx])
+                return own if smu.KFACTORSTANDARD == "ansi" else own / 2
             except Exception as _fw_err:
                 _fw_log("smflatten.py:259", _fw_err)
             return original.fget(this)
@@ -267,6 +436,74 @@ class _custom_k:
             import SheetMetalUnfolder as smu
             smu.Simple_node.k_Factor = self.saved
         return False
+
+
+def lay(body, fp, name):
+    """The part laid flat as its Flat-Pattern fp asks for (fixed face, Faces to Exclude, Merge faces, Simplify bends,
+    Corner treatment, slits; fp may be None): (shape, bend lines, the fixed face on the folded part, its name, the
+    folded part, K). The Flat-Pattern, the DXF and the drawing's flat view all come from here: they differed when the
+    Flat-Pattern had another fixed face or a face left out. A ValueError says why the part does not unfold."""
+    from . import smflatdisplay, smflatpm
+    base = root(body)
+    tip = _without_welds(body, body.Tip)
+    thickness = float(getattr(base, "Thickness", 0) or 0)
+    asked = smflatpm.asked(fp)
+    tip = smflatpm.shape_for(asked, tip, thickness)
+    face = smflatpm.fixed(asked, tip.Shape) or (fixed_face(base, tip) if base is not None else None)
+    if face is None:
+        raise ValueError("no fixed face on the sheet metal part")
+    k = smbendtable.k_of(base, tip.Shape)
+    own = _custom_k(body, k, tip.Shape)
+    own.check()
+    plane = tip.Shape.getElement(face)
+    at = (plane.normalAt(0, 0), plane.CenterOfMass, thickness)
+    try:
+        with own:
+            shape, folds, _norm, _name, err, _sel, _obj = smflatdisplay.unfold(
+                name, {1: k}, tip, face, "ansi", thickness, own.of)
+    except smflatdisplay.Overlap:
+        raise ValueError(OVERLAP)
+    except Exception as e:
+        _fw_log("smflatten.py:unfold", e)
+        raise ValueError("the part does not unfold. Check for walls that would lie on each other when flat.")
+    if shape is None:
+        raise ValueError("the part does not unfold (error %s)" % err)
+    try:
+        shape = smflatdisplay.whole(shape, *at)
+        bends = smflatdisplay.in_bend(name, folds, thickness)
+        done = smflatpm.finish(asked, shape, folds, *at, bends)
+        if not smflatdisplay.sound(done):       # Merge faces can join a wall with the sheet it touches
+            again = smflatdisplay.apart(*at)
+            done = smflatpm.finish(asked, again, folds, *at, bends) if again is not None else done
+        done = smflatdisplay.uneven(done)
+    except smflatdisplay.Overlap:
+        raise ValueError(OVERLAP)
+    return done, folds, plane, face, tip, k
+
+
+def formed(body, shape, tip, face, k):
+    """(shape, a part laid flat by lay, with the punches of its forming tools; the lines of their profiles and center
+    marks). tip, face and k as lay gave them."""
+    from . import smformflat
+    thickness = float(getattr(root(body), "Thickness", 0) or 0)
+    try:
+        punches, lines = smformflat.laid(body, tip.Shape, int(face[4:]) - 1, thickness, _custom_k(body, k, tip.Shape).of)
+    except Exception as e:
+        App.Console.PrintWarning("Flat-Pattern: forming tools not shown (%s)\n" % e)
+        return shape, []
+    return smformflat.put_in(shape, punches), lines
+
+
+def gusset_marks(body, tip, face, k):
+    """The lines of the gussets' profiles and centres on the flat pattern."""
+    from . import smgusset
+    from .smnormalcut import inside_point
+    try:
+        return smgusset.flat_lines(body, tip.Shape, inside_point(tip.Shape.getElement(face)),
+                                   _custom_k(body, k, tip.Shape).bend)
+    except Exception as e:
+        App.Console.PrintWarning("Flat-Pattern: gusset profiles not shown (%s)\n" % e)
+        return []
 
 
 def _rehide(doc_name, name):
@@ -284,7 +521,7 @@ class FlatPattern:
     """The Flat-Pattern feature (Part::FeaturePython outside the body, which it follows)."""
 
     def __init__(self, obj, body):
-        obj.addProperty("App::PropertyLink", "Body", GROUP, "The sheet metal part")
+        obj.addProperty("App::PropertyLinkGlobal", "Body", GROUP, "The sheet metal part")
         obj.addProperty("App::PropertyBool", "SWFlattened", GROUP, "Shown flat (Flatten)")
         obj.addProperty("App::PropertyLink", "BendLines", GROUP, "Bend lines of the flat pattern")
         obj.addProperty("App::PropertyLink", "BoundingBox", GROUP, "Bounding box of the flat pattern")
@@ -297,7 +534,7 @@ class FlatPattern:
         smflatpm.ensure(obj)
 
     def dumps(self):
-        return None             # self.untrimmed is a shape, rebuilt on recompute: never saved
+        return None             # self.untrimmed and self.plain are shapes, rebuilt on recompute: never saved
 
     def loads(self, state):
         return None
@@ -307,76 +544,72 @@ class FlatPattern:
             from PySide import QtCore
             docname, name = obj.Document.Name, obj.Name
             QtCore.QTimer.singleShot(0, lambda: QtCore.QTimer.singleShot(0, lambda: _rehide(docname, name)))
+        elif App.GuiUp:
+            # saved flat: the bend lines on the sheet's other face are drawn, not saved
+            from PySide import QtCore
+            from . import smflatdisplay
+            docname, name = obj.Document.Name, obj.Name
+            QtCore.QTimer.singleShot(0, lambda: QtCore.QTimer.singleShot(0, lambda: smflatdisplay.both_sides_of(docname, name)))
 
     def execute(self, obj):
         body = obj.Body
         if not obj.SWFlattened or body is None or body.Tip is None:
             return
         base = root(body)
+        _follow_part(obj)
         own = own_flat(base)
         if own is not None:
             # a lofted bend (facet by facet) or a swept flange flattened along its path develops itself
             shape, folds, flat_face = own
             obj.FixedFace = ""
-            obj.Shape = self._trimmed(obj, shape)
             lines = Part.makeCompound(folds) if folds else Part.Shape()
-            box = _bounding_box(flat_face)
-            for child, made in ((obj.BendLines, lines), (obj.BoundingBox, box)):
-                if child is not None:
-                    child.Shape = made
-                    child.purgeTouched()
+            self._child(obj, obj.BendLines, lines)      # first: the Corner-Trims read them
+            put(obj, obj, self._trimmed(obj, shape))
+            self._child(obj, obj.BoundingBox, _bounding_box(flat_face))
+            self._list_later(obj)
             return
-        from . import smflatpm
+        from . import smflatdisplay, smflatpm, smformflat
         smflatpm.follow(obj)
-        tip = _without_welds(body, body.Tip)
-        thickness = getattr(base, "Thickness", None)
-        tip = smflatpm.shape_for(obj, tip, thickness)
-        face = smflatpm.fixed(obj, tip.Shape) or (fixed_face(base, tip) if base is not None else None)
-        if face is None:
-            raise RuntimeError("Flat-Pattern: no fixed face on the sheet metal part")
-        from . import smbendtable, smflatdisplay
         try:
-            k = smbendtable.k_of(base, tip.Shape)
+            shape, folds, plane, face, tip, k = lay(body, obj, obj.Name)
         except ValueError as e:
             raise RuntimeError("Flat-Pattern: %s" % e)
-        with _custom_k(body, k, tip.Shape):
-            shape, folds, _norm, _name, err, _sel, _obj = smflatdisplay.unfold(obj.Name, {1: k}, tip, face, "ansi")
-        if shape is None:
-            raise RuntimeError("Flat-Pattern: the part does not unfold (error %s)" % err)
         obj.FixedFace = face
-        plane = tip.Shape.getElement(face)
-        shape = smflatpm.finish(obj, shape, folds, plane.normalAt(0, 0), plane.CenterOfMass, thickness)
+        self._child(obj, obj.BendLines, folds if folds is not None else Part.Shape())   # the Corner-Trims read them
         shape = self._trimmed(obj, shape)
-        obj.Shape = shape
+        self.plain = shape          # the cut list measures the sheet without its forms
+        self.key = smformflat.key(body)
+        shown, marked = formed(body, shape, tip, face, k)
+        put(obj, obj, shown)
         flat = _plane_face(shape, plane.normalAt(0, 0), plane.CenterOfMass)
-        lines = folds if folds is not None else Part.Shape()
-        box = _bounding_box(shape.getElement(flat), smflatpm.grain(obj)) if flat else Part.Shape()
-        for child, made in ((obj.BendLines, lines), (obj.BoundingBox, box)):
-            if child is not None:
-                child.Shape = made
-                child.purgeTouched()
+        self._child(obj, obj.BoundingBox,
+                    _bounding_box(shape.getElement(flat), smflatpm.grain(obj)) if flat else Part.Shape())
         if App.GuiUp:
             from PySide import QtCore
             name, docname = obj.Name, obj.Document.Name
             QtCore.QTimer.singleShot(0, lambda: smflatdisplay.apply(next((d.getObject(name) for d in [App.listDocuments().get(docname)] if d is not None), None)))
+        self._list_later(obj)
+        self._child(obj, getattr(obj, "FormLines", None), Part.makeCompound(marked) if marked else Part.Shape())
+        if getattr(obj, "FormLines", None) is not None:
+            _in_tree(obj.FormLines)
+        gussets = getattr(obj, "GussetLines", None)
+        if gussets is not None:
+            edges = gusset_marks(body, tip, face, k)
+            self._child(obj, gussets, Part.makeCompound(edges) if edges else Part.Shape())
+
+    @staticmethod
+    def _list_later(obj):
         try:
             from . import smcutlist
             smcutlist.later(obj.Document.Name)
         except Exception as _fw_err:
             _fw_log("smflatten.py:347", _fw_err)
-        gussets = getattr(obj, "GussetLines", None)
-        if gussets is not None:
-            from . import smgusset
-            from .smnormalcut import inside_point
-            try:
-                fixed = inside_point(tip.Shape.getElement(face))
-                edges = smgusset.flat_lines(body, tip.Shape, fixed, k)
-            except Exception as e:
-                App.Console.PrintWarning("Flat-Pattern: gusset profiles not shown (%s)\n" % e)
-                edges = []
-            gussets.Shape = Part.makeCompound(edges) if edges else Part.Shape()
-            gussets.purgeTouched()
 
+    @staticmethod
+    def _child(obj, child, shape):
+        if child is not None:
+            put(obj, child, shape)
+            child.purgeTouched()
 
     def _trimmed(self, obj, shape):
         """The shape with the Corner Trims under the Flat-Pattern; the untrimmed one is kept for their picks."""
@@ -421,7 +654,7 @@ class ViewProviderFlatPattern:
     def setupContextMenu(self, vobj, menu):
         fp = vobj.Object
         f = menu.addAction("Unflatten" if fp.SWFlattened else "Flatten")      # SolidWorks: first item
-        f.triggered.connect(lambda: set_flat(fp.Body, not fp.SWFlattened))
+        f.triggered.connect(lambda: set_flat(fp.Body, not fp.SWFlattened, say=True))
         e = menu.addAction("Edit Feature")
         e.triggered.connect(lambda: Gui.ActiveDocument.setEdit(vobj.Object.Name, 0))
         a = menu.addAction("Export to DXF/DWG")
@@ -462,23 +695,58 @@ def _children(fp):
     extra = [o for o in fp.Document.Objects if getattr(o, "SWBendNoteOf", "") == fp.Name]
     if "GrainArrow" in fp.PropertiesList:
         extra.append(fp.GrainArrow)
-    return (fp.BendLines, fp.BoundingBox, getattr(fp, "GussetLines", None)) + tuple(extra)
+    return (fp.BendLines, fp.BoundingBox, getattr(fp, "GussetLines", None), getattr(fp, "FormLines", None)) + tuple(extra)
 
 
-def gusset_lines(body):
-    """The Flat-Pattern's Gusset-Profiles child, for the gussets' profiles and centres (made when missing)."""
+def _lines(body, prop, label, tip):
+    """A child of the Flat-Pattern that holds lines (made when missing)."""
     fp = ensure(body)
-    if getattr(fp, "GussetLines", None) is None:
-        if "GussetLines" not in fp.PropertiesList:
-            fp.addProperty("App::PropertyLink", "GussetLines", GROUP, "Sheet metal gusset profiles in the flat pattern")
-            fp.setEditorMode("GussetLines", 1)
+    if getattr(fp, prop, None) is None:
+        if prop not in fp.PropertiesList:
+            fp.addProperty("App::PropertyLink", prop, GROUP, tip)
+            fp.setEditorMode(prop, 1)
         n = fp.Label[len(LABEL):]
-        child = _child(fp.Document, "GussetLines", "Gusset-Profiles" + n)
+        child = _child(fp.Document, prop, label + n)
         if App.GuiUp:
             child.ViewObject.DrawStyle = "Solid"
             child.ViewObject.Visibility = bool(fp.SWFlattened)
-        fp.GussetLines = child
-    return fp.GussetLines
+        setattr(fp, prop, child)
+    return getattr(fp, prop)
+
+
+def gusset_lines(body):
+    """The Flat-Pattern's Gusset-Profiles child, for the gussets' profiles and centres."""
+    return _lines(body, "GussetLines", "Gusset-Profiles", "Sheet metal gusset profiles in the flat pattern")
+
+
+def has_forms(fp):
+    """The Flat-Pattern shows the punches of forming tools."""
+    from . import smformflat
+    return any(smformflat.shows(o, "Punch") for o in smformflat.forms(fp.Body))
+
+
+def form_lines(body):
+    """The Flat-Pattern's Form-Tool-Profiles child, for the forming tools' profiles and center marks. It is in the tree
+    only while it has any."""
+    child = _lines(body, "FormLines", "Form-Tool-Profiles", "Forming tool profiles and center marks in the flat pattern")
+    _in_tree(child)
+    return child
+
+
+def _in_tree(child):
+    vo = getattr(child, "ViewObject", None)
+    has = not child.Shape.isNull() and bool(child.Shape.Edges)
+    if vo is not None and vo.ShowInTree != has:
+        vo.ShowInTree = has
+
+
+def marks(body):
+    """The children that the forming tools and gussets need, made with them or, in an older file, at Flatten."""
+    from . import smformflat, smgusset
+    if smformflat.forms(body):
+        form_lines(body)
+    if any(smgusset.is_gusset(o) and (smgusset.shows(o, "Profile") or smgusset.shows(o, "Center")) for o in body.Group):
+        gusset_lines(body)
 
 
 def ensure(body):
@@ -524,20 +792,37 @@ def _show(fp, flat):
         _fw_log("smflatten.py:497", _fw_err)
 
 
-def set_flat(body, flat):
-    fp = ensure(body)
-    if bool(fp.SWFlattened) == bool(flat):
+def _tell(why):
+    """Flatten was pressed and the part stays folded: why, in words."""
+    from PySide import QtWidgets
+    text = why.split("Flat-Pattern: ", 1)[-1] if "Flat-Pattern: " in why else "the part does not unfold."
+    QtWidgets.QMessageBox.warning(Gui.getMainWindow(), "FreeCAD", text[:1].upper() + text[1:])
+
+
+def set_flat(body, flat, say=False):
+    fp = flat_pattern(body)
+    if fp is None and not flat:
+        return ensure(body)
+    if fp is not None and bool(fp.SWFlattened) == bool(flat):
         return fp
     doc = body.Document
     doc.openTransaction("Flatten" if flat else "Exit Flatten")
+    fp = ensure(body)               # what an older part lacks is made in the same step
     fp.SWFlattened = flat
     if flat:
+        marks(body)
         fp.touch()
         doc.recompute()
         if "Invalid" in fp.State:
+            why = fp.getStatusString()
             fp.SWFlattened = False
             doc.abortTransaction()
             App.Console.PrintError("Flatten: the part does not unfold\n")
+            fp = flat_pattern(body)         # gone again when this step had made it
+            if fp is not None:
+                fp.recompute()              # folded: not marked as failed any more
+            if say:
+                _tell(why)
             return fp
     _show(fp, flat)
     try:
@@ -555,7 +840,7 @@ def toggle(body=None):
     if body is None:
         return
     fp = flat_pattern(body)
-    set_flat(body, not (fp is not None and fp.SWFlattened))
+    set_flat(body, not (fp is not None and fp.SWFlattened), say=True)
 
 
 class Command:

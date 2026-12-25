@@ -27,8 +27,10 @@ try:
 except ImportError:
     Gui = None
 
+from . import offsetjoin, ownframe
 from . import simplefeature as sf
 from .simplefeature import Field
+from . import bodynames, bodyrefs, bodyspeed
 
 V = App.Vector
 TINY = 1e-3
@@ -85,6 +87,11 @@ def _targets(obj, base):
     solids = list(base.Solids)
     if getattr(obj, "Target", "All bodies") != "Selected bodies" or "TargetBodies" not in obj.PropertiesList:
         return solids, []
+    if bodyrefs.on("BodyPicksTracked"):
+        held = bodyrefs.held(obj, "TargetBodies", solids)
+        if not held:
+            return solids, []
+        return [solids[i] for i in held], [s for i, s in enumerate(solids) if i not in held]
     from .loftsweep import body_holds
     picked = [shape for _o, shape in sf.elements(obj, "TargetBodies")]
     if not picked:
@@ -98,14 +105,13 @@ def _pieces(obj, base):
     knives = _knives(obj, base)
     if not knives:
         return []
-    from BOPTools import SplitAPI
     cut, _left = _targets(obj, base)
     if not cut:
         return []
-    target = cut[0] if len(cut) == 1 else Part.makeCompound(cut)
-    solids = SplitAPI.slice(target, knives, "Split", 1e-6).Solids
-    return sorted(solids, key=lambda s: tuple(round(c, 4) for c in (s.CenterOfMass.x, s.CenterOfMass.y,
-                                                                     s.CenterOfMass.z)))
+    solids = bodynames.split(bodynames.compound(cut), knives, 1e-6)
+    solids = sorted(solids, key=lambda s: tuple(round(c, 4) for c in (s.CenterOfMass.x, s.CenterOfMass.y,
+                                                                       s.CenterOfMass.z)))
+    return bodyrefs.numbered(obj, solids)
 
 
 def _keep_list(text, count):
@@ -126,6 +132,33 @@ def _keep_list(text, count):
     return sorted(set(out))
 
 
+def _renumber(obj, pieces):
+    """The bodies to keep and the files belong to bodies, not to places in the list: after an earlier edit changed
+    the bodies, their numbers are written again. A new body goes with the one nearest to it."""
+    if not bodyrefs.on("BodyPicksTracked"):
+        return
+    if "KnownPieces" not in obj.PropertiesList:
+        obj.addProperty("App::PropertyStringList", "KnownPieces", "Split", "The bodies the numbers were given to")
+        obj.setEditorMode("KnownPieces", 2)
+    known = list(obj.KnownPieces)
+    if known and bodyrefs.holds_numbers(obj):
+        was, new = bodyrefs.moves(known, pieces)
+        if was != {k: k for k in range(len(known))} or new:
+            import json
+            files = split_files(obj)
+            if (obj.Keep or "").strip().lower() not in ("", "all"):
+                keep = _keep_list(obj.Keep, len(known))
+                stay = {was[k] for k in keep if was[k] is not None} | {i for i, k in new.items() if k in keep}
+                if not stay:
+                    raise RuntimeError("The bodies this Split keeps are gone. Edit it and choose the bodies again.")
+                obj.Keep = ",".join(str(i + 1) for i in sorted(stay))
+            if files:
+                obj.Files = json.dumps({str(was[int(k) - 1] + 1): path for k, path in files.items()
+                                        if was.get(int(k) - 1) is not None}, sort_keys=True)
+    if bodyrefs.short(known) != bodyrefs.texts(pieces):
+        obj.KnownPieces = bodyrefs.states(pieces)
+
+
 def _split(obj, base):
     if "Files" not in obj.PropertiesList:      # made with the feature: opening its PM changes nothing
         obj.addProperty("App::PropertyString", "Files", "Split", "Bodies saved to files (JSON)")
@@ -134,6 +167,7 @@ def _split(obj, base):
         return None, None
     if len(pieces) < 2:
         raise RuntimeError("The trim tools do not cut the part")
+    _renumber(obj, pieces)
     keep = _keep_list(obj.Keep, len(pieces))
     if not keep:
         raise RuntimeError("Keep at least one body")
@@ -148,7 +182,7 @@ def _split(obj, base):
         if not keep:
             raise RuntimeError("Every kept body is saved to a file and consumed: keep one in the part")
     kept = [pieces[i] for i in keep] + _targets(obj, base)[1]
-    return Part.makeCompound(kept), None
+    return bodynames.compound(kept), None
 
 
 def split_files(obj, strict=False):
@@ -278,8 +312,8 @@ def _stage_piece(source, number, piece, colour, pending, review):
     if ("Invalid" in body.State or body.Shape.isNull() or not body.Shape.isValid()
             or _piece_key(body.Shape) != _piece_key(piece) or os.path.lexists(pending)):
         raise ValueError("Check the solid for body %s before saving." % number)
-    if doc.saveCopy(pending) is False:
-        raise OSError("FreeCAD declined the copy for body %s." % number)
+    from . import saveas
+    saveas.save_copy(doc, pending)
     owned(body)
     stamp = _saved_piece(pending, body.Name)
     owned(body)
@@ -301,6 +335,8 @@ def save_split_bodies(obj, outputs=None, *, pieces=None, review=None):
     from .asmpackgo import _packed_stamp
     if outputs is None or pieces is None or review is None:
         raise ValueError("Choose files in the Split dialog before saving bodies.")
+    from . import exportguard
+    exportguard.require([obj.BaseFeature], rebuild=False)       # the pieces were cut from it
     review()
     source = obj.Document
     used, jobs, staged, done = set(), [], [], []
@@ -339,7 +375,7 @@ def save_split_bodies(obj, outputs=None, *, pieces=None, review=None):
 
 
 if Gui is not None:
-    class SplitPanel(sf.Panel):
+    class SplitPanel(bodyspeed.QuickPanel):
         """SolidWorks' Split PM: Trim Tools, Cut Part, the Resulting Bodies table (a tick per body to keep
         and its File), Consume cut bodies and Propagate visual properties."""
 
@@ -399,6 +435,7 @@ if Gui is not None:
             return (self.obj.Files, self.obj.Keep, self.obj.Consume, self._keys)
 
         def _live(self, working=None):
+            from . import pagestep
             name, path, feature = self._binding
             if (App.ActiveDocument is not self._active and (working is None or
                     (App.ActiveDocument is not working and App.ActiveDocument is not None))):
@@ -406,7 +443,8 @@ if Gui is not None:
             doc = self._doc
             if (not sf._widgets_alive(self) or App.listDocuments().get(name) is not doc or doc.FileName != path
                     or doc.getObject(feature) is not self.obj or self.obj.Document is not doc
-                    or getattr(self, "_fw_closed", False) or _split_id(doc) != self._booking):
+                    or getattr(self, "_fw_closed", False)
+                    or not pagestep.same_step(doc, self._booking, _split_id(doc))):
                 raise ValueError("The Split edit changed. Review the open document and transaction.")
 
         def _warn(self, error):
@@ -657,10 +695,9 @@ SPLIT = sf.Spec(
 
 
 # --------------------------------------------------------------------------- Cavity
-def _cavity(obj, base):
+def cavity_tool(obj):
+    """The design components of a Cavity, scaled: the solid it cuts with."""
     tools = obj.Tools or []
-    if not tools:
-        return None, None
     cutters = []
     frame = App.Placement()
     if obj.About == "Coordinate System":
@@ -673,7 +710,7 @@ def _cavity(obj, base):
         if body is not None:
             frame = body.getGlobalPlacement().inverse().multiply(frame)
     for tool in tools:
-        shape = Part.getShape(tool)
+        shape = ownframe.shape(tool, obj)
         if shape.isNull() or not shape.Solids:
             raise RuntimeError("%s has no solid" % tool.Label)
         for solid in shape.Solids:
@@ -700,7 +737,13 @@ def _cavity(obj, base):
                 rot = App.Placement(V(), frame.Rotation).toMatrix()
                 s = rot.multiply(s.multiply(rot.inverse()))     # X, Y, Z along the coordinate system's axes
             cutters.append(solid.transformGeometry(back.multiply(s.multiply(m))))
-    cutter = cutters[0] if len(cutters) == 1 else cutters[0].fuse(cutters[1:])
+    return cutters[0] if len(cutters) == 1 else cutters[0].fuse(cutters[1:])
+
+
+def _cavity(obj, base):
+    if not obj.Tools:               # also when the body picked is gone: the part was whole again without a message
+        raise RuntimeError("Pick the Design Component")
+    cutter = cavity_tool(obj)
     common = base.common(cutter)
     if common.isNull() or common.Volume < 1e-9:
         raise RuntimeError("The design part does not overlap this part")
@@ -730,14 +773,16 @@ def _join(obj, base):
         return None, None
     shapes = []
     for tool in tools:
-        shape = Part.getShape(tool)
+        shape = ownframe.shape(tool, obj)
         if shape.isNull() or not shape.Solids:
             raise RuntimeError("%s has no solid" % tool.Label)
         shapes.extend(shape.Solids)
     added = shapes[0] if len(shapes) == 1 else shapes[0].fuse(shapes[1:])
     if float(obj.Gap) > 0:
         try:
-            added = added.makeOffsetShape(float(obj.Gap), 1e-6, False, False, 0, 0, False)
+            added = offsetjoin.tried(added, float(obj.Gap), 1e-6, False, False, 0, 0, False)
+        except offsetjoin.Endless:
+            raise RuntimeError("FreeCAD finds no end growing these parts by the gap. Try another Gap closure")
         except Exception:
             raise RuntimeError("The gap closure could not grow these parts")
     result = base.fuse(added, 1e-6) if base is not None and not base.isNull() else added

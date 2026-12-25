@@ -37,26 +37,30 @@ def sheet_body(doc):
     return None
 
 
+def pattern(body):
+    """(the flat pattern of the sheet metal body with its bend lines, normal of the fixed face, view X on it)."""
+    from . import smdxf
+    marks = []
+    shape, folds, face = smdxf.flat(body, marks)
+    n = face.normalAt(0, 0)
+    edges = [e for e in face.OuterWire.Edges if hasattr(e.Curve, "Direction")]
+    longest = max(edges, key=lambda e: e.Length) if edges else None
+    x = longest.Curve.Direction if longest is not None else App.Vector(1, 0, 0)
+    x = x - n * x.dot(n)
+    parts = [shape] + ([folds] if folds is not None and not folds.isNull() else [])
+    return Part.makeCompound(parts + marks), n, x.normalize() if x.Length > 1e-9 else App.Vector(1, 0, 0)
+
+
 class FlatView:
     def __init__(self, obj, body):
-        obj.addProperty("App::PropertyLink", "Body", "Flat-Pattern", "The sheet metal part")
+        obj.addProperty("App::PropertyLinkGlobal", "Body", "Flat-Pattern", "The sheet metal part")
         obj.addProperty("App::PropertyVector", "Normal", "Flat-Pattern", "Normal of the fixed face", 8)
         obj.addProperty("App::PropertyVector", "XAxis", "Flat-Pattern", "View X on the flat", 8)
         obj.Body = body
         obj.Proxy = self
 
     def execute(self, obj):
-        from . import smdxf
-        shape, folds, face = smdxf.flat(obj.Body)
-        n = face.normalAt(0, 0)
-        edges = [e for e in face.OuterWire.Edges if hasattr(e.Curve, "Direction")]
-        longest = max(edges, key=lambda e: e.Length) if edges else None
-        x = longest.Curve.Direction if longest is not None else App.Vector(1, 0, 0)
-        x = x - n * x.dot(n)
-        obj.Normal = n
-        obj.XAxis = x.normalize() if x.Length > 1e-9 else App.Vector(1, 0, 0)
-        parts = [shape] + ([folds] if folds is not None and not folds.isNull() else [])
-        obj.Shape = Part.makeCompound(parts)
+        obj.Shape, obj.Normal, obj.XAxis = pattern(obj.Body)
 
     def dumps(self):
         return None

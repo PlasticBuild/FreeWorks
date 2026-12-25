@@ -27,6 +27,7 @@ def _fw_log(site, err):
         return
 
 
+from .. import viewpixel
 import FreeCAD as App
 import FreeCADGui as Gui
 import Part
@@ -56,7 +57,7 @@ def handles(sketch):
     if not missing:
         return []
     out = []
-    placement = sketch.getGlobalPlacement()
+    placement = relationspm._drawn_at(sketch)       # in its assembly's window for a part edited there
     cons = sketch.Constraints
     for k, _obj, _element, geo in missing:
         g = -3 - k
@@ -156,7 +157,7 @@ class Overlay(QtWidgets.QWidget):
         self.update()
 
     def screen(self, v):
-        x, y = self.view.getPointOnViewport(v)[:2]
+        x, y = viewpixel.on_screen(self.view, v)[:2]
         ratio = self.viewport.devicePixelRatioF() if hasattr(self.viewport, "devicePixelRatioF") else 1.0
         return QtCore.QPointF(x / ratio, (self.viewport.height() * ratio - y) / ratio)
 

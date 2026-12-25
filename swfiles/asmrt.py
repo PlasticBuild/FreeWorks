@@ -20,6 +20,7 @@
 import json
 import math
 import os
+import re
 import shutil
 import tempfile
 
@@ -48,6 +49,12 @@ def _label(sw_name):
     return "%s<%s>" % (base, n) if base and n.isdigit() else sw_name
 
 
+def _file_name(label):
+    """The other way round. FreeCAD adds three digits to a label that is taken: "pin<1>001" is still pin-1."""
+    found = re.fullmatch(r"(.+)<(\d+)>(\d{3})?", label)
+    return "%s-%s" % found.group(1, 2) if found else label
+
+
 # =================================================================== open
 def _negate_distance(ac, joint):
     """Turn a Distance mate round: the value and the side FreeWorks keeps for it."""
@@ -57,6 +64,21 @@ def _negate_distance(ac, joint):
     side = getattr(joint, side_prop, None)
     if side is not None:
         setattr(joint, side_prop, -side)
+
+
+def _new_hidden(label):
+    """A document for a subassembly, without a window. The one in front stays active: with a hidden one active, the next
+    temporary document (partcache.store makes one) hands the window over to it, and it comes up before the assembly."""
+    front = App.ActiveDocument
+    doc = App.newDocument(doc_name(label), label, True, False)
+    if front is not None:
+        shown = None
+        if App.GuiUp:
+            import FreeCADGui as Gui
+            shown = Gui.ActiveDocument.Document if Gui.ActiveDocument is not None else None
+        if not App.GuiUp or shown is front:
+            App.setActiveDocument(front.Name)
+    return doc
 
 
 class Opener:
@@ -90,7 +112,7 @@ class Opener:
             doc.Label = base
             self.top_doc = doc
         else:
-            doc = App.newDocument(doc_name(base), base, True, False)
+            doc = _new_hidden(base)
             doc.Label = base
         self._hold(doc, top)
         asm = assembly._make_assembly(doc, base)
@@ -108,6 +130,9 @@ class Opener:
                 continue
             links[c["name"]] = link
         doc.recompute()
+        for c in tree["components"]:
+            if c.get("flexible") and c["name"] in links:
+                _place_inside(links[c["name"]], c.get("inside") or {})
         from swstyle import asmcore
         fixed = [c for c in tree["components"] if c.get("fixed") and c["name"] in links]
         for c in fixed or tree["components"][:1]:
@@ -125,6 +150,8 @@ class Opener:
                 except Exception as exc:
                     self.notes.append("%s: not suppressed (%s)" % (c["name"], exc))
         if not top:
+            from . import partedits
+            partedits.remember(doc)     # before it is saved: a record made later marks the hidden file as changed
             self._save(doc)
         if top:
             meta = dict(doc.Meta)
@@ -233,13 +260,16 @@ class Opener:
         claimed = set()
         files = {c["name"]: _key(c["file"]) for c in tree["components"]}
         flagged = {c["name"] for c in tree["components"] if c.get("instance")}
-        for p in tree.get("patterns", []):
+        for p in tree.get("patterns", []) if params().GetBool("AssemblyPatterns", True) else []:
             try:
                 seeds = [links[n] for n in p.get("seeds", []) if n in links]
                 if not seeds:
                     self.notes.append("%s: its seed components were not found" % p["name"])
                     continue
-                entries, values = self._pattern_entries(p, seeds, links, files, flagged, claimed)
+                if p.get("copies"):             # read from the file itself: which copy, of which component, in which place
+                    entries, values = _stored_pattern(asm, p, links, self.notes)
+                else:
+                    entries, values = self._pattern_entries(p, seeds, links, files, flagged, claimed)
                 if not entries:
                     self.notes.append("%s: its instances were not found" % p["name"])
                     continue
@@ -654,6 +684,51 @@ def _width_pairs(ents, refs):
     return [refs[i] for i in outer], [refs[i] for i in inner]
 
 
+def _stored_pattern(asm, p, links, notes):
+    """(entries, values) for asmcpattern.make_feature from a pattern row of sldasm/patterns.py. The places were checked there;
+    a copy whose component wasn't opened is left out."""
+    from swstyle import asmcpattern, asmpattern
+    rows = [(links[s], links[c], place) for s, c, place in p["copies"] if s in links and c in links]
+    seeds = []
+    for seed, _link, _place in rows:
+        if seed not in seeds:
+            seeds.append(seed)
+    values = {"seeds": [s.Name for s in seeds], "skip": []}
+    if p.get("on") in links:
+        values["on"] = [links[p["on"]].Name, list(links[p["on"]].Placement.toMatrix().A)]
+    if p["kind"] == "circular":
+        count = p["TotalInstances"]
+        label = ""
+        if p.get("on") in links:
+            label = asmcpattern.substitute_axis(asm, "Edge0@" + links[p["on"]].Label, p["axis_point"], p["axis"])[0]
+            if not label and p.get("on_what") in ("Edge", "Face"):
+                # the record names an edge or a face, and none of this component lies on the axis: not proven, so not followed
+                del values["on"]
+                notes.append("%s: no edge of %s lies on its axis, so it doesn't follow that component" % (p["name"], links[p["on"]].Label))
+        there = {place + 1 for _s, _l, place in rows}
+        values.update(axis=list(p["axis"]), axis_point=list(p["axis_point"]), point=list(p["axis_point"]),
+                      axis_label=label or "Axis", reverse=False, angle=p["angle"], count=count, equal=p["equal"],
+                      symmetric=False, angle2=360.0, count2=1, equal2=True,
+                      skip=["(%d)" % k for k in range(2, count + 1) if k not in there])
+        return [(s, "(%d)" % (place + 1), l, None) for s, l, place in rows], values
+    point, normal = V(*p["point"]), V(*p["normal"])
+    entries, flips, used = [], {}, None
+    for name, (seed, link, _place) in zip([c for s, c, _p in p["copies"] if s in links and c in links], rows):
+        flip = p["flips"][name]["flip"]
+        for kind in ([used] if used else reversed(asmpattern.MIRROR_TYPES)):       # the component's origin first
+            ref = asmpattern.mirror_ref(seed, kind)
+            if asmpattern.mirrored_placement(seed.Placement, point, normal, tuple(flip), ref).isSame(link.Placement, 1e-6):
+                break
+        else:
+            raise RuntimeError("%s does not stand as the mirror image of %s" % (link.Label, seed.Label))
+        used, flips[seed.Name] = kind, flip
+        entries.append((seed, "(1)", link, {"point": p["point"], "normal": p["normal"], "flip": flip, "ref": ref}))
+    plane = "Mirror plane" + ("@" + links[p["on"]].Label if p.get("on") in links else "")
+    values.update(plane=plane, point=p["point"], normal=p["normal"], opposite=[], flips=flips, mirror_type=used,
+                  sync=False)
+    return entries, values
+
+
 def _linear(seed, pool, n1, s1, named):
     """[(index, link)] of seed's instances along one direction, and the direction."""
     rot = seed.Placement.Rotation
@@ -725,6 +800,20 @@ def open_assembly(path, doc=None, read_tree_api=None):
 
 
 # =================================================================== save
+def _place_inside(link, places):
+    """Put the components of a flexible subassembly where places (sldasm/reader._inside) has them, or where they stand in the
+    subassembly's own file. FreeCAD makes its own copies of them, and leaves all of these at the origin."""
+    for copy in link.Group:
+        if copy.TypeId not in ("App::Link", "Assembly::AssemblyLink") or copy.LinkedObject is None:
+            continue
+        place = places.get(_file_name(copy.LinkedObject.Label)) or {}
+        copy.Placement = _placement(place["matrix"]) if place else copy.LinkedObject.Placement
+        if place.get("hidden"):
+            copy.Visibility = False
+        if copy.TypeId == "Assembly::AssemblyLink" and not copy.Rigid:
+            _place_inside(copy, place.get("inside") or {})
+
+
 def _mate_ref(ref, index):
     ""
 
@@ -945,6 +1034,8 @@ class Spec:
                            step=step, count=count)
             elif kind == "mirror":
                 row.update(point=list(d.get("point", [0, 0, 0])), normal=list(d.get("normal", [1, 0, 0])))
+            if d.get("rot"):
+                self.notes.append("%s: Rotate instances is not saved yet (the saved instances are not turned)" % feat.Label)
             if d.get("skip"):
                 self.notes.append("%s: skipped instances are not saved yet (the saved file has them all)" % feat.Label)
             out.append(row)

@@ -332,6 +332,7 @@ class SweepBoxes(QtCore.QObject):
             return
         if _page_open(self.feature):
             whole_sketches(self.feature)     # SolidWorks takes the sketch, not the clicked edge
+        _forget_planes(self.feature, (self.profile_edit, self.path_edit))
         prof, path = self._text(self.profile_edit), self._text(self.path_edit)
         # SolidWorks lists the picked edges, not only their feature ("Boss-Extrude1: Edge4, Edge7")
         prof = _link_text(getattr(self.feature, "Profile", None)) or prof
@@ -346,6 +347,11 @@ class SweepBoxes(QtCore.QObject):
             self.active = None
         elif self.active == "path" and path and not self.path_button.isChecked():
             self.active = None
+        elif (self.active == "profile" and not prof) or (self.active == "path" and not path):
+            # still waiting, but FreeCAD let go of its button at a pick that was refused (a plane)
+            button = self.profile_button if self.active == "profile" else self.path_button
+            if button is not None and not button.isChecked() and not _selman_open():
+                _press(button, True)
         for box, which, value in ((self.profile, "profile", prof), (self.path, "path", path)):
             # active and still needed: blue and needed both (pmboxes gates OK on the need)
             pmboxes.mark(box, self.active == which, need=not value)
@@ -451,9 +457,11 @@ class SweepOptions(QtCore.QObject):
                 self.twist.setCurrentIndex(TWISTS.index(t))
 
     def wanted(self):
+        """FreeCAD's Mode for the two lists. None for a twist FreeCAD's own sweep has no Mode for (Specify Twist
+        Value and the other choices loftsweep adds to the list and makes itself)."""
         o = self.orientation.currentText()
         t = self.twist.currentText() if o == "Follow Path" else "None"
-        return MODE[(o, t)]
+        return MODE.get((o, t))
 
     def changed(self, *args):
         if not _alive(self.form):
@@ -461,8 +469,9 @@ class SweepOptions(QtCore.QObject):
         follow = self.orientation.currentText() == "Follow Path"
         self.twist_label.setVisible(follow)
         self.twist.setVisible(follow)
-        if self.mode.currentIndex() != AUXILIARY and self.mode.currentIndex() != self.wanted():
-            self.mode.setCurrentIndex(self.wanted())
+        mode = self.wanted()
+        if mode is not None and self.mode.currentIndex() not in (AUXILIARY, mode):
+            self.mode.setCurrentIndex(mode)
         self._tick()
 
     def _tick(self):
@@ -834,6 +843,7 @@ class LoftBoxes(QtCore.QObject):
         if not _alive(self.panel) or not _alive(self.profiles):
             self.stop()
             return
+        _forget_planes(self.feature, (self.base_edit,), self.sections)
         _set_items(self.profiles, self.names())
         try:
             self.known = {(x[0] if isinstance(x, (list, tuple)) else x).Name for x in self.feature.Sections}
@@ -1173,6 +1183,195 @@ FEATURE_TYPES = {"PartDesign_AdditivePipe": ("PartDesign::AdditivePipe", "Additi
                  "PartDesign_SubtractivePipe": ("PartDesign::SubtractivePipe", "SubtractivePipe"),
                  "PartDesign_AdditiveLoft": ("PartDesign::AdditiveLoft", "AdditiveLoft"),
                  "PartDesign_SubtractiveLoft": ("PartDesign::SubtractiveLoft", "SubtractiveLoft")}
+PIPE_COMMANDS = ("PartDesign_AdditivePipe", "PartDesign_SubtractivePipe")
+
+
+def waits(feature):
+    """True while a FreeCAD Sweep has no profile or no path, or a Loft fewer than two profiles."""
+    if feature.TypeId in PIPES:
+        return not (_links_set(feature, "Profile") and _links_set(feature, "Spine"))
+    if feature.TypeId in LOFTS:
+        return not (_links_set(feature, "Profile") and _links_set(feature, "Sections"))
+    return False
+
+
+def refuse_planes(feature):
+    """A click on the border of a plane (or on an axis) while the page is open: SolidWorks' Profiles, Profile and
+    Path boxes take sketches, faces, edges and points only, and nothing happens. FreeCAD's page took it, and the
+    loft or sweep failed. True when something was taken out."""
+    from .simplefeature import DATUMS
+
+    def plain(link):
+        return bool(link) and link[0] is not None and link[0].TypeId in DATUMS
+    changed = False
+    for name in ("Profile", "Spine"):
+        if name in feature.PropertiesList and plain(getattr(feature, name)):
+            setattr(feature, name, None)
+            changed = True
+    if "Sections" in feature.PropertiesList and any(plain(x) for x in feature.Sections):
+        feature.Sections = [(x[0], list(x[1]) or [""]) for x in feature.Sections if not plain(x)]
+        changed = True
+    return changed
+
+
+def _named_plane(doc, text):
+    """FreeCAD's own row of a pick ("Plane1:") names a plane or an axis."""
+    from .simplefeature import DATUMS
+    label = text.strip().rsplit(":", 1)[0].strip()
+    found = doc.getObjectsByLabel(label) if label else []
+    return bool(found) and all(o.TypeId in DATUMS for o in found)
+
+
+def _forget_planes(feature, edits=(), rows=None):
+    """The refused picks leave FreeCAD's own (hidden) boxes too, which the page is filled from."""
+    doc = feature.Document
+    for edit in edits:
+        if edit is not None and _alive(edit) and _named_plane(doc, edit.text()):
+            edit.clear()
+    if rows is not None and _alive(rows):
+        for i in range(rows.count() - 1, -1, -1):
+            if _named_plane(doc, rows.item(i).text()):
+                rows.takeItem(i)
+
+
+def picked(feature, name):
+    """A pick has just gone into the feature: with its page open, a plane or an axis comes out again at once
+    (FreeCAD's page rebuilds the feature by itself, so before the rebuild is too late)."""
+    if name in ("Profile", "Spine", "Sections") and feature.TypeId in PIPES + LOFTS and _page_open(feature):
+        refuse_planes(feature)
+
+
+def hold(doc, made=()):
+    """Before a rebuild: a Sweep or Loft that waits for a pick on its page (or whose page opens next: made) is
+    left out of it. FreeCAD built it all the same: a red "A fatal error occurred when making the pipe" or "No
+    spine linked" came up before anything could be picked, and What's Wrong showed it later on. SolidWorks'
+    page waits quietly. What stands (the body as it was) stays."""
+    # just made: only until it is built once. Later a missing path or profile is a lost one, and must show
+    names = [n for n in made if doc.getObject(n) is not None and doc.getObject(n).Shape.isNull()]
+    try:
+        gdoc = Gui.getDocument(doc.Name)
+        edit = gdoc.getInEdit() if gdoc is not None else None
+        name = getattr(getattr(edit, "Object", None), "Name", None)
+        if name is not None and name not in names:
+            names.append(name)
+    except Exception as _fw_err:
+        _fw_log("sweeploftpm.py:hold", _fw_err)
+    for name in names:
+        feature = doc.getObject(name)
+        if feature is None or feature.TypeId not in PIPES + LOFTS:
+            continue
+        refuse_planes(feature)
+        if not waits(feature):
+            continue
+        feature.purgeTouched()
+        body = feature.getParentGeoFeatureGroup()
+        if body is not None and getattr(body, "Tip", None) is feature and feature.Shape.isNull():
+            body.purgeTouched()
+
+
+def rebuild_after(sketch):
+    """The document's rebuild after a change to sketch, without a Sweep or Loft that still waits for a pick:
+    rebuilt after its sketch it reports "At least one section is needed". (hold() cannot keep it out of a full
+    rebuild here: the changed sketch pulls it in again.)"""
+    after = sketch.InListRecursive
+    waiting = {o.Name for o in after if o.TypeId in PIPES + LOFTS and waits(o)}
+    if not waiting:
+        sketch.Document.recompute()
+        return
+    sketch.Document.recompute([sketch] + [o for o in after if o.Name not in waiting and
+                                          not waiting & {d.Name for d in o.OutListRecursive}])
+
+
+def _open_sketch(sketch):
+    """A sketch with lines and no closed loop: a path, not a profile."""
+    wires = sketch.Shape.Wires
+    return bool(wires) and not any(w.isClosed() for w in wires)
+
+
+def _free_curve(obj):
+    """A helix, a projected or a composite curve: it stands beside the bodies, and is one entity in SolidWorks."""
+    from . import refgeom2
+    return refgeom2.one_curve(obj) and obj.getParentGeoFeatureGroup() is None
+
+
+def _sketches_first(native, selection):
+    """{"Profile": .., "Spine"/"Sections": ..} for the sketches (and the path edges) picked before Sweep or Loft,
+    None for another pick. SolidWorks: the profile, then the path; an open sketch is the path in any order."""
+    picks = []
+    for s in selection:
+        subs = [x for x in s.SubElementNames if x]
+        if s.Object.TypeId == "Sketcher::SketchObject":
+            picks.append((s.Object, ()))
+        elif native in PIPE_COMMANDS and _free_curve(s.Object):
+            picks.append((s.Object, ("",)))         # the whole curve, whichever of its edges was clicked
+        elif native in PIPE_COMMANDS and subs and all(x.startswith("Edge") for x in subs):
+            picks.append((s.Object, tuple(subs)))
+        else:
+            return None
+    if not picks or not any(not subs for _o, subs in picks) and picks[0][1] != ("",):
+        return None
+    if native not in PIPE_COMMANDS:
+        if len(picks) == 1:
+            return {"Profile": picks[0][0]}
+        return {"Profile": picks[0][0], "Sections": [o for o, _subs in picks[1:]]}
+    if len(picks) > 2:
+        return None
+    paths = [p for p in picks if p[1] or _open_sketch(p[0])]
+    profiles = [p for p in picks if p not in paths]
+    if len(paths) == 2:
+        if any(subs for _o, subs in paths):
+            profiles = [p for p in paths if not p[1]]
+            paths = [p for p in paths if p[1]]
+        else:
+            profiles, paths = paths[:1], paths[1:]      # an open profile (Thin Feature), then the path
+    elif len(profiles) == 2:
+        profiles, paths = profiles[:1], profiles[1:]    # a closed path
+    out = {}
+    if profiles:
+        out["Profile"] = profiles[0][0]
+    if paths:
+        out["Spine"] = (paths[0][0], list(paths[0][1]) or [""])
+    return out
+
+
+def start_on_sketches(native, picks):
+    """The Sweep or Loft made with what was picked first, then its page. It is built when it has all it needs;
+    else its page waits for the rest."""
+    from . import sketchstart
+    body = sketchstart._body()
+    if body is None or native not in FEATURE_TYPES:
+        return None
+    if any(getattr(o, "getParentGeoFeatureGroup", lambda: None)() is not body and not _free_curve(o)
+           for o in _picked_objects(picks)):
+        return None             # a sketch of another body: FreeCAD's command asks about it
+    type_id, name = FEATURE_TYPES[native]
+    doc = body.Document
+    doc.openTransaction(FIRST[native][0])
+    try:
+        feat = body.newObject(type_id, name)
+        for prop, value in picks.items():
+            setattr(feat, prop, value)
+        doc.recompute()
+        for obj in _picked_objects(picks):
+            if not waits(feat) and feat.isValid():
+                obj.Visibility = False
+        Gui.Selection.clearSelection()
+        Gui.ActiveDocument.setEdit(feat, 0)
+        if not Gui.Control.activeDialog():
+            raise RuntimeError("no page")
+    except Exception as error:
+        App.Console.PrintLog("FreeCAD: %s on sketches: %s\n" % (FIRST[native][0], error))
+        doc.abortTransaction()
+        return None
+    return feat
+
+
+def _picked_objects(picks):
+    out = []
+    for value in picks.values():
+        for item in value if isinstance(value, list) else [value]:
+            out.append(item[0] if isinstance(item, tuple) else item)
+    return out
 
 
 def start_on_elements(native, obj, subs):
@@ -1222,6 +1421,9 @@ def run_first(native):
     if sketchstart._body() is None:
         return False
     if selection:
+        picks = _sketches_first(native, selection)
+        if picks is not None:
+            return start_on_sketches(native, picks) is not None
         # a model face (or the edges of one face) picked first: SolidWorks takes it as the profile
         # and opens its PropertyManager (FreeCAD opened its own page on the face)
         if len(selection) != 1:

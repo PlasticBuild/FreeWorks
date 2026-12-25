@@ -136,8 +136,8 @@ def _fuzzy_sewn(faces, fallback):
     import Part
     try:
         joined = faces[0].fuse(list(faces[1:]), SEW_TOLERANCE)
-        out = Part.Compound(joined.Faces)
-        out.sewShape()
+        from . import sewtol
+        out = sewtol.joined(joined.Faces)
     except Exception as _fw_err:
         _fw_log("importdiag.py:fuzzy", _fw_err)
         return fallback
@@ -155,7 +155,8 @@ def _sewn(faces):
         return Part.Shape()
     shell = Part.Shell(faces)
     try:
-        shell.sewShape(SEW_TOLERANCE)       # FreeCAD 1.1 sews at its own 1e-6 whatever is passed
+        from . import sewtol
+        shell = sewtol.sew(shell, SEW_TOLERANCE)       # FreeCAD 1.1 sews at its own 1e-6 whatever is passed
     except Exception as _fw_err:
         _fw_log("importdiag.py:141", _fw_err)
     if len(faces) > 1 and not (len(shell.Shells) == 1 and shell.Shells[0].isClosed()):
@@ -212,12 +213,12 @@ def _with(healed, bad):
     return Part.Compound([healed] + bad) if bad else healed
 
 
-def heal_all(shape):
-    """Fixes the faces, sews them, fills the gaps left and makes a solid. A face the fix cannot
+def heal_all(shape, fill=True):
+    """Fixes the faces, sews them, fills the gaps left (not without fill) and makes a solid. A face the fix cannot
     mend stays as it is, beside the rest, for Remove Face. Returns the new shape."""
     good, bad = _fixed_faces(shape.Faces)
     healed = _sewn(good)
-    loops = gap_loops(healed)
+    loops = gap_loops(healed) if fill else []
     if loops:
         filled = _fill(loops, healed.Faces)
         if filled:

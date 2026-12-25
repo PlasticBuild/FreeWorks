@@ -54,7 +54,7 @@ FREEWORKS = (
 # the add-in apps with their own CommandManager tab (SolidWorks lists third-party add-ins under
 # Other Add-ins): (name, kind, target); kind "extapp" = an extapps tab, kind "tab" = a FreeWorks tab
 APPS = (
-    ("3D Slicer (Orca Slicer, Bambu Studio)", "tab", "3D Slicer"),
+    ("3D Slicer (Orca, Bambu, PrusaSlicer)", "tab", "3D Slicer"),
     ("ScanRuler", "extapp", "ScanRuler"),
     ("Diotopo", "extapp", "Diotopo"),
     ("Inspection (drawings)", "tab", "Inspection"),
@@ -374,8 +374,8 @@ class AddInsDialog(QtWidgets.QDialog):
         row = QtWidgets.QHBoxLayout()
         self.auto_update = QtWidgets.QCheckBox("Check for updates automatically (once a day)", self)
         self.auto_update.setObjectName("SWAddInsAutoUpdate")
-        self.auto_update.setToolTip("ScanRuler: tells you when a new release is out. Diotopo: downloads the new version "
-                                    "from the author's GitHub.")
+        self.auto_update.setToolTip("Download updates for installed apps "
+                                    "from GitHub.")
         self.auto_update.setChecked(extapps.auto_update())
         row.addWidget(self.auto_update)
         row.addStretch(1)
@@ -383,12 +383,12 @@ class AddInsDialog(QtWidgets.QDialog):
             # extapps163: Add-Ins buttons, no tabs of their own
             if not extapps.installed(app):
                 b = QtWidgets.QPushButton("Download %s..." % app, self)
-                b.setToolTip("%s is not part of this download. This fetches it from the author's GitHub; its button "
+                b.setToolTip("%s is not part of this download. This fetches it from GitHub; its button "
                              "appears in the Add-Ins tab when done." % app)
                 b.clicked.connect(lambda _c=False, a=app: extapps.ask_download(a))
             elif extapps.APPS[app].get("mode") == "local":
                 b = QtWidgets.QPushButton("Update %s now" % app, self)
-                b.setToolTip("Downloads the newest version from the author's GitHub")
+                b.setToolTip("Downloads the newest version from GitHub")
                 b.clicked.connect(lambda _c=False, a=app: extapps.update_now(a))
             else:
                 continue
@@ -456,7 +456,7 @@ class AddInsDialog(QtWidgets.QDialog):
                 self._row(name, module_active(target), module_startup(target), target, kind, target)
         self._group("Other Add-ins")
         for name, kind, target in APPS:
-            if kind == "extapp" and not _app_installed(target):
+            if kind == "extapp" and target != "ScanRuler" and not _app_installed(target):
                 continue        # addins-1127: no row for an add-in that is not downloaded yet (the Download button is below); nothing ticked that shows nothing
             self._row(name, app_active(kind, target), module_startup(target), target, kind, target)
         for wb in sorted(names, key=lambda n: workbench_label(n).lower()):

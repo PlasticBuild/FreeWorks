@@ -23,6 +23,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+from .. import viewpixel
 import FreeCAD as App
 import FreeCADGui as Gui
 
@@ -171,7 +172,7 @@ class Overlay(QtWidgets.QWidget):
         self.update()
 
     def _screen(self, v):
-        x, y = self.view.getPointOnViewport(v)[:2]
+        x, y = viewpixel.on_screen(self.view, v)[:2]
         ratio = self.viewport.devicePixelRatioF() if hasattr(self.viewport, "devicePixelRatioF") else 1.0
         return QtCore.QPointF(x / ratio, (self.viewport.height() * ratio - y) / ratio)
 

@@ -15,7 +15,7 @@ ends follow their cells, growing with rows / columns inserted inside it and shri
 from it (all deleted: #REF). The equations are then worked out again. A table with no equations or links is
 edited exactly as before.
 
-Off by default until the PC check passes: Preferences parameter "TableReferenceShift" (Mod/FreeWorks/Drawings) =
+On by default. Switch: Preferences parameter "TableReferenceShift" (Mod/FreeWorks/Drawings) =
 True, read live (off: as tableeq050 / tablelink050 left it). install() (drawannot calls it when it loads) wraps
 those drawtableedit functions when drawtableedit is loaded, else on the first sheet tick.
 """
@@ -47,7 +47,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 

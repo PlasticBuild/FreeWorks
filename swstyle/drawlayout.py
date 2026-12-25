@@ -36,13 +36,16 @@ def picked_views():
 # --------------------------------------------------------------------------- Update View
 def update_views(page, views=None):
     """Update View: the picked views (else every view on the sheet) made again from the model."""
+    from . import drawcutends, drawviews as DV
     views = views or [v for v in D.views_of(page)]
     for v in views:
+        if drawcutends.needs_twin(v):
+            DV._rebuild_twin(v)
+    for v in views + DV.old_shapes(v for v in views if v.isDerivedFrom("TechDraw::DrawViewPart")):
         try:
             v.touch()
         except Exception as _fw_err:
             _fw_log("drawlayout.py:43", _fw_err)
-    from . import drawviews as DV
     DV.project_now(page, views)       # also on a sheet with Update View off (TechDraw skips its views there)
     for v in views:
         try:
@@ -74,6 +77,8 @@ def replace_model(views, doc):
             v.Source = []
         except Exception as _fw_err:
             _fw_log("drawlayout.py:75", _fw_err)
+        from . import drawpartcfg
+        drawpartcfg.model_changed(v, doc)
         done.append(v)
         for o in v.Document.Objects:
             if o.isDerivedFrom("TechDraw::DrawViewPart") and (getattr(o, "SWParent", "") == v.Name or
@@ -431,12 +436,23 @@ def _set_field_shown(page, shown):
         _fw_log("drawlayout.py:field_shown", _fw_err)
 
 
+UNIT_WORDS = {"mm": "MILLIMETERS", "cm": "CENTIMETERS", "m": "METERS", "in": "INCHES", "ft": "FEET"}
+
+
+def unit_field(page, texts):
+    """texts with the sheet formats' Units field ("DIMENSIONS ARE IN MILLIMETERS") as the unit of the drawing's dimensions.
+    A field with another text of the user's own stays."""
+    from . import unitspage
+    word = UNIT_WORDS.get(unitspage.length_unit(page.Document)[0])
+    return {k: word if word and k == "Units" and str(v).strip() in UNIT_WORDS.values() else v for k, v in texts.items()}
+
+
 def resolve_fields(page, texts):
     """The linked fields' values. A softly linked field whose property is empty keeps its own text; one that
     showed a model's value goes back to its own text once no model gives one (the views deleted: SolidWorks'
     $PRPSHEET fields go blank, so a drawing saved as a template does not carry the old part's title)."""
     from . import drawannot as DA
-    out = dict(texts)
+    out = unit_field(page, texts)
     soft = set(soft_fields(page))
     shown = _field_shown(page)
     before = dict((k, list(v)) for k, v in shown.items())
@@ -464,10 +480,16 @@ def resolve_fields(page, texts):
     return out
 
 
+def model_lost(page):
+    """True while the file of a part or assembly on the sheet is missing: its properties read as last seen then."""
+    from . import drawmaint, drawmodeldocs
+    return any(drawmodeldocs.lost(v) for v in drawmaint.views_on(page))
+
+
 def refresh_fields(page):
     """The linked title block fields read their properties again (after a property changed)."""
     tpl = page.Template
-    if tpl is None or not field_links(page):
+    if tpl is None or not field_links(page) or model_lost(page):
         return False
     texts = dict(getattr(tpl, "EditableTexts", {}) or {})
     new = resolve_fields(page, texts)

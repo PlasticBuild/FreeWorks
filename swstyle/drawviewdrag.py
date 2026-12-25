@@ -6,7 +6,7 @@ goes ("Move to Sheet2").
 Before this, view rows could not be dragged at all, so the only way to put a view on another sheet was to cut and
 paste it. drawattach.move_to_sheet (which does the moving) was there but nothing called it.
 
-Off by default until the PC check passes: Preferences parameter "DrawingViewTreeDrag" (Mod/FreeWorks/Drawings) =
+On by default. Switch: Preferences parameter "DrawingViewTreeDrag" (Mod/FreeWorks/Drawings) =
 True. fmtree.py asks this module about view rows in flags(), _can_drop() and dropMimeData().
 
 Moved: a model view, projected, auxiliary, section or detail view, and a projection group (with all its views,
@@ -33,7 +33,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 

@@ -25,6 +25,8 @@ def _fw_log(site, err):
 import FreeCAD as App
 from PySide import QtCore, QtWidgets
 
+from . import leftbehind
+
 NAME = "fwsketch"
 _stack = []          # [(key, types, handler)], oldest first
 _failed = set()
@@ -40,6 +42,8 @@ def dispatch(obj, event):
     if not isinstance(event, QtCore.QEvent):
         return False
     t = event.type()
+    if t in leftbehind.MOUSE:
+        leftbehind.note(event)
     for key, types, handler in reversed(list(_stack)):
         if t not in types:
             continue

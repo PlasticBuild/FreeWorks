@@ -71,11 +71,19 @@ def _leaf(sub):
     return str(sub).rsplit(".", 1)[-1].lower()
 
 
+def _told_in(sketch):
+    """The name of the document whose window the sketch is open in: FreeCAD keeps the picks under it, which is the
+    assembly's for a part edited there."""
+    from .fwsketch import placepick
+    gdoc = placepick.edited_in(sketch)
+    return gdoc.Document.Name if gdoc is not None else sketch.Document.Name
+
+
 def _sketch_picks(sketch):
     """[(object name, full sub, leaf)] picked inside the sketch in edit."""
     out = []
     try:
-        for sel in Gui.Selection.getSelectionEx(sketch.Document.Name, 0):
+        for sel in Gui.Selection.getSelectionEx(_told_in(sketch), 0):
             for sub in sel.SubElementNames:
                 out.append((sel.ObjectName, sub, _leaf(sub)))
     except Exception as _fw_err:
@@ -196,12 +204,12 @@ class MultiPick(QtCore.QObject):
                     again = (pre.DocumentName, pre.ObjectName, pre.SubElementNames[0])
                 except Exception:
                     again = None
-                QtCore.QTimer.singleShot(0, lambda h=hovered, a=again, d=sketch.Document.Name: self._only(d, h, a))
+                QtCore.QTimer.singleShot(0, lambda h=hovered, a=again, d=_told_in(sketch): self._only(d, h, a))
             return False
         if mods in (Qt.ControlModifier, Qt.ShiftModifier):
             mine = [p for p in picks if p[2] == hovered]
             if mine:
-                QtCore.QTimer.singleShot(0, lambda m=mine, d=sketch.Document.Name: self._unpick(d, m))
+                QtCore.QTimer.singleShot(0, lambda m=mine, d=_told_in(sketch): self._unpick(d, m))
         return False
 
     def _only(self, doc_name, hovered, again):

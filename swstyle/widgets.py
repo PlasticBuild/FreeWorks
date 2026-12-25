@@ -111,6 +111,11 @@ def colour(value):
 # closed (1.1.4). id -> weak reference of the wrapper, so a later wrapper reusing the id is not taken as dead.
 _SEEN = {}
 _GONE = {}
+# quitlisten r1: id -> the connection of that listener, so that let_go_listeners() can take every one off before Python
+# ends. Qt's pixmap cache (QPMCache) is deleted as Qt6Gui unloads, after Python: with our listener still on it, its
+# destroyed signal called Python with no interpreter left (PC: about 1 close in 8, 0xC0000005 at python313.dll+0x2dbb0d).
+_LINK = {}
+_LET_GO = []
 
 
 def _ref(obj):
@@ -126,18 +131,43 @@ def _seen(obj):
     ref = _SEEN.get(key)
     if ref is not None and ref() is obj:
         return
+    if _LET_GO:
+        return              # quitlisten r1: Python ends next; a new listener would outlive it
     r = _ref(obj)
     if r is None:
         return
     try:
-        obj.destroyed.connect(lambda *_a, _k=key, _r=r: _GONE.__setitem__(_k, _r))
+        # Qt may emit destroyed after Python clears the module globals.
+        link = obj.destroyed.connect(lambda *_a, _k=key, _r=r, _gone_map=_GONE: _gone_map.__setitem__(_k, _r))
     except Exception:
         return
+    _unlink(key)            # an earlier wrapper had this id; its object may still be there
     _SEEN[key] = r
+    _LINK[key] = link
     if len(_SEEN) > 4096:   # drop entries whose wrapper is gone
         for k in [k for k, v in _SEEN.items() if v() is None]:
             _SEEN.pop(k, None)
             _GONE.pop(k, None)
+            _unlink(k)
+
+
+def _unlink(key):
+    """Take the destroyed listener kept under key off its object. True if it was still connected."""
+    link = _LINK.pop(key, None)
+    if link is None:
+        return False
+    try:
+        return bool(QtCore.QObject.disconnect(link))
+    except Exception as _fw_err:
+        _fw_log("widgets.py:unlink", _fw_err)
+        return False
+
+
+def let_go_listeners():
+    """quitlisten r1: teardown's last step, with Python still fully up. Takes every destroyed listener of _seen() off and
+    makes no new ones. Returns how many were still connected."""
+    _LET_GO.append(True)
+    return sum([_unlink(key) for key in list(_LINK)])
 
 
 def _gone(obj):
@@ -210,9 +240,13 @@ def release_python_hooks():
     count = 0
     for obj in gc.get_objects():
         try:
-            if not isinstance(obj, QtCore.QObject) or not alive(obj):
+            if not isinstance(obj, QtCore.QObject):
                 continue
             module = type(obj).__module__ or ""
+            if not (isinstance(obj, QtCore.QTimer) or module.startswith(__package__ or "swstyle")):
+                continue        # not ours to stop. FreeCAD 27.1 deletes menu actions that PySide still holds: a look at one crashes
+            if not alive(obj):
+                continue
             if isinstance(obj, QtCore.QTimer):
                 if _teardown_keeps(obj):
                     continue        # backstop-1217: exit_cleanly's os._exit backstop stays armed (safetimer keeps it too)
@@ -489,6 +523,30 @@ def _pm_open():
         return False
 
 
+# pageopen-055: FreeCAD calls these active while a PropertyManager is open, but their own page cannot open over
+# it: the click did nothing
+_PAGE_TOOLS = {"SWStyle_EP_PartDesign_Fillet", "SWStyle_EP_PartDesign_Chamfer", "SWStyle_EP_PartDesign_Draft",
+               "SWStyle_EP_PartDesign_Thickness", "PartDesign_Fillet", "PartDesign_Chamfer", "PartDesign_Draft",
+               "PartDesign_Thickness", "SWStyle_EP_SWStyle_Rib", "SWStyle_Rib", "SWStyle_FaceCurves",
+               "SWStyle_MoldFolders"}      # no page of its own, but its step closed the page's: Cancel then kept the edit
+
+
+def _needs_the_page(native):
+    """True when native has to close the open page before its own can show. An Evaluate tool clicked again
+    while it is shown closes itself."""
+    if native in _PAGE_TOOLS:
+        return True
+    try:
+        from . import evalpanel
+        if native not in evalpanel.PANELS or native in evalpanel._kept:
+            return False
+        own = evalpanel.current()
+        return own is None or getattr(own, "closed", False) or own.NAME != native
+    except Exception as _fw_err:
+        _fw_log("widgets.py:needs-page", _fw_err)
+        return False
+
+
 class Binding(QtCore.QObject):
     """One catalog entry bound to a real FreeCAD command (or an addon action)."""
 
@@ -586,6 +644,8 @@ class Binding(QtCore.QObject):
         elif not enabled and self.native and not self.cmd.call and getattr(
                 self, "_free_enabled", App.ActiveDocument is not None and self.native.startswith(("SWStyle_", "FreeWorks_"))):
             enabled = self._pm_override = True
+        elif enabled and self.native and not self.cmd.call and _needs_the_page(self.native):
+            self._pm_override = True
         self._sw_grey = False
         if sw_greyed(self.cmd.key):
             enabled = self._sw_grey = True     # greycm-1126: NO DEAD CONTROLS: live, a click says what to do first
@@ -739,6 +799,10 @@ class Binding(QtCore.QObject):
                 quicksnaps.quick_snap(self.cmd.key[2:])
                 self.update_state()
                 return
+        if self.native in ("Std_Undo", "Std_Redo"):
+            from . import pmundo            # pageopen-055: a page is open: its own last change, not the part's.
+            if pmundo.take(self.native):    # Before the checks below: they look at the part's steps, and a page
+                return                      # that has not started one yet closed on Undo
         if not self._enabled:
             # nothing polls the bindings of the Orientation box or the View Selector, and an addon
             # command without a QAction sends no change signal: its state now

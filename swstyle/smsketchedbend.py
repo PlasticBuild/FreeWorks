@@ -21,11 +21,13 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import math
+
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
-from . import naming, paths, smallowance, smbaseflange
+from . import naming, paths, smallowance, smbaseflange, smbuild
 from . import smlive
 from . import pmboxes
 from .smbaseflange import ALLOWANCES, _active_body, _box, _spin
@@ -34,9 +36,18 @@ from .smedgeflange import _radio, _root, error_label
 COMMAND = "SWStyle_SMSketchedBend"
 TITLE = "Sketched Bend"
 LABEL = "Sketched Bend"
-# SolidWorks bend position -> SheetMetal's bend line Position
+# SolidWorks bend position -> the nearest of SheetMetal's bend line Positions. SheetMetal's own three put the
+# bend's end or start on the line, or make the sheet longer (intersection of planes); PLACE below puts the bend
+# where the name says. Kept for bends made before that: they stay as they are until their position is picked again.
 POSITIONS = (("Bend Centerline", "middle"), ("Material Inside", "backward"), ("Material Outside", "forward"),
              ("Bend Outside", "intersection of planes"))
+PLACE = "SWBendPosition"
+# where the bend starts, from the bend line back toward the fixed side (radius, thickness, tangent of half the
+# angle). The line is where the outer faces of the two flat sides would meet (Material Inside), where their inner
+# faces would meet (Material Outside), or where the bend starts (Bend Outside). SOLIDWORKS 2024 measured at 45 and
+# 120 degrees for Material Outside and at 45, 90 and 120 for Bend Outside; Material Inside follows the same rule.
+BACK = {"Material Inside": lambda r, t, half: (r + t) * half, "Material Outside": lambda r, t, half: r * half,
+        "Bend Outside": lambda r, t, half: 0.0}
 PICK_MESSAGE = "Select a face of the sheet on which to sketch the bend line, or an existing sketch."
 
 
@@ -74,7 +85,7 @@ def _line_face(base, sketch):
     try:
         edge = sketch.Shape.Edges[0]
         mid = edge.valueAt(edge.FirstParameter + 0.5 * (edge.LastParameter - edge.FirstParameter))
-        normal = sketch.getGlobalPlacement().Rotation.multVec(App.Vector(0, 0, 1))
+        normal = sketch.Placement.Rotation.multVec(App.Vector(0, 0, 1))
     except Exception:
         return None
     for i, f in enumerate(base.Shape.Faces, 1):
@@ -146,10 +157,11 @@ class Panel:
         f.addRow(QtWidgets.QLabel("Fixed face"))
         f.addRow(self.face)
         self.positions = QtWidgets.QButtonGroup(params)
-        current = obj.Position if obj else "middle"
+        current = position_of(obj)
+        self.place = new or bool(getattr(obj, PLACE, ""))
         for i, (text, value) in enumerate(POSITIONS):
             b = _radio("SWSMBendPosition" + text.replace(" ", ""), text)
-            b.setChecked(value == current)
+            b.setChecked(text == current)
             self.positions.addButton(b, i)
             f.addRow(b)
         if self.positions.checkedButton() is None:
@@ -179,12 +191,12 @@ class Panel:
         self.allowance.addItems(ALLOWANCES)
         k = float(obj.kfactor) if obj is not None else self.root_k
         self.custom_k.setChecked(abs(k - self.root_k) > 1e-9)
-        self.kfactor = _spin("SWSMKFactor", k, 0.0, 1.0, suffix="", decimals=4, step=0.05)
+        self.kfactor = _spin("SWSMKFactor", k, 0.0, 1.0, suffix="", step=0.05)
         f.addRow(self.custom_k)
         f.addRow(self.allowance)
         f.addRow("K", self.kfactor)
         self.custom = smallowance.CustomAllowance(self.allowance, self.kfactor, f, obj, self._changed)
-        self.custom_k.setChecked(self.custom_k.isChecked() or self.custom.kind() != "K-Factor")
+        self.custom_k.setChecked(self.custom.was_on(self.custom_k.isChecked()))
 
         self.error = error_label()
         params.layout().addRow(self.error)
@@ -202,7 +214,7 @@ class Panel:
             w.valueChanged.connect(self._changed)
         for w in (self.reverse, self.default_radius, self.custom_k):
             w.toggled.connect(self._changed)
-        self.positions.buttonClicked.connect(self._changed)
+        self.positions.buttonClicked.connect(self._position)
         self._show()
         self.busy = False
         Gui.Selection.clearSelection()
@@ -219,6 +231,8 @@ class Panel:
             from . import safe_later as _sl; _sl.later(0, lambda: self._picked(doc, name, sub, at), self, "face")
 
     def _picked(self, doc_name, name, sub, at=None):
+        from . import smedgegeom
+        at = smedgegeom.click(doc_name, name, sub, at)
         try:
             Gui.Selection.clearSelection()
         except Exception as _fw_err:
@@ -233,6 +247,13 @@ class Panel:
             face = picked.Shape.getElement(sub)
             match = [i for i, f in enumerate(base.Shape.Faces, 1)
                      if abs(f.Area - face.Area) < 1e-6 and f.CenterOfMass.distanceToPoint(face.CenterOfMass) < 1e-6]
+            if not match and picked is self.obj:            # the preview is bent: its flat halves are parts of the sheet
+                match = smedgegeom.part_of(base.Shape, face)
+                if not match and face.Surface.TypeId == "Part::GeomPlane" and (_line_face(base, self.sketch) or "").startswith("Face"):
+                    match = [int(_line_face(base, self.sketch)[4:])]        # the half that was bent up is the one to stay
+                    self.obj.invertbend = not self.obj.invertbend
+                    self.obj.Document.recompute()
+                    at = None
             if not match:
                 return
             sub = "Face%d" % match[0]
@@ -269,6 +290,10 @@ class Panel:
     def _show(self):
         smlive.show(self)                  # nothing greyed: using a box turns its option on
 
+    def _position(self, *args):
+        self.place = True
+        self._changed()
+
     def _changed(self, *args):
         if self.busy:
             return
@@ -283,13 +308,13 @@ class Panel:
         obj = self.obj
         if obj is None:
             return
-        obj.Position = POSITIONS[max(0, self.positions.checkedId())][1]
+        put_position(obj, max(0, self.positions.checkedId()), self.place)
         obj.invert = self.reverse.isChecked()
         obj.angle = self.angle.value()
         obj.radius = self.radius.value()
         obj.kfactor = smallowance.k_for(self, obj, self.angle.value()) if self.custom_k.isChecked() else self.root_k
-        self.custom.save(obj)
-        obj.Document.recompute()
+        self.custom.save(obj, self.custom_k.isChecked())
+        smbuild.rebuild(self, obj)
         self._report()
         smallowance.report(self)
 
@@ -320,7 +345,8 @@ class Panel:
 
     def accept(self):
         self._changed()
-        if not self._report():
+        fine = self._report()
+        if smallowance.report(self) or not fine:        # an allowance out of range is the reason to show
             return False
         self.obj.Document.commitTransaction()
         self._close()
@@ -393,6 +419,54 @@ class _BendLine:
         self.Name, self.Label = sketch.Name, sketch.Label
 
 
+def position_of(obj):
+    """The position's name as the page shows it."""
+    if obj is None:
+        return POSITIONS[0][0]
+    return getattr(obj, PLACE, "") or next((t for t, v in POSITIONS if v == obj.Position), POSITIONS[0][0])
+
+
+def put_position(obj, index, place):
+    text, value = POSITIONS[index]
+    obj.Position = value
+    if place:
+        if PLACE not in obj.PropertiesList:
+            obj.addProperty("App::PropertyString", PLACE, "FreeCAD", "Where the bend stands on its bend line")
+            obj.setEditorMode(PLACE, 2)
+        setattr(obj, PLACE, text)
+
+
+def _moving_way(shape, face, line, thk, invert):
+    """The way from the bend line toward the side that bends, as the engine picks it (invert: the other side)."""
+    import BOPTools.SplitAPI
+    import SheetMetalTools
+    tool = line.extrude(face.normalAt(0, 0) * -thk)
+    fixed = BOPTools.SplitAPI.slice(shape, tool.Faces, "Standard", 0.0).childShapes()[1 if invert else 0]
+    return SheetMetalTools.smGetIntersectingFace(tool.Faces[0], fixed).Faces[0].normalAt(0, 0)
+
+
+class OffSheet(RuntimeError):
+    def __init__(self, position):
+        super().__init__("At this angle, %s puts the start of the bend off the sheet. Use a smaller angle, or "
+                         "another bend position." % position)
+
+
+def placed(shape, face, line, position, radius, angle, invert):
+    """The bend line and side for the engine's "forward" (the bend starts on the line) that put the bend where
+    the position says."""
+    import SheetMetalTools
+    thk = SheetMetalTools.smGetThickness(shape, face)
+    way = _moving_way(shape, face, line, thk, invert)
+    back = BACK[position](radius, thk, math.tan(math.radians(min(abs(angle), 179.99)) / 2.0))
+    if back > 1e-9:
+        line = line.copy()
+        line.translate(way * -back)
+        if face.distToShape(line)[0] > 1e-6:
+            raise OffSheet(position)
+        invert = _moving_way(shape, face, line, thk, False).dot(way) < 0
+    return line, invert
+
+
 def reach_across(sketch, face, overhang=1.0):
     """The sketch's edges with each straight line lengthened to cross the face's bounding box (by overhang
     past it). SolidWorks bends along the line's whole extension across the face: a bend line need not run
@@ -419,6 +493,8 @@ def reach_across(sketch, face, overhang=1.0):
     return Part.Compound(edges) if len(edges) != 1 else edges[0]
 
 
+_placing = []       # the position and the K-Factor of the Sketched Bend being built
+
 NO_SPLIT = ("The bend line does not divide the face into two pieces. Draw it across the fixed face, clear of other "
             "bends and flanges.")
 
@@ -440,6 +516,17 @@ def _patch_fold():
                 name = tools.getElementFromTNP(names[0]) if tools is not None else names[0]
                 face = main.Shape.getElement(name)
                 kwargs["bendlinesketch"] = _BendLine(reach_across(sketch, face), sketch)
+                position = _placing[-1][0] if _placing else kwargs.get("position")
+                if _placing:
+                    kwargs["kfactor"] = _placing[-1][1]
+                if position in BACK:
+                    line, invert = placed(main.Shape, face, kwargs["bendlinesketch"].Shape, position,
+                                          kwargs["bendR"], kwargs["bendA"], kwargs.get("invertbend", False))
+                    kwargs.update(bendlinesketch=_BendLine(line, sketch), position="forward", invertbend=invert)
+        except IndexError:
+            raise RuntimeError(NO_SPLIT)
+        except OffSheet:
+            raise
         except Exception as error:
             App.Console.PrintLog("FreeCAD: bend line across the face: %s\n" % error)
         try:
@@ -449,6 +536,15 @@ def _patch_fold():
             raise RuntimeError(NO_SPLIT)
     smFold._freeworks = True
     mod.smFold = smFold
+    execute = mod.SMFoldWall.execute
+
+    def placed_execute(self, fp):
+        _placing.append((getattr(fp, PLACE, ""), smallowance.fold_k(fp, fp.kfactor, fp.angle.Value, fp.radius.Value)))
+        try:
+            return execute(self, fp)
+        finally:
+            _placing.pop()
+    mod.SMFoldWall.execute = placed_execute
 
 
 def register():

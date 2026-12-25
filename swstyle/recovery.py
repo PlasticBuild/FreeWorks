@@ -60,7 +60,8 @@ FOLDER = "fc_recovery_files"
 TITLE = "Document Recovery"
 ICON = "DOCUMENT_RECOVERY_TAB"
 
-_state = {"active": False, "startup": None, "timer": None, "dirty": set(), "written": {}, "observer": None}
+_state = {"active": False, "startup": None, "timer": None, "dirty": set(), "written": {}, "observer": None,
+          "linked": {}}
 _native_rows = {}  # exact snapshot -> "Recovered" or "Hidden", only for this session
 # Recognize the marker left by an older version without changing its metadata.
 HELD_TAG = "<Held>TaskPane</Held>"
@@ -192,8 +193,11 @@ def write(doc):
         return None
     _state["saving"] = True
     try:
+        from . import pagesave
+        pagesave.bodies(doc)        # a page is open: the body behind it is rebuilt only by OK
         if doc.saveCopy(staged) is False:
             raise OSError("FreeCAD declined the recovery copy")
+        _links_from_here(doc, staged)
         validate_snapshot(staged, metadata)
         # saveCopy can process events, including closing a document.
         if (App.listDocuments().get(key) is not doc or doc.TransientDir != folder
@@ -207,6 +211,36 @@ def write(doc):
         if staged is not None:
             _discard_staged(staged)
         _state["saving"] = False
+
+
+def _links_from_here(doc, path):
+    """FreeCAD writes a document's links as they stood from its first folder, and reads a recovery file's links from
+    the folder the document has now. After Save As into another folder these differ: the parts were lost."""
+    import sys
+    saved = getattr(sys.modules.get(__package__ + ".asmpm"), "_SAVED_LINKS", {}).get(doc.Name)
+    if not saved or saved[0] is not doc:
+        return
+    from . import asmpackgo, saveas
+    files = {r.FileName: r.FileName for r in saveas.referenced_documents(doc) if r.FileName}
+    if files:
+        here = os.path.dirname(os.path.abspath(doc.FileName)) if doc.FileName else ""
+        asmpackgo._live_relink(path, doc, files, saved[2], here)
+
+
+def follow_links():
+    """The recovery files FreeCAD's own saver wrote since the last look."""
+    import sys
+    for name, saved in list(getattr(sys.modules.get(__package__ + ".asmpm"), "_SAVED_LINKS", {}).items()):
+        doc = App.listDocuments().get(name)
+        if doc is not saved[0]:
+            continue
+        path = os.path.join(doc.TransientDir, FILE)
+        try:
+            if os.path.isfile(path) and _state["linked"].get(name) != (path, os.path.getmtime(path), doc.FileName):
+                _links_from_here(doc, path)
+                _state["linked"][name] = path, os.path.getmtime(path), doc.FileName
+        except Exception as error:
+            _fw_log("recovery.py:links " + name, error)
 
 
 class _Observer:
@@ -223,6 +257,7 @@ class _Observer:
     def slotDeletedDocument(self, doc):
         _state["dirty"].discard(doc.Name)
         _state["written"].pop(doc.Name, None)
+        _state["linked"].pop(doc.Name, None)
         try:
             from . import optionsextras2        # fh230: its Auto-recover folder copy goes with it
             optionsextras2.drop_recovery_copy(doc.Name, doc=doc)
@@ -257,6 +292,7 @@ def tick():
     """One pass of the saver: the documents changed since their last write, if their interval passed."""
     if busy():
         return []           # fh259: written on a later pass, once the open or the rebuild is over
+    follow_links()
     if not own_saver_needed():
         _state["active"] = False
         return []
@@ -582,7 +618,7 @@ def _recovery_target(c, doc):
         from . import filelock
         if (not os.path.isfile(path) or os.path.islink(path) or _same_recovery_file(path, c["data"])
                 or os.stat(path).st_mtime_ns > os.stat(c["data"]).st_mtime_ns
-                or os.path.lexists(filelock.marker(path))):
+                or filelock.held_by_other(path)):      # the marker of the FreeCAD that crashed does not count
             return ""
         for other in App.listDocuments().values():
             if other is not doc and _same_recovery_file(other.FileName, path):
@@ -591,6 +627,83 @@ def _recovery_target(c, doc):
     except Exception as error:
         _fw_log("recovery.py:original path", error)
         return ""
+
+
+def _with_links(c):
+    """A scratch copy of the entry to open instead of it; None when it uses no other file.
+    FreeCAD writes a recovery file's links as they stood from the document's own folder, so opened from the recovery
+    folder a drawing had empty views and an assembly no parts. The copy goes into the document's folder, where they
+    are right. Where that cannot be written it goes into a temporary folder and names each part by its full path."""
+    base = os.path.dirname(c["file"]) if c["file"] and os.path.isabs(c["file"]) else ""
+    if not base:
+        return None
+    import html
+    import shutil
+    import tempfile
+    import uuid
+    import zipfile
+    from . import asmpackgo
+    found = []
+
+    def full(rel):
+        path = os.path.normpath(os.path.join(base, rel))
+        if not rel or os.path.isabs(rel) or not os.path.isfile(path):
+            return rel
+        found.append(path)
+        return path.replace("\\", "/")
+
+    def in_text(text):
+        return asmpackgo._XLINK.sub(
+            lambda m: m.group(1) + html.escape(full(html.unescape(m.group(2))), quote=True) + m.group(3), text)
+
+    folder = beside = None
+    try:
+        packed = os.path.basename(c["data"]) == FILE
+        if packed:
+            with zipfile.ZipFile(c["data"]) as archive:
+                in_text(archive.read("Document.xml").decode("utf-8"))
+        else:
+            with open(c["data"], encoding="utf-8", newline="") as stream:
+                text = in_text(stream.read())
+        if not found:
+            return None
+        if packed:
+            path = os.path.join(base, "fw-recover-" + uuid.uuid4().hex + ".fcstd")
+            try:
+                with open(c["data"], "rb") as source, open(path, "xb") as target:
+                    beside = path
+                    shutil.copyfileobj(source, target)
+                return path
+            except OSError as error:
+                _fw_log("recovery.py:copy beside the document", error)
+                _drop_copy(beside)
+        folder = tempfile.mkdtemp(prefix="fwrecover-")
+        if packed:
+            path = shutil.copyfile(c["data"], os.path.join(folder, FILE))
+            asmpackgo._rewrite_links(path, full)
+        else:
+            shutil.copytree(os.path.dirname(c["data"]), os.path.join(folder, FOLDER))
+            path = os.path.join(folder, FOLDER, "Document.xml")
+            with open(path, "w", encoding="utf-8", newline="") as stream:
+                stream.write(text)
+        return path
+    except Exception as error:
+        _fw_log("recovery.py:links", error)
+        if folder:
+            shutil.rmtree(folder, ignore_errors=True)
+        return None
+
+
+def _drop_copy(path):
+    """Remove what _with_links made: the file beside the document, or the temporary folder."""
+    if not path:
+        return
+    folder, name = os.path.split(path)
+    if name.startswith("fw-recover-"):
+        _discard_staged(path)
+        return
+    import shutil
+    shutil.rmtree(os.path.dirname(folder) if os.path.basename(folder) == FOLDER else folder, ignore_errors=True)
 
 
 def recover(c):
@@ -602,13 +715,17 @@ def recover(c):
         if any(_same_recovery_file(d.FileName, c["data"]) for d in before):
             App.Console.PrintWarning("FreeCAD: the recovery file is already open.\n")
             return None
-        doc = App.openDocument(c["data"])
+        copy = _with_links(c)
+        try:
+            doc = App.openDocument(copy or c["data"])
+        finally:
+            _drop_copy(copy)
         from . import scratchdoc
         if any(doc is d for d in before) or not scratchdoc.is_open(doc):
             App.Console.PrintWarning("FreeCAD: recovery did not open a separate document.\n")
             return None
         name = doc.Name
-        if doc.FileName and not _same_recovery_file(doc.FileName, c["data"]):
+        if doc.FileName and not copy and not _same_recovery_file(doc.FileName, c["data"]):
             App.Console.PrintWarning("FreeCAD: the opened document already has a different file. "
                                      "The recovery entry was kept.\n")
             return None
@@ -645,6 +762,12 @@ def recover(c):
         elif c["file"]:
             App.Console.PrintWarning("FreeCAD: the original file could not be safely reused. "
                                      "Save the recovered document under a new name.\n")
+        if copy:
+            from . import asmpm
+            asmpm.follow_recovered(doc, os.path.dirname(copy))
+        from . import filelock
+        filelock.release(name)      # the marker beside the copy
+        filelock.take(doc)
         if App.listDocuments().get(name) is not doc:
             return None
         if App.GuiUp:

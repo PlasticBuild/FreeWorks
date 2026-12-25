@@ -69,10 +69,11 @@ def _plain_seeds(obj):
         return _refuse("faces or bodies")
     if getattr(obj, "VarySketch", False) or not getattr(obj, "GeometryPattern", True):
         return _refuse("vary sketch or geometry pattern off")
-    seeds = [f for f in (getattr(obj, "Features", None) or []) if hasattr(f, "AddSubShape")]
+    listed = list(getattr(obj, "Features", None) or [])
+    seeds = [f for f in listed if hasattr(f, "AddSubShape")]
     if not seeds:
         return _refuse("no seed features")
-    if any(patterns.is_dressup(f) or patterns.odd_profile(f) for f in seeds):
+    if any(patterns.is_dressup(f) or patterns.stock_misses(f) for f in patterns.with_own_ends(listed)):
         return _refuse("seed FreeCAD's patterns cannot copy")
     return seeds
 
@@ -112,7 +113,7 @@ def curve_plan(obj):
             return _refuse("aligned curve not in a sketch")
         # ours turns each instance in a frame built on the global Z (no Face normal); FreeCAD turns it
         # about the sketch's normal: the same only for a sketch square to Z
-        n = src.getGlobalPlacement().Rotation.multVec(V(0, 0, 1))
+        n = patterns._placed(obj, src).Rotation.multVec(V(0, 0, 1))
         if abs(abs(n.z) - 1.0) > 1e-9:
             return _refuse("aligned curve in a sketch not square to Z")
     if not subs:
@@ -154,13 +155,13 @@ def sketch_plan(obj):
     for i, g in enumerate(sketch.Geometry):
         if not sketch.getConstruction(i) and g.TypeId != "Part::GeomPoint":
             return _refuse("sketch holds more than points")
-    ours = patterns._sketch_points(sketch)
+    place = patterns._placed(obj, sketch)
+    ours = patterns._sketch_points(sketch, place)
     native = _sketch_vertices(sketch)
     if len(ours) != len(native) or any(min((p - q).Length for q in native) > 1e-7 for p in ours):
         return _refuse("sketch points differ")
     base = obj.BaseFeature.Shape if getattr(obj, "BaseFeature", None) is not None else None
     origin = patterns._reference(obj, patterns._seeds(obj, base), ours[0], base)
-    place = sketch.getGlobalPlacement()
     n = place.Rotation.multVec(V(0, 0, 1))
     flat = [(p - origin) - n * (p - origin).dot(n) for p in native]
     hits = [k for k, d in enumerate(flat) if d.Length <= 1e-6]
@@ -208,13 +209,12 @@ def to_native(obj):
     if body is None:
         return _refuse("no body")
     doc = obj.Document
-    keep = {k: getattr(obj, k) for k in SCALARS[kind] if k in obj.PropertiesList}
+    keep = {k: getattr(getattr(obj, k), "Value", getattr(obj, k)) for k in SCALARS[kind] if k in obj.PropertiesList}
     ref = list(getattr(obj, "RefPoint", None) or []) if kind == "SketchDrivenPattern" else []
     vis = obj.ViewObject.Visibility if obj.ViewObject is not None else True
     doc.openTransaction("Pattern (FreeCAD)")
     try:
-        new = patterns.replace_feature(body, obj, wanted, None, wanted.split("::")[1])
-        _set(new, values)
+        new = patterns.replace_feature(body, obj, wanted, None, wanted.split("::")[1], lambda feat: _set(feat, values))
         new.addProperty("App::PropertyString", OF, "FreeCAD", "The page this pattern is edited on")
         new.addProperty("App::PropertyString", FIELDS, "FreeCAD", "The page's own values")
         setattr(new, OF, kind)
@@ -257,13 +257,16 @@ def back_from_native(feat):
         links = {"Sketch": feat.PointObject[0] if isinstance(feat.PointObject, tuple) else feat.PointObject}
         if REF in feat.PropertiesList and getattr(feat, REF):
             links["RefPoint"] = list(getattr(feat, REF))
-    new = patterns.replace_feature(body, feat, spec.type, spec, spec.internal)
-    new.Features = originals
-    for k, v in list(links.items()) + list(keep.items()):
-        try:
-            setattr(new, k, v)
-        except Exception as error:
-            _fw_log("patterns263.py:back %s" % k, error)
+
+    def fill(new):
+        new.Features = originals
+        for k, v in list(links.items()) + list(keep.items()):
+            try:
+                setattr(new, k, v)
+            except Exception as error:
+                _fw_log("patterns263.py:back %s" % k, error)
+
+    new = patterns.replace_feature(body, feat, spec.type, spec, spec.internal, fill)
     new.Document.recompute()
     stats["back"] += 1
     return new

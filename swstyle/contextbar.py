@@ -22,7 +22,7 @@ history, so on a plate with holes the top face edits the Pad and the wall of
 a hole edits the Pocket, as in SolidWorks. Files without that history fall
 back to comparing the geometry with each earlier feature.
 """
-from . import editobj
+from . import editobj, viewpixel
 
 _FW_SEEN = set()
 
@@ -42,7 +42,7 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
-from . import catalog, events, featureflow, freezebar, icons, rollbackbar, style
+from . import catalog, events, featureflow, freezebar, icons, rollbackbar, sketchexit, style
 from .widgets import FlatButton, alive, watch_target
 
 
@@ -176,8 +176,40 @@ def owner_feature(obj, sub):
         return obj
     owner = history_owner(obj, sub)
     if owner is not None:
-        return owner
+        return _sheet_owner(obj, sub, owner)
     return _owner_by_geometry(obj, sub)
+
+
+def picked_feature(obj, sub):
+    """The feature a picked element stands for: owner_feature, or the pattern or mirror when it is on one of its copies."""
+    try:
+        from . import patterndelete
+        copier = patterndelete.copier_of(obj, sub) if sub else None
+        if copier is not None:
+            return copier
+    except Exception as _fw_err:
+        _fw_log("contextbar.py:copy", _fw_err)
+    return owner_feature(obj, sub)
+
+
+def _sheet_owner(obj, sub, owner):
+    """owner, or the sheet metal feature after it that made the element. A flange is built from the sheet's edge and
+    its faces carry that edge's name, so their history leads to the Base Flange, where no such face is."""
+    try:
+        from . import smcopies
+        at, seen, sheet = obj, set(), False
+        while at is not None and at is not owner and at.Name not in seen:
+            seen.add(at.Name)
+            sheet = sheet or smcopies.changes(at)
+            at = getattr(at, "BaseFeature", None)
+        if sheet and at is owner:
+            elements = {"Face": owner.Shape.Faces, "Edge": owner.Shape.Edges}.get(sub.rstrip("0123456789"))
+            if elements and not _all_on(_samples(obj.Shape.getElement(sub)), elements):
+                found = _owner_by_geometry(obj, sub)
+                return found if smcopies.changes(found) else owner
+    except Exception as _fw_err:
+        _fw_log("contextbar.py:sheet owner", _fw_err)
+    return owner
 
 
 def history_owner(obj, sub):
@@ -261,8 +293,12 @@ def _owner_by_geometry(obj, sub):
     return owner
 
 
+# the sketch of a sheet metal feature: Base Flange, Edge Flange, Sketched Bend and Jog, Miter Flange
+SKETCH_LINKS = ("BendSketch", "Sketch", "SWProfile", "BendLine", "PathSketch")
+
+
 def sketch_of(feature):
-    """The sketch a feature was made from (its Profile), or the sketch itself."""
+    """The sketch a feature was made from (its Profile, or a sheet metal feature's own link), or the sketch itself."""
     if feature is None:
         return None
     if feature.TypeId == SKETCH:
@@ -276,6 +312,11 @@ def sketch_of(feature):
         profile = profile[0] if profile else None
     if profile is not None and getattr(profile, "TypeId", "") == SKETCH:
         return profile
+    if feature.TypeId == "PartDesign::FeaturePython":
+        for name in SKETCH_LINKS:
+            link = getattr(feature, name, None)
+            if getattr(link, "TypeId", "") == SKETCH:
+                return link
     return None
 
 
@@ -299,7 +340,7 @@ def feature_to_edit():
     obj, sub = _single()
     if obj is None or obj.TypeId == SKETCH or dialog_open():
         return None
-    owner = owner_feature(obj, sub)
+    owner = picked_feature(obj, sub)
     return owner if editable(owner) else None
 
 
@@ -317,7 +358,7 @@ def sketch_to_edit():
         return None
     if obj.TypeId == SKETCH:
         return obj
-    return sketch_of(owner_feature(obj, sub))
+    return sketch_of(picked_feature(obj, sub))
 
 
 def _view_object(obj):
@@ -325,6 +366,33 @@ def _view_object(obj):
         return Gui.getDocument(obj.Document.Name).getObject(obj.Name)
     except Exception:
         return None
+
+
+def pick_in_place(obj):
+    """A sketch in a body (or part) that was moved or turned is to be opened: picked through what holds it. FreeCAD finds
+    where the sketch stands by what is selected; with only its feature picked it opened where an unmoved body has it."""
+    from . import asmtools
+    if obj.TypeId != SKETCH or obj.Document is not App.ActiveDocument or asmtools.editing():
+        return
+    if obj.getGlobalPlacement().isSame(obj.Placement, 1e-9):
+        return
+    top, path = obj, ""
+    while top.getParentGeoFeatureGroup() is not None:
+        path = top.Name + "." + path
+        top = top.getParentGeoFeatureGroup()
+    if path and top.getSubObject(path, retType=1) is obj:
+        Gui.Selection.clearSelection()
+        Gui.Selection.addSelection(obj.Document.Name, top.Name, path)
+
+
+def edit_in_place(obj):
+    """Opens the sketch where it stands (see pick_in_place)."""
+    try:
+        pick_in_place(obj)
+    except Exception as _fw_err:
+        _fw_log("contextbar.py:edit_in_place", _fw_err)
+    sketchexit.about_to_open(obj)
+    Gui.getDocument(obj.Document.Name).setEdit(obj.Name, 0)
 
 
 def _open(obj):
@@ -365,6 +433,10 @@ def _open(obj):
                 and filletpm._body_of(obj) is not None):
             return filletpm.open_page(obj)
     try:
+        from . import asmsteps
+        asmsteps.pick_in_front(obj)
+        pick_in_place(obj)
+        sketchexit.about_to_open(obj)
         if hasattr(vobj, "doubleClicked") and vobj.doubleClicked():
             return True
     except Exception as error:
@@ -663,7 +735,7 @@ def part_entries(shell, obj, sub):
     kind = kind_of(obj, sub)
     if kind is None:
         return []
-    owner = owner_feature(obj, sub) if kind in ("face", "edge", "vertex") else obj
+    owner = picked_feature(obj, sub) if kind in ("face", "edge", "vertex") else obj
     sketch = obj if kind == "sketch" else sketch_of(owner)
     out = []
     for key in catalog.CONTEXT.get(kind, ()):
@@ -1000,7 +1072,7 @@ def _pattern_entries(shell, row, panel):
             if box is not None:
                 rcmenus.zoom_box(box)
             else:
-                Gui.activeDocument().activeView().fitAll()
+                viewpixel.fit(Gui.activeDocument().activeView())
 
     out = []
     eye = "HideSelection" if row.Visibility else "ShowSelection"

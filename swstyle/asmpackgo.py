@@ -100,10 +100,11 @@ def _packed_stamp(path):
 
 
 def _link_bindings(xml):
-    """Index only direct LinkedObject properties by the XLink start byte."""
+    """Index LinkedObject properties and lists of links (a drawing view's XSource) by the XLink start byte."""
     from xml.parsers import expat
     parser = expat.ParserCreate()
     stack = []
+    places = []                 # how many children each open element has had
     bindings = {}
 
     def reject_doctype(*args):
@@ -114,11 +115,22 @@ def _link_bindings(xml):
                 and [t for t, _ in stack[-4:]] == ["ObjectData", "Object", "Properties", "Property"]
                 and stack[-1][1] == "LinkedObject" and stack[-3][1]):
             bindings[parser.CurrentByteIndex] = (stack[-3][1], attrs["name"])
+        elif (tag in ("XLink", "XLinkSub") and attrs.get("name")
+                and [t for t, _ in stack[-5:]] == ["ObjectData", "Object", "Properties", "Property", "XLinkSubList"]
+                and stack[-2][1] and stack[-4][1]):
+            bindings[parser.CurrentByteIndex] = (stack[-4][1], attrs["name"], stack[-2][1], places[-1])
+        if places:
+            places[-1] += 1
+        places.append(0)
         stack.append((tag, attrs.get("name")))
+
+    def end(tag):
+        stack.pop()
+        places.pop()
 
     parser.StartDoctypeDeclHandler = reject_doctype
     parser.StartElementHandler = start
-    parser.EndElementHandler = lambda tag: stack.pop()
+    parser.EndElementHandler = end
     parser.Parse(xml, True)
     return bindings
 
@@ -128,6 +140,8 @@ def _link_source(owner, binding):
     from . import scratchdoc
     if not binding or not scratchdoc.is_open(owner):
         return None
+    if len(binding) == 4:
+        return _listed_source(owner, *binding)
     name, linked_name = binding
     link = owner.getObject(name)
     if (link is None or link.Document is not owner
@@ -142,6 +156,37 @@ def _link_source(owner, binding):
     if child is None or child is owner or not scratchdoc.is_open(child):
         return None
     return child.FileName or None
+
+
+def _listed_source(owner, name, linked_name, prop, place):
+    """The file of the object at this place in a list of links, else None."""
+    from . import scratchdoc
+    value = getattr(owner.getObject(name), prop, None)
+    if not isinstance(value, (list, tuple)) or place >= len(value):
+        return None
+    target = value[place]
+    if isinstance(target, (list, tuple)) and target:
+        target = target[0]
+    child = getattr(target, "Document", None)
+    if getattr(target, "Name", None) != linked_name or child is owner or not scratchdoc.is_open(child):
+        return None
+    return child.FileName or None
+
+
+def rebase_copy(doc, path):
+    """A copy of doc written into another folder: its links lead to the files the open document uses.
+    FreeCAD 26.3 writes every link as it stood from the document's first folder, so a copied drawing opened
+    with empty views and a copied assembly without its parts. Returns the changed links."""
+    import sys
+    from . import saveas
+    files = [r.FileName for r in saveas.referenced_documents(doc) if r.FileName]
+    if not files:
+        return []
+    origins = [os.path.dirname(os.path.abspath(doc.FileName))] if doc.FileName else []
+    saved = getattr(sys.modules.get(__package__ + ".asmpm"), "_SAVED_LINKS", {}).get(doc.Name)
+    if saved and saved[0] is doc:
+        origins += saved[2]                     # saved into another folder before: the links still start there
+    return _live_relink(path, doc, {f: f for f in files}, origins)
 
 
 def _rewrite_links(path, transform, *, owner=None):
@@ -214,12 +259,14 @@ def _rewrite_links(path, transform, *, owner=None):
                 _fw_log("asmpackgo.py:temporary links", error)
 
 
-def _live_relink(path, owner, mapping, origins):
-    """Resolve saved links against both the new folder and all known origins."""
+def _live_relink(path, owner, mapping, origins, here=None):
+    """Resolve saved links against both the new folder and all known origins.
+    here: the folder the links start from, when it is not the file's own; "" writes full paths."""
     def key(filename):
         return os.path.normcase(os.path.normpath(filename))
 
-    here = os.path.dirname(os.path.abspath(path))
+    if here is None:
+        here = os.path.dirname(os.path.abspath(path))
     folders = tuple(dict.fromkeys((here, *origins)))
     routes = {key(src): os.path.abspath(dst) for src, dst in mapping.items()
               if src != "__src_dir__"}
@@ -248,13 +295,13 @@ def _live_relink(path, owner, mapping, origins):
             if len(choices) != 1:
                 raise OSError("Ambiguous assembly link. Check the component location for %s." % rel)
             chosen = next(iter(choices))
-        if chosen == current:
-            return rel
         try:
-            value = os.path.relpath(destinations[chosen], here)
+            value = os.path.relpath(destinations[chosen], here) if here else destinations[chosen]
         except ValueError:
             value = destinations[chosen]    # separate Windows drives
         value = value.replace("\\", "/")
+        if value == rel:
+            return rel
         changed.append((rel, value))
         return value
 

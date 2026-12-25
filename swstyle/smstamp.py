@@ -32,6 +32,7 @@ import FreeCADGui as Gui
 import Part
 
 from . import naming
+from .smformingtool import NO_SKIN, covers, joined, thickened
 
 COMMAND = "SWStyle_SMStamp"
 TITLE = "Sheet Metal Stamp"
@@ -61,6 +62,8 @@ def drafted(w0, w1):
         else:
             faces.append(Part.makeLoft([Part.Wire(a), Part.Wire(b)], False, True).Faces[0])
     s = Part.Solid(Part.Shell(faces))
+    if not s.isValid():             # the sides of a round outline can face inwards
+        s.fix(1e-7, 1e-7, 1e-7)
     if s.Volume < 0:
         s.reverse()
     return s
@@ -106,13 +109,14 @@ def stamp(sheet, wire, n, t, depth, reverse=False, draft=0.0, die_r=0.0, punch_r
     except Exception:
         raise ValueError("The punch radii are too big for the sketch.")
     top = next(f for f in p.Faces if _end(f, n, q0))
-    skin = p.makeThickness([top], t, 1e-4, False, False, 0, 0)
     # only what lies past the mouth's plane: a drafted wall would reach out of the sheet
     size = sheet.BoundBox.DiagonalLength + depth + 10
     half = Part.makeBox(2 * size, 2 * size, size, V(-size, -size, 0))
     half.Placement = App.Placement(q0, App.Rotation(V(0, 0, 1), d))
-    skin = skin.common(half)
-    out = sheet.cut(p).fuse(skin.cut(sheet)).removeSplitter()
+    skin = thickened(p, [top], t, half, lambda skin: covers(skin, p, [top], t, q0, d))
+    if skin is None:
+        raise ValueError(NO_SKIN)
+    out = joined(sheet.cut(p), skin.cut(sheet))
     if die_r > 1e-9:
         rim = [e for e in out.Edges if _on(e, w0)]
         try:
@@ -180,7 +184,7 @@ class SWStamp:
         wires = shape.Wires
         if not wires or not all(w.isClosed() for w in wires):
             raise ValueError(NOT_CLOSED)
-        normal = obj.Profile.getGlobalPlacement().Rotation.multVec(V(0, 0, 1))
+        normal = obj.Profile.Placement.Rotation.multVec(V(0, 0, 1))
         face, n = sketch_face(sheet, shape, normal)
         if face is None:
             raise ValueError(NOT_ON_FACE)

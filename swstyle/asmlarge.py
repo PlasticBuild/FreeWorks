@@ -176,21 +176,53 @@ def rebuild_on_switch():
     return not (STATE["on"] and setting("NoRebuildSwitch"))
 
 
+def _content(obj, done, depth=0):
+    """What obj shows, for _stamp. A sub-assembly or a part with several bodies has no shape of its own: FreeCAD puts a
+    new one together at every call, so its hash always differed, and an assembly with a sub-assembly was rebuilt and
+    marked as changed each time its window came to the front. Such an object is told by what is in it, and where.
+    done: what was read already, so that a sub-assembly used many times is read once."""
+    key = (obj.Document.Name, obj.Name)
+    if key not in done:
+        done[key] = _read_content(obj, done, depth)
+    return done[key]
+
+
+def _read_content(obj, done, depth):
+    from . import asmcore as ac
+    if "Shape" in obj.PropertiesList:
+        return str(obj.Shape.hashCode())
+    if depth > 20:
+        return "?"
+    inside = ac.components(obj) if obj.TypeId == "Assembly::AssemblyObject" else getattr(obj, "Group", None) or []
+    out = [obj.Document.Name, tuple(sorted(o.Name for o in obj.Document.Objects if "Touched" in o.State))]
+    for each in inside:
+        target = getattr(each, "LinkedObject", None) or each
+        place = getattr(each, "Placement", None)
+        if target is obj or not hasattr(target, "PropertiesList"):
+            continue
+        out.append((each.Name, tuple(round(x, 6) for x in place.toMatrix().A) if place is not None else None,
+                    _content(target, done, depth + 1)))
+    return tuple(out)
+
+
 def _stamp(asm):
     """What the assembly's parts were when it was last rebuilt: each part document's last change."""
-    from . import asmcore as ac
-    out = []
+    from . import asmcore as ac, asmfeature
+    out, done = [], {}
     for comp in ac.components(asm):
         target = getattr(comp, "LinkedObject", None)
+        if asmfeature.is_body(target):
+            target = asmfeature.source(target)      # cut in the assembly: the link shows a body of this file, and the part's
+            # later changes did not reach the assembly before Ctrl+B
         d = getattr(target, "Document", None)
         if d is None or d is asm.Document:
             continue
         try:
-            out.append((d.Name, str(getattr(target, "Shape", None) and target.Shape.hashCode()),
+            out.append((d.Name, _content(target, done),
                         tuple(sorted(o.Name for o in d.Objects if "Touched" in o.State))))
         except Exception:
             out.append((d.Name, "?", ()))
-    return tuple(sorted(out))
+    return tuple(sorted(out, key=repr))
 
 
 SWITCH = {}     # assembly document name -> _stamp when its window was left
@@ -203,6 +235,9 @@ def switch_to(doc):
     asm = ac.assembly_of(doc) if doc is not None else None
     if asm is None:
         return None
+    from . import asmundo, closeprompt
+    if closeprompt.leaving(doc) or asmundo.reading():
+        return None     # (rebuilt in the middle of an Undo, the assembly made a step of its own)
     before = SWITCH.get(doc.Name)
     now = _stamp(asm)
     SWITCH[doc.Name] = now
@@ -227,17 +262,40 @@ def switch_to(doc):
             except Exception as _fw_err:
                 _fw_log("asmlarge.py:197", _fw_err)
     try:
+        from . import asmrebuild, whatswrong
+        before = ac._save_placements(asm)
         ac.solve(asm)
         doc.recompute()
+        asmrebuild.rebuilt(doc, before)
+        whatswrong.after_recompute(doc)
     except Exception as error:
         App.Console.PrintLog("FreeCAD: rebuild on switch: %s\n" % error)
     SWITCH[doc.Name] = _stamp(asm)
     return True
 
 
+_LAST = [""]
+
+
+def _left(doc):
+    """Another window comes: a new assembly's parts as they were when its window was left the first time (there was
+    nothing to compare with then, and the first change of a part did not reach it)."""
+    from . import asmcore as ac
+    last, _LAST[0] = _LAST[0], doc.Name
+    if last == doc.Name or last in SWITCH:
+        return
+    old = App.listDocuments().get(last)
+    asm = ac.assembly_of(old) if old is not None else None
+    if asm is not None:
+        SWITCH[last] = _stamp(asm)
+
+
 class _SwitchWatch:
     def slotActivateDocument(self, doc):
         try:
+            if doc.Temporary or doc.Name == _LAST[0]:
+                return      # a page's scratch document has no window: the assembly stayed in front, nothing to rebuild
+            _left(doc)
             switch_to(doc)
         except Exception as error:
             App.Console.PrintLog("FreeCAD: switch watch: %s\n" % error)

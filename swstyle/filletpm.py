@@ -46,6 +46,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+from . import viewpixel
 import math
 import time
 
@@ -53,7 +54,7 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
-from . import paths, refplane
+from . import arcfillet, draftwait, keepover, paths, pmtakeover, refplane
 from .widgets import alive
 
 try:
@@ -63,6 +64,8 @@ except ImportError:
 
 Qt = QtCore.Qt
 SLOW_PREVIEW = 0.5      # s: a preview build at least this long can be cancelled with Esc
+TRIAL_AT_ONCE = 1.5     # s: a Shell worked out this soon shows its preview without a word before
+TRIAL_LOOKS = 200       # ms between two looks at one that takes longer
 
 
 class _EscCatcher(QtCore.QObject):
@@ -207,12 +210,27 @@ def shell_face_colour():
 
 
 _current = None
-_created = {}       # "doc.name" -> when FreeCAD made a fillet or chamfer (its own command)
+_created = {}       # "doc.name" -> the undo step in which FreeCAD made a fillet or chamfer (its own command)
 _observers = []
 
 
 def current():
     return _current
+
+
+def full_for_save(doc):
+    """pagesave: the file is written while a page of ours is open in doc: what its quick preview left for OK is done."""
+    page = _current
+    if page is None or page.feature is None or page.feature.Document is not doc:
+        return
+    try:
+        page._full_build()
+        quick = getattr(page, "_quick_built", False) and page._fail_fast()
+        if not page.ok and not quick and getattr(page, "_brep_fail", False) and page.try_passes(page.feature):
+            page.update()       # as OK: OpenCascade refused the edges in one go
+    finally:
+        page._full = False      # the page goes on with its quick preview
+    page._body_catch_up()
 
 
 def params():
@@ -417,6 +435,34 @@ def to_base(base, obj, sub):
     return None
 
 
+def _new_faces_exact():
+    try:
+        return App.ParamGet(PARAMS_FW).GetBool("NewFacesExact", True)
+    except Exception:
+        return True
+
+
+def _ring_point(face):
+    """Flat ring (one opening): the point halfway between its two edges, else None. A shell of a
+    plate with 400 holes leaves 400 thin rings, which the grid below misses 45 times each."""
+    if not _new_faces_exact() or face.countElement("Wire") != 2 or type(face.Surface).__name__ != "Plane":
+        return None
+    a, b = face.Wires[0].distToShape(face.Wires[1])[1][0]
+    p = (a + b) * 0.5
+    return p if face.isPartOfDomain(*face.Surface.parameter(p)) else None
+
+
+def _same_lean(face, f, p):
+    """Both faces have the same slope at the point p they share. A wall drafted from a plane through
+    its middle still crosses the old wall there (NewFacesExact)."""
+    try:
+        a = face.normalAt(*face.Surface.parameter(p))
+        b = f.normalAt(*f.Surface.parameter(p))
+        return a.cross(b).Length < 1e-5
+    except Exception:
+        return True
+
+
 def _point_inside(face):
     """A point well inside the face (its centre when that is on it), else None."""
     try:
@@ -424,6 +470,9 @@ def _point_inside(face):
         u, v = face.Surface.parameter(p)
         if face.isPartOfDomain(u, v) and (App.Vector(face.Surface.value(u, v)) - p).Length < 1e-5:
             return p
+        ring = _ring_point(face)
+        if ring is not None:
+            return ring
         u0, u1, v0, v1 = face.ParameterRange
         for fu in (0.5, 0.35, 0.65, 0.2, 0.8):
             for fv in (0.5, 0.35, 0.65, 0.2, 0.8):
@@ -444,6 +493,62 @@ def _point_inside(face):
     return None
 
 
+_PIERCED = []       # [(face, outer face, [(box, wire, [its own face])])] of the last flat faces with many openings
+
+
+def _in_pierced_face(f, p):
+    """Is p, a point on the plane of f, on f? Only for flat faces with many openings, else None:
+    OpenCascade walks every edge for each question (5 ms on a plate with 400 holes); here only the
+    openings around the point are asked."""
+    if f.countElement("Wire") < 40 or not _new_faces_exact() or type(f.Surface).__name__ != "Plane":
+        return None
+    import Part
+    row = next((r for r in _PIERCED if r[0].isSame(f)), None)
+    if row is None:
+        outer, holes = f.OuterWire, []
+        for w in f.Wires:
+            if not w.isSame(outer):
+                box = App.BoundBox(w.BoundBox)
+                box.enlarge(1e-3)
+                holes.append((box, w, []))
+        row = (f, Part.Face(outer), holes)
+        _PIERCED.insert(0, row)
+        del _PIERCED[4:]
+    if not row[1].isPartOfDomain(*row[1].Surface.parameter(p)):
+        return False
+    for box, wire, made in row[2]:
+        if box.isInside(p):
+            if not made:
+                made.append(Part.Face(wire))
+            if made[0].isPartOfDomain(*made[0].Surface.parameter(p)) and wire.distToShape(_vertex(p))[0] > 1e-5:
+                return False
+    return True
+
+
+def _quick_borders():
+    try:
+        return App.ParamGet(PARAMS_FW).GetBool("NewFacesBorders", True)
+    except Exception:
+        return True
+
+
+_BORDERS = []       # [(face, [(box, edge)])] of the last faces asked
+
+
+def _border(f):
+    row = next((r for r in _BORDERS if r[0].isSame(f)), None)
+    if row is None:
+        edges = []
+        for e in f.Edges:
+            box = App.BoundBox(e.BoundBox)
+            box.enlarge(1e-4)
+            edges.append((box, e))
+        row = (f, edges)
+        _BORDERS.insert(0, row)
+        del _BORDERS[8:]
+    return row[1]
+
+
 def _on_face(f, p):
     """p lies on face f (within 1e-5): projected on its surface first (microseconds), the face's own
     domain asked only when the surface holds the point; distToShape (a millisecond) only if that fails."""
@@ -452,8 +557,13 @@ def _on_face(f, p):
         u, v = surf.parameter(p)
         if (App.Vector(surf.value(u, v)) - p).Length > 1e-5:
             return False
-        if f.isPartOfDomain(u, v):
+        inside = _in_pierced_face(f, p)
+        if inside is None:
+            inside = f.isPartOfDomain(u, v)
+        if inside:
             return True
+        if _quick_borders():        # on the surface, but not on the face: then its border is what is nearest
+            return any(box.isInside(p) and e.distToShape(_vertex(p))[0] <= 1e-5 for box, e in _border(f))
     except Exception as _fw_err:
         _fw_log("filletpm.py:237", _fw_err)
     try:
@@ -537,10 +647,52 @@ def _paint_first():
         return 0
 
 
+def _shown_face_mesh(overlay, face):
+    """Reuse only the mesh built from this exact face on this overlay."""
+    from . import multishell
+    if not multishell.lean_on():
+        return None
+    cached = getattr(overlay, "_face_mesh", None)
+    if cached is not None and cached[0].isEqual(face):
+        return cached[1]
+    mesh = _face_mesh(face)
+    overlay._face_mesh = (face, mesh)
+    return mesh
+
+
+FOLD_FACES = 40             # from here on the preview is drawn before the look for a fold
+FACE_MESH_EDGES = 60        # a face with more edges than this is meshed the quick way (FaceMeshLean)
+
+
+def _face_mesh(face):
+    """(points, triangles) of a face for a highlight or a preview. FreeCAD's tessellate() makes a
+    very fine mesh whatever tolerance it is given: 10 s for a plate's top face with 400 holes. A face
+    with many edges uses the triangles the 3D view already made on this very face, or a mesh of the
+    view's usual fineness (1 s). Switch FaceMeshLean; other faces are meshed as before."""
+    try:
+        edges = face.countElement("Edge")
+        if edges > FACE_MESH_EDGES and App.ParamGet(PARAMS_FW).GetBool("FaceMeshLean", True):
+            # 12 triangles a round edge is about 30 degrees a side; a Body's own unseen mesh
+            # (BODY_MESH) has 4 and shares its triangles with the feature's faces
+            need = 12 * sum(1 for e in face.Edges if type(e.Curve).__name__ not in ("Line", "LineSegment"))
+            if face.countTriangles() < max(need, 1):
+                face.writeInventor(Mode=2, Deviation=0.2, Angle=0.14)
+            if face.countTriangles() >= max(need, 1):
+                mesh = face.tessellate(1e4)         # only reads the triangles the face has
+                if mesh[1]:
+                    return mesh
+    except Exception as _fw_err:
+        _fw_log("filletpm.py:face mesh", _fw_err)
+    return face.tessellate(0.05)
+
+
 def _known_valid(shape):
     try:
         from . import multiradius
-        return multiradius.known_valid(shape)
+        good = multiradius.known_valid(shape)
+        if good and not any(v.isPartner(shape) for v in multiradius._VALID):
+            multiradius._checked_valid(shape)       # the page asks about one result in several places
+        return good
     except Exception:
         return shape.isValid()
 
@@ -617,9 +769,11 @@ def new_faces(base_shape, result_shape, names=False, *, _index=None):
     except Exception as _fw_err:
         _fw_log("filletpm.py:new faces memo", _fw_err)
     faces = _new_faces(base_shape, result_shape, False)
-    labels = []
+    labels, numbers = [], {}
+    for i, g in enumerate(result_shape.Faces if faces else (), 1):
+        numbers.setdefault(g.hashCode(), []).append((i, g))
     for f in faces:
-        k = next((i for i, g in enumerate(result_shape.Faces, 1) if g.isSame(f)), None)
+        k = next((i for i, g in numbers.get(f.hashCode(), ()) if g.isSame(f)), None)
         labels.append("Face%d" % k if k else None)
     if None in labels:
         return _new_faces(base_shape, result_shape, names) if names else faces
@@ -636,6 +790,7 @@ def _new_faces(base_shape, result_shape, names=False, *, _index=None):
     # every result face against every bevel is expensive on perforated parts.
     buckets = None
     measured = 0
+    exact = _new_faces_exact()
     for i, face in enumerate(result_shape.Faces, 1):
         try:
             if any(face.isSame(f) for f in kept.get(face.hashCode(), ())):
@@ -657,7 +812,7 @@ def _new_faces(base_shape, result_shape, names=False, *, _index=None):
             if not near:
                 made.append("Face%d" % i if names else face)
                 continue
-            if not any(_on_face(f, p) for f in near):
+            if not any(_on_face(f, p) and (not exact or _same_lean(face, f, p)) for f in near):
                 made.append("Face%d" % i if names else face)
         except Exception as _fw_err:
             _fw_log("filletpm.py:299", _fw_err)
@@ -666,16 +821,113 @@ def _new_faces(base_shape, result_shape, names=False, *, _index=None):
 
 
 # --------------------------------------------------------------------------- the view overlay
-def _self_crossing(shape, most=400, *, inconclusive=False):
+def _face_mark(face):
+    """The same for a face and its copy: its corners and the middles of its edges (its box is not: that of a face on the
+    screen follows its mesh)."""
+    at = [v.Point for v in face.Vertexes]
+    at += [e.valueAt((e.FirstParameter + e.LastParameter) / 2) for e in face.Edges if not e.Degenerated]
+    return type(face.Surface).__name__, tuple(sorted((round(p.x, 4), round(p.y, 4), round(p.z, 4)) for p in at))
+
+
+def _heavy(face):
+    """A free-form round along a curved edge can have 150 poles of degree 12: OpenCascade needs seconds to cut one such face with another."""
+    s = face.Surface
+    return type(s).__name__ == "BSplineSurface" and s.NbUPoles * s.NbVPoles * max(s.UDegree, s.VDegree) > 3500
+
+
+def _meshes_cross(face, others):
+    """Those of the others that face runs through, by their triangles: a common line that is no border of both of them."""
+    import Mesh, Part
+    import numpy
+    fine = max(0.005, 1e-3 * face.BoundBox.DiagonalLength)
+    mine, found = Mesh.Mesh(face.tessellate(fine)), []
+
+    def border(one):
+        """Points on the edges of one, and how far any other point of an edge can be from the next of them."""
+        edges, points, gap = [e for e in one.Edges if not e.Degenerated], [], 0.0
+        for e in edges:
+            count = min(500, max(3, int(e.Length / fine / 4) + 2))
+            try:
+                points += [tuple(p) for p in e.discretize(Number=count)]
+                gap = max(gap, e.Length / (count - 1) / 2)
+            except Exception:       # OpenCascade can't divide this one: measure every point
+                points += [tuple(v.Point) for v in e.Vertexes]
+                gap = float("inf")
+        return edges, numpy.array(points), 1.01 * gap
+
+    def inside(rows, points):
+        """One of points is farther than 4 * fine from all edges. The points on them mostly say so; if not, OpenCascade measures."""
+        edges, near, gap = rows
+        for p in points:
+            d = numpy.sqrt(((near - p) ** 2).sum(1).min())
+            if d - gap > 4 * fine or d > 4 * fine and min(e.distToShape(Part.Vertex(*p))[0] for e in edges) > 4 * fine:
+                return True
+        return False
+    mine_too = border(face)
+    for other in others:
+        points = numpy.array([tuple(p) for line in mine.section(Mesh.Mesh(other.tessellate(fine))) for p in line])
+        if len(points) and (inside(mine_too, points) or inside(border(other), points)):
+            found.append(other)
+    return found
+
+
+def _fold_parts(shape, before, heavy=None):
+    """What to look at for a fold that a round or chamfer on before made: the faces it made or changed, with the plain ones
+    they can run into, then with each free-form one. Two free-form faces that were there before take OpenCascade
+    long and say nothing new: a cast part with 270 faces took 15 to 30 seconds, at every value typed.
+    heavy: a list that gets [a new face that is _heavy, the faces near it] instead."""
+    import Part
+    faces, old = shape.Faces, before.Faces
+    kept = [any(f.isPartner(o) for o in old) for f in faces]       # FreeCAD's own Fillet gives every face a new hash
+    if not any(kept):
+        marks = {_face_mark(f) for f in old}        # a mended solid (filletrescue.repaired) is a copy
+        kept = [_face_mark(f) in marks for f in faces]
+    made = [(f, f.BoundBox) for f, same in zip(faces, kept) if not same]
+    if heavy is not None:
+        for f, box in [row for row in made if _heavy(row[0])]:
+            heavy.append([f] + [g for g in faces if not g.isSame(f) and g.BoundBox.intersect(box)])
+        slow = [row[0] for row in heavy]
+        made = [row for row in made if not any(row[0].isSame(f) for f in slow)]
+    plain, free = [], []
+    for f, same in zip(faces, kept):
+        if same:
+            box = f.BoundBox
+            box.enlarge(1e-3 + 0.01 * box.DiagonalLength)
+            near = [m for m, other in made if other.intersect(box)]
+            if near and type(f.Surface).__name__ in ("Plane", "Cylinder", "Cone", "Sphere", "Toroid"):
+                plain.append(f)
+            elif near:
+                free.append(near + [f])
+    return [Part.makeCompound(group) for group in [[m for m, _box in made] + plain] + free]
+
+
+def _self_crossing(shape, most=400, *, inconclusive=False, before=None, points=True):
     """True when the solid folds through itself (OpenCascade's BOP check), on parts small
-    enough to check while the page is open."""
+    enough to check while the page is open. before: only a fold that this shape has not.
+    points=False: two corner points closer than their tolerance, at a tiny edge, are no fold."""
     try:
         if shape.isNull() or shape.countElement("Face") > most:
             return False
-        shape.check(True)
-        return False
-    except Exception as error:
-        return True if "SelfIntersect" in str(error) else inconclusive
+        import Part
+        heavy = []
+        parts = [shape] if before is None else _fold_parts(shape, before, heavy)
+        for face, *near in heavy:       # its triangles first: they say in a tenth of the time that it runs through none
+            crossed = _meshes_cross(face, near)
+            if crossed:
+                parts.append(Part.makeCompound([face] + crossed))
+    except Exception:
+        return inconclusive
+    found = False
+    for part in parts:
+        try:
+            part.check(True)
+        except Exception as error:
+            wrong = [line for line in str(error).splitlines() if "SelfIntersect" in line]
+            if wrong and (points or "TooSmallEdge" not in str(error) or any("Vertex" not in line for line in wrong)):
+                return True
+            if not wrong:           # the corner points at a tiny edge are an answer: it is kept until the shape changes
+                found = inconclusive
+    return found
 
 
 def _round_trims(face, surface, u0, u1):
@@ -989,13 +1241,36 @@ def _bevel_lines(faces, edge_preview=False):
     return segments
 
 
+def on_screen(view, feature, point):
+    """Where a point of the feature's shape is in the view: the body and the parts around it may be moved or turned."""
+    return viewpixel.on_screen(view, shown_frame(feature).multVec(point))
+
+
+def shown_frame(feature):
+    """The placement the feature's shape is drawn with in the view in front. While its part is edited in an assembly
+    (Edit Component) that is where the component sits, not the part's own origin."""
+    frame = refplane._frame_of(feature)
+    try:
+        from . import asmtools
+        if asmtools.editing() is not None:
+            asm, comp = asmtools.editing()[:2]
+            body = comp.getLinkedObject(True)
+            if Gui.ActiveDocument.Document is asm.Document and feature.Document is body.Document is not asm.Document:
+                placed = asm.getSubObject(comp.Name + ".", retType=3)
+                return placed.multiply(body.getGlobalPlacement().inverse()).multiply(frame)
+    except Exception as _fw_err:
+        _fw_log("filletpm.py:shown_frame", _fw_err)
+    return frame
+
+
 class Overlay:
     """Picked items in blue and the preview in see-through yellow, drawn over the part and
     never picked (picks go to the part under them)."""
 
-    def __init__(self):
+    def __init__(self, feature=None):
         self.root = None
         self.view = None
+        self.frame = App.Placement()
         if coin is None:
             return
         try:
@@ -1004,6 +1279,9 @@ class Overlay:
             style = coin.SoPickStyle()
             style.style = coin.SoPickStyle.UNPICKABLE
             self.root.addChild(style)
+            self.move = coin.SoTransform()
+            self.root.addChild(self.move)
+            self.stand_with(feature)
             self.preview = coin.SoSeparator()
             self.picks = coin.SoSeparator()
             self.hints = coin.SoSeparator()
@@ -1013,6 +1291,14 @@ class Overlay:
             self.view.getSceneGraph().addChild(self.root)
         except Exception:
             self.root = None
+
+    def stand_with(self, feature):
+        """Draw in the feature's coordinates (its body and the parts around it may be moved or turned)."""
+        if self.root is None or feature is None:
+            return
+        self.frame = shown_frame(feature)
+        self.move.translation.setValue(*self.frame.Base)
+        self.move.rotation.setValue(*self.frame.Rotation.Q)
 
     def _lines(self, sep, edges, colour, width, segments=()):
         # One draw style per call. Each count starts a separate polyline,
@@ -1192,8 +1478,8 @@ class Overlay:
             _fw_log("filletpm.py:draft callout camera", error)
         for point, (dx, dy), coords, move in getattr(self, "_callouts", ()):
             try:
-                x, y = view.getPointOnViewport(point)
-                end = view.getPointOnFocalPlane((x + dx, y + dy))
+                x, y = viewpixel.on_screen(view, self.frame.multVec(point))
+                end = self.frame.inverse().multVec(view.getPointOnFocalPlane((x + dx, y + dy)))
                 coords.point.set1Value(1, end.x, end.y, end.z)
                 move.translation.setValue(end.x, end.y, end.z)
             except Exception as error:
@@ -1209,7 +1495,7 @@ class Overlay:
         self._callout_sensor = None
         self._callouts = []
 
-    def show_paint(self, painted, flat=False, layer="paint"):
+    def show_paint(self, painted, flat=False, layer="paint", reuse_face=False):
         """Faces filled each in its colour [(face, rgb)] (DraftXpert's Draft Analysis)."""
         if self.root is None:
             return
@@ -1222,7 +1508,8 @@ class Overlay:
             sep.addChild(model)
         for face, rgb in painted:
             try:
-                points, triangles = face.tessellate(0.05)
+                mesh = _shown_face_mesh(self, face) if reuse_face else None
+                points, triangles = mesh if mesh is not None else _face_mesh(face)
             except Exception:
                 continue
             if not triangles:
@@ -1249,7 +1536,7 @@ class Overlay:
         """Shell highlights openings even with preview off. Draw offsets over the fill."""
         if self.root is None:
             return
-        self.show_paint([(face, shell_face_colour()) for face in removed], flat=True)
+        self.show_paint([(face, shell_face_colour()) for face in removed], flat=True, reuse_face=True)
         self._preview_style_nodes = None
         self.preview.removeAllChildren()
         if faces:
@@ -1323,7 +1610,7 @@ class Overlay:
                 back.addChild(back_hint)
                 back.addChild(wall_layers[2])
             try:
-                points, triangles = mesh[index_in_preview] if mesh is not None else face.tessellate(0.05)
+                points, triangles = mesh[index_in_preview] if mesh is not None else _face_mesh(face)
             except Exception as _fw_err:
                 _fw_log("filletpm.py:504", _fw_err)
                 continue
@@ -1553,13 +1840,14 @@ class Callout(QtWidgets.QFrame):
         self.anchor = None
         self.hide()
         self.timer = QtCore.QTimer(self)
-        self.timer.timeout.connect(self.place)
+        from . import safetimer
+        self.timer.timeout.connect(safetimer.calm(self.place))
         # Keep paired controls in the same placement pass. The first
         # callout stays alive even when its own rows are temporarily hidden.
         self._placed_rect = None
         self._prior_callouts = tuple(prior)
         if self._prior_callouts:
-            self._prior_callouts[0].timer.timeout.connect(self.place)
+            self._prior_callouts[0].timer.timeout.connect(safetimer.calm(self.place))
         else:
             self.timer.start(60)
 
@@ -1604,7 +1892,7 @@ class Callout(QtWidgets.QFrame):
         if places is None:
             places = _LengthSpin._decimals(self._length_doc)
         edit._shown_places = places
-        edit.setText(_LengthSpin.text_of(value, display, places=places))
+        edit.setText("Unassigned" if value is None else _LengthSpin.text_of(value, display, places=places))
         edit.setProperty("fw_callout_shown", edit.text())
 
     def _show_angle(self, edit, value, unit, places=None):
@@ -1849,7 +2137,8 @@ class Callout(QtWidgets.QFrame):
             return
         try:
             view = Gui.ActiveDocument.ActiveView
-            x, y = view.getPointOnViewport(self.anchor)
+            part = getattr(self.panel, "base", None) or getattr(self.panel, "obj", None)
+            x, y = on_screen(view, part, self.anchor)
         except Exception:
             self.hide()
             return
@@ -1868,7 +2157,7 @@ class Callout(QtWidgets.QFrame):
         center = getattr(self, "_group_center", None)
         if center is not None and x >= 12 + self.width():
             try:
-                if x < view.getPointOnViewport(center)[0] / ratio:
+                if x < on_screen(view, part, center)[0] / ratio:
                     left = int(x - 12 - self.width())
             except Exception:
                 pass
@@ -1880,7 +2169,7 @@ class Callout(QtWidgets.QFrame):
         rims = None
         if self.bevel_limits and len(self.setters) == 2:
             try:
-                projected = [view.getPointOnViewport(p) for p in self.bevel_limits]
+                projected = [on_screen(view, part, p) for p in self.bevel_limits]
                 pts = [QtCore.QPoint(round(u/ratio), round(h-v/ratio)) for u, v in projected]
                 if (all(parent.rect().contains(p) for p in pts)
                         and (pts[0]-pts[1]).manhattanLength() >= 8):
@@ -2631,7 +2920,7 @@ class _ItemsList(QtWidgets.QListWidget):
 
 
 class _SetTwoList(_ItemsList):
-    """Face Set 2 of a Face Face chamfer: its one row is the panel's second item."""
+    """Face Set 2 of a Face Face chamfer: its rows are the panel's items after Face Set 1's."""
 
     def __init__(self, panel, name):
         super().__init__(panel, name)
@@ -2642,13 +2931,39 @@ class _SetTwoList(_ItemsList):
         clear = menu.addAction("Clear Selections")
         item = self.itemAt(pos)
         delete = menu.addAction("Delete") if item is not None else None
+        row = self.row(item) if item is not None else -1
         chosen = menu.exec_(self.mapToGlobal(pos))
-        if (chosen is clear or (delete is not None and chosen is delete)) and len(self.panel.items) > 1:
-            self.panel.remove_item(1)
+        if chosen is clear:
+            self.panel.items = self.panel.items[:self.panel.ff_split]
+            self.panel.update()
+        elif delete is not None and chosen is delete and row >= 0:
+            self.panel.remove_item(self.panel.ff_split + row)
 
     def keyPressEvent(self, event):
-        if event.key() == Qt.Key_Delete and self.count() and len(self.panel.items) > 1:
-            self.panel.remove_item(1)
+        if event.key() == Qt.Key_Delete and self.currentRow() >= 0:
+            self.panel.remove_item(self.panel.ff_split + self.currentRow())
+            return
+        QtWidgets.QListWidget.keyPressEvent(self, event)
+
+
+class _HoldList(_ItemsList):
+    """The Hold Line box of a Face Face chamfer."""
+
+    def __init__(self, panel, name):
+        super().__init__(panel, name)
+        self.setFixedHeight(42)
+
+    def _menu(self, pos):
+        menu = QtWidgets.QMenu(self)
+        clear = menu.addAction("Clear Selections")
+        if menu.exec_(self.mapToGlobal(pos)) is clear:
+            self.panel.holds = []
+            self.panel.update()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Delete and 0 <= self.currentRow() < len(self.panel.holds):
+            del self.panel.holds[self.currentRow()]
+            self.panel.update()
             return
         QtWidgets.QListWidget.keyPressEvent(self, event)
 
@@ -2666,6 +2981,7 @@ class _FaceSetClick(QtCore.QObject):
         try:
             if event.type() == QtCore.QEvent.MouseButtonPress and self.panel.mode() == "Face Face":
                 self.panel.ff_set = self.n
+                self.panel.active = "items"
                 self.panel._fill()
         except Exception as _fw_err:
             _fw_log("filletpm.py:faceset", _fw_err)
@@ -2748,6 +3064,7 @@ class DressUpPanel:
     """What Fillet and Chamfer share: the items, the feature, the preview, check and cross."""
 
     TYPE = None
+    adopted = ""            # the body made around an imported solid for this page's new feature
     NUMBERED_TITLE = False  # pkg436: True where SolidWorks titles the new feature's PM with its name (Shell1)
 
     def _new_title(self, doc):
@@ -2778,10 +3095,12 @@ class DressUpPanel:
     def __init__(self, doc, body, picks=(), feature=None, values=None, transaction=True):
         self._vis_before = _shown_now(body)     # Cancel puts back what was shown (SolidWorks: Cancel changes nothing)
         global _current
-        _current = self
+        if self.TYPE != SHELL:
+            _current = self
         self.doc, self.body = doc, body
         self.edit = feature                 # an existing feature being edited, else None
         self.feature = feature
+        self._opened_as = (feature, keepover.as_opened(feature))
         self.items = []                     # base sub-element names ("Edge3", "Face2"), or "" = all edges
         self.ok = False
         self.closing = False
@@ -2795,12 +3114,13 @@ class DressUpPanel:
         else:
             self.base = body.Tip
         self.before_tip = body.Tip
-        if not transaction and feature is not None and self.TYPE in (FILLET, CHAMFER):
-            # The Feature Type button handed this page a replacement in the
-            # same edit transaction. Keep checking the link during later edits.
-            child = self._next_dressup(body, feature)
-            if child is not None:
-                self._retyped_child = (child, list(child.Base[1]))
+        self._body_before = None            # the Body's shape as the page opened, when it was up to date
+        try:
+            if self.TYPE in (SHELL, DRAFT) and "Touched" not in body.State \
+                    and App.ParamGet(PARAMS_FW).GetBool("DressCancelNoRebuild", True):
+                self._body_before = body.Shape
+        except Exception as _fw_err:
+            _fw_log("filletpm.py:body_before", _fw_err)
         if transaction and not App.getActiveTransaction():
             # the hidden scratch document the multi-radius, setback and offset fillets and chamfers
             # work in is made before this page's Undo step opens: a document made inside an open
@@ -2810,8 +3130,17 @@ class DressUpPanel:
                 multiradius._scratch_doc()
             except Exception as _fw_err:
                 _fw_log("filletpm.py:scratch-first", _fw_err)
-        if transaction:
+        if self.TYPE == SHELL:
+            self._views = []
+            if not transaction:
+                raise RuntimeError("Start Shell in a separate edit.")
+            self._begin_shell_edit("Edit " + feature.Label if feature is not None else self.UNDO)
+            _current = self
+        elif transaction:
             doc.openTransaction("Edit " + feature.Label if feature is not None else self.UNDO)
+        if feature is None and self.TYPE in (SHELL, DRAFT):
+            from . import splitkeep
+            picks = splitkeep.before_page(self, picks)      # the lines of a Split Line wait until this one is built
         self.form = self.make_boxes()
         first = self.form[0]
         first.setProperty("swstyle_pm_title", feature.Label if feature is not None else self._new_title(doc))
@@ -2828,8 +3157,7 @@ class DressUpPanel:
         self._repair_row(first)
         if values:
             self.take_values(values)
-        for obj, sub in picks:
-            self._add(obj, sub)
+        self.start_with(picks)
         self.overlay = Overlay()
         view = _view_widget()
         self.callout = Callout(self, view) if view is not None else None
@@ -2843,6 +3171,8 @@ class DressUpPanel:
             self.update()
         finally:
             self._opening = False
+        if self.TYPE == SHELL and not self._shell_live():
+            return
         Gui.Selection.clearSelection()
         Gui.Selection.addObserver(self)
         # FreeCAD can close the page without its check or cross (its "A dialog is already open"
@@ -2856,6 +3186,11 @@ class DressUpPanel:
         if view is not None:
             view.installEventFilter(self._esc)
             self._views.append(view)
+
+    def start_with(self, picks):
+        """The items picked before the command."""
+        for obj, sub in picks:
+            self._add(obj, sub)
 
     def _when_shown(self, tries):
         try:
@@ -2994,18 +3329,41 @@ class DressUpPanel:
             for f in shown:
                 want = f is tip
                 if f.ViewObject.Visibility != want:
-                    f.ViewObject.Visibility = want
+                    if want:
+                        from . import quickmesh
+                        quickmesh.show(f)       # its mesh is made now: the quick way for a plate of holes
+                    else:
+                        f.ViewObject.Visibility = False
         except Exception as _fw_err:
             _fw_log("filletpm.py:1161", _fw_err)
+
+    def _cancel_rebuild(self):
+        """Cancel's rebuild. The previews rebuild only the feature, so with it gone the Body still has the
+        shape it opened with: FreeCAD's mark on it is taken off instead of having it mesh the whole part
+        again (7 s on an 806-face plate). Switch DressCancelNoRebuild."""
+        try:
+            before = getattr(self, "_body_before", None)
+            if before is not None and "Touched" in self.body.State and self.body.Tip is self.before_tip \
+                    and before.isSame(self.body.Shape) and not any("Touched" in o.State for o in self.body.Group):
+                self.body.purgeTouched()
+        except Exception as _fw_err:
+            _fw_log("filletpm.py:cancel_rebuild", _fw_err)
+        self._taken_back = True     # what is rebuilt now is the step from before the page, not what the page asked for (seamturn)
+        self._full = True       # no preview any more: a quick rebuild leaves Keep features and the rescue passes for OK, and
+                                # the fillet that was there failed on Cancel
+        from . import quickmesh
+        with quickmesh.using(getattr(self.base, "Shape", None)):
+            self.doc.recompute()
 
     # --- picks
     def addSelection(self, doc, name, sub, pnt):
         try:
-            if current() is not self or self.closing or doc != self.doc.Name:
+            # (a part edited in an assembly is a file of its own: the click names that one, self.doc is the assembly)
+            if current() is not self or self.closing or doc not in (self.doc.Name, self.base.Document.Name):
                 return
+            obj = App.getDocument(doc).getObject(name)
         except Exception:
             return
-        obj = self.doc.getObject(name)
         if obj is None:
             return
         QtCore.QTimer.singleShot(0, lambda: self._picked(obj, sub, pnt))
@@ -3029,11 +3387,12 @@ class DressUpPanel:
             return None
         try:
             view = Gui.ActiveDocument.ActiveView
-            click = view.getPointOnViewport(App.Vector(*pnt))
+            click = viewpixel.on_screen(view, App.Vector(*pnt))
         except Exception:
             return None
         best, name = reach, None
-        project = view.getPointOnViewport
+        frame = shown_frame(self.base)
+        project = lambda p: viewpixel.on_screen(view, frame.multVec(p))
         try:
             orthographic = view.getCameraType() == "Orthographic"
         except Exception:
@@ -3064,14 +3423,14 @@ class DressUpPanel:
             shape = obj.Shape
             edge = shape.getElement(sub)
             view = Gui.ActiveDocument.ActiveView
-            at = view.getPointOnViewport(App.Vector(*pnt))
+            at = viewpixel.on_screen(view, App.Vector(*pnt))
             try:
                 dpr = float(QtWidgets.QApplication.instance().devicePixelRatio() or 1.0)
             except Exception:
                 dpr = 1.0
             best = None
             for v in edge.Vertexes:
-                s = view.getPointOnViewport(v.Point)
+                s = on_screen(view, obj, v.Point)
                 d = ((s[0] - at[0]) ** 2 + (s[1] - at[1]) ** 2) ** 0.5
                 if d <= pixels * dpr and (best is None or d < best[0]):
                     best = (d, v)
@@ -3086,6 +3445,10 @@ class DressUpPanel:
     def _picked(self, obj, sub, pnt=None):
         if self.closing:
             return
+        try:
+            obj.Name
+        except ReferenceError:
+            return              # a step of the preview that went while the click waited for its turn
         r_obj, r_sub = refplane.resolve(obj, sub or "")
         edge = self._edge_through(r_obj, r_sub or "", pnt)
         if edge is not None:
@@ -3249,60 +3612,9 @@ class DressUpPanel:
                 _fw_log("filletpm.py:1325", _fw_err)
         return self.feature
 
-    @staticmethod
-    def _next_dressup(body, old):
-        # Inserting a different feature class changes BaseFeature automatically
-        # but can turn Base.Edge1 into ?Edge1. Capture links before insertion.
-        if old.ExpressionEngine:
-            raise ValueError("Changing the feature type would remove an equation. Keep this type or cancel the edit.")
-        users = {o.Name: o for o in old.InList if o is not body}
-        if not users:
-            return None
-        child = body.Tip
-        if (len(users) != 1 or child is None or users.get(child.Name) is not child
-                or child.TypeId not in (FILLET, CHAMFER) or child.BaseFeature is not old
-                or not child.isValid() or not child.Base or child.Base[0] is not old
-                or (child.TypeId == CHAMFER and child.ChamferType != "Equal distance")
-                or child.ExpressionEngine or child.UseAllEdges or not child.Base[1]
-                or any(not n.startswith("Edge") or not n[4:].isdigit() for n in child.Base[1])
-                or any(o is not body for o in child.InList)
-                or any("PropertyLink" in child.getTypeIdOfProperty(k)
-                       for k in child.PropertiesList if k not in ("Base", "BaseFeature", "_Body"))):
-            raise ValueError("Changing the feature type could break linked features. Keep this type or cancel the edit.")
-        from . import dressrepair
-        if dressrepair.missing(child):
-            raise ValueError("Repair the next feature's missing references before changing the feature type.")
-        return child
-
-    @staticmethod
-    def _matching_edges(before, after, names):
-        from .multiradius import _same_edge
-        edges = after.Edges
-        mapped = []
-        for name in names:
-            edge = before.getElement(name)
-            matches = ["Edge%d" % i for i, other in enumerate(edges, 1)
-                       if _same_edge(edge, other)]
-            if len(matches) != 1 or matches[0] in mapped:
-                raise ValueError("The next feature needs %s. Keep this feature type or cancel the edit." % name)
-            mapped.append(matches[0])
-        return mapped
-
-    @staticmethod
-    def _check_link(f, link):
-        if link is None:
-            return
-        child, names = link
-        from . import dressrepair
-        if (not child.isValid() or child.Shape.isNull() or not child.Shape.isValid()
-                or not child.Base or child.BaseFeature is not f or child.Base[0] is not f
-                or list(child.Base[1]) != names or dressrepair.missing(child)):
-            raise ValueError("The next feature lost its edges. Adjust the size or cancel the edit.")
-
     def _retype(self, old):
         """Switch Fillet or Chamfer implementation in the open edit transaction."""
-        new, link = _swap_dressup(old, self.TYPE, self.base, self.items, self.apply, self._wanted())
-        self._retyped_child = link
+        new = _swap_dressup(old, self.TYPE, self.base, self.items, self.apply, self._wanted())
         self.edit = self.feature = new
         return new
 
@@ -3316,6 +3628,8 @@ class DressUpPanel:
         except Exception as _fw_err:
             _fw_log("filletpm.py:1336", _fw_err)
         f = self.body.newObject(self.TYPE, self.TITLE)
+        if self.TYPE == SHELL:
+            self._check_shell()
         if label:
             f.Label = label
         return f
@@ -3327,22 +3641,68 @@ class DressUpPanel:
                 self.body.removeObject(self.feature)
             except Exception as _fw_err:
                 _fw_log("filletpm.py:1348", _fw_err)
+            if self.TYPE == SHELL and not self._shell_live():
+                return
             try:
                 self.doc.removeObject(name)
             except Exception as _fw_err:
                 _fw_log("filletpm.py:1352", _fw_err)
+            if self.TYPE == SHELL and not self._shell_live():
+                return
             self.feature = None
             if self.before_tip is not None and self.before_tip in self.body.Group:
                 self.body.Tip = self.before_tip
+            if self.TYPE == DRAFT:
+                from . import splitkeep
+                splitkeep.line_back(self)
 
     def try_passes(self, f):
         return False
+
+    def _source_built(self):
+        """Nothing is picked and the page has made no feature, on a body whose features are all built: no
+        rebuild is due. One had a Body that still waited for its own mesh the whole part (6-8 s on an
+        806-face plate, Draft). Switch DressOpenNoRebuild."""
+        try:
+            return (self.TYPE in (SHELL, DRAFT) and App.ParamGet(PARAMS_FW).GetBool("DressOpenNoRebuild", True)
+                    and self.base is not None and self.base.isValid()
+                    and not any("Touched" in f.State for f in _features(self.body)))
+        except Exception:
+            return False
 
     def _base_crossing(self):
         """True when the part before the fillet already fails the fold check: OpenCascade flags some
         good PartDesign cuts (the triple clamp's slit), so only a fold the round makes counts."""
         shape = self.base.Shape if self.base is not None else None
         return shape is not None and self._checked_crossing(shape, base=True)
+
+    def _fold_later(self, shape):
+        """The look for a fold takes 0.3 to 1 s on a part with many rounds: while the page is open the preview is drawn first and
+        the look comes right after it. OK and saving the file ask it before they go on. Switch FilletFoldAfterPreview."""
+        self._fold_waits = None
+        known = getattr(self, "_result_check", None)
+        if (self is not _current or getattr(self, "_ok_build", False) or getattr(self, "_full", False) or getattr(self, "_fold_sure", False)
+                or shape.countElement("Face") < FOLD_FACES or known is not None and shape.isEqual(known[0])
+                or not App.ParamGet(PARAMS_FW).GetBool("FilletFoldAfterPreview", True)):
+            return False
+        self._fold_waits = shape
+        QtCore.QTimer.singleShot(20, lambda: self._look_for_fold(True))
+        return True
+
+    def _look_for_fold(self, paint=False):
+        """The look that _fold_later left. A fold is said as ever: the page is updated with what the look found."""
+        shape, self._fold_waits = getattr(self, "_fold_waits", None), None
+        if shape is None or self is not _current or self.feature is None or not self.feature.isValid() or self.feature.Shape.isNull():
+            return
+        shape = self.feature.Shape      # a rebuild from elsewhere makes a new one of the same size: that one is looked at
+        if paint:
+            _paint_first()
+        if self._checked_crossing(shape) and not self._base_crossing():
+            self._fold_sure = True
+            try:
+                self.update()
+            finally:
+                self._fold_sure = False
 
     def _checked_crossing(self, shape, *, base=False):
         """A repeated redraw can keep the exact same solid after recompute.
@@ -3352,7 +3712,7 @@ class DressUpPanel:
         record = getattr(self, slot, None)
         if record is not None and shape.isEqual(record[0]):
             return record[1]
-        result = _self_crossing(shape, inconclusive=None)
+        result = _self_crossing(shape, inconclusive=None, before=None if base or self.base is None else self.base.Shape, points=base)
         # Retry on the next update if the kernel stopped for another reason.
         setattr(self, slot, None if result is None else (shape, result))
         return bool(result)
@@ -3384,44 +3744,88 @@ class DressUpPanel:
             return False
 
     def update(self):
+        if self.TYPE == SHELL and not self._shell_live():
+            return
         self.ok = False
         self._brep_fail = False
         text = ""
         missing = self.missing()
         if missing:
+            nothing_yet = self.feature is None and self._source_built()
             self._drop()
-            self.doc.recompute()
+            if self.TYPE == SHELL and not self._shell_live():
+                return
+            if not nothing_yet:
+                self.doc.recompute()
             text = missing if self.items or self.ASK_ALWAYS else ""
         else:
             # an edit opening on the feature as it is: it is built already, nothing to rebuild
             same = getattr(self, "_opening", False) and self.edit is not None and self.feature is self.edit
+            if self.TYPE == CHAMFER:
+                from . import seamturn
+                if not hasattr(self, "_tight"):
+                    self._tight = self.edit is not None and seamturn.tight(self.edit)     # an older one stays
+            if self.TYPE == FILLET and not hasattr(self, "_into_corner"):
+                self._into_corner = self.edit is not None and self._runs_into_corner(self.edit)     # an older one stays
+            if same and self._mended():
+                same = False
             try:
                 f = self.feature if same else self._make()
+                if self.TYPE == SHELL and not self._shell_live():
+                    return
                 if not same:
                     if not self._preview_inputs_match(f):
                         _dressup_base(f, self.base, self.items)
+                        if self.TYPE == SHELL and not self._shell_live():
+                            return
                         self.apply(f)
+                        if f is self._opened_as[0]:
+                            keepover.follow(f, self._opened_as[1])
+                    if self.TYPE == SHELL and not self._shell_live():
+                        return
+                    held = self._base_tolerances(f)
                     self._build_preview()
+                    if self.TYPE == SHELL and not self._shell_live():
+                        return
+                if self.TYPE == SHELL and not same and self._native_built(f):
+                    return DressUpPanel.update(self)  # FreeCAD's failed: FreeWorks' shell (asked once per key)
                 bad = "Invalid" in f.State or not f.isValid() or f.Shape.isNull()
                 if bad and self.TYPE == FILLET and not same and getattr(self, "_quick_built", False):
                     self._skipped = set(getattr(self, "_skipped", ())) | {"hair"}   # tried on OK
                 elif bad and self.TYPE == FILLET and self._hair_less(f):
                     bad = False
-                if not bad and not same and self.TYPE == FILLET and len(self.items) > 1 and \
-                        not _known_valid(f.Shape):
+                elif bad and self.TYPE == CHAMFER and self._to_a_point(f):
+                    bad = False
+                if not bad and not same and self.TYPE in (FILLET, CHAMFER) and not self._sound(f, held):
                     # OpenCascade "made" it but the solid fails its own check (the wheel's four hub
                     # circles at R5): SolidWorks would round them, so OK tries it in passes
                     bad = True
                     self._brep_fail = True
                     text = ("The %s could not be made with these items at this size: try a "
                             "smaller value, or fewer items." % self.TITLE.lower())
-                if not bad and not same and self.TYPE in (FILLET, CHAMFER) and self._checked_crossing(f.Shape) and \
-                        not self._base_crossing():
+                if not bad and not same and self.TYPE in (SHELL, DRAFT):
+                    text = self._not_made(f)    # OpenCascade said "done" but the solid is broken or the same
+                    bad = bool(text)
+                if bad and not same and self.TYPE == DRAFT:
+                    from . import splitkeep
+                    if splitkeep.joined_instead(self):      # right after a Split Line: once more, without the line
+                        return self.update()
+                if not bad and not same and self.TYPE in (FILLET, CHAMFER) and not self._fold_later(f.Shape) and \
+                        self._checked_crossing(f.Shape) and not self._base_crossing():
                     # OpenCascade's "valid" round wider than the wall folds through it (PM ff2):
                     # SolidWorks refuses it
                     bad = True
                     text = ("The %s could not be made with these items at this size: try a "
                             "smaller value, or fewer items." % self.TITLE.lower())
+                if not bad and self.TYPE == FILLET and not self._into_corner and self._runs_into_corner(f):
+                    bad = True
+                    text = ("The fillet is wider than the face beside it, and the edge goes on round a corner too tight for it. "
+                            "Try a smaller radius, or turn Tangent propagation off.")
+                if not bad and self.TYPE == CHAMFER:
+                    if not self._tight:
+                        seamturn.refuse(f)
+                    text = seamturn.left_out(f) or text     # its shape is the one of the step before it
+                    bad = bool(text)
                 status = f.getStatusString() if bad else ""
                 smooth = self.TYPE in (FILLET, CHAMFER) and self.items != [""] and (
                     "No edges" in status or (not bad and self.unchanged(f)))
@@ -3433,9 +3837,11 @@ class DressUpPanel:
                             "edges). Pick sharp edges." % self.TITLE.lower())
                 elif bad and text:
                     pass
+                elif bad and self.TYPE == DRAFT and draftwait.refused(f):
+                    text = draftwait.REFUSED
                 elif bad:
                     text = status or ("The %s could not be made." % self.TITLE.lower())
-                    if "BRep_API" in text or "command not done" in text:
+                    if any(w in text for w in ("BRep_API", "command not done", "ccess violation")) or arcfillet.refused(f, text):
                         # tried in passes on OK only: a live retry in passes was slow enough to eat
                         # the typed radius and Enter (PM thread, triple clamp at the default R10)
                         self._brep_fail = True
@@ -3443,14 +3849,21 @@ class DressUpPanel:
                         text = ("The %s could not be made with these items at this size: try a "
                                 "smaller value, or fewer items." % self.TITLE.lower())
                     elif self.TYPE == SHELL and any(w in text for w in ("Creation of solid failed", "failed",
-                                                                         "Standard_", "OCC", "TopoDS")):
+                                                                         "Standard_", "OCC", "TopoDS", "Null shape")):
                         # OpenCascade's "Creation of solid failed: " showed in the Shell page while the
                         # default 10 mm wall was too thick for the part (features walk 418)
                         text = ("The shell could not be made at this thickness: try a smaller thickness, "
                                 "or other faces to remove.")
-                if not bad and getattr(self, "_retyped_child", None) is not None:
-                    self._check_link(f, self._retyped_child)
+                if bad and not smooth and self.TYPE == FILLET and f.TypeId == FILLET:
+                    text += arcfillet.hint(f)
                 self.ok = not bad
+                if self._broken_before and not text:
+                    text = "%s, before this one, came out broken. Edit %s and click OK, then edit this one." % ((self._broken_before,) * 2)
+                if self.TYPE == SHELL and self._manual_shell and self.ok:
+                    self._result_feature = f
+                    self._result_shape = f.Shape
+                if self.ok and self.TYPE == SHELL and getattr(getattr(f, "Proxy", None), "rounded", False):
+                    text = "Some corners between walls are rounded: they could not be made sharp here."
                 if self.ok and not text and self.TYPE in (FILLET, CHAMFER):
                     # FreeCAD leaves smooth picks out without a word (EX506: in Top view the upright's
                     # top edge, between a flat side and its round top, hides the foot edge under it)
@@ -3462,18 +3875,22 @@ class DressUpPanel:
                                    "it has" if len(soft) == 1 else "they have", "is" if len(soft) == 1 else "are"))
             except Exception as error:
                 text = str(error)
-        if text and not self.ok and self._left_for_ok() and not missing:
-            text += " FreeWorks tries other ways to make it when you click OK."
+        if self.TYPE == SHELL and not self._shell_live():
+            return
+        waits = self.TYPE == SHELL and self._late()     # no error: there was no time for it yet
+        by_passes = not self.ok and getattr(self, "_brep_fail", False) and not getattr(self, "_live_retry", False)
+        if by_passes and getattr(self, "_quick_built", False):
+            self._skipped = set(getattr(self, "_skipped", ())) | {"passes"}   # made in passes on OK
+        if text and not self.ok and self._left_for_ok() and not missing and not waits:
+            text += " FreeCAD tries other ways to make it when you click OK."
         self.message.setText(text)
         self.message.setVisible(bool(text))
-        self.message.setStyleSheet("color: #c00000;" if self.ok is False and self.items and not missing else "")
+        self.message.setStyleSheet("color: #c00000;" if self.ok is False and self.items and not missing and not waits else "")
         self._show_base()
         self._fill()
-        self._draw()
-        if not self.ok and getattr(self, "_brep_fail", False) and getattr(self, "_quick_built", False) \
-                and not getattr(self, "_live_retry", False):
-            self._skipped = set(getattr(self, "_skipped", ())) | {"passes"}   # made in passes on OK
-        elif not self.ok and getattr(self, "_brep_fail", False) and not getattr(self, "_live_retry", False):
+        if not (self.ok and self._ok_one_mesh()):       # built for OK: the page closes, no preview to draw
+            self._draw()
+        if by_passes and not getattr(self, "_quick_built", False):
             # a few edges OpenCascade refuses: SolidWorks previews them, so FreeWorks' own fillet
             # (passes, overflow, corner blend) is tried at once; many edges wait for OK (slow)
             try:
@@ -3486,6 +3903,45 @@ class DressUpPanel:
                     self.update()
                 finally:
                     self._live_retry = False
+
+    def _runs_into_corner(self, f):
+        """FreeWorks' own fillet, Overflow Default, that would stop where its edge goes on round a corner too tight for it."""
+        if (f.TypeId == FILLET or self.base is None or "ItemRadii" not in f.PropertiesList or getattr(f, "StopAtTangent", False)
+                or getattr(f, "Overflow", "Default") != "Default"):
+            return False
+        try:
+            from . import filletrescue
+            radii = list(f.ItemRadii)
+            if len(radii) != len(self.items):
+                radii = [f.Radius.Value] * len(self.items)
+            return filletrescue.runs_into_corner(self.base.Shape, [
+                (e, r) for sub, r in zip(self.items, radii) for e in self._edges_of_items_for(sub)])
+        except Exception as _fw_err:
+            _fw_log("filletpm.py:into_corner", _fw_err)
+            return False
+
+    def _to_a_point(self, f):
+        """A chamfer as big as a rounded corner on its way ends in a point there. SolidWorks makes it (measured); FreeCAD does
+        a millionth of a millimetre less. True when that worked."""
+        names = [n for n in ("Size", "Size2") if n in f.PropertiesList]
+        if f.TypeId != "PartDesign::Chamfer" or self.base is None or any(p.lstrip(".") in names for p, _rule in f.ExpressionEngine):
+            return False
+        try:
+            from . import seamturn
+            sizes = {seamturn._size(f, pick) for pick in (min, max)}
+            path = arcfillet._path(self.base.Shape, self._edges_of_items())
+            if not any(arcfillet._same_size(edge, size) for edge, _ends in path for size in sizes):
+                return False
+            typed = [(n, getattr(f, n).Value) for n in names]
+            for less in (arcfillet.LESS, 0.0):
+                for n, value in typed:
+                    setattr(f, n, value - less)
+                self.doc.recompute()
+                if less and "Invalid" not in f.State and f.isValid() and not f.Shape.isNull():
+                    return True
+        except Exception as _fw_err:
+            _fw_log("filletpm.py:to_a_point", _fw_err)
+        return False
 
     def _hair_less_hopeless(self, f, r):
         """True when OpenCascade's plain fillet of the picked edges fails a hair less too, so the
@@ -3510,7 +3966,7 @@ class DressUpPanel:
                     return False
             for less in (1e-6, 1e-5):
                 try:
-                    out = shape.makeFillet(r - less, edges)
+                    out = arcfillet.make(shape, r - less, edges)
                     if out is not None and not out.isNull() and out.isValid():
                         return False
                 except Exception:
@@ -3547,13 +4003,67 @@ class DressUpPanel:
             _fw_log("filletpm.py:1520", _fw_err)
             return False
 
+    _broken_before = ""         # a fillet before this one whose own shape is broken (_mend_steps)
+    _steps_seen = False
+
+    def _mended(self):
+        return False
+
+    def _base_tolerances(self, f):
+        """What a broken result of FreeCAD's own Fillet or Chamfer spoils in the steps before it (filletrescue.tolerances)."""
+        if f.TypeId not in (FILLET, CHAMFER):
+            return ()
+        shape = self.base.Shape
+        if getattr(self, "_held", None) is None or not shape.isEqual(self._held[0]):
+            from . import filletrescue
+            self._held = (shape, filletrescue.tolerances(shape))
+        return self._held[1]
+
+    def _sound(self, f, held):
+        """The solid passes OpenCascade's check (one item, a chamfer: the faces it made or changed). held: _base_tolerances,
+        put back when it does not."""
+        from . import filletrescue
+        many = self.TYPE == FILLET and len(self.items) > 1
+        if f.TypeId in (FILLET, CHAMFER) and filletrescue.fills_hollow(self.base.Shape, f.Shape):
+            return False
+        if _known_valid(f.Shape) if many else filletrescue.sound(f.Shape, self.base.Shape):
+            return True
+        filletrescue.put_back(held)
+        return not many and not filletrescue.whole(self.base.Shape)     # an imported part can be faulty itself
+
     def unchanged(self, f):
         """True when the feature's solid is the base's: nothing was cut or added."""
         try:
             a, b = f.Shape, self.base.Shape
-            return abs(a.Volume - b.Volume) < 1e-9 and a.countElement("Face") == b.countElement("Face")
+            return a.countElement("Face") == b.countElement("Face") and abs(a.Volume - b.Volume) < 1e-9     # Volume is slow
         except Exception:
             return False
+
+    def _not_made(self, f, final=False):
+        """Shell and Draft: what to say when FreeCAD calls the feature done but its solid is broken (an
+        outward Shell of an L-shaped part) or is the part as it was (a Draft whose parting line met no
+        wall), else "". OK used to keep such a feature. A Draft on a big part is checked on OK only (final):
+        it is built anew for every pick, and the check takes most of a second there. Switch DressResultCheck."""
+        from . import multishell
+        try:
+            self._check_left = False
+            if not App.ParamGet(PARAMS_FW).GetBool("DressResultCheck", True) or self.base is None:
+                return ""
+            if self.TYPE == DRAFT and not final and multishell.big(self.base.Shape):
+                self._check_left = True
+                return ""
+            if not f.Shape.Solids or not _known_valid(f.Shape):
+                if self.TYPE == SHELL:
+                    return ("The shell could not be made at this thickness: try a smaller thickness, "
+                            "or other faces to remove.")
+                return "The draft could not be made at this angle: try a smaller angle, or fewer faces."
+            if self.unchanged(f) and not new_faces(self.base.Shape, f.Shape):
+                return self.NOTHING_MADE
+        except Exception as _fw_err:
+            _fw_log("filletpm.py:not_made", _fw_err)
+        return ""
+
+    NOTHING_MADE = "This changes nothing on the part: check the selections."
 
     def _pick_neighbours(self, shape, count):
         # Small sets are cheaper to query directly. Dense groups share
@@ -3636,12 +4146,14 @@ class DressUpPanel:
         from . import rebuildstatus, setbackfillet
         rebuildstatus.PREVIEW[0] = True
         quick = self._quick_preview()
+        # a second preview with nothing changed builds nothing: what the first left for OK is still to do
+        waiting = set() if self.feature is None or "Touched" in self.feature.State else set(getattr(self, "_skipped", ()))
         setbackfillet.SKIPPED.clear()
         setbackfillet.QUICK[0] = quick
         self._quick_built = quick
         began = time.monotonic()
         try:
-            if quick and self._feature_only():
+            if (quick or self._ok_one_mesh()) and self._feature_only():
                 # FilletPreviewFeatureOnly: the page shows the base and draws the new faces itself, so the
                 # preview rebuilds only the feature. The Body's rebuild re-meshed the whole part on every
                 # pick for nothing (its own mesh is not shown): 6 s a pick on an 806-face plate. OK rebuilds it.
@@ -3653,20 +4165,29 @@ class DressUpPanel:
         finally:
             rebuildstatus.PREVIEW[0] = False
             setbackfillet.QUICK[0] = False
-            self._skipped = set(setbackfillet.SKIPPED) if quick else set()
+            self._skipped = waiting | setbackfillet.SKIPPED if quick else set()
         self._preview_cancelled = False
         if time.monotonic() - began >= SLOW_PREVIEW:
             _catch_esc(self)
+
+    def _ok_one_mesh(self):
+        """FilletOkOneMesh: what OK builds itself is only the feature too, and the Body follows with the coarse mesh
+        OK gives it. With the whole document rebuilt there, FreeCAD meshed the whole part for the Body and once more
+        for the finished feature (6 s each on an 806-face plate)."""
+        return bool(getattr(self, "_ok_build", False)) and self.TYPE in (FILLET, CHAMFER) \
+            and App.ParamGet(PARAMS_FW).GetBool("FilletOkOneMesh", True)
 
     def _feature_only(self):
         """A quick Fillet/Chamfer preview of a feature in this page's body rebuilds only that feature.
         Switch FilletPreviewFeatureOnly (off: the whole document, as before)."""
         f = getattr(self, "feature", None)
-        if f is None or self.TYPE not in (FILLET, CHAMFER):
+        if f is None or self.TYPE not in (FILLET, CHAMFER, SHELL, DRAFT):
             return False
         try:
             if not App.ParamGet(PARAMS_FW).GetBool("FilletPreviewFeatureOnly", True):
                 return False
+            if self.TYPE in (SHELL, DRAFT) and not App.ParamGet(PARAMS_FW).GetBool("DressPreviewFeatureOnly", True):
+                return False        # Shell and Draft the same way (055 Shell/Draft pass); off: as before
             return (self.body is not None and f.Document.Name == self.doc.Name
                     and f.Name in [o.Name for o in self.body.Group])
         except Exception as _fw_err:
@@ -3699,6 +4220,7 @@ class DressUpPanel:
             if any(o.ViewObject.Visibility for o in feats):
                 return False                            # a shown feature would be re-meshed twice
             keep = [(o, float(o.ViewObject.Deviation), float(o.ViewObject.AngularDeflection)) for o in feats]
+            _own_mesh.update({(o.Document.Name, o.Name): (d, a) for o, d, a in keep})     # for Undo and Redo
         except Exception as _fw_err:
             _fw_log("filletpm.py:lean_body_mesh", _fw_err)
             return False
@@ -3732,7 +4254,12 @@ class DressUpPanel:
         """The Body (and what follows the feature) left for OK by a feature-only preview."""
         if getattr(self, "_body_waits", False):
             self._body_waits = False
-            self.doc.recompute()
+            from . import quickmesh
+            with quickmesh.using(self.feature.Shape if self.feature is not None else None,
+                                 quickmesh.few_others()) as quick:
+                self.doc.recompute()
+            if quick:
+                quickmesh.check(self.feature)
 
     def _quick_preview(self):
         """The live preview leaves Keep features' defeaturing and FreeWorks' rescue passes (and
@@ -3767,6 +4294,7 @@ class DressUpPanel:
 
     def _full_build(self):
         """OK after a quick preview that left work out: build the feature the full way once."""
+        self._look_for_fold()
         if not self._left_for_ok() or self.feature is None:
             return
         self._full = True
@@ -3790,6 +4318,7 @@ class DressUpPanel:
     def _draw(self):
         edges = self._edges_of_items()
         manual_draft = self.TYPE == DRAFT and self._manual_plane()
+        self.overlay.stand_with(self.base)
         self.overlay.show_picks([] if manual_draft else edges)
         painted = []
         if self.TYPE in (CHAMFER, FILLET):
@@ -3803,7 +4332,7 @@ class DressUpPanel:
                         except Exception as error:
                             _fw_log("filletpm.py:picked face", error)
             if painted or hasattr(self.overlay, "face_picks"):
-                self.overlay.show_paint(painted, flat=True, layer="face_picks")
+                self.overlay.show_paint(painted, flat=True, layer="face_picks", reuse_face=True)
         faces = []
         mode = self.preview_mode()
         if getattr(self, "_preview_cancelled", False):
@@ -3891,6 +4420,24 @@ class DressUpPanel:
             self.list.setCurrentRow(self.list.count() - 1)
         self.list.blockSignals(False)
 
+    def _refill(self):
+        # the preview refills the Items box after every change: the same rows keep their scroll and their
+        # highlighted row. Scrolled to the last row, the box moved one row under the pointer, so a click on
+        # the first row of a Multi Radius Fillet took the second (features-433, Triple Clamp TC18)
+        try:
+            same = [self.list.item(i).text() for i in range(self.list.count())] == list(self.item_names())
+            scroll = self.list.verticalScrollBar().value()
+            was = self.list.currentRow()
+        except Exception:
+            same, scroll, was = False, 0, -1
+        DressUpPanel._fill(self)
+        if same:
+            self.list.blockSignals(True)
+            if 0 <= was < self.list.count():
+                self.list.setCurrentRow(was)
+            self.list.verticalScrollBar().setValue(scroll)
+            self.list.blockSignals(False)
+
     def _preview_rows(self, box, name):
         self.preview_buttons = []
         group = QtWidgets.QButtonGroup(box)
@@ -3954,6 +4501,9 @@ class DressUpPanel:
         if self.converted:
             return
         try:
+            if self.TYPE == SHELL:
+                self._discard_shell()
+                return
             self.doc.abortTransaction()
             self.doc.recompute()
             self._restore()
@@ -3964,6 +4514,7 @@ class DressUpPanel:
         global _current
         self.closing = True
         self._through_edges = None
+        del _PIERCED[:]         # holds shapes of this part
         if _current is self:
             _current = None
         try:
@@ -4053,6 +4604,8 @@ class DressUpPanel:
             return True
         if self._take_typed() is False:
             return False
+        if self.TYPE == SHELL and not self._shell_live():
+            return False
         need = self.missing()
         if need:
             # SolidWorks keeps the PropertyManager open until the picks are made, and says what is missing
@@ -4064,39 +4617,74 @@ class DressUpPanel:
             except Exception as _fw_err:
                 _fw_log("filletpm.py:accept_missing", _fw_err)
             return False
-        self._full_build()      # a quick preview left Keep features / rescue passes for OK
-        if not self.ok and getattr(self, "_quick_built", False) and self._fail_fast():
-            return False        # big part: the preview's error stands, no passes (FilletRescueMaxFaces)
-        if not self.ok and getattr(self, "_brep_fail", False) and self.try_passes(self.feature):
-            self.update()       # OpenCascade refused the edges in one go: made in passes (multiradius)
-        if not self.ok:
+        self._ok_build = True
+        try:
+            self._full_build()      # a quick preview left Keep features / rescue passes for OK
+            if not self.ok and getattr(self, "_quick_built", False) and self._fail_fast():
+                return False        # big part: the preview's error stands, no passes (FilletRescueMaxFaces)
+            if not self.ok and getattr(self, "_brep_fail", False) and self.try_passes(self.feature):
+                self.update()       # OpenCascade refused the edges in one go: made in passes (multiradius)
+        finally:
+            self._ok_build = False
+        if not self.ok or (self.TYPE == SHELL and not self._shell_live()):
             return False
+        if getattr(self, "_check_left", False):
+            text = self._not_made(self.feature, final=True)
+            if text:
+                self.ok = False
+                self.message.setText(text)
+                self.message.setStyleSheet("color: #c00000;")
+                self.message.show()
+                return False
         lean = self._lean_body_mesh()
         caught = getattr(self, "_body_waits", False)
         try:
             self._body_catch_up()
         finally:
-            if lean == "hidden":
+            if lean == "hidden" and (self.TYPE != SHELL or self._shell_live()):
                 try:
-                    self.body.ViewObject.Visibility = True
+                    from . import quickmesh
+                    quickmesh.show(self.body, self.body.Tip)    # the finished feature's mesh is made now
                 except Exception as _fw_err:
                     _fw_log("filletpm.py:lean_body_show", _fw_err)
         if caught and App.ParamGet(PARAMS_FW).GetBool("FilletOkPaintFirst", True):
             # FilletOkPaintFirst: OK's catch-up rebuild queues FreeWorks' after-rebuild work (seam
             # edges, picks, bodies, open edges); show the finished part first, as the preview did
             _paint_first()
+        if self.TYPE == SHELL and not self._shell_live():
+            return False
+        from . import importcheck       # (0.5.5) a result that is wrong on an imported body
+        text = importcheck.refusal(self.feature)
+        if text:
+            self.ok = False
+            self.message.setText(text)
+            self.message.setStyleSheet("color: #c00000;")
+            self.message.show()
+            return False
+        if self.TYPE == SHELL and not self._result_current():
+            self.update()
+            return False
         self.remember()
-        if self.feature is not None and self.feature.TypeId in (FILLET, CHAMFER):
+        if self.feature is not None and self.TYPE in (FILLET, CHAMFER):
             try:
                 _store_tangent(self.feature, self.tangent.isChecked())
+                _store_options(self.feature, self.page_options())
             except Exception as error:
-                _fw_log("filletpm.py:store tangent", error)
+                _fw_log("filletpm.py:store options", error)
+        if self.feature is not None and self.feature.TypeId in (FILLET, CHAMFER):
             try:
                 from . import dressrepair
                 dressrepair.store(self.feature)     # Repair Missing References finds them again
             except Exception as error:
                 App.Console.PrintLog("FreeCAD: fillet references: %s\n" % error)
+        if self.TYPE == SHELL:
+            if not self._shell_live() or not self._result_current():
+                return False
+            self._shell_owner = None
         self.doc.commitTransaction()
+        if self.TYPE == SHELL and not self._shell_idle():
+            self._form_gone()
+            return True
         self._restore()
         self._close()
         return True
@@ -4105,10 +4693,11 @@ class DressUpPanel:
         if self.converted:
             return True
         self.doc.abortTransaction()
-        self.doc.recompute()
+        self._cancel_rebuild()
         self._restore()
         _show_again(self.doc, self._vis_before)
         self._close()
+        _give_back(self)
         return True
 
     # --- Fillet <-> Chamfer
@@ -4200,48 +4789,17 @@ def _dressup_base(feature, base, items):
 
 
 def _swap_dressup(old, type_id, base, items, apply, module=None, before_insert=None):
-    """Resolve dependent edges before changing the tree or closing the source page."""
-    doc = old.Document
-    body = old.getParentGeoFeatureGroup()
-    label, was_tip = old.Label, body.Tip is old
-    child = DressUpPanel._next_dressup(body, old)
-    stem = "Chamfer" if type_id == CHAMFER else "Fillet"
-    new = doc.addObject(module.TYPE if module is not None else type_id, stem)
-    link = None
-    try:
-        if module is not None:
-            module.setup_new(new)
-        if child is not None:
-            new.Visibility = False
-            new.BaseFeature = base
-            _dressup_base(new, base, items)
-            apply(new)
-            doc.recompute([new])
-            if not new.isValid() or new.Shape.isNull() or not new.Shape.isValid():
-                raise ValueError("Cannot build the new feature. Adjust the size or cancel the edit.")
-            names = list(child.Base[1])
-            mapped = DressUpPanel._matching_edges(old.Shape, new.Shape, names)
-            link = (child, mapped)
-        if before_insert is not None:
-            before_insert()
-    except Exception:
-        doc.removeObject(new.Name)
-        raise
-    body.insertObject(new, old, True)
-    _dressup_base(new, base, items)
-    if child is not None:
-        child.BaseFeature = new
-        child.Base = (new, mapped)
-    if was_tip:
-        body.Tip = new
-    body.removeObject(old)
-    doc.removeObject(old.Name)
-    new.Label = label
-    if child is not None and names != mapped:
-        from . import dressrepair
-        if dressrepair.PROP in child.PropertiesList:
-            dressrepair.store(child)
-    return new, link
+    """The fillet or chamfer old becomes one of another type in its place; what stands on it stays on it (swaplinks)."""
+    from . import swaplinks
+    new = old.Document.addObject(module.TYPE if module is not None else type_id, "Chamfer" if type_id == CHAMFER else "Fillet")
+    if module is not None:
+        module.setup_new(new)
+
+    def fill(f):
+        _dressup_base(f, base, items)
+        apply(f)
+    swaplinks.take_place(old, new, fill, before_insert)
+    return new
 
 
 def replace(old, type_id, base, items, size, before_insert=None):
@@ -4256,12 +4814,11 @@ def replace(old, type_id, base, items, size, before_insert=None):
 
     doc = old.Document
     body = old.getParentGeoFeatureGroup()
-    new, link = _swap_dressup(old, type_id, base, items, set_size, before_insert=before_insert)
-    if link is None:
-        set_size(new)
+    new = _swap_dressup(old, type_id, base, items, set_size, before_insert=before_insert)
+    _dressup_base(new, base, items)
+    set_size(new)
     new.Label = _next_label(doc, "Chamfer" if type_id == CHAMFER else "Fillet", new)
     doc.recompute()
-    DressUpPanel._check_link(new, link)
     try:
         tip = body.Tip
         for f in _features(body):
@@ -4325,27 +4882,32 @@ def _feature_type_box(panel, kind):
     return box
 
 
-def _keep_of(feature):
-    """Keep features of a fillet being edited (on for FreeCAD's own and a new one)."""
-    from . import setbackfillet
-    if feature is not None and setbackfillet.is_setback_fillet(feature):
-        return bool(getattr(feature, "KeepFeatures", True))
-    return True
+_OPTIONS = "FwPageOptions"
+_OPTION_DEFAULTS = {"KeepFeatures": True, "RoundCorners": False, "Overflow": "Default"}
 
 
-def _overflow_of(feature):
-    from . import conicfillet
-    if feature is not None and conicfillet.is_conic_fillet(feature):
-        return str(getattr(feature, "Overflow", "Default"))
-    return "Default"
+def _option_of(feature, name):
+    """An option of the fillet or chamfer being edited: its own property, else what OK noted beside it."""
+    default = _OPTION_DEFAULTS[name]
+    if feature is None:
+        return default
+    if name in feature.PropertiesList:
+        return type(default)(getattr(feature, name))
+    noted = (getattr(feature, _OPTIONS, None) or {}).get(name, str(default))
+    return noted == "True" if isinstance(default, bool) else noted
 
 
-def _round_of(feature):
-    """Round corners of a fillet being edited (off for FreeCAD's own and a new one)."""
-    from . import setbackfillet
-    if feature is not None and setbackfillet.is_setback_fillet(feature):
-        return bool(getattr(feature, "RoundCorners", False))
-    return False
+def _store_options(feature, options):
+    """Note the options the finished feature has no property for (they change nothing on this part), so an
+    edit shows them again and a later size takes them up."""
+    noted = {k: str(v) for k, v in options.items() if k not in feature.PropertiesList and v != _OPTION_DEFAULTS[k]}
+    if _OPTIONS not in feature.PropertiesList:
+        if not noted:
+            return
+        feature.addProperty("App::PropertyMap", _OPTIONS, "FreeCAD", "Options of the feature editor that change nothing here")
+        feature.setPropertyStatus(_OPTIONS, ["Hidden", "Output", "NoRecompute"])
+    if dict(getattr(feature, _OPTIONS)) != noted:
+        setattr(feature, _OPTIONS, noted)
 
 
 _NO_TANGENT = "FwNoTangentPropagation"
@@ -4357,16 +4919,21 @@ def _tangent_of(feature):
         return True
     if hasattr(feature, "TangentPropagation"):
         return bool(feature.TangentPropagation)
+    if getattr(feature, "Mode", "") == "Face Face" and hasattr(feature, "FollowTangent"):
+        from . import offsetchamfer
+        return offsetchamfer.runs_on(feature)
+    if hasattr(feature, "StopAtTangent"):
+        return not feature.StopAtTangent
     return not getattr(feature, _NO_TANGENT, False)
 
 
 def _store_tangent(feature, enabled):
-    """Remember a native feature's choice in its existing OK transaction.
+    """Remember the choice of a feature without the property in its existing OK transaction.
 
     No geometry depends on this metadata. The page still decides whether
     a subsequent edit needs to switch to a custom feature.
     """
-    if feature.TypeId not in (FILLET, CHAMFER) or hasattr(feature, "TangentPropagation"):
+    if hasattr(feature, "TangentPropagation"):
         return
     if _NO_TANGENT not in feature.PropertiesList:
         if enabled:
@@ -4379,7 +4946,7 @@ def _store_tangent(feature, enabled):
 
 
 class _ChamferFlat:
-    """The chamfer that stops where Tangent propagation is off: conicfillet's flat profile."""
+    """The chamfer that stops where Tangent propagation is off: conicfillet's."""
     from . import conicfillet as _cf
     TYPE = _cf.TYPE
 
@@ -4510,6 +5077,10 @@ class FilletPanel(DressUpPanel):
             subs = list(self.edit.Base[1]) if self.edit.Base else []
             for sub, r in zip(subs, self.edit.ItemRadii):
                 self.radii[sub] = float(r)
+            if subs and subs[-1] in self.radii:
+                self.radius.blockSignals(True)
+                self.radius.setValue(self.radii[subs[-1]])      # the row the list opens on
+                self.radius.blockSignals(False)
         self.multi_box.toggled.connect(self._multi_toggled)
         parms.layout().addWidget(self.multi_box)
         parms.layout().addWidget(QtWidgets.QLabel("Profile:", parms))
@@ -4546,7 +5117,7 @@ class FilletPanel(DressUpPanel):
             if text == "Keep features":
                 # off: the fillet rolls over the bosses and cuts inside its radius (setbackfillet)
                 c.setObjectName("SWFilletKeepFeatures")
-                c.setChecked(_keep_of(self.edit))
+                c.setChecked(_option_of(self.edit, "KeepFeatures"))
                 c.toggled.connect(lambda on: self.update())
                 self.keep = c
                 options.layout().addWidget(c)
@@ -4554,7 +5125,7 @@ class FilletPanel(DressUpPanel):
             if text == "Round corners":
                 # the fillets run round the corners where two of them meet (setbackfillet)
                 c.setObjectName("SWFilletRoundCorners")
-                c.setChecked(_round_of(self.edit))
+                c.setChecked(_option_of(self.edit, "RoundCorners"))
                 c.toggled.connect(lambda on: self.update())
                 self.round = c
                 options.layout().addWidget(c)
@@ -4565,7 +5136,7 @@ class FilletPanel(DressUpPanel):
         # so the edge stays, Keep surface trims the fillet at the next face (conicfillet.py)
         self.overflow_buttons = []
         group = QtWidgets.QButtonGroup(options)
-        chosen = _overflow_of(self.edit)
+        chosen = _option_of(self.edit, "Overflow")
         for i, text in enumerate(("Default", "Keep edge", "Keep surface")):
             r = QtWidgets.QRadioButton(text, options)
             r.setObjectName("SWFilletOverflow%d" % i)
@@ -4583,20 +5154,23 @@ class FilletPanel(DressUpPanel):
             w.setVisible(False)
         return boxes[:1] + self.manual + self.xpert
 
-    # --- Partial Edge Parameters (setbackfillet.partial_edge): the fillet of one edge runs only
-    # between a start and an end offset along it
+    # --- Partial Edge Parameters (setbackfillet.with_partial): the fillet runs only between a start
+    # and an end offset along each edge
+    PARTIAL = "SWFillet"
+
     def _partial_box(self):
         from . import setbackfillet
-        e = self.edit if self.edit is not None and setbackfillet.is_setback_fillet(self.edit) else None
+        name, what = self.PARTIAL, self.TITLE.lower()
+        e = self.edit if "PartialStart" in getattr(self.edit, "PropertiesList", ()) else None
         # SolidWorks 2024 (read 16): the group starts open with its title check box off (features-464)
         box = _box("Partial Edge Parameters", collapsed=False)
         self.partial = {}
         self.partial_ref_box, self.partial_refs = {}, {}
         self.partial_tick = QtWidgets.QCheckBox("Partial Edge Parameters", box)
-        self.partial_tick.setObjectName("SWFilletPartialOn")   # pmlayout puts it in the group title
-        self.partial_tick.setToolTip("Partial Edge Parameters: the fillet runs only part of the edge")
-        self.partial_tick.setChecked(e is not None and (getattr(e, "PartialStart", "None") != "None"
-                                                        or getattr(e, "PartialEnd", "None") != "None"))
+        self.partial_tick.setObjectName(name + "PartialOn")   # pmlayout puts it in the group title
+        self.partial_tick.setToolTip("Partial Edge Parameters: the %s runs only part of the edge" % what)
+        self.partial_tick.setChecked(e is not None and (setbackfillet.is_partial(e)
+                                                        or bool(getattr(e, "PartialItems", []))))
         self.partial_tick.toggled.connect(self._partial_ticked)
         box.layout().addWidget(self.partial_tick)
         # SolidWorks 2024 (our shot fillet-manual-dark): "Start condition:" / "End condition:", each a
@@ -4604,17 +5178,18 @@ class FilletPanel(DressUpPanel):
         # (setbackfillet.PARTIAL_CONDITIONS), the page shows SolidWorks' (PARTIAL_SHOWN)
         for end in ("Start", "End"):
             label = QtWidgets.QLabel("%s condition:" % end, box)
-            label.setObjectName("SWFilletPartial%sLabel" % end)
+            label.setObjectName(name + "Partial%sLabel" % end)
             box.layout().addWidget(label)
             kind = QtWidgets.QComboBox(box)
-            kind.setObjectName("SWFilletPartial%s" % end)
+            kind.setObjectName(name + "Partial%s" % end)
             kind.addItems([shown for shown, _stored in PARTIAL_SHOWN])
             kind.setToolTip("%s condition: an offset from the %s of the edge, in mm or in %% of its length, or where "
                             "a reference meets the edge" % (end, "start" if end == "Start" else "end"))
             stored = str(getattr(e, "Partial" + end, "None")) if e is not None else "None"
-            kind.setCurrentIndex({"Distance": 1, "Percentage": 2, "Reference": 3}.get(stored, 1))
+            kind.setCurrentIndex({"Distance": 1, "Percentage": 2, "Reference": 3}.get(
+                stored, 0 if self.partial_tick.isChecked() else 1))
             value = QtWidgets.QDoubleSpinBox(box)
-            value.setObjectName("SWFilletPartial%sValue" % end)
+            value.setObjectName(name + "Partial%sValue" % end)
             value.setRange(0.0, 1e6)
             value.setDecimals(2)
             value.setKeyboardTracking(False)      # taken when the typing ends (Enter, Tab, OK)
@@ -4624,7 +5199,7 @@ class FilletPanel(DressUpPanel):
             self.partial[end] = (kind, value)
             # Reference Offset: a pick box in the value's place (a vertex, a point, a plane or a flat face)
             ref = QtWidgets.QListWidget(box)
-            ref.setObjectName("SWFilletPartial%sRef" % end)
+            ref.setObjectName(name + "Partial%sRef" % end)
             ref.setToolTip("%s reference: a vertex, a point, a plane or a flat face" % end)
             ref.setFixedHeight(26)
             ref.installEventFilter(_Activate(self, "partial:" + end, ref))
@@ -4638,23 +5213,53 @@ class FilletPanel(DressUpPanel):
             value.valueChanged.connect(lambda v, w=value, s=typed: self._partial_value(w, s))
             value.editingFinished.connect(lambda s=typed: QtCore.QTimer.singleShot(0, s.clear))
         self.partial_flip = QtWidgets.QCheckBox("Flip edge direction", box)
-        self.partial_flip.setObjectName("SWFilletPartialFlip")
+        self.partial_flip.setObjectName(name + "PartialFlip")
         self.partial_flip.setChecked(bool(getattr(e, "PartialFlip", False)) if e is not None else False)
         self.partial_flip.toggled.connect(lambda on: self._partial_changed(self.partial_flip.hasFocus()))
         box.layout().addWidget(self.partial_flip)
-        self.partial_note = QtWidgets.QLabel("Pick one edge for a partial edge fillet.", box)
+        self.partial_note = QtWidgets.QLabel("", box)
+        self.partial_note.setObjectName(name + "PartialNote")
         self.partial_note.setWordWrap(True)
         box.layout().addWidget(self.partial_note)
+        # {None: the offsets of every edge, item: its own}; the fields show those of _partial_sub
+        self._partial_sub = None
+        self.partial_offsets = {None: self._partial_shown()}
+        for sub, row in zip(self.items, getattr(e, "PartialItems", []) if e is not None else []):
+            if setbackfillet.partial_of_row(row) is not None:
+                self.partial_offsets[sub] = setbackfillet.partial_of_row(row)
+        if len(self.partial_offsets) > 1:
+            self._partial_item(len(self.items) - 1)      # the row the list opens on
+        self.list.currentRowChanged.connect(self._partial_item)
+        self.list.itemClicked.connect(lambda item: self._partial_item(self.list.row(item)))
         self._partial_rows()
         return box
 
-    def partial_kind(self, end):
-        """The stored condition of one end (FreeCAD's name): None while the title box is off."""
-        parts = getattr(self, "partial", None) or {}
-        tick = getattr(self, "partial_tick", None)
-        if end not in parts or tick is None or not alive(tick) or not tick.isChecked():
-            return "None"
-        return PARTIAL_SHOWN[max(0, parts[end][0].currentIndex())][1]
+    def _partial_shown(self):
+        """((stored condition, value), (stored condition, value), flip) in the fields."""
+        start, end = ((PARTIAL_SHOWN[max(0, kind.currentIndex())][1], float(value.value()))
+                      for kind, value in (self.partial["Start"], self.partial["End"]))
+        return start, end, self.partial_flip.isChecked()
+
+    def _partial_item(self, row):
+        """An item highlighted: the fields show, and set, the offsets of that edge alone."""
+        parts = getattr(self, "partial", None)
+        if not parts or any(not alive(k) for k, _v in parts.values()):
+            return
+        edges = [s for s in self.items if s.startswith("Edge")]
+        sub = self.items[row] if 0 <= row < len(self.items) else None
+        self._partial_sub = sub if self.partial_tick.isChecked() and sub in edges and len(edges) > 1 else None
+        start, end, flip = self.partial_offsets.get(self._partial_sub, self.partial_offsets[None])
+        for (kind, value), (stored, number) in ((parts["Start"], start), (parts["End"], end)):
+            for w in (kind, value):
+                w.blockSignals(True)
+            kind.setCurrentIndex([x for _shown, x in PARTIAL_SHOWN].index(stored))
+            value.setValue(number)
+            for w in (kind, value):
+                w.blockSignals(False)
+        self.partial_flip.blockSignals(True)
+        self.partial_flip.setChecked(flip)
+        self.partial_flip.blockSignals(False)
+        self._partial_rows()
 
     def _partial_kind_picked(self, end, index):
         """features-481: Reference Offset chosen: its pick box takes the next pick (SolidWorks)."""
@@ -4685,8 +5290,17 @@ class FilletPanel(DressUpPanel):
             if ref is not None and alive(ref):
                 ref.setVisible(by_ref)
         self._partial_ref_rows()
-        on = self.partial_on(False)
-        self.partial_note.setVisible(on and not self.partial_on())
+        edges = [s for s in self.items if s.startswith("Edge")]
+        if self._partial_sub not in edges:
+            self._partial_sub = None
+        if len(edges) < len(self.items):
+            text = "The offsets go on picked edges, not on faces."
+        elif self._partial_sub is not None:
+            text = "These are the offsets of %s." % self.item_names()[self.items.index(self._partial_sub)]
+        else:
+            text = "These offsets go on every edge. Click an edge in the list to give it its own."
+        self.partial_note.setText(text)
+        self.partial_note.setVisible(self.partial_tick.isChecked() and (len(edges) > 1 or len(edges) < len(self.items)))
 
     def _partial_value(self, w, typed):
         """A value changed: by the user (the field has the focus, or its typing just ended) or by code
@@ -4707,6 +5321,8 @@ class FilletPanel(DressUpPanel):
                 tick.setChecked(True)
             finally:
                 self._partial_syncing = False
+        if getattr(self, "partial_offsets", None):
+            self.partial_offsets[self._partial_sub] = self._partial_shown()
         self._partial_rows()
         self.update()
 
@@ -4717,16 +5333,53 @@ class FilletPanel(DressUpPanel):
             return
         self._partial_changed()
 
-    def partial_on(self, one_edge=True):
-        """A start or end condition is set (and, with one_edge, the items are a single edge)."""
+    def partial_on(self):
+        """Partial Edge Parameters ticked, with an offset condition on at least one picked edge."""
         parts = getattr(self, "partial", None)
-        if not parts or any(not alive(k) for k, _v in parts.values()):
+        if not parts or any(not alive(k) for k, _v in parts.values()) or not self.partial_tick.isChecked():
             return False
-        if all(self.partial_kind(end) == "None" for end in parts):
-            return False
-        if not one_edge:
-            return True
-        return len(self.items) == 1 and self.items[0].startswith("Edge") and not self.conic()
+        rows = [self.partial_offsets.get(s, self.partial_offsets[None]) for s in self.items if s.startswith("Edge")]
+        return any(cond[0] != "None" for row in rows for cond in row[:2])
+
+    def _partial_pick(self, obj, sub):
+        """features-481: a Reference Offset's box takes a vertex, a point, a plane or a flat face."""
+        end = self.active.split(":", 1)[1]
+        ok = (sub or "").startswith("Vertex") or (sub or "").startswith("Face") or (not sub and (
+            obj.TypeId in ("App::Plane", "PartDesign::Plane", "PartDesign::Point", "App::Point")))
+        if ok and (sub or "").startswith("Face"):
+            try:
+                ok = obj.Shape.getElement(sub).Surface.TypeId == "Part::GeomPlane"
+            except Exception:
+                ok = False
+        if ok and obj is getattr(self, "feature", None):
+            ok = False          # the fillet itself cannot be its own reference
+        if ok:
+            self.partial_refs[end] = (obj, sub or "")
+            tick = getattr(self, "partial_tick", None)
+            if tick is not None and alive(tick) and not tick.isChecked():
+                tick.setChecked(True)
+            self._partial_rows()
+        return True
+
+    def _put_partial(self, f):
+        """The Partial Edge Parameters of the page on the feature."""
+        from . import setbackfillet
+        if not getattr(self, "partial", None):
+            return
+        if "StopAtTangent" not in f.PropertiesList:
+            try:
+                f.Proxy.setup(f)        # an older feature gets the newer rows
+            except Exception as _fw_err:
+                _fw_log("filletpm.py:partial_setup", _fw_err)
+        on, common = self.partial_on(), self.partial_offsets[None]
+        for end, (kind, value) in zip(("Start", "End"), common):
+            setattr(f, "Partial" + end, kind if on else "None")
+            setattr(f, "Partial%sValue" % end, value)
+            picked = self.partial_refs.get(end)
+            setattr(f, "Partial%sRef" % end, (picked[0], [picked[1]]) if picked else None)
+        f.PartialFlip = common[2]
+        own = [setbackfillet.partial_row(*self.partial_offsets[s]) if s in self.partial_offsets else "" for s in self.items]
+        f.PartialItems = own if on and any(own) else []
 
     # --- Setback Parameters (setbackfillet.py): vertices where filleted edges meet, and one
     # setback distance per edge at each of them
@@ -4808,24 +5461,7 @@ class FilletPanel(DressUpPanel):
     def other_pick(self, obj, sub):
         active = getattr(self, "active", "items")
         if active.startswith("partial:"):
-            # features-481: a Reference Offset's box takes a vertex, a point, a plane or a flat face
-            end = active.split(":", 1)[1]
-            ok = (sub or "").startswith("Vertex") or (sub or "").startswith("Face") or (not sub and (
-                obj.TypeId in ("App::Plane", "PartDesign::Plane", "PartDesign::Point", "App::Point")))
-            if ok and (sub or "").startswith("Face"):
-                try:
-                    ok = obj.Shape.getElement(sub).Surface.TypeId == "Part::GeomPlane"
-                except Exception:
-                    ok = False
-            if ok and obj is getattr(self, "feature", None):
-                ok = False          # the fillet itself cannot be its own reference
-            if ok:
-                self.partial_refs[end] = (obj, sub or "")
-                tick = getattr(self, "partial_tick", None)
-                if tick is not None and alive(tick) and not tick.isChecked():
-                    tick.setChecked(True)
-                self._partial_rows()
-            return True
+            return self._partial_pick(obj, sub)
         if active != "setback":
             return False
         if not sub or not sub.startswith("Vertex") or self.base is None:
@@ -4917,6 +5553,9 @@ class FilletPanel(DressUpPanel):
             if 0 <= keep < dl.count():
                 dl.setCurrentRow(keep)
         dl.blockSignals(False)
+
+    def page_options(self):
+        return {"KeepFeatures": self.keep.isChecked(), "RoundCorners": self.round.isChecked(), "Overflow": self.overflow()}
 
     def overflow(self):
         for r in getattr(self, "overflow_buttons", []):
@@ -5031,6 +5670,11 @@ class FilletPanel(DressUpPanel):
             w.blockSignals(True)
             w.setValue(v)
             w.blockSignals(False)
+        # a part from before the profiles followed round corners keeps its shape until these change
+        self._stops_from = None if e is None or getattr(e, "FollowTangent", False) else \
+            (list(e.Base[1]), bool(e.TangentPropagation), not e.Symmetric or e.Profile != "Circular")
+        # a fillet that had one radius: Asymmetric starts with it on both sides
+        self._from_radius = self.edit is not None and (e is None or e.Symmetric)
         if e is not None:
             self.symmetric.setCurrentIndex(0 if e.Symmetric else 1)
             self.profile.setCurrentIndex(max(0, self.profile.findText(e.Profile)))
@@ -5063,6 +5707,12 @@ class FilletPanel(DressUpPanel):
         self.multi_box.setVisible(not self.conic())
 
     def _shape_changed(self):
+        if self._from_radius and self.asymmetric():
+            self._from_radius = False
+            for w in (self.fd1, self.fd2):
+                w.blockSignals(True)
+                w.setValue(self.radius.value())
+                w.blockSignals(False)
         self._profile_rows()
         self.update()
 
@@ -5087,10 +5737,12 @@ class FilletPanel(DressUpPanel):
         from . import setbackfillet
         if self.conic():
             return conicfillet
-        if (self.stops_at_tangent() or self.overflow_needed()) and self._flat_can():
-            return conicfillet      # straight edges between flat faces; round ones stay FreeCAD's
-        if self.setback_rows() is not None or self.rolls_over() or self.rounds_corners() or self.keeps_over() \
-                or self.partial_on():
+        stops = self.stops_at_tangent()
+        own = self.setback_rows() is not None or self.multi_radius()
+        if (stops and not own or self.overflow_needed()) and self._flat_can():
+            return conicfillet      # straight edges between flat faces
+        if stops or self.setback_rows() is not None or self.rolls_over() or self.rounds_corners() \
+                or self.keeps_over() or self.partial_on():
             return setbackfillet
         if self.multi_radius() or getattr(self, "_split", False):
             return multiradius
@@ -5168,22 +5820,7 @@ class FilletPanel(DressUpPanel):
         return changed
 
     def _fill(self):
-        # the preview refills the Items box after every change: the same rows keep their scroll and their
-        # highlighted row. Scrolled to the last row, the box moved one row under the pointer, so a click on
-        # the first row of a Multi Radius Fillet took the second (features-433, Triple Clamp TC18)
-        try:
-            same = [self.list.item(i).text() for i in range(self.list.count())] == list(self.item_names())
-            scroll = self.list.verticalScrollBar().value()
-            was = self.list.currentRow()
-        except Exception:
-            same, scroll, was = False, 0, -1
-        super()._fill()
-        if same:
-            self.list.blockSignals(True)
-            if 0 <= was < self.list.count():
-                self.list.setCurrentRow(was)
-            self.list.verticalScrollBar().setValue(scroll)
-            self.list.blockSignals(False)
+        self._refill()
         if self._row is not None and 0 <= self._row < self.list.count():
             self.list.blockSignals(True)
             self.list.setCurrentRow(self._row)
@@ -5207,7 +5844,8 @@ class FilletPanel(DressUpPanel):
         self._fill_distances()
         self.list.setStyleSheet("QListWidget { background: %s; }" % (PICK_BLUE if self.active == "items" else "white"))
         sl.setStyleSheet("QListWidget { background: %s; }" % (PICK_BLUE if self.active == "setback" else "white"))
-        self._partial_ref_rows()
+        if getattr(self, "partial_offsets", None):
+            self._partial_rows()
 
     def _single_feature(self):
         return (getattr(self, "_group_picks", None) == tuple(self.items)
@@ -5240,9 +5878,58 @@ class FilletPanel(DressUpPanel):
             return [("Radius", r, self.UNIT, self.set_size)]
         return super().callout_rows()
 
+    def _mended(self):
+        """An older file: its fillet came out broken, and so did the steps it shares faces with. True when those are whole
+        again and FreeWorks' own fillet makes the round."""
+        from . import filletrescue
+        try:
+            if self.edit.TypeId != FILLET or filletrescue.sound(self.edit.Shape, self.base.Shape):
+                return False
+            return self._mend_steps() and self._native_breaks()
+        except Exception as _fw_err:
+            _fw_log("filletpm.py:mended", _fw_err)
+            return False
+
+    def _mend_steps(self):
+        """Rebuilds the steps before this one that a broken fillet spoilt. False: one of them is broken itself."""
+        from . import filletrescue
+        steps, step = [], self.base
+        while step is not None and not step.Shape.isNull() and not filletrescue.whole(step.Shape):
+            steps.append(step)
+            step = getattr(step, "BaseFeature", None)
+        for step in reversed(steps):
+            if step.TypeId == FILLET and filletrescue.breaks(step.BaseFeature.Shape, [
+                    e for sub in step.Base[1] for e in step.BaseFeature.Shape.getElement(sub).Edges], step.Radius.Value):
+                self._broken_before = step.Label
+                return False
+            step.touch()
+            self.doc.recompute([step])
+            if not filletrescue.whole(step.Shape):
+                return False
+        return True
+
+    def _native_breaks(self):
+        """FreeCAD's own Fillet would come out broken at these edges: FreeWorks' own one mends it (filletrescue.repaired)."""
+        try:
+            from . import filletrescue
+            edges = self._edges_of_items()
+            if not edges or not filletrescue.at_round_corner(self.base.Shape, edges):
+                return False
+            if self.edit is None and not self._steps_seen and not filletrescue.whole(self.base.Shape):
+                self._mend_steps()          # a file whose broken fillet was deleted
+                edges = self._edges_of_items()
+            self._steps_seen = True
+            return filletrescue.breaks(self.base.Shape, edges, self.radius.value())
+        except Exception as _fw_err:
+            _fw_log("filletpm.py:native breaks", _fw_err)
+            return False
+
     def _make(self):
         f = self.feature
         wanted = self._wanted()
+        if wanted is None and self._native_breaks():
+            self._split = True
+            wanted = self._wanted()
         if f is not None and self._module_of(f) is not wanted:
             if self.edit is None:
                 self._drop()
@@ -5263,7 +5950,9 @@ class FilletPanel(DressUpPanel):
                     Symmetric=not self.asymmetric(), Distance1=self.fd1.value(),
                     Distance2=self.fd2.value(), Reverse=self.reverse.isChecked(),
                     Profile=self.profile_name(), Overflow=self.overflow(),
-                    Rho=self.rho.value(), ConicRadius=self.conic_radius.value())
+                    Rho=self.rho.value(), ConicRadius=self.conic_radius.value(),
+                    KeepFeatures=self.keep.isChecked(),
+                    FollowTangent=getattr(self, "_stops_from", None) != (self.items, self.tangent.isChecked(), self.conic()))
 
     def _item_radii(self):
         r = self.radius.value()
@@ -5275,7 +5964,7 @@ class FilletPanel(DressUpPanel):
         """Avoid dirtying a completed fillet, keeping recompute and all checks."""
         if f.TypeId == FILLET:
             return self._native_inputs_match(f)
-        from . import conicfillet, multiradius, pmvalues
+        from . import conicfillet, multiradius, pmvalues, setbackfillet
         try:
             whole = self.items == [""]
             if (not f.Base or f.BaseFeature is not self.base or f.Base[0] is not self.base
@@ -5291,7 +5980,7 @@ class FilletPanel(DressUpPanel):
                     current = getattr(f, key)
                     if getattr(current, "Value", current) != value:
                         return False
-                return True
+                return not self.partial_on() and not setbackfillet.is_partial(f)
             if module is multiradius:
                 return (f.InPasses == (not self.multi_radius())
                         and list(f.ItemRadii) == self._item_radii())
@@ -5312,6 +6001,7 @@ class FilletPanel(DressUpPanel):
         if conicfillet.is_conic_fillet(f):
             for key, value in self._profile_inputs().items():
                 setattr(f, key, value)
+            self._put_partial(f)
             return
         from . import setbackfillet
         if setbackfillet.is_setback_fillet(f):
@@ -5319,24 +6009,12 @@ class FilletPanel(DressUpPanel):
             f.ItemRadii = [float(self.radii.get(sub, r)) for sub in self.items] if self.multi_radius() else []
             f.KeepFeatures = self.keep.isChecked()
             f.RoundCorners = self.round.isChecked()
+            f.StopAtTangent = not self.tangent.isChecked()
             verts, keys, dists = self.setback_rows() or ([], [], [])
             f.SetbackVertices = verts
             f.SetbackEdges = keys
             f.SetbackDistances = dists
-            if "PartialStart" in f.PropertiesList and getattr(self, "partial", None):
-                if "PartialStartRef" not in f.PropertiesList:
-                    try:
-                        f.Proxy.setup(f)        # features-481: an older feature gets the Reference Offset rows
-                    except Exception as _fw_err:
-                        _fw_log("filletpm.py:partial_setup", _fw_err)
-                on = self.partial_on()
-                for end, (kind, value) in self.partial.items():
-                    setattr(f, "Partial" + end, self.partial_kind(end) if on else "None")
-                    setattr(f, "Partial%sValue" % end, float(value.value()))
-                    if "Partial%sRef" % end in f.PropertiesList:
-                        picked = self.partial_refs.get(end)
-                        setattr(f, "Partial%sRef" % end, (picked[0], [picked[1]]) if picked else None)
-                f.PartialFlip = self.partial_flip.isChecked()
+            self._put_partial(f)
             return
         if multiradius.is_multi_radius(f):
             f.ItemRadii = self._item_radii()
@@ -5360,6 +6038,9 @@ class FilletPanel(DressUpPanel):
     def switch(self, command):
         """Another Fillet Type: SolidWorks keeps the picked edges for the new type."""
         picks = [(self.base.Document.Name, self.base.Name, s) for s in self.items if s.startswith("Edge")]
+        if self.adopted:        # the body made around an imported solid stays for the new type: the picks are on it
+            from . import simplefeature
+            simplefeature._adopted[self.doc.Name], self.adopted = self.adopted, ""
         self.reject()
 
         def start():
@@ -5414,7 +6095,9 @@ class ChamferPanel(DressUpPanel):
         items = _box("Items To Chamfer")
         self.list = _ItemsList(self, "SWChamferItems")
         items.layout().addWidget(self.list)
-        # Face Face: SolidWorks' Face Set 1 and Face Set 2 boxes (one face each here)
+        # Face Face: SolidWorks' Face Set 1 and Face Set 2 boxes; ff_split of the items are Face Set 1
+        self.active = "items"
+        self.ff_split = int(getattr(self.edit, "FaceSet1Count", 1))
         self.set1_label = QtWidgets.QLabel("Face Set 1", items)
         self.set1_label.setObjectName("SWChamferFaceSet1Label")
         items.layout().insertWidget(items.layout().indexOf(self.list), self.set1_label)
@@ -5461,8 +6144,9 @@ class ChamferPanel(DressUpPanel):
         self.d1 = _spin(parms, "SWChamferDistance", "mm", 0.001, 1e6)
         self.d2 = _spin(parms, "SWChamferDistance2", "mm", 0.001, 1e6)
         self.angle = _spin(parms, "SWChamferAngle", "°", 0.01, 179.99)
-        for w in (self.d1, self.d2, self.angle):
-            w.valueChanged.connect(lambda v: self.update())
+        for w in (self.d1, self.d2):
+            w.valueChanged.connect(lambda v: self._size_typed())
+        self.angle.valueChanged.connect(lambda v: self.update())
         self.d1_label = QtWidgets.QLabel("D1", parms)
         self.d2_label = QtWidgets.QLabel("D2", parms)
         self.angle_label = QtWidgets.QLabel("A", parms)
@@ -5478,13 +6162,40 @@ class ChamferPanel(DressUpPanel):
         form.addRow(self.d2_label, self.d2)
         form.addRow(self.d3_label, self.d3)
         form.addRow(self.angle_label, self.angle)
+        # Face Face: Chord Width (the width of the flat) and Hold Line (the line it runs out on)
+        self.width = _spin(parms, "SWChamferChordWidth", "mm", 0.001, 1e6)
+        self.width.setValue(self.edit.ChordWidth.Value if hasattr(self.edit, "ChordWidth")
+                            else params().GetFloat("ChamferChordWidth", 10.0))
+        self.width.valueChanged.connect(lambda v: self.update())
+        self.width_label = QtWidgets.QLabel("W", parms)
+        self.width_label.setToolTip("Chord width")
+        form.addRow(self.width_label, self.width)
         parms.layout().addLayout(form)
+        link = getattr(self.edit, "HoldLines", None)
+        self.holds = list(link[1]) if link else []
+        self.hold_label = QtWidgets.QLabel("Hold line:", parms)
+        self.hold_list = _HoldList(self, "SWChamferHoldLine")
+        self.hold_list.setToolTip("Hold line: a straight edge on a picked face, where the chamfer ends")
+        self.hold_list.installEventFilter(_Activate(self, "hold", self.hold_list))
+        parms.layout().addWidget(self.hold_label)
+        parms.layout().addWidget(self.hold_list)
+        # Offset Face: Multi Distance, every item its own distances (D is the highlighted item's)
+        self.multi_box = QtWidgets.QCheckBox("Multi Distance Chamfer", parms)
+        self.multi_box.setObjectName("SWChamferMultiDistance")
+        own = list(getattr(self.edit, "ItemDistances", []))
+        self.sizes = {s: pair for s, pair in zip(self.items, zip(own, getattr(self.edit, "ItemDistances2", [])))}
+        self._row = None
+        self.multi_box.setChecked(bool(own))
+        self.multi_box.toggled.connect(self._multi_toggled)
+        self.list.currentRowChanged.connect(self._size_row)
+        self.list.itemClicked.connect(lambda item: self._size_row(self.list.row(item)))
+        parms.layout().addWidget(self.multi_box)
         options = _box("Chamfer Options", collapsed=True)
         options.layout().addWidget(self._through_box(options))
         # off: the bosses and cuts the chamfer runs into are taken out (conicfillet's flat profile)
         c = QtWidgets.QCheckBox("Keep features", options)
         c.setObjectName("SWChamferKeepFeatures")
-        c.setChecked(bool(getattr(self.edit, "KeepFeatures", True)) if self.edit is not None else True)
+        c.setChecked(_option_of(self.edit, "KeepFeatures"))
         c.toggled.connect(lambda on: self.update())
         self.keep = c
         options.layout().addWidget(c)
@@ -5497,6 +6208,7 @@ class ChamferPanel(DressUpPanel):
         self.d3.setValue(p.GetFloat("ChamferSize3", 10.0))
         self.d3.blockSignals(False)
         from . import offsetchamfer
+        method = "Distances"
         if self.edit is not None and offsetchamfer.is_offset_chamfer(self.edit):
             kind = self.edit.Mode
             d1, d2, a = self.edit.Distance1.Value, self.edit.Distance2.Value, 45.0
@@ -5504,6 +6216,9 @@ class ChamferPanel(DressUpPanel):
             self.flip.setChecked(bool(self.edit.FlipDirection))
             self.flip.blockSignals(False)
             sym = bool(self.edit.Symmetric)
+            method = str(getattr(self.edit, "Method", method))
+            if self.items and self.items[-1] in self.sizes:
+                d1, d2 = self.sizes[self.items[-1]]     # Multi Distance: the row the list opens on
         elif editing_vertex:
             kind = "Vertex"
             d1, d2, a = self.edit.Distance1.Value, self.edit.Distance2.Value, 45.0
@@ -5524,7 +6239,7 @@ class ChamferPanel(DressUpPanel):
             self.flip.blockSignals(False)
         elif self.edit is not None:
             kind = self.edit.ChamferType
-            d1, d2, a = self.edit.Size.Value, self.edit.Size2.Value, self.edit.Angle.Value
+            d1, d2, a = arcfillet.typed(self.edit.Size.Value), arcfillet.typed(self.edit.Size2.Value), self.edit.Angle.Value
             self.flip.blockSignals(True)
             self.flip.setChecked(bool(getattr(self.edit, "FlipDirection", False)))
             self.flip.blockSignals(False)
@@ -5533,6 +6248,7 @@ class ChamferPanel(DressUpPanel):
             d1, d2, a = p.GetFloat("ChamferSize", 10.0), p.GetFloat("ChamferSize2", 10.0), p.GetFloat("ChamferAngle", 45.0)
             if self.edit is None and p.GetString("ChamferMode", "") in offsetchamfer.MODES:
                 kind = p.GetString("ChamferMode", "")      # SolidWorks starts on the last type
+                method = p.GetString("ChamferFaceMethod", method)
         for w, v in ((self.d1, d1), (self.d2, d2), (self.angle, a)):
             w.blockSignals(True)
             w.setValue(v)
@@ -5541,11 +6257,17 @@ class ChamferPanel(DressUpPanel):
         if kind in offsetchamfer.MODES:
             if self.edit is None:
                 sym = p.GetBool("ChamferOffsetSymmetric", True)
-            self.symmetric.setCurrentIndex(0 if sym else 1)
+            self._size_choices()
+            self.symmetric.setCurrentIndex(self.symmetric.findText(method) if kind == "Face Face" and method != "Distances"
+                                           else 0 if sym else 1)
         else:
             self.symmetric.setCurrentIndex(1 if kind == "Two distances" else 0)
+        self.partial_box = self._partial_box()
         self._rows()
-        return first + [top, items, parms, options]
+        return first + [top, items, parms, self.partial_box, options]
+
+    def page_options(self):
+        return {"KeepFeatures": self.keep.isChecked()}
 
     def vertex_mode(self):
         return len(self.type_buttons) > 2 and self.type_buttons[2].isChecked()
@@ -5588,10 +6310,10 @@ class ChamferPanel(DressUpPanel):
         """The Python feature module this type needs, else None (FreeCAD's Chamfer)."""
         from . import vertexchamfer, offsetchamfer, conicfillet
         wanted = {2: vertexchamfer, 3: offsetchamfer, 4: offsetchamfer}.get(self.type_index())
-        if wanted is None and not self._flat_can():
-            return None             # a round edge (a hole's rim): FreeCAD's Chamfer makes it
-        if wanted is None and (self._mixed_chamfer_rim() or self._engulfs_chamfer()):
-            return _ChamferFlat
+        if wanted is None and getattr(self, "_own_way", None) == self._own_inputs():
+            return _ChamferFlat     # FreeCAD had refused these
+        if wanted is None and self._flat_can() and (self._mixed_chamfer_rim() or self._engulfs_chamfer()):
+            return _ChamferFlat     # a round edge (a hole's rim): FreeCAD's Chamfer makes it
         if wanted is None and getattr(self, "tangent", None) is not None and not self.tangent.isChecked() \
                 and self.base is not None:
             try:
@@ -5600,6 +6322,25 @@ class ChamferPanel(DressUpPanel):
             except Exception as _fw_err:
                 _fw_log("filletpm.py:2787", _fw_err)
         return wanted
+
+    def _own_inputs(self):
+        return (self.base, tuple(self.items), self.kind(), self.d1.value(), self.d2.value(), self.angle.value(), self.flip.isChecked(),
+                self.keep.isChecked())
+
+    def try_passes(self, f):
+        """FreeCAD refuses many chamfers of a boss's or cut's own edges where another cut or its rounded rim runs into them.
+        FreeWorks' own chamfer makes them on that boss's or cut's body. True when it is worth building again."""
+        if f is None or f.TypeId != CHAMFER or not self.keep.isChecked():
+            return False
+        try:
+            from . import inparts, ownround
+            if ownround.remade(f) is None and inparts.made(f) is None:
+                return False
+        except Exception as error:
+            _fw_log("filletpm.py:own chamfer", error)
+            return False
+        self._own_way = self._own_inputs()
+        return True
 
     def _engulfs_chamfer(self):
         """A boss or cut inside the chamfer's reach of the picked edges: Keep features decides
@@ -5649,14 +6390,110 @@ class ChamferPanel(DressUpPanel):
             return "Distance and Angle"
         return "Two distances" if self.symmetric.currentIndex() == 1 else "Equal distance"
 
+    # Partial Edge Parameters (Offset Face): the Fillet page's own group
+    PARTIAL = "SWChamfer"
+    _partial_box = FilletPanel._partial_box
+    _partial_shown = FilletPanel._partial_shown
+    _partial_item = FilletPanel._partial_item
+    _partial_kind_picked = FilletPanel._partial_kind_picked
+    _partial_ref_rows = FilletPanel._partial_ref_rows
+    _partial_rows = FilletPanel._partial_rows
+    _partial_value = FilletPanel._partial_value
+    _partial_changed = FilletPanel._partial_changed
+    _partial_ticked = FilletPanel._partial_ticked
+    _partial_pick = FilletPanel._partial_pick
+    _put_partial = FilletPanel._put_partial
+
+    def partial_on(self):
+        return self.mode() == "Offset Face" and FilletPanel.partial_on(self)
+
+    def _boxes_for_type(self):
+        if getattr(self, "partial_box", None) is not None:
+            box_visible(self.partial_box, self.mode() == "Offset Face")
+
+    def method(self):
+        """What sets the size of a Face Face chamfer (offsetchamfer.METHODS)."""
+        text = self.symmetric.currentText()
+        return text if self.mode() == "Face Face" and text in ("Chord Width", "Hold Line") else "Distances"
+
+    def _size_choices(self):
+        """Face Face has two more ways to give the size."""
+        want = ["Symmetric", "Asymmetric"] + (["Chord Width", "Hold Line"] if self.mode() == "Face Face" else [])
+        if self.symmetric.count() != len(want):
+            index = self.symmetric.currentIndex()
+            self.symmetric.blockSignals(True)
+            self.symmetric.clear()
+            self.symmetric.addItems(want)
+            self.symmetric.setCurrentIndex(index if 0 <= index < len(want) else 0)
+            self.symmetric.blockSignals(False)
+
+    # --- Multi Distance (Offset Face)
+    def multi_distance(self):
+        return self.multi_box.isChecked() and self.mode() == "Offset Face"
+
+    def _multi_toggled(self, on):
+        if on:
+            for sub in self.items:
+                self.sizes.setdefault(sub, (self.d1.value(), self.d2.value()))
+        self.update()
+
+    def _size_typed(self):
+        row = self.list.currentRow() if self._row is None else self._row
+        if self.multi_distance() and 0 <= row < len(self.items):
+            self.sizes[self.items[row]] = (self.d1.value(), self.d2.value())
+        self.update()
+
+    def _size_row(self, row):
+        if not self.multi_distance() or not 0 <= row < len(self.items):
+            return
+        self._row = row
+        for w, v in zip((self.d1, self.d2), self.sizes.get(self.items[row], (self.d1.value(), self.d2.value()))):
+            w.blockSignals(True)
+            w.setValue(v)
+            w.blockSignals(False)
+        self._draw()
+
+    def _item_sizes(self):
+        if not self.multi_distance():
+            return [], []
+        rows = [self.sizes.get(s, (self.d1.value(), self.d2.value())) for s in self.items]
+        return [float(a) for a, _b in rows], [float(b) for _a, b in rows]
+
+    def other_pick(self, obj, sub):
+        active = getattr(self, "active", "items")
+        if active.startswith("partial:"):
+            return self._partial_pick(obj, sub)
+        if active != "hold":
+            return False
+        if self.base is not None and (sub or "").split(".")[-1].startswith("Edge"):
+            try:
+                name = to_base(self.base, obj, sub)
+            except Exception:
+                name = None
+            if name in self.holds:
+                self.holds.remove(name)     # a second pick takes it out, as in SolidWorks
+            elif name is not None:
+                self.holds.append(name)
+        return True         # the box takes edges only
+
     def _rows(self):
         kind = self.kind()
+        self._size_choices()
+        method = self.method()
         angle = kind == "Distance and Angle"
         vertex = kind == "Vertex"
         three = vertex and not self.equal.isChecked()
         self.symmetric.setVisible(not angle and not vertex)
         self.equal.setVisible(vertex)
-        self.flip.setVisible(not vertex)
+        self.flip.setVisible(not vertex and method == "Distances")
+        for w in (self.d1, self.d1_label):
+            w.setVisible(method == "Distances")
+        for w in (self.width, self.width_label):
+            w.setVisible(method == "Chord Width")
+        for w in (self.hold_label, self.hold_list):
+            w.setVisible(method == "Hold Line")
+        self.multi_box.setVisible(self.mode() == "Offset Face")
+        self._boxes_for_type()
         self.d1_label.setText("D1" if kind == "Two distances" or three else "D")
         self.d2.setVisible(kind == "Two distances" or three)
         self.d2_label.setVisible(kind == "Two distances" or three)
@@ -5672,44 +6509,81 @@ class ChamferPanel(DressUpPanel):
         self.items = [s for s in self.items if s.startswith("Vertex") == vertex]
         if self.mode() == "Face Face":
             self.items = [s for s in self.items if s.startswith("Face")]
+            self.ff_split = min(max(self.ff_split, 1), max(len(self.items) - 1, 1))
             self.ff_set = 2 if len(self.items) == 1 else 1
+        # the next pick goes to the hold line once both sets have a face
+        self.active = "hold" if self.method() == "Hold Line" and len(self.items) > 1 and not self.holds else "items"
+        self._row = None
         self._rows()
         self.update()
         self._fill()
+
+    def start_with(self, picks):
+        # the page opens on the last used type: where that one cannot take what is picked already, it
+        # opens on the last one that can (edges were dropped by Face Face and Vertex)
+        subs = [(sub or "").split(".")[-1] for _obj, sub in picks]
+        corners = [s for s in subs if s.startswith("Vertex")]
+        if self.mode() == "Face Face" and corners and len(corners) == len(subs):
+            self.type_buttons[2].setChecked(True)
+            self._rows()
+        elif len(corners) < len(subs) and (self.vertex_mode() or (
+                self.mode() == "Face Face" and any(not s.startswith("Face") for s in subs))):
+            last = params().GetString("ChamferType", "Distance and Angle")
+            self.type_buttons[0 if last == "Distance and Angle" else 1].setChecked(True)
+            self._rows()
+        super().start_with(picks)
 
     def missing(self):
         if self.vertex_mode():
             return None if self.items else "Select vertices to chamfer."
         if self.mode() == "Face Face":
-            return None if len(self.items) == 2 else "Select two faces: Face Set 1, then Face Set 2."
+            if not 0 < self.ff_split < len(self.items):
+                return "Select two faces: Face Set 1, then Face Set 2."
+            if self.method() == "Hold Line" and not self.holds:
+                return "Select the hold line: an edge on one of the two faces."
+            return None
         return super().missing()
 
+    def remove_item(self, row):
+        if self.mode() == "Face Face" and row < self.ff_split and len(self.items) > 1:
+            self.ff_split = max(self.ff_split - 1, 0)
+        self._row = None
+        super().remove_item(row)
+
     def _add(self, obj, sub):
+        if getattr(self, "active", "items") != "items":
+            return self.other_pick(*refplane.resolve(obj, sub or ""))
         if not self.vertex_mode():
             last = (sub or "").split(".")[-1]
             if self.mode() == "Face Face":
                 if not last.startswith("Face"):
                     return False
                 key = to_base(self.base, *refplane.resolve(obj, sub or ""))
+                split = min(self.ff_split, len(self.items))
                 if key in self.items:
+                    if self.items.index(key) < split:
+                        self.ff_split = split - 1
                     return super()._add(obj, sub)       # picked again: it goes
-                if getattr(self, "ff_set", 2) == 1 and self.items:
-                    # Face Set 1 clicked first: the pick takes Face Set 1's place, Face Set 2 stays
-                    rest = self.items[1:]
-                    self.items = []
-                    done = super()._add(obj, sub)
-                    self.items = self.items[:1] + rest
-                    self.ff_set = 2
-                    self.update()
-                    return done
-                if len(self.items) >= 2:
-                    self.items.pop()        # a third face takes the place of Face Set 2
                 done = super()._add(obj, sub)
-                self.ff_set = 2 if len(self.items) == 1 else getattr(self, "ff_set", 2)
+                if done and (self.ff_set == 1 or split == 0):
+                    # the face goes to the end of Face Set 1, Face Set 2 stays
+                    self.items.insert(split, self.items.pop())
+                    self.ff_split = split + 1
+                    if split == 0:
+                        self.ff_set = 2     # the first face of Set 1: the next pick is Set 2's
+                if done and self.method() == "Hold Line" and len(self.items) == 2 and not self.holds:
+                    self.active = "hold"
                 self._fill()
                 return done
             if not last.startswith("Vertex"):
-                return super()._add(obj, sub)
+                before = list(self.items)
+                done = super()._add(obj, sub)
+                if done:
+                    self._row = None
+                    for name in self.items:
+                        if name not in before:
+                            self.sizes[name] = (self.d1.value(), self.d2.value())   # a new item takes the D shown
+                return done
             if self.items or self.edit is not None:
                 return False
             # a corner picked first (or before any edge): the Vertex chamfer it asks for
@@ -5743,16 +6617,28 @@ class ChamferPanel(DressUpPanel):
         if two is not None:
             for w in (self.set1_label, self.set2_label, two):
                 w.setVisible(ff)
+        active = getattr(self, "active", "items")
+        if getattr(self, "partial_offsets", None):
+            self._partial_rows()
+        hold = getattr(self, "hold_list", None)
+        if hold is not None:
+            hold.blockSignals(True)
+            hold.clear()
+            hold.addItems(["Edge<%d>" % (i + 1) for i in range(len(self.holds))])
+            hold.blockSignals(False)
+            hold.setStyleSheet("QListWidget { background: %s; }" % (PICK_BLUE if active == "hold" else "white"))
         if not ff:
-            return super()._fill()
+            self._refill()
+            self.list.setStyleSheet("QListWidget { background: %s; }" % (PICK_BLUE if active == "items" else "white"))
+            return
         names = self.item_names()
-        for box, part, n in ((self.list, names[:1], 1), (two, names[1:2], 2)):
+        for box, part, n in ((self.list, names[:self.ff_split], 1), (two, names[self.ff_split:], 2)):
             box.blockSignals(True)
             box.clear()
             for x in part:
                 box.addItem(x)
             box.blockSignals(False)
-            on = getattr(self, "ff_set", 1) == n
+            on = getattr(self, "ff_set", 1) == n and active == "items"
             box.setStyleSheet("QListWidget { background: %s; }" % (PICK_BLUE if on else "white"))
 
     def item_names(self):
@@ -5800,6 +6686,10 @@ class ChamferPanel(DressUpPanel):
 
     def callout_rows(self):
         kind = self.kind()
+        if self.method() == "Chord Width":
+            return [("Chord width", self.width.value(), "mm", self.set_size)]
+        if self.method() == "Hold Line":
+            return []
         if kind == "Vertex":
             if self.equal.isChecked():
                 return [("Distance", self.d1.value(), "mm", self.set_size)]
@@ -5823,11 +6713,11 @@ class ChamferPanel(DressUpPanel):
             self.d2.setValue(value)
 
     def size(self):
-        return self.d1.value()
+        return self.width.value() if self.method() == "Chord Width" else self.d1.value()
 
     def set_size(self, value):
         if value > 0:
-            self.d1.setValue(value)
+            (self.width if self.method() == "Chord Width" else self.d1).setValue(value)
 
     def _preview_inputs_match(self, f):
         """Skip identical assignments, never the document recompute or validity checks."""
@@ -5850,12 +6740,18 @@ class ChamferPanel(DressUpPanel):
                 return (f.Kind == "Chamfer" and f.TangentPropagation == self.tangent.isChecked()
                         and f.KeepFeatures == keep and f.Symmetric == (kind != "Two distances")
                         and f.ChamferAngle.Value == angle and f.Reverse == self.flip.isChecked())
-            from . import offsetchamfer, vertexchamfer
+            from . import offsetchamfer, setbackfillet, vertexchamfer
             if module is offsetchamfer:
-                return (f.Mode == self.mode() and f.Symmetric == (self.symmetric.currentIndex() == 0)
-                        and f.FlipDirection == self.flip.isChecked())
+                return (f.Mode == self.mode() and f.Symmetric == (self.symmetric.currentIndex() != 1)
+                        and f.FlipDirection == self.flip.isChecked() and f.Method == self.method()
+                        and f.ChordWidth.Value == self.width.value() and f.FaceSet1Count == self.ff_split
+                        and f.KeepFeatures == self.keep.isChecked()
+                        and f.StopAtTangent != self.tangent.isChecked() and f.FollowTangent == self.tangent.isChecked()
+                        and (list(f.ItemDistances), list(f.ItemDistances2)) == self._item_sizes()
+                        and self.method() != "Hold Line" and not self.partial_on() and not setbackfillet.is_partial(f))
             if module is vertexchamfer:
-                return f.EqualDistance == self.equal.isChecked() and f.Distance3.Value == self.d3.value()
+                return (f.EqualDistance == self.equal.isChecked() and f.Distance3.Value == self.d3.value()
+                        and f.KeepFeatures == self.keep.isChecked())
         except Exception:
             return False
         return False
@@ -5875,23 +6771,34 @@ class ChamferPanel(DressUpPanel):
             f.Reverse = self.flip.isChecked()
             return
         if offsetchamfer.is_offset_chamfer(f):
+            if "StopAtTangent" not in f.PropertiesList:
+                f.Proxy.setup(f)        # an older feature gets the newer options
             f.Mode = self.mode()
-            f.Symmetric = self.symmetric.currentIndex() == 0
+            f.Symmetric = self.symmetric.currentIndex() != 1
             f.Distance1 = self.d1.value()
             f.Distance2 = self.d2.value()
             f.FlipDirection = self.flip.isChecked()
+            f.KeepFeatures = self.keep.isChecked()
+            f.StopAtTangent = not self.tangent.isChecked()
+            f.FollowTangent = self.tangent.isChecked()
+            f.Method = self.method()
+            f.ChordWidth = self.width.value()
+            f.HoldLines = (self.base, list(self.holds)) if self.method() == "Hold Line" else None
+            f.FaceSet1Count = self.ff_split
+            f.ItemDistances, f.ItemDistances2 = self._item_sizes()
+            self._put_partial(f)
             return
         if vertexchamfer.is_vertex_chamfer(f):
             f.EqualDistance = self.equal.isChecked()
             f.Distance1 = self.d1.value()
             f.Distance2 = self.d2.value()
             f.Distance3 = self.d3.value()
+            f.KeepFeatures = self.keep.isChecked()
             return
         f.ChamferType = self.kind()
         from . import simplefeature
-        simplefeature.put_value(f, "Size", self.d1.value())
-        f.Size2 = self.d2.value()
-        f.Angle = self.angle.value()
+        for name, box in (("Size", self.d1), ("Size2", self.d2), ("Angle", self.angle)):
+            simplefeature.put_value(f, name, box.value())       # a value per configuration stays per configuration
         if hasattr(f, "FlipDirection"):
             f.FlipDirection = self.flip.isChecked()
 
@@ -5908,7 +6815,10 @@ class ChamferPanel(DressUpPanel):
         from . import offsetchamfer
         p.SetString("ChamferMode", self.mode())
         if self.mode() in offsetchamfer.MODES:
-            p.SetBool("ChamferOffsetSymmetric", self.symmetric.currentIndex() == 0)
+            p.SetBool("ChamferOffsetSymmetric", self.symmetric.currentIndex() != 1)
+            if self.mode() == "Face Face":
+                p.SetString("ChamferFaceMethod", self.method())
+                p.SetFloat("ChamferChordWidth", self.width.value())
             p.SetFloat("ChamferSize", self.d1.value())
             p.SetFloat("ChamferSize2", self.d2.value())
             return
@@ -5936,6 +6846,10 @@ class ShellPanel(DressUpPanel):
     ASK_ALWAYS = False      # SolidWorks' Shell PM has no message line (look audit Z8): OK alone hollows the part
 
     FOCUS = "thickness"
+    _manual_shell = _building_shell = _on_ok = _again = _in_window = False
+    _trial = _left = None
+    _render_shell = True
+    _request = _result_feature = _result_shape = None
 
     def __init__(self, *args, **kw):
         self.multi = []         # [[base face name, thickness], ...] in pick order
@@ -5945,6 +6859,10 @@ class ShellPanel(DressUpPanel):
             self.multi = [[n, float(t)] for n, t in zip(feature.MultiFaces, feature.MultiValues)]
         # a closed hollow shell (no faces removed) opens as itself
         self._closed_ok = feature is not None and bool(getattr(feature, "Base", None)) and not [n for n in feature.Base[1] if n]
+        from . import multishell
+        # sharp corners for a new Shell; an edited one keeps the corners it was made with
+        self._sharp = multishell.is_sharp(feature) if feature is not None else multishell.sharp_on()
+        self._asked = feature is not None or not App.ParamGet(PARAMS_FW).GetBool("ShellErrorWaits", True)
         super().__init__(*args, **kw)
 
     def missing(self):
@@ -5954,8 +6872,351 @@ class ShellPanel(DressUpPanel):
             return None
         return None if self.items else "Select faces to remove, or OK for a closed hollow part."
 
+    def _begin_shell_edit(self, title):
+        doc = self._shell_document = self.doc
+        if doc.HasPendingTransaction or doc.getBookedTransactionID() or App.getActiveTransaction():
+            raise RuntimeError("Finish the current edit before starting Shell.")
+        doc.openTransaction(title)
+        self._shell_owner = doc.getBookedTransactionID()
+        if not self._shell_owner or doc.HasPendingTransaction:
+            self._shell_owner = None
+            raise RuntimeError("Could not start an independent Shell edit.")
+
+    def _owns_shell(self):
+        owner = getattr(self, "_shell_owner", None)
+        try:
+            return bool(owner and self.doc is self._shell_document and self.doc.getBookedTransactionID() == owner)
+        except (ReferenceError, RuntimeError, AttributeError):
+            return False
+
+    def _shell_live(self):
+        if self.closing:
+            return False
+        if _current is self and self._owns_shell():
+            return True
+        self.ok = False
+        App.Console.PrintWarning("Shell stopped because the active edit changed. Check the part before retrying.\n")
+        self._form_gone()  # detach this panel without closing a replacement dialog
+        return False
+
+    def _check_shell(self):
+        if not self._shell_live():
+            raise RuntimeError("The Shell edit changed.")
+
+    def _shell_idle(self):
+        try:
+            return ((_current is None or _current is self) and not self.doc.HasPendingTransaction
+                    and not self.doc.getBookedTransactionID() and not App.getActiveTransaction())
+        except (ReferenceError, RuntimeError, AttributeError):
+            return False
+
+    def _discard_shell(self):
+        # The delayed widget cleanup can run after another edit has already started.
+        if not self._owns_shell():
+            return False
+        self._shell_owner = None
+        self.doc.abortTransaction()
+        if not self._shell_idle():
+            return False
+        self._cancel_rebuild()
+        if not self._shell_idle():
+            return False
+        self._restore()
+        if not self._shell_idle():
+            return False
+        _show_again(self.doc, self._vis_before)
+        return True
+
+    def reject(self):
+        if self.converted or self.closing:
+            return True
+        if self._shell_live():
+            if self._discard_shell() and self._shell_idle():
+                self._close()
+                _give_back(self)
+            else:
+                self._form_gone()
+        return True
+
+    def _shell_inputs(self):
+        return (tuple(self.items), tuple(map(tuple, self.multi)), self.thickness.value(),
+                self.outward.isChecked(), self._closed_ok)
+
+    def _source_current(self):
+        try:
+            base, shape = self._shell_source
+            return (App.ActiveDocument is self.doc and base is self.base and base.Document is self.doc
+                    and base.isValid() and "Touched" not in base.State and shape.isEqual(base.Shape))
+        except (RuntimeError, ReferenceError):
+            return False
+
+    def _result_current(self):
+        if not self._manual_shell:
+            return True
+        if not self._shell_live() or not self.ok or not self._source_current() or self._request != self._shell_inputs():
+            return False
+        f = self.feature
+        try:
+            return (f is self._result_feature and self._result_shape.isEqual(f.Shape)
+                    and f.isValid() and "Touched" not in f.State and f.Base[0] is self.base
+                    and [n for n in f.Base[1] if n] == self.items
+                    and f.Value.Value == self.thickness.value() and f.Reversed != self.outward.isChecked()
+                    and list(getattr(f, "MultiFaces", ())) == [n for n, _ in self.multi]
+                    and list(getattr(f, "MultiValues", ())) == [v for _, v in self.multi])
+        except (RuntimeError, ReferenceError, TypeError, AttributeError):
+            return False
+
+    def _pending_shell(self):
+        self.ok = False
+        self._request = self._result_feature = self._result_shape = None
+        current = self._source_current()
+        self.refresh_shell.setEnabled(current and not self.missing())
+        self.message.setText((self.missing() or "Large part. Choose Update preview or OK to build the shell.")
+                             if current else "The part changed. Cancel Shell and select the faces again.")
+        self.message.setStyleSheet("" if current else "color: #c00000;")
+        self.message.show()
+        if current:
+            self._show_base()
+            self._fill()
+            super()._draw()
+        else:
+            self.overlay.show_picks([])
+            self.overlay.show_shell([], [])
+        self._show_diag()
+
+    def update(self):
+        if not self._manual_shell:
+            return self._built()
+        if self._shell_live():
+            self._pending_shell()
+
+    def _built(self):
+        self._left, self._again = None, False
+        super().update()
+        if self._again:
+            self._again = False
+            super().update()
+
+    def _draw(self):
+        if self._manual_shell:
+            if not self._shell_live():
+                return
+            if not self._source_current() or (self.ok and self._request != self._shell_inputs()):
+                return self._pending_shell()
+            if self.ok and not self._result_current():
+                return self._pending_shell()
+        super()._draw()
+        self._say_or_wait()
+
+    def _error_waits(self):
+        """A new Shell opens with the thickness used last (10 mm at first). A thin part can't be shelled like that,
+        and the page stood there with an error before anything was typed. SolidWorks says so on OK; here it also
+        comes once a value is typed or Show preview is on. Switch Mod/FreeWorks ShellErrorWaits (on)."""
+        return not (self._asked or self.ok or self.missing() or self.show_preview.isChecked()
+                    or (self._manual_shell and self._request is None))
+
+    def _say_or_wait(self):
+        waits = self._error_waits()
+        if waits or getattr(self, "_error_hidden", False):
+            self.message.setVisible(not waits and bool(self.message.text()))
+        self._error_hidden = waits
+        self._show_diag()
+
+    def _typed_value(self):
+        self._asked = True
+
+    def _build_shell(self, preview=False):
+        if self._building_shell or not self._shell_live():
+            return False
+        if not self._source_current():
+            self._pending_shell()
+            return False
+        if preview:
+            with QtCore.QSignalBlocker(self.show_preview):
+                self.show_preview.setChecked(True)
+            self._preview_cancelled = False
+        if self._result_current():
+            if preview:
+                self._draw()
+            return self._result_current()
+        self._request = self._shell_inputs()
+        self._render_shell = preview
+        self._building_shell = True
+        self._full = not preview
+        try:
+            self._built()
+        finally:
+            self._full = False
+            self._building_shell = False
+            self._render_shell = True
+        return self._shell_live() and self._result_current()
+
+    def _ok_one_mesh(self):
+        """A big part's Shell is built by OK or Update preview: only the feature here too, the Body follows with OK. With the whole
+        document rebuilt, FreeCAD meshed the part once more for the Body (5 s on an 806-face plate)."""
+        return self._building_shell and not self._render_shell
+
+    # --- a Shell that takes long is tried in a FreeCAD of its own first (shelltrial), and the page goes on meanwhile
+    def _build_preview(self):
+        from . import multishell, shelltrial
+        old, self._trial, self._left = self._trial, None, None
+        text = None
+        if self.feature is not None:
+            multishell.forget_stop(self.feature)
+        try:
+            if multishell.is_multi_shell(self.feature) and shelltrial.limit():
+                text = self._try_shell(old)
+        finally:
+            if old is not None and old is not self._trial:
+                old.stop()
+        if not self._shell_live():
+            return
+        if text:
+            raise RuntimeError(text)        # nothing is rebuilt: the features after this one would fail
+        super()._build_preview()
+
+    def _ahead(self, waits):
+        """multishell.ahead, with a window to cancel it where OK waits for the shell."""
+        from . import multishell, shelltrial
+        if not waits:
+            return multishell.ahead(self.feature, "preview")
+        self._in_window = True
+        try:
+            with shelltrial.Making(Gui.getMainWindow(), self.TITLE) as making:
+                asked = multishell.ahead(self.feature, "ok")
+        finally:
+            self._in_window = False
+        return shelltrial.STOPPED if making.ended else asked
+
+    def _try_shell(self, old):
+        """None: the part can be rebuilt with this shell. Else why it isn't now."""
+        from . import multishell, shelltrial
+        waits = self._on_ok or self._manual_shell
+        asked = self._ahead(waits)
+        if isinstance(asked, dict):
+            trial = old if old is not None and shelltrial.same(old.job, asked) else shelltrial.Trial(asked)
+            self._trial = trial
+            self._in_window = waits
+            try:
+                answer = trial.window(Gui.getMainWindow(), self.TITLE) if waits else trial.wait(TRIAL_AT_ONCE)
+            finally:
+                self._in_window = False
+            if answer is None:
+                self._left = "trial"
+                QtCore.QTimer.singleShot(TRIAL_LOOKS, self._look_at_trial)
+                return multishell.WORKING
+            self._trial = None
+            if "stopped" in answer:
+                self._left = "ok"
+                return answer["error"]
+            shelltrial.remember(asked, answer)
+            if answer.get("native"):
+                self._again = True          # FreeCAD's own Shell makes it: another feature
+                return multishell.WORKING
+            if not self._shell_live():
+                return None
+            asked = self._ahead(waits)
+        if isinstance(asked, str):
+            self._left = "ok"
+            return asked
+        return None
+
+    def _look_at_trial(self):
+        """The trial for the preview goes on: what has come of it?"""
+        from . import shelltrial
+        trial = self._trial
+        if trial is None or self._on_ok:
+            return
+        if not self._shell_live():
+            return self._end_trial()
+        answer = trial.poll()
+        if answer is None:
+            QtCore.QTimer.singleShot(TRIAL_LOOKS, self._look_at_trial)
+            return
+        self._trial = None
+        shelltrial.remember(trial.job, answer)
+        try:
+            self.feature.touch()
+            self.update()
+        except Exception as _fw_err:
+            _fw_log("filletpm.py:trial", _fw_err)
+
+    def _end_trial(self):
+        trial, self._trial, self._left = self._trial, None, None
+        if trial is not None:
+            trial.stop()
+
+    def _late(self):
+        """There is no preview, but OK can make it."""
+        return self._left is not None
+
+    def _left_for_ok(self):
+        return self._late() or super()._left_for_ok()
+
+    def _full_build(self):
+        if self._in_window:         # a timer saves the file while OK waits: OK is on its way already
+            return
+        if not self._late():
+            super()._full_build()
+        elif self._on_ok:         # not when the file is saved: that would take as long as OK
+            super()._full_build()
+            self._full = False      # after an OK that failed the page goes on with its previews
+
+    def _refresh_shell(self):
+        if self._shell_live() and self._take_typed() is not False and not self.missing():
+            self._build_shell(preview=True)
+
+    def _cancel_preview(self):
+        if self._manual_shell:
+            if self._shell_live():
+                self._preview_cancelled = True
+                self._draw()
+            return
+        super()._cancel_preview()
+
     def accept(self):
-        if not self.items and not getattr(self, "converted", False) and not getattr(self, "_closed_ok", False):
+        if self._on_ok:
+            return False
+        self._on_ok = True
+        try:
+            done = self._accept()
+        finally:
+            self._on_ok = False
+        if done:
+            self._end_trial()
+        elif self._trial is not None:
+            self._look_at_trial()
+        return done
+
+    def _accept(self):
+        if not self._shell_live() or self._building_shell:
+            return False
+        self._asked = True
+        if getattr(self, "_error_hidden", False):
+            self._say_or_wait()
+        from . import multishell, shelltrial
+        again = self.feature is not None and multishell.waits_for_ok(self.feature)
+        if again:
+            self.feature.touch()
+        if again and not self._manual_shell and self.items:
+            self.update()
+            if not self._shell_live() or not self.ok and not self._late():
+                return False
+            if multishell.stopped(self.feature):
+                self.message.setText(shelltrial.STOPPED)
+                self.message.show()
+                return False
+        if self._manual_shell:
+            if self._take_typed() is False or not self._shell_live():
+                return False
+            closed = not self.items and not self._closed_ok
+            if closed:
+                self._closed_ok = True
+            if not self._build_shell():
+                if closed:
+                    self._closed_ok = False
+                return False
+        elif not self.items and not getattr(self, "converted", False) and not getattr(self, "_closed_ok", False):
             self._closed_ok = True
             self.update()
             if not self.ok:
@@ -5970,7 +7231,7 @@ class ShellPanel(DressUpPanel):
         self.thickness = _spin(top, "SWShellThickness", "mm", 0.001, 1e6)
         value = self.edit.Value.Value if self.edit is not None else params().GetFloat("ShellThickness", 10.0)
         self.thickness.setValue(value)
-        self.thickness.valueChanged.connect(lambda v: self.update())
+        self.thickness.valueChanged.connect(lambda v: (self._typed_value(), self.update()))
         row.addWidget(self.thickness)
         top.layout().addLayout(row)
         self.list = _ItemsList(self, "SWShellFaces")
@@ -5986,6 +7247,18 @@ class ShellPanel(DressUpPanel):
         self.show_preview.setChecked(params().GetBool("ShellPreview", False))
         self.show_preview.toggled.connect(self._preview_toggled)
         top.layout().addWidget(self.show_preview)
+        from . import multishell
+        if self.base is not None:
+            shape = self.base.Shape
+            self._manual_shell = shape.countElement("Face") > 500 or multishell.big(shape)
+            if self._manual_shell:
+                self._shell_source = self.base, shape
+                self.refresh_shell = QtWidgets.QPushButton("Update preview", top)
+                self.refresh_shell.setObjectName("SWShellRefresh")
+                self.refresh_shell.setAutoDefault(False)
+                self.refresh_shell.setToolTip("Build the current shell once. Large parts may take several seconds.")
+                self.refresh_shell.clicked.connect(self._refresh_shell)
+                top.layout().addWidget(self.refresh_shell)
         self.preview_buttons = []
         # shellmulti-1121: open on a new Shell too, as the E1 SW 2024 and 2026 videos show it
         multi = _box("Multi-thickness Settings", collapsed=False)
@@ -6003,7 +7276,21 @@ class ShellPanel(DressUpPanel):
         self.multi_list.installEventFilter(_Activate(self, "multi", self.multi_list))
         self.multi_list.currentRowChanged.connect(self._multi_row)
         multi.layout().addWidget(self.multi_list)
+        from . import shelldiag
+        self.diag = None
+        if shelldiag.on():
+            box = _box(shelldiag.TITLE)
+            self.diag = shelldiag.Group(self, box)
+            return [top, multi, box]
         return [top, multi]
+
+    def _boxes_for_type(self):
+        self._show_diag()
+
+    def _show_diag(self):
+        """Error Diagnostics is on the page only while the shell fails."""
+        if getattr(self, "diag", None) is not None:
+            self.diag.refresh()
 
     # --- Multi-thickness Faces: picks go there while its box is the active one
     def other_pick(self, obj, sub):
@@ -6026,6 +7313,7 @@ class ShellPanel(DressUpPanel):
     def _multi_value(self, value):
         row = self.multi_list.currentRow()
         if 0 <= row < len(self.multi):
+            self._typed_value()
             self.multi[row][1] = value
             self.update()
 
@@ -6074,24 +7362,67 @@ class ShellPanel(DressUpPanel):
         does it, as SolidWorks does."""
         from . import multishell
         try:
-            if not self.items or self.base is None or self.outward.isChecked():
+            if not self.items or self.base is None:
                 return False
-            key = (self.base.Name, tuple(self.items), round(self.thickness.value(), 6), self.base.Shape.hashCode())
+            solid, outward = self.base.Shape, self.outward.isChecked()
+            key = self._shell_key()
+            if getattr(self, "_native_key", None) != key and multishell.big(solid):
+                # ShellLean: on a big part FreeCAD's own Thickness is built first instead of being
+                # tried here and then built again (7 s each on an 806-face plate); update() turns to
+                # FreeWorks' shell if it fails (_native_built)
+                if getattr(self, "_join_key", None) != key:
+                    self._native_way = multishell.joins(solid, [solid.getElement(n) for n in self.items],
+                                                        outward, self._sharp)[0], False
+                    self._join_key = key
+                return False
             if getattr(self, "_native_key", None) != key:
-                solid = self.base.Shape
                 faces = [solid.getElement(n) for n in self.items]
                 self._native_key = key
-                t = self.thickness.value()
                 # FreeCAD's Thickness as it is, or with Intersection on when only that gives a valid solid
-                self._native_inter = multishell.native_ok(solid, faces, t, intersection=False) is None
-                self._native_bad = self._native_inter and multishell.native_ok(solid, faces, t, intersection=True) is None
+                way = multishell.native_way(solid, faces, self.thickness.value(), outward, self._sharp,
+                                            page="ok" if self._on_ok else "preview")
+                if way == multishell.ASK:
+                    way = self._native_key = None       # FreeWorks' shell for now, which has it tried
+                self._native_way, self._native_bad = way or (multishell.ARC, False), way is None
             return self._native_bad
-        except Exception:
+        except Exception as _fw_err:
+            _fw_log("filletpm.py:native_fails", _fw_err)
             return False
+
+    def _shell_key(self):
+        return (self.base.Name, tuple(self.items), round(self.thickness.value(), 6), self.base.Shape.hashCode(),
+                self.outward.isChecked(), self._sharp)
 
     def _is_multi(self, f):
         from . import multishell
         return multishell.is_multi_shell(f)
+
+    def _native_built(self, f):
+        """ShellLean on a big part: FreeCAD's Thickness was built without a try first. True when it
+        failed and the page must build FreeWorks' shell instead (which is told, so it doesn't try
+        FreeCAD's way again)."""
+        from . import multishell
+        try:
+            if (f is None or self._is_multi(f) or not self.items or self.base is None
+                    or not multishell.big(self.base.Shape)):
+                return False
+            solid = self.base.Shape
+            key = self._shell_key()
+            if getattr(self, "_native_key", None) == key:
+                return False
+            out = f.Shape
+            failed = ("Invalid" in f.State or not f.isValid() or out.isNull() or not out.Solids
+                      or abs(out.Volume - solid.Volume) <= 1e-7 * max(1.0, solid.Volume) or not _known_valid(out))
+            self._native_key = key
+            self._native_bad = failed
+            if failed:
+                faces = [solid.getElement(n) for n in self.items]
+                multishell.remember_native(solid, faces, self.thickness.value(), self.outward.isChecked(),
+                                           False, None, self._native_way[0])
+            return failed
+        except Exception as _fw_err:
+            _fw_log("filletpm.py:native_built", _fw_err)
+            return False
 
     def _make(self):
         from . import multishell
@@ -6099,12 +7430,14 @@ class ShellPanel(DressUpPanel):
         if f is not None and self._is_multi(f) != self._wanted_multi():
             if self.edit is None:
                 self._drop()
+                self._check_shell()
                 f = None
             else:
                 f = self._retype(f)
         if f is None:
             if self._wanted_multi():
                 f = multishell.new(self.body, self.TITLE)
+                self._check_shell()
             else:
                 f = self._new_native()
             try:
@@ -6117,35 +7450,34 @@ class ShellPanel(DressUpPanel):
     def _retype(self, old):
         """The edited shell becomes the other kind in its tree place (same label, children
         re-linked), inside this page's Undo step."""
-        from . import multishell
-        doc, body = self.doc, self.body
-        label, was_tip = old.Label, body.Tip is old
+        from . import multishell, swaplinks
+        doc = self.doc
         if self._wanted_multi():
             new = doc.addObject(multishell.TYPE, "Shell")
+            self._check_shell()
             multishell.MultiShellFeature(new)
             if App.GuiUp:
                 multishell.MultiShellView(new.ViewObject)
         else:
             new = doc.addObject(self.TYPE, "Shell")
-        body.insertObject(new, old, True)
-        new.Base = (self.base, list(self.items))
-        for child in [o for o in old.InList if o is not new]:
-            if getattr(child, "BaseFeature", None) is old:
-                child.BaseFeature = new
-        if was_tip:
-            body.Tip = new
-        body.removeObject(old)
-        doc.removeObject(old.Name)
-        new.Label = label
+        self._check_shell()
+
+        def fill(f):
+            f.Base = (self.base, list(self.items))
+            self.apply(f)
+        swaplinks.take_place(old, new, fill)
+        self._check_shell()
         self.edit = self.feature = new
         return new
 
     def _preview_toggled(self, on):
+        if not self._shell_live():
+            return
         params().SetBool("ShellPreview", on)
         self._draw()
 
     def preview_mode(self):
-        return "Full preview" if self.show_preview.isChecked() else "No preview"
+        return "Full preview" if self._render_shell and self.show_preview.isChecked() else "No preview"
 
     def item_names(self):
         return ["Face<%d>" % (i + 1) for i in range(len(self.items))]
@@ -6168,16 +7500,28 @@ class ShellPanel(DressUpPanel):
             self.thickness.setValue(value)
 
     def apply(self, f):
-        f.Value = self.thickness.value()
+        from . import multishell, simplefeature
+        simplefeature.put_value(f, "Value", self.thickness.value())     # (a thickness per configuration stays that)
+        self._check_shell()
         f.Reversed = not self.outward.isChecked()     # FreeCAD: Reversed = inward
+        self._check_shell()
         if self._is_multi(f):
             f.MultiFaces = [m[0] for m in self.multi]
+            self._check_shell()
             f.MultiValues = [float(m[1]) for m in self.multi]
+            self._check_shell()
+            f.SharpCorners = self._sharp
         else:
             f.Mode = "Skin"
-            f.Join = "Arc"
+            self._check_shell()
             self._native_fails()
-            f.Intersection = bool(getattr(self, "_native_inter", False)) and not self.outward.isChecked()
+            join, inter = getattr(self, "_native_way", (multishell.ARC, False))
+            self._check_shell()
+            f.Join = "Arc" if join == multishell.ARC else "Intersection"
+            self._check_shell()
+            f.Intersection = inter
+            self._check_shell()
+            multishell.mark_sharp(f, self._sharp)
 
     def remember(self):
         params().SetFloat("ShellThickness", self.thickness.value())
@@ -6434,15 +7778,28 @@ class DraftPanel(DressUpPanel):
             _fw_log("filletpm.py:3540", _fw_err)
             return None
 
+    def _picks(self):
+        """The picked faces of the edited draft. They come first in its Base, before those Face propagation added, and Base
+        follows an edit further up; SWPickedFaces is text with the numbers of the day it was written, so it only says how
+        many there were. When those no longer give every drafted face (one of them is gone), the page lists the drafted ones."""
+        drafted = list(self.edit.Base[1]) if self.edit.Base else []
+        picks = drafted[:len(self.edit.SWPickedFaces)]
+        try:
+            grown = propagate(self.base.Shape, picks, self.edit.SWFacePropagation, self._plane_shape())
+        except Exception as error:
+            _fw_log("filletpm.py:picks", error)
+            return drafted
+        return picks if set(drafted) <= set(grown) else drafted
+
     def make_boxes(self):
-        if self.edit is not None and getattr(self.edit, "SWPickedFaces", None) is not None and \
-                "SWFacePropagation" in self.edit.PropertiesList:
-            self.items = list(self.edit.SWPickedFaces)
         np = getattr(self.edit, "NeutralPlane", None) or getattr(self.edit, "PullPlane", None) \
             if self.edit is not None else None
         if np:
             self.plane = (np[0], np[1][0] if np[1] else "")
             self.active = "items"
+        if self.edit is not None and getattr(self.edit, "SWPickedFaces", None) is not None and \
+                "SWFacePropagation" in self.edit.PropertiesList:
+            self.items = self._picks()
         # Manual | DraftXpert at the top of the page, outside any group, as Fillet's Manual | FilletXpert
         # (look audit Z8; they sat inside Type of Draft)
         bar = _box("Draft", bare=True)
@@ -6539,7 +7896,7 @@ class DraftPanel(DressUpPanel):
         except Exception as _fw_err:
             _fw_log("filletpm.py:draft_reverse", _fw_err)
         self.reverse.setToolTip("Reverse Direction")
-        self.reverse.setChecked(bool(self.edit.Reversed) if self.edit is not None else False)
+        self.reverse.setChecked(self.edit is not None and bool(self.edit.Reversed) != self._pull_turned())
         self.reverse.toggled.connect(lambda on: self.update())
         row.addWidget(self.reverse)
         self.plane_list = QtWidgets.QListWidget(neutral)
@@ -6681,6 +8038,9 @@ class DraftPanel(DressUpPanel):
         self._angle_limits(on)
         self.FACES_ONLY = not on
         self.items = [x for x in self.items if x.startswith("Edge" if on else "Face")]
+        from . import partingdraft
+        if self.plane is not None and self.draft_type() != "Parting Line" and partingdraft.edge_as_pull(*self.plane):
+            self.plane, self.active = None, "plane"     # an edge gives a direction, not a neutral plane
         self._boxes_for_type()
         self.update()
 
@@ -6725,23 +8085,18 @@ class DraftPanel(DressUpPanel):
         return f
 
     def _retype(self, old):
-        doc, body = self.doc, self.body
-        label, was_tip = old.Label, body.Tip is old
+        from . import swaplinks
+        doc = self.doc
         wanted = self._wanted()
         if wanted is not None:
             new = wanted.setup_new(doc.addObject(wanted.TYPE, "Draft"))
         else:
             new = doc.addObject(self.TYPE, "Draft")
-        body.insertObject(new, old, True)
-        new.Base = (self.base, list(self.items))
-        for child in [o for o in old.InList if o is not new]:
-            if getattr(child, "BaseFeature", None) is old:
-                child.BaseFeature = new
-        if was_tip:
-            body.Tip = new
-        body.removeObject(old)
-        doc.removeObject(old.Name)
-        new.Label = label
+
+        def fill(f):
+            f.Base = (self.base, list(self.items))
+            self.apply(f)
+        swaplinks.take_place(old, new, fill)
         self.edit = self.feature = new
         return new
 
@@ -6785,20 +8140,35 @@ class DraftPanel(DressUpPanel):
         self.overlay.show_paint(picked, flat=True, layer="face_picks")
         self.overlay.show_preview(faces, sections=False, draft=True)
 
+    def _pull_turned(self):
+        from . import partingdraft
+        return self.plane is not None and partingdraft.turned(*self.plane)
+
     def _pull_arrow(self, shape, at):
         """SolidWorks: the direction-of-pull arrow on the neutral plane; Reverse Direction flips it."""
         try:
             import Part
+            from . import partingdraft
             face = shape.Faces[0] if getattr(shape, "Faces", None) else None
-            if face is None:
+            if partingdraft.edge_as_pull(*self.plane):
+                n = partingdraft.pull_of(*self.plane)[1]
+            elif face is None:
                 return []
-            u0, u1, v0, v1 = face.ParameterRange
-            n = face.normalAt((u0 + u1) / 2.0, (v0 + v1) / 2.0)
+            else:
+                u0, u1, v0, v1 = face.ParameterRange
+                n = face.normalAt((u0 + u1) / 2.0, (v0 + v1) / 2.0)
             box = self.base.Shape.BoundBox if self.base is not None else shape.BoundBox
             size = max(box.DiagonalLength * 0.25, 5.0)
             button = self.pull_reverse if self.parting() else self.reverse
             if self._manual_plane():
                 size = max(box.DiagonalLength * 0.043, 0.01)
+            if partingdraft.true_pull_on():
+                # the way the walls really narrow, whichever way the picked face looks out
+                if not self.parting():
+                    n = partingdraft.neutral_pull(*self.plane) * (-1 if self._pull_turned() else 1)
+                if button is not None and button.isChecked():
+                    n = n * -1
+            elif self._manual_plane():
                 if button.isChecked():
                     n = n * -1
             elif button is None or not button.isChecked():
@@ -6829,6 +8199,9 @@ class DraftPanel(DressUpPanel):
                     edges = list(shape.Edges)
                     longest = max(shape.OuterWire.Edges, key=lambda e: e.Length)
                     at = longest.valueAt((longest.FirstParameter + longest.LastParameter) / 2.0)
+                elif self.plane[1].startswith("Edge"):
+                    edges = [shape]
+                    at = shape.valueAt((shape.FirstParameter + shape.LastParameter) / 2.0)
                 elif hasattr(self.plane[0], "Placement"):
                     at = self.plane[0].Placement.Base
                     edges = [e for e in getattr(shape, "Edges", [])]
@@ -6839,8 +8212,8 @@ class DraftPanel(DressUpPanel):
                     texts.append((shape.BoundBox.Center, "Neutral Plane", ink))
                     if self.plane[1].startswith("Face") and longest.Vertexes and self.overlay.view is not None:
                         vertices = shape.OuterWire.Vertexes
-                        project = self.overlay.view.getPointOnViewport
-                        at = min((v.Point for v in vertices), key=lambda p: project(p)[0])
+                        at = min((v.Point for v in vertices),
+                                 key=lambda p: on_screen(self.overlay.view, self.base, p)[0])
                 else:
                     texts.append((at, "Direction of Pull" if self.parting() else "Neutral Plane", NEUTRAL_CYAN))
                 edges += self._pull_arrow(shape, at)
@@ -6908,6 +8281,16 @@ class DraftPanel(DressUpPanel):
     def other_pick(self, obj, sub):
         if self.active != "plane":
             return False
+        if self._edge_pull(obj, sub):
+            if sub and obj is not self.base:
+                name = to_base(self.base, obj, sub)
+                if name is not None:
+                    obj, sub = self.base, name
+                elif self.body is not None and obj in _features(self.body):
+                    return False
+            self.plane = (obj, sub)
+            self.active = "items"
+            return True
         if not (refplane.kind_of(obj, sub) == "plane"):
             return False
         if obj is not self.base and sub:
@@ -6918,6 +8301,17 @@ class DraftPanel(DressUpPanel):
         self.plane = (obj, sub)
         self.active = "items"
         return True
+
+    def _edge_pull(self, obj, sub):
+        """Parting Line: the picked straight edge or axis gives the Direction of Pull (a Step Draft turns
+        the faces about its plane, so it needs one). Switch DraftPullFromEdge."""
+        from . import partingdraft
+        try:
+            return (self.draft_type() == "Parting Line" and partingdraft.edge_as_pull(obj, sub or "")
+                    and App.ParamGet(PARAMS_FW).GetBool("DraftPullFromEdge", True))
+        except Exception as _fw_err:
+            _fw_log("filletpm.py:edge pull", _fw_err)
+            return False
 
     def _add(self, obj, sub):
         """Parting Line / Step Draft: a pick on a sketch edge (the Split Line's sketch lying on
@@ -6959,10 +8353,10 @@ class DraftPanel(DressUpPanel):
 
     def apply(self, f):
         obj, sub = self.plane
-        from . import partingdraft
+        from . import partingdraft, simplefeature
         if partingdraft.is_parting_draft(f):
             f.PullPlane = (obj, [sub] if sub else [""])
-            f.Angle = self.angle.value()
+            simplefeature.put_value(f, "Angle", self.angle.value())     # (an angle per configuration stays that)
             f.Reversed = self.pull_reverse.isChecked()
             f.Mode = self.draft_type()
             self.others = [x for x in self.others if x in self.items]
@@ -6971,8 +8365,9 @@ class DraftPanel(DressUpPanel):
             f.Steps = next((r.text() for r in getattr(self, "steps_radios", []) if r.isChecked()), partingdraft.STEPS[0])
             f.ReducedAngle = self.reduced.isChecked()
             f.Direction2 = self.direction2.isChecked()
-            f.Angle2 = self.angle2.value()
+            simplefeature.put_value(f, "Angle2", self.angle2.value())
             f.Symmetric = self.symmetric.isChecked()
+            partingdraft.mark_round(f)
             self._parting_rows()
             return
         mode = self.propagation.currentText()
@@ -6985,8 +8380,8 @@ class DraftPanel(DressUpPanel):
         if drafted != list(self.items):
             f.Base = (self.base, drafted)
         f.NeutralPlane = (obj, [sub] if sub else [""])
-        f.Angle = self.angle.value()
-        f.Reversed = self.reverse.isChecked()
+        simplefeature.put_value(f, "Angle", self.angle.value())
+        f.Reversed = self.reverse.isChecked() != self._pull_turned()
 
     def remember(self):
         params().SetFloat("DraftAngle", self.angle.value())
@@ -7041,6 +8436,8 @@ def _body_of(obj):
 
 def _show_page(panel):
     """Lay out the selection group before the first visible checkbox paint."""
+    if panel.TYPE == SHELL and not panel._shell_live():
+        return
     dress = panel.TYPE in (CHAMFER, FILLET)
     if dress:
         try:
@@ -7122,10 +8519,15 @@ def start_new(type_id, doc=None, picks=None):
                 return surfacefilletpm.open_new(doc, edges)
         except Exception as _fw_err:
             _fw_log("filletpm.py:surface-fillet", _fw_err)
+    from . import simplefeature
     body = refplane.body_of(doc)
+    adopted = body is not None and simplefeature._adopted.pop(doc.Name, None) == body.Name     # from another Fillet Type
     if body is None:
         from . import solidbody          # a Part or imported solid is the body, the SolidWorks way
         body = solidbody.adopt(doc)
+        adopted = body is not None
+        if adopted and picks is None:
+            solidbody.move_picks(body)
     if body is None or (body.Tip is None and getattr(body, "BaseFeature", None) is None):
         return False
     group_row = None
@@ -7169,8 +8571,21 @@ def start_new(type_id, doc=None, picks=None):
         panel._group_label = group_row.Label
         panel._group_picks = tuple(panel.items)
         panel._fill()
+    panel.adopted = body.Name if adopted else ""
     _show_page(panel)
     return True
+
+
+def _give_back(panel):
+    """SolidWorks: Cancel leaves nothing. The body made around an imported solid for this first feature goes again."""
+    name, panel.adopted = panel.adopted, ""
+    try:
+        body = panel.doc.getObject(name) if name else None
+        if body is not None:
+            from . import simplefeature
+            simplefeature._undo_adopt(panel.doc, body, "")
+    except Exception as _fw_err:
+        _fw_log("filletpm.py:give back", _fw_err)
 
 
 def _native_cancel():
@@ -7181,15 +8596,13 @@ def _native_cancel():
     return None
 
 
-def take_over(obj):
+def take_over(obj, fresh):
     """FreeCAD's own Fillet or Chamfer panel just opened for obj: close it and open this page
-    with the same picks (a new feature) or on the feature (an edit)."""
+    with the same picks (a new feature: fresh) or on the feature (an edit)."""
     if current() is not None or obj is None:
         return
     try:
         doc, name = obj.Document, obj.Name
-        made = _created.pop(doc.Name + "." + name, None)
-        fresh = made is not None and time.time() - made < 0.5
         type_id = obj.TypeId
         picks = []
         values = {}
@@ -7220,25 +8633,68 @@ def take_over(obj):
     QtCore.QTimer.singleShot(0, start)
 
 
+_own_mesh = {}      # (document, feature) -> Deviation, AngularDeflection it had when its Body got BODY_MESH
+
+
+def _own_mesh_back(doc):
+    """redomesh r1: Redo of a fillet (or Undo of a deleted body) sets the Body's coarse mesh setting again, and FreeCAD
+    copies it to the features: round holes were drawn as octagons. Each feature gets its own setting back."""
+    dev, ang = BODY_MESH
+
+    def coarse(vo):
+        return abs(float(vo.Deviation) - dev) < 1e-9 and abs(float(vo.AngularDeflection) - ang) < 1e-6
+
+    try:
+        for body in doc.findObjects("PartDesign::Body"):
+            if body.ViewObject is None or not coarse(body.ViewObject):
+                continue
+            feats = [o for o in body.Group if getattr(o, "ViewObject", None) is not None
+                     and "AngularDeflection" in o.ViewObject.PropertiesList
+                     and "Deviation" in o.ViewObject.PropertiesList]
+            fine = next(((float(o.ViewObject.Deviation), float(o.ViewObject.AngularDeflection)) for o in feats
+                         if not coarse(o.ViewObject)), None)
+            if fine is None:
+                part = App.ParamGet("User parameter:BaseApp/Preferences/Mod/Part")
+                fine = (part.GetFloat("MeshDeviation", 0.5), part.GetFloat("MeshAngularDeflection", 28.5))
+            for o in feats:
+                if coarse(o.ViewObject):
+                    d, a = _own_mesh.get((doc.Name, o.Name), fine)
+                    o.ViewObject.Deviation = d
+                    o.ViewObject.AngularDeflection = a
+    except Exception as _fw_err:
+        _fw_log("filletpm.py:own_mesh_back", _fw_err)
+
+
 class _AppObserver:
+    def slotUndoDocument(self, doc):
+        _own_mesh_back(doc)
+
+    def slotRedoDocument(self, doc):
+        _own_mesh_back(doc)
+
+    def slotDeletedDocument(self, doc):
+        for key in [k for k in _own_mesh if k[0] == doc.Name]:
+            del _own_mesh[key]
+
     def slotCreatedObject(self, obj):
         try:
             if obj.TypeId in PANELS and current() is None and not obj.Document.Restoring:
-                _created[obj.Document.Name + "." + obj.Name] = time.time()
+                pmtakeover.note_new(_created, obj)
         except Exception as _fw_err:
             _fw_log("filletpm.py:4088", _fw_err)
 
 
-class _GuiObserver:
-    def slotChangedObject(self, view_provider, prop):
-        if prop != "DisplayModeBody":
-            return
-        try:
-            doc, name = view_provider.Object.Document.Name, view_provider.Object.Name
-        except Exception:
-            return
-        QtCore.QTimer.singleShot(0, lambda: _body_tip_fine(doc, name))
+def _view_changed(view_provider, prop):
+    if prop != "DisplayModeBody":
+        return
+    try:
+        doc, name = view_provider.Object.Document.Name, view_provider.Object.Name
+    except Exception:
+        return
+    QtCore.QTimer.singleShot(0, lambda: _body_tip_fine(doc, name))
 
+
+class _GuiObserver:
     def slotInEdit(self, view_provider):
         try:
             obj = view_provider.Object
@@ -7249,9 +8705,9 @@ class _GuiObserver:
             if current() is None:
                 from . import quietedit
                 quietedit.note(obj)
+            fresh = pmtakeover.is_new(_created, obj)        # asked now: FreeCAD's panel closes that step
             try:
-                made = _created.get(obj.Document.Name + "." + obj.Name)
-                if made is None or time.time() - made >= 0.5:
+                if not fresh:
                     # an edit never starts from the last values used: filletchamfer counts a
                     # feature as new for 30 s after it is made, and one edited that soon lost its
                     # own radius or chamfer type, Cancel or not (said now: FreeCAD's panel is
@@ -7260,7 +8716,7 @@ class _GuiObserver:
                     filletchamfer.not_fresh(obj)
             except Exception:
                 pass
-            QtCore.QTimer.singleShot(0, lambda: take_over(obj))
+            QtCore.QTimer.singleShot(0, lambda: take_over(obj, fresh))
 
 
 def _body_tip_fine(doc_name, name):
@@ -7389,6 +8845,14 @@ _wb_hooked = []
 
 def install():
     _hook_commands()
+    try:
+        from . import seamturn
+        seamturn.install()      # FreeCAD's Fillet and Chamfer across the line where a cylinder starts
+        from . import arcfillet
+        arcfillet.install()     # a fillet as big as the arc it runs along closed FreeCAD
+        draftwait.install()     # a draft of round walls that cross can stand still for good
+    except Exception as _fw_err:
+        _fw_log("filletpm.py:seamturn", _fw_err)
     if not _wb_hooked:
         try:
             Gui.getMainWindow().workbenchActivated.connect(_workbench_changed)
@@ -7401,9 +8865,13 @@ def install():
     App.addDocumentObserver(a)
     Gui.addDocumentObserver(g)
     _observers.extend([a, g])
+    from . import viewwatch
+    viewwatch.listen(_view_changed)
 
 
 def remove():
+    from . import viewwatch
+    viewwatch.unlisten(_view_changed)
     while _observers:
         o = _observers.pop()
         try:
@@ -7414,3 +8882,8 @@ def remove():
             Gui.removeDocumentObserver(o)
         except Exception as _fw_err:
             _fw_log("filletpm.py:4224", _fw_err)
+    try:
+        from . import seamturn
+        seamturn.remove()
+    except Exception as _fw_err:
+        _fw_log("filletpm.py:seamturn off", _fw_err)

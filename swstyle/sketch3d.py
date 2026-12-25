@@ -15,6 +15,7 @@ and add the matching relations (Coincident, Midpoint, Along X/Y/Z when a line fo
 of the plane); Ctrl draws without snaps or relations. Pick entities to see and add relations in
 the PropertyManager, drag points and lines, Delete removes. Exit Sketch (or Insert > 3D Sketch
 again) leaves the sketch. Every change is one undo step."""
+from . import viewpixel
 from . import editobj
 
 _FW_SEEN = set()
@@ -44,6 +45,7 @@ import math
 import FreeCAD as App
 
 from . import sketch3dsolve as S
+from .fwsketch import frames
 
 GUI = App.GuiUp
 if GUI:
@@ -62,6 +64,10 @@ VIEW_GROUP = "User parameter:BaseApp/Preferences/View"
 
 
 # =================================================================== the object
+UNSOLVED = "The part has changed and the 3D sketch cannot follow it: some of its relations or dimensions no longer " \
+           "fit together. Edit the 3D sketch and delete or change them."
+
+
 def is_sketch3d(obj):
     return obj is not None and getattr(getattr(obj, "Proxy", None), "Type", None) == TYPE
 
@@ -93,7 +99,8 @@ _ELEMENT = ("Vertex", "Edge", "Face")
 def follow_refs(obj):
     """The model elements the relations name as text (AtRef Pad Vertex6, OnEdge Pad Edge7, ...)
     follow the part: an edit before the referenced feature renumbers its elements, and the text
-    would then name another corner or edge (elementrefs: a hidden link FreeCAD renames). True
+    would then name another corner or edge (elementrefs: a hidden link FreeCAD renames). One that is gone gets a "?"
+    ("?Vertex6"): its number is another corner's now, so the point stays where it was until the corner is back. True
     when a relation's text changed."""
     from . import elementrefs
     doc = obj.Document
@@ -109,7 +116,7 @@ def follow_refs(obj):
             if r is None or r.ref is None or not r.ref[0]:
                 continue
             base, _tail = split(r.ref[1])
-            if base.startswith(_ELEMENT) and base.lstrip("VertxEdgFac").isdigit():
+            if base.lstrip("?").startswith(_ELEMENT) and base.lstrip("?VertxEdgFac").isdigit():
                 out.append((doc.getObject(r.ref[0]), base))
         return out
 
@@ -126,30 +133,180 @@ def follow_refs(obj):
             rows.append(t)
         obj.Relations = rows
 
-    return elementrefs.follow(obj, named, apply)
+    changed = elementrefs.follow(obj, named, apply, guarded=True)
+    if _find_again(obj):
+        elementrefs.follow(obj, named, apply, guarded=True)     # the link names them again too
+        changed = True
+    return changed
 
 
-def ref_point(doc, rel):
+def _find_again(obj):
+    """A lost corner, edge or face ("?Vertex6") that is back exactly where it was is named again: a chamfer that is
+    suppressed gives its corner back. Only when there is one there, so never another one. True when a name changed."""
+    rows, changed = list(obj.Relations), False
+    seen = {}
+    for i, t in enumerate(rows):
+        r = S.Relation.parse(t)
+        if r is None or r.kind not in S.MODEL + ("SplineOnSurface",) or not r.ref or not r.ref[1].startswith("?"):
+            continue
+        base, sep, tail = r.ref[1][1:].partition("#")
+        kind = base.rstrip("0123456789")
+        o = obj.Document.getObject(r.ref[0])
+        if o is None or not hasattr(o, "Shape") or kind not in _ELEMENT:
+            continue
+        found = []
+        for name in _near_names(obj, r, o, kind, sep + tail, seen):
+            try:
+                if _is_there(obj, r, name):
+                    found.append(name)
+            except Exception as _fw_err:
+                _fw_log("sketch3d.py:find again", _fw_err)
+        if len(found) == 1:
+            r.ref = (r.ref[0], found[0])
+            rows[i], changed = r.text(), True
+    if changed:
+        obj.Relations = rows
+    return changed
+
+
+def _near_names(obj, r, o, kind, tail, seen):
+    """The names of o's elements of that kind that can be where relation r last had its own: _is_there on each of some
+    thousand took half a second for every lost corner, at every rebuild. seen: what was measured of o already."""
+    def once(key, make):
+        key = (o.Name, kind) + key
+        if key not in seen:
+            seen[key] = make()
+        return seen[key]
+    many = once(("many",), lambda: len(getattr(o.Shape, {"Vertex": "Vertexes", "Edge": "Edges", "Face": "Faces"}[kind])))
+    names = ["%s%d%s" % (kind, k + 1, tail) for k in range(many)]
+    if r.kind == "AtRef" and tail[:2] not in ("#P", "#M"):          # a corner, a centre, a quadrant point
+        def points():
+            if kind == "Vertex" and not tail:
+                return [tuple(v.Point) for v in model_shape(obj, o).Vertexes]
+            return [ref_point(obj, S.Relation("AtRef", r.points, r.values, (o.Name, n))) for n in names]
+        at = once((tail,), points)
+        return [n for n, p in zip(names, at) if p is not None and max(abs(a - b) for a, b in zip(p, r.values)) < 1e-3]
+    if r.kind in ("AtRef", "OnSurface", "OnEdge", "SplineOnSurface"):
+        p = App.Vector(*(r.values[:3] if r.kind == "AtRef" else obj.Points[r.points[0]]))
+
+        def boxes():
+            out = []
+            for e in getattr(model_shape(obj, o), "Faces" if kind == "Face" else "Edges"):
+                box = e.BoundBox
+                if box.isValid():
+                    box.enlarge(0.1 + 0.01 * box.DiagonalLength)
+                out.append(box)
+            return out
+        return [n for n, box in zip(names, once(("box",), boxes)) if not box.isValid() or box.isInside(p)]
+    at = {"PlaneDistance": 2, "PlaneAngle": 1}.get(r.kind, 0)
+    n0 = r.values[at + 3:at + 6]
+    planes = once(("plane",), lambda: [plane_of(obj, o.Name, n) for n in names])
+    return [n for n, pl in zip(names, planes) if pl is not None and len(n0) == 3 and _dot(pl[1], n0) > 0.999]
+
+
+def _is_there(obj, r, name):
+    """The element name is where relation r last had its own."""
+    if r.kind == "AtRef":
+        p = ref_point(obj, S.Relation("AtRef", r.points, r.values, (r.ref[0], name)))
+        return p is not None and _len(_sub(p, r.values[:3])) < 1e-5
+    if r.kind in ("OnSurface", "OnEdge", "SplineOnSurface"):
+        import Part
+        q = obj.Points[r.points[0]]
+        e = model_shape(obj, obj.Document.getObject(r.ref[0])).getElement(name)
+        return e.distToShape(Part.Vertex(q))[0] < 1e-5
+    pl = plane_of(obj, r.ref[0], name)
+    if pl is None:
+        return False
+    at = {"PlaneDistance": 2, "PlaneAngle": 1}.get(r.kind, 0)
+    b, n = r.values[at:at + 3], r.values[at + 3:at + 6]
+    return len(n) == 3 and _dot(pl[1], n) > 1 - 1e-9 and abs(_dot(_sub(pl[0], b), n)) < 1e-5
+
+
+def _fresh(obj, rels):
+    """The relations with where their corner or plane is now written into them: what they fall back on once it is gone
+    (they kept the place of the day they were made, and the sketch jumped back there)."""
+    out = []
+    for r in rels:
+        values = None
+        if r.kind == "AtRef" and r.ref and r.ref[1] != "Origin":
+            p = ref_point(obj, r)
+            values = list(p) if p is not None else None
+        elif r.kind in S.MODEL and r.kind not in ("AtRef", "OnSurface", "OnEdge") and r.ref:
+            pl = plane_of(obj, *r.ref)
+            if pl is not None:
+                at = {"PlaneDistance": 2, "PlaneAngle": 1}.get(r.kind, 0)
+                values = list(r.values[:at]) + list(pl[0]) + list(pl[1])
+                if r.kind in ("ParallelYZ", "ParallelZX"):
+                    values += list(_plane_axes(obj, r.ref[0], r.ref[1], pl[1])[r.kind == "ParallelZX"])
+        if values is not None and (len(values) != len(r.values) or any(abs(a - b) > 1e-9 for a, b in zip(values, r.values))):
+            r = S.Relation(r.kind, r.points, values, r.ref)
+        out.append(r)
+    return out
+
+
+def lost_refs(obj):
+    """The relations of a 3D sketch to a corner, edge or face that is gone (SolidWorks: dangling)."""
+    if not is_sketch3d(obj):
+        return []
+    out = []
+    for t in obj.Relations:
+        r = S.Relation.parse(t)
+        if r is not None and r.kind in S.MODEL + ("SplineOnSurface",) and r.ref and r.ref[1] != "Origin" and \
+                (r.ref[1].startswith("?") or obj.Document.getObject(r.ref[0]) is None):
+            out.append(r)
+    return out
+
+
+def _where(where):
+    """(document, holder) of where a 3D sketch reads the model from. where is the 3D sketch: its points are in the
+    coordinates of the body or part it sits in (holder: that body's place in the document), as its Shape is. A
+    document stands for a 3D sketch in no body."""
+    if hasattr(where, "getGlobalPlacement"):
+        return where.Document, frames.container_placement(where)
+    return where, App.Placement()
+
+
+def model_shape(where, obj):
+    """obj's Shape in the coordinates of the 3D sketch (see _where): the same shape unless the two sit in bodies, parts
+    or groups that are placed differently."""
+    return frames.placed(obj.Shape, _where(where)[1].inverse().multiply(frames.container_placement(obj)))
+
+
+def _model_frame(where, obj):
+    """obj's own placement (a datum plane's, a coordinate system's) in the coordinates of the 3D sketch."""
+    if not hasattr(obj, "getGlobalPlacement"):
+        return obj.Placement
+    return _where(where)[1].inverse().multiply(obj.getGlobalPlacement())
+
+
+def ref_point(where, rel):
     """Where an AtRef relation's model corner is now, else None (the corner is gone)."""
     name, element = rel.ref or ("", "")
     if element == "Origin":
         return (0.0, 0.0, 0.0)
-    o = doc.getObject(name) if name else None
+    o = _where(where)[0].getObject(name) if name else None
     if o is None or not hasattr(o, "Shape"):
         return None
     try:
+        shape = model_shape(where, o)
         if "#Q" in element:
             # a quadrant point of a model circle (Quadrant Quick Snap, FwQuickSnaps3DQuadrant)
             name_, k = element.split("#Q")
-            c = o.Shape.getElement(name_).Curve
+            c = shape.getElement(name_).Curve
             q = quadrant_points((c.Center.x, c.Center.y, c.Center.z), c.Radius, (c.Axis.x, c.Axis.y, c.Axis.z))[int(k)]
             return q
+        if "#P" in element:
+            # at a part of the edge (Convert Entities of a curve that is no line, circle or arc)
+            name_, k = element.split("#P")
+            e = shape.getElement(name_)
+            v = e.valueAt(e.FirstParameter + (e.LastParameter - e.FirstParameter) * float(k))
+            return (v.x, v.y, v.z)
         if element.endswith("#Mid"):
             # the middle of a model edge (SolidWorks' Midpoint inference on the model)
-            e = o.Shape.getElement(element[:-4])
+            e = shape.getElement(element[:-4])
             p = e.valueAt(0.5 * (e.FirstParameter + e.LastParameter))
             return (p.x, p.y, p.z)
-        v = o.Shape.getElement(element)
+        v = shape.getElement(element)
         # a vertex, or a circular edge's centre (a converted circle or arc)
         p = v.Curve.Center if element.startswith("Edge") else v.Point
         return (p.x, p.y, p.z)
@@ -157,14 +314,25 @@ def ref_point(doc, rel):
         return None
 
 
-def plane_of(doc, name, element):
-    """(base, normal) of a datum plane (element "-" or "") or a flat face, in model coordinates, else None."""
-    o = doc.getObject(name) if name else None
+# a coordinate system's planes as plane_of elements: (normal, u, v) in the coordinate system's own axes
+CS_PLANES = {"@XY": ((0, 0, 1), (1, 0, 0), (0, 1, 0)), "@YZ": ((1, 0, 0), (0, 1, 0), (0, 0, 1)),
+             "@ZX": ((0, 1, 0), (0, 0, 1), (1, 0, 0))}
+
+
+def plane_of(where, name, element):
+    """(base, normal) of a datum plane (element "-" or "") or a flat face, in the coordinates of the 3D sketch where
+    (or of the document where), else None."""
+    o = _where(where)[0].getObject(name) if name else None
     if o is None:
         return None
     try:
+        if element in CS_PLANES:
+            pl = _model_frame(where, o)
+            n = pl.Rotation.multVec(App.Vector(*CS_PLANES[element][0]))
+            b = pl.Base
+            return (b.x, b.y, b.z), (n.x, n.y, n.z)
         if element and element != "-":
-            face = o.Shape.getElement(element)
+            face = model_shape(where, o).getElement(element)
             surf = face.Surface
             if type(surf).__name__ != "Plane":
                 return None
@@ -172,13 +340,42 @@ def plane_of(doc, name, element):
             if face.Orientation == "Reversed":
                 n = n * -1
             return (b.x, b.y, b.z), (n.x, n.y, n.z)
-        pl = o.getGlobalPlacement() if hasattr(o, "getGlobalPlacement") else o.Placement
+        pl = _model_frame(where, o)
         n = pl.Rotation.multVec(App.Vector(0, 0, 1))
         b = pl.Base
         return (b.x, b.y, b.z), (n.x, n.y, n.z)
     except Exception as _fw_err:
         _fw_log("sketch3d.py:122", _fw_err)
         return None
+
+
+def _plane_axes(where, name, element, n):
+    """(x, y) of a datum plane (its own X and Y) or a flat face (two axes at right angles in it)."""
+    try:
+        if element in ("", "-"):
+            pl = _model_frame(where, _where(where)[0].getObject(name))
+            x, y = pl.Rotation.multVec(App.Vector(1, 0, 0)), pl.Rotation.multVec(App.Vector(0, 1, 0))
+            return (x.x, x.y, x.z), (y.x, y.y, y.z)
+    except Exception as _fw_err:
+        _fw_log("sketch3d.py:plane axes", _fw_err)
+    cand = [a for a in ((1, 0, 0), (0, 1, 0), (0, 0, 1)) if abs(_dot(a, n)) < 1e-9]
+    if len(cand) >= 2:
+        return cand[0], cand[1]
+    seed = (1, 0, 0) if abs(n[0]) < 0.9 else (0, 1, 0)
+    u = _sub(seed, _mul(n, _dot(seed, n)))
+    u = _mul(u, 1.0 / _len(u))
+    v = (n[1] * u[2] - n[2] * u[1], n[2] * u[0] - n[0] * u[2], n[0] * u[1] - n[1] * u[0])
+    return u, v
+
+
+def _seen_on(info, pl):
+    """The point getObjectInfo saw, put exactly on the flat face (pl: its plane) it was seen on: the view works in
+    single precision, which leaves the point a little off a slanted face."""
+    p = (info["x"], info["y"], info["z"])
+    if pl is None:
+        return p
+    n = _unit(pl[1])
+    return _sub(p, _mul(n, _dot(_sub(p, pl[0]), n)))
 
 
 def is_plane_pick(obj, sub):
@@ -191,16 +388,16 @@ def is_plane_pick(obj, sub):
     return sub.startswith("Face") and plane_of(obj.Document, obj.Name, sub) is not None
 
 
-def ref_residual(doc, rel):
+def ref_residual(where, rel):
     """What the solver needs of the model for a relation to it: a point (AtRef), or a function from a
     sketch point to the relation's equations (On Plane, On Surface, On Edge); None when it is gone."""
     name, element = rel.ref or ("", "")
     if rel.kind == "AtRef":
-        return ref_point(doc, rel)
+        return ref_point(where, rel)
     if rel.kind in ("SymPlane", "PlaneParallel", "PlaneNormal", "ParallelYZ", "ParallelZX", "PlaneAngle"):
-        return plane_of(doc, name, element)
+        return plane_of(where, name, element)
     if rel.kind in ("OnPlane", "PlaneDistance"):
-        pl = plane_of(doc, name, element)
+        pl = plane_of(where, name, element)
         if pl is None:
             return None
         b, n = pl
@@ -208,11 +405,11 @@ def ref_residual(doc, rel):
         def on_plane(q, b=b, n=n):
             return [(q[0] - b[0]) * n[0] + (q[1] - b[1]) * n[1] + (q[2] - b[2]) * n[2]]
         return on_plane
-    o = doc.getObject(name) if name else None
+    o = _where(where)[0].getObject(name) if name else None
     if o is None or not hasattr(o, "Shape"):
         return None
     try:
-        shape = o.Shape.getElement(element)
+        shape = model_shape(where, o).getElement(element)
     except Exception:
         return None
     if rel.kind == "OnSurface":
@@ -237,18 +434,18 @@ def ref_residual(doc, rel):
     return None
 
 
-def model_relation(doc, kind, point, obj_name, element):
+def model_relation(where, kind, point, obj_name, element):
     """An On Plane / On Surface / On Edge relation of a sketch point to the model (On Plane keeps the
     plane's base point and normal for when the plane is gone)."""
     values = []
     if kind == "OnPlane":
-        pl = plane_of(doc, obj_name, element)
+        pl = plane_of(where, obj_name, element)
         if pl is not None:
             values = list(pl[0]) + list(pl[1])
     return S.Relation(kind, [point], values, (obj_name, element or "-"))
 
 
-def _refs(doc, rels):
+def _refs(where, rels):
     out = {}
     for i, r in enumerate(rels):
         if r.kind == "CurveLength":
@@ -264,7 +461,7 @@ def _refs(doc, rels):
             out[i] = (length, length)
             continue
         if r.kind in S.MODEL:
-            got = ref_residual(doc, r)
+            got = ref_residual(where, r)
             if got is None and r.kind == "AtRef":
                 got = tuple(r.values)
             if got is not None:
@@ -272,15 +469,15 @@ def _refs(doc, rels):
     return out
 
 
-def solve(doc, pts, rels, extra=()):
+def solve(where, pts, rels, extra=()):
     """(points, every relation holds) with the extra relations held too (a drag's target)."""
     allrels = list(rels) + list(extra)
-    X, ok = S.Solver(len(pts), allrels, _refs(doc, allrels)).solve(S.flat(pts))
+    X, ok = S.Solver(len(pts), allrels, _refs(where, allrels)).solve(S.flat(pts))
     return S.unflat(X), ok
 
 
-def freedom(doc, pts, rels):
-    return S.Solver(len(pts), rels, _refs(doc, rels)).freedom(S.flat(pts))
+def freedom(where, pts, rels):
+    return S.Solver(len(pts), rels, _refs(where, rels)).freedom(S.flat(pts))
 
 
 def spline_edge(points, closed=False, tangents=(None, None), handles=None, continuity=True):
@@ -588,8 +785,16 @@ def circumcentre(a, b, m, n):
     return c, n
 
 
-def _model_face(name, element):
-    """The face element of object name, in whichever open document has it."""
+def _model_face(name, element, where=None):
+    """The face element of object name in the coordinates of the 3D sketch where; with none given, as it is in
+    whichever open document has it."""
+    if where is not None:
+        o = _where(where)[0].getObject(name)
+        try:
+            return model_shape(where, o).getElement(element)
+        except Exception as _fw_err:
+            _fw_log("sketch3d.py:model_face", _fw_err)
+            return None
     docs = ([App.ActiveDocument] if App.ActiveDocument is not None else []) + list(App.listDocuments().values())
     for d in docs:
         o = d.getObject(name) if d is not None else None
@@ -602,11 +807,11 @@ def _model_face(name, element):
     return None
 
 
-def surface_spline_edge(points, ref, closed=False):
+def surface_spline_edge(points, ref, closed=False, where=None):
     """SolidWorks' Spline on Surface: the spline through the points made in the face's own parameters, so
     all of it lies on the face (not only its points); None when the face is gone."""
     import Part
-    face = _model_face(*ref)
+    face = _model_face(*ref, where)
     if face is None or len(points) < 2:
         return None
     surf = face.Surface
@@ -668,7 +873,7 @@ def offset_on_surface(face, edge, distance, geodesic=True, side=1.0, samples=16,
     return out
 
 
-def entity_edges(ent, pts, rels=()):
+def entity_edges(ent, pts, rels=(), where=None):
     import Part
     if ent.kind in ("C", "A"):
         n = arc_normal(ent, rels)
@@ -700,7 +905,7 @@ def entity_edges(ent, pts, rels=()):
                 return []
         if on is not None:
             try:
-                e = surface_spline_edge([pts[i] for i in ent.points], on, closed)
+                e = surface_spline_edge([pts[i] for i in ent.points], on, closed, where)
                 if e is not None:
                     return [e]
             except Exception as _fw_err:
@@ -750,14 +955,24 @@ class Sketch3D:
 
     def execute(self, obj):
         import Part
+        from . import ownframe
         follow_refs(obj)
         pts, ents, rels = load(obj)
+        ok = True
         if any(r.kind in S.MODEL for r in rels):
             # the model moved under a corner the sketch is on: follow it
-            new, ok = solve(obj.Document, pts, rels)
-            if ok and any(abs(a - b) > 1e-9 for p, q in zip(pts, new) for a, b in zip(p, q)):
+            was, rels = rels, _fresh(obj, rels)
+            new, ok = solve(obj, pts, rels)
+            if not ok and not S.nearly(len(pts), rels, _refs(obj, rels), new):
+                raise RuntimeError(UNSOLVED)
+            if [r.text() for r in was] != [r.text() for r in rels]:
+                obj.Relations = [r.text() for r in rels]
+            if any(abs(a - b) > 1e-9 for p, q in zip(pts, new) for a, b in zip(p, q)):
                 obj.Points = [App.Vector(*p) for p in new]
                 pts = new
+        if ok and ownframe.IN_DOCUMENT not in obj.PropertiesList:
+            obj.addProperty("App::PropertyBool", ownframe.IN_DOCUMENT, "Base", "Its points are where the model stands")
+            obj.setPropertyStatus(ownframe.IN_DOCUMENT, "Hidden")
         edges, verts = [], []
         for e in ents:
             if e.construction:
@@ -765,7 +980,7 @@ class Sketch3D:
             if e.kind == "P":
                 verts.append(Part.Vertex(App.Vector(*pts[e.points[0]])))
             else:
-                edges += entity_edges(e, pts, rels)
+                edges += entity_edges(e, pts, rels, obj)
         shape = Part.Shape()
         if edges or verts:
             # connected lines and splines as wires (a Sweep path, a Structural Member's segments)
@@ -777,7 +992,7 @@ class Sketch3D:
             shape = parts[0] if len(parts) == 1 else Part.Compound(parts)
         obj.Shape = shape
         try:
-            dof, _ = freedom(obj.Document, pts, rels)
+            dof, _ = freedom(obj, pts, rels)
             obj.SketchState = "Fully Defined" if dof == 0 and pts else "Under Defined"
         except Exception as _fw_err:
             _fw_log("sketch3d.py:718", _fw_err)
@@ -936,7 +1151,7 @@ QUADRANT_OPTION = "FwQuickSnaps3DQuadrant"
 
 
 def quadrant_3d_on():
-    """Sketcher/Snap FwQuickSnaps3DQuadrant, off by default: the 3D sketch Quick Snaps offer Quadrant."""
+    """Sketcher/Snap FwQuickSnaps3DQuadrant, on by default: the 3D sketch Quick Snaps offer Quadrant."""
     try:
         return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/Snap").GetBool(QUADRANT_OPTION, False)
     except Exception:
@@ -958,7 +1173,7 @@ TANPERPPAR_OPTION = "FwQuickSnaps3DTanPerpPar"
 
 
 def tanperppar_3d_on():
-    """Sketcher/Snap FwQuickSnaps3DTanPerpPar, off by default: the 3D sketch Quick Snaps offer Tangent,
+    """Sketcher/Snap FwQuickSnaps3DTanPerpPar, on by default: the 3D sketch Quick Snaps offer Tangent,
     Perpendicular and Parallel."""
     try:
         return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/Snap").GetBool(TANPERPPAR_OPTION, False)
@@ -970,7 +1185,7 @@ ANGLE_OPTION = "FwQuickSnaps3DAngle"
 
 
 def angle_3d_on():
-    """Sketcher/Snap FwQuickSnaps3DAngle, off by default: the 3D sketch Quick Snaps offer Angle."""
+    """Sketcher/Snap FwQuickSnaps3DAngle, on by default: the 3D sketch Quick Snaps offer Angle."""
     try:
         return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/Snap").GetBool(ANGLE_OPTION, False)
     except Exception:
@@ -990,7 +1205,7 @@ LENGTH_OPTION = "FwQuickSnaps3DLength"
 
 
 def length_3d_on():
-    """Sketcher/Snap FwQuickSnaps3DLength, off by default: the 3D sketch Quick Snaps offer Length."""
+    """Sketcher/Snap FwQuickSnaps3DLength, on by default: the 3D sketch Quick Snaps offer Length."""
     try:
         return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/Snap").GetBool(LENGTH_OPTION, False)
     except Exception:
@@ -1011,7 +1226,7 @@ ONSPLINE_OPTION = "FwSnap3DOnSpline"
 
 
 def on_spline_3d_on():
-    """Sketcher/Snap FwSnap3DOnSpline, off by default: 3D sketch points snap onto the sketch's splines (Coincident)."""
+    """Sketcher/Snap FwSnap3DOnSpline, on by default: 3D sketch points snap onto the sketch's splines (Coincident)."""
     try:
         return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/Snap").GetBool(ONSPLINE_OPTION, False)
     except Exception:
@@ -1021,8 +1236,37 @@ def on_spline_3d_on():
 ARC_MIDPOINT_OPTION = "FwSnap3DArcMidpoint"
 
 
+CTRL_PLANE_OPTION = "FwSketch3DCtrlClickPlane"
+
+
+def ctrl_click_plane_on():
+    """Sketcher/General FwSketch3DCtrlClickPlane, on by default (SW_GENERAL_ON): with a sketch tool running,
+    Ctrl+click on a plane or a flat face makes it the sketch plane (SolidWorks: "hold down Ctrl, and click a plane,
+    a planar face ..." changes the 3D sketch's coordinate system). Off: Ctrl+click there draws a plain point."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General").GetBool(CTRL_PLANE_OPTION, True)
+    except Exception:
+        return True
+
+
+def _coordinate_system_of(obj):
+    """The coordinate system obj is, or whose axis or origin point it is (a local coordinate system, a datum
+    coordinate system, the Origin), else None. Its planes are planes (is_plane_pick takes them)."""
+    def frame(o):
+        t = getattr(o, "TypeId", "")
+        return t == "App::Origin" or "CoordinateSystem" in t
+    if frame(obj):
+        return obj
+    if obj.isDerivedFrom("App::Line") or obj.isDerivedFrom("App::Point") or "DatumLine" in obj.TypeId \
+            or "DatumPoint" in obj.TypeId:
+        for parent in getattr(obj, "InList", ()):
+            if frame(parent):
+                return parent
+    return None
+
+
 def arc_midpoint_3d_on():
-    """Sketcher/Snap FwSnap3DArcMidpoint, off by default: 3D sketch points snap to the middle of the sketch's arcs."""
+    """Sketcher/Snap FwSnap3DArcMidpoint, on by default: 3D sketch points snap to the middle of the sketch's arcs."""
     try:
         return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/Snap").GetBool(ARC_MIDPOINT_OPTION, False)
     except Exception:
@@ -1047,7 +1291,7 @@ QUICK_MODEL_OPTION = "FwQuickSnaps3DModel"
 
 
 def quick_snaps_model_on():
-    """Sketcher/Snap FwQuickSnaps3DModel, off by default: 3D sketch Quick Snaps also snap to the model."""
+    """Sketcher/Snap FwQuickSnaps3DModel, on by default: 3D sketch Quick Snaps also snap to the model."""
     try:
         return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/Snap").GetBool(QUICK_MODEL_OPTION, False)
     except Exception:
@@ -1141,6 +1385,7 @@ if GUI:
             self.doc = obj.Document
             self.plane = "XY"
             self.custom = None        # 3D Sketch On Plane: {"name", "base", "n", "u", "v", "ref"}
+            self.custom_set = None    # a Ctrl+clicked coordinate system: {name: custom} of its XY, YZ, ZX planes
             self.tool = None
             self.selection = []       # ("P", i) / ("E", i) / ("R", i), in pick order
             self.hover = None
@@ -1185,6 +1430,11 @@ if GUI:
             pick = coin.SoPickStyle()
             pick.style = coin.SoPickStyle.UNPICKABLE
             self.root.addChild(pick)
+            # the points are in the coordinates of the body the sketch sits in, the view is in the document's
+            self.frame = App.Placement()
+            self.place = coin.SoMatrixTransform()
+            self.root.addChild(self.place)
+            self._place()
             self.annotation = coin.SoAnnotation()
             self.root.addChild(self.annotation)
             self.layer_geo = coin.SoSeparator()
@@ -1241,6 +1491,24 @@ if GUI:
             except Exception as _fw_err:
                 _fw_log("sketch3d.py:1053", _fw_err)
 
+        def _place(self):
+            """Takes over where the sketch's body is: what is drawn, and to_screen, ray and seen, go by it."""
+            self.frame = _where(self.obj)[1]
+            m = self.frame.toMatrix()
+            self.place.matrix.setValue(self.coin.SbMatrix(m.A11, m.A21, m.A31, m.A41, m.A12, m.A22, m.A32, m.A42,
+                                                          m.A13, m.A23, m.A33, m.A43, m.A14, m.A24, m.A34, m.A44))
+
+        def seen(self, info):
+            """What getObjectInfo saw, its point in the sketch's coordinates."""
+            if info and "x" in info:
+                p = self.frame.inverse().multVec(App.Vector(info["x"], info["y"], info["z"]))
+                info = dict(info, x=p.x, y=p.y, z=p.z)
+            return info
+
+        def shape_of(self, o):
+            """The Shape of an object of the model, in the sketch's coordinates."""
+            return model_shape(self.obj, o)
+
         # ------------------------------------------------------------- data
         def data_changed(self, _again=False):
             if self._writing:
@@ -1274,7 +1542,7 @@ if GUI:
             if self.plane not in self.planes():
                 self.plane = "XY"          # its sketch plane went (deleted, undone)
             try:
-                dof, self.fixed = freedom(self.doc, self.pts, self.rels)
+                dof, self.fixed = freedom(self.obj, self.pts, self.rels)
                 self.state = "Fully Defined" if dof == 0 and self.pts else "Under Defined"
             except Exception:
                 self.fixed, self.state = set(), "Under Defined"
@@ -1282,7 +1550,7 @@ if GUI:
         def write(self, name, pts, ents, rels, solve_first=True):
             """One undo step: the new data, solved, written to the object."""
             if solve_first:
-                pts, ok = solve(self.doc, pts, rels)
+                pts, ok = solve(self.obj, pts, rels)
             if self.quick_snap is not None and self.tool is not None:
                 self.quick_snap = None    # a Quick Snap lasts for one entity (SolidWorks)
                 self._par_ref = None
@@ -1365,7 +1633,7 @@ if GUI:
 
         def to_screen(self, p):
             try:
-                x, y = self.view.getPointOnViewport(_vec(p))
+                x, y = viewpixel.on_screen(self.view, self.frame.multVec(_vec(p)))
                 return float(x), float(y)
             except Exception as _fw_err:
                 _fw_log("sketch3d.py:1173", _fw_err)
@@ -1376,15 +1644,16 @@ if GUI:
             return float(x), float(y)
 
         def ray(self, x, y):
-            p = self.view.getPoint(int(x), int(y))
-            d = self.view.getViewDirection()
+            back = self.frame.inverse()
+            p = back.multVec(self.view.getPoint(int(x), int(y)))
+            d = back.Rotation.multVec(self.view.getViewDirection())
             return (p.x, p.y, p.z), (d.x, d.y, d.z)
 
         def axes(self, plane=None):
             """(normal, (u, v)) of a sketch plane: XY, YZ, ZX or the plane of 3D Sketch On Plane."""
             name = plane or self.plane
-            if self.custom is not None and name == self.custom["name"]:
-                c = self.custom
+            c = self.custom_for(name)
+            if c is not None:
                 return c["n"], (c["u"], c["v"])
             k = self.sketch_planes().get(name)
             if k is not None:
@@ -1400,8 +1669,17 @@ if GUI:
                     out["Plane%d" % (len(out) + 1)] = k
             return out
 
+        def custom_for(self, name):
+            """The model plane (3D Sketch On Plane, Ctrl+click) named name, else None: the one in use, or one of
+            the three planes of a Ctrl+clicked coordinate system."""
+            if self.custom is not None and name == self.custom["name"]:
+                return self.custom
+            return (getattr(self, "custom_set", None) or {}).get(name)
+
         def planes(self):
-            return ((self.custom["name"],) if self.custom is not None else ()) + tuple(self.sketch_planes()) + PLANES
+            cs = getattr(self, "custom_set", None)
+            first = tuple(cs) if cs else ((self.custom["name"],) if self.custom is not None else ())
+            return first + tuple(self.sketch_planes()) + PLANES
 
         def on_custom(self):
             return self.custom is not None and self.plane == self.custom["name"]
@@ -1450,32 +1728,93 @@ if GUI:
                     return True
             return False
 
-        def set_custom_plane(self, obj, sub):
+        def set_custom_plane(self, obj, sub, keep_set=False):
             """Draw on a model plane or flat face (3D Sketch On Plane): it becomes the first sketch plane
             (Tab goes on to XY, YZ, ZX) and points placed on it get On Plane."""
-            pl = plane_of(self.doc, obj.Name, sub or "-")
+            pl = plane_of(self.obj, obj.Name, sub or "-")
             if pl is None:
                 return False
             base, n = pl
             n = _mul(n, 1.0 / max(_len(n), 1e-12))
             # in-plane axes: the model axes the plane holds, else any two at right angles
             cand = [a for a in ((1, 0, 0), (0, 1, 0), (0, 0, 1)) if abs(_dot(a, n)) < 1e-9]
-            if len(cand) >= 2:
+            if sub in CS_PLANES:
+                rot = _model_frame(self.obj, obj).Rotation
+                u, v = (tuple(rot.multVec(App.Vector(*a))) for a in CS_PLANES[sub][1:])
+            elif len(cand) >= 2:
                 u, v = cand[0], cand[1]
             else:
                 seed = (1, 0, 0) if abs(n[0]) < 0.9 else (0, 1, 0)
                 u = _sub(seed, _mul(n, _dot(seed, n)))
                 u = _mul(u, 1.0 / _len(u))
                 v = (n[1] * u[2] - n[2] * u[1], n[2] * u[0] - n[0] * u[2], n[0] * u[1] - n[1] * u[0])
-            label = obj.Label + (" " + sub if sub else "")
+            label = obj.Label + (" " + sub.lstrip("@") if sub else "")
+            if not keep_set:
+                self.custom_set = None
             self.custom = {"name": label, "base": base, "n": n, "u": u, "v": v, "ref": (obj.Name, sub or "-")}
             self.plane = label
             return True
 
+        def ctrl_plane(self, x, y):
+            """Ctrl+click on a model plane or flat face while a tool runs: it becomes the sketch plane (SolidWorks'
+            way to change the 3D sketch's coordinate system); Tab goes on to XY, YZ, ZX. True when taken."""
+            if not ctrl_click_plane_on():
+                return False
+            info = None
+            # the click itself, then a few pixels round it for the thin axes of a coordinate system
+            for dx, dy in [(0, 0)] + [(a, b) for r in (1, 2, 3, 4) for a in range(-r, r + 1) for b in range(-r, r + 1)
+                                      if max(abs(a), abs(b)) == r]:
+                try:
+                    got = self.view.getObjectInfo((int(x) + dx, int(y) + dy))
+                except Exception:
+                    got = None
+                if not got or got.get("Document") != self.doc.Name:
+                    continue
+                if (dx, dy) == (0, 0):
+                    info = got
+                    break
+                o = self.doc.getObject(got.get("Object") or "")
+                if o is not None and _coordinate_system_of(o) is not None:
+                    info = got
+                    break
+            if not info:
+                return False
+            obj = self.doc.getObject(info.get("Object") or "")
+            sub = info.get("Component") or ""
+            if obj is None or obj == self.obj:
+                return False
+            frame = _coordinate_system_of(obj)
+            if frame is not None:
+                # a coordinate system (or one of its axes or its origin point): the sketch goes by it, as in
+                # SolidWorks: its XY plane first, Tab goes round its XY, YZ, ZX; never a point dropped there
+                made = {}
+                for el in ("@YZ", "@ZX", "@XY"):
+                    if self.set_custom_plane(frame, el, keep_set=True):
+                        made[self.custom["name"]] = self.custom
+                if not made:
+                    return True
+                self.custom_set = {k: made[k] for k in sorted(made, key=lambda k: ("XY" not in k[-2:],
+                                                                                   "YZ" not in k[-2:]))}
+            elif not is_plane_pick(obj, sub if sub.startswith("Face") else ""):
+                return False
+            elif not self.set_custom_plane(obj, sub if sub.startswith("Face") else ""):
+                return False
+            self.status("Sketch plane: %s (Tab changes it)" % self.plane)
+            if self.tool is not None:
+                self.tool.plane_changed()
+            self.redraw()
+            try:
+                from . import sketch3dpm
+                sketch3dpm.plane_changed(self)
+            except Exception as _fw_err:
+                _fw_log("sketch3d.py:ctrl_plane", _fw_err)
+            return True
+
         def on_plane(self, x, y, anchor, plane=None):
             n = self.axes(plane)[0]
-            if self.custom is not None and (plane or self.plane) == self.custom["name"]:
-                anchor = self.custom["base"]      # a model plane stays where it is
+            c = self.custom_for(plane or self.plane)
+            if c is not None:
+                anchor = c["base"]      # a model plane stays where it is
             else:
                 k = self.sketch_planes().get(plane or self.plane)
                 if k is not None:
@@ -1523,7 +1862,7 @@ if GUI:
                 return arc_points(self.pts[ent.points[0]], self.pts[ent.points[1]],
                                   self.pts[ent.points[-1]], arc_normal(ent, self.rels), full=ent.kind == "C")
             if ent.kind == "S":
-                edges = entity_edges(ent, self.pts, self.rels)
+                edges = entity_edges(ent, self.pts, self.rels, self.obj)
                 if edges:
                     try:
                         return [(v.x, v.y, v.z) for v in edges[0].discretize(Number=max(24, 12 * len(ent.points)))]
@@ -1569,7 +1908,7 @@ if GUI:
         def plane_foot(self, r):
             """Where a point-to-plane dimension's point meets the plane, square to it."""
             q = self.pts[r.points[0]]
-            pl = plane_of(self.doc, r.ref[0], r.ref[1]) if r.ref else None
+            pl = plane_of(self.obj, r.ref[0], r.ref[1]) if r.ref else None
             b, n = pl if pl is not None else (tuple(r.values[2:5]), tuple(r.values[5:8]))
             n = _mul(n, 1.0 / max(_len(n), 1e-12))
             return _sub(q, _mul(n, _dot(_sub(q, b), n)))
@@ -1874,7 +2213,7 @@ if GUI:
                     vecs = [App.Vector(*p) for p in (pts[:-1] if closed else pts)]
                     plain = Part.BSplineCurve()
                     plain.interpolate(vecs, PeriodicFlag=closed)
-                    drawn = entity_edges(e, self.pts, self.rels)
+                    drawn = entity_edges(e, self.pts, self.rels, self.obj)
                     if not drawn:
                         continue
                     edge = drawn[0]
@@ -2020,14 +2359,14 @@ if GUI:
                 if model is not None:
                     o, name, edge = model
                     try:
-                        drawn = entity_edges(e, self.pts, self.rels)
+                        drawn = entity_edges(e, self.pts, self.rels, self.obj)
                         dist, pairs, _info = edge.distToShape(drawn[0]) if drawn else (1.0, [], [])
                     except Exception as _fw_err:
                         _fw_log("sketch3d.py:intersection_snap edge", _fw_err)
                         continue
                     if dist > 1e-6 * size:
                         continue
-                    make = (lambda i, o=o.Name, name=name: model_relation(self.doc, "OnEdge", i, o, name))
+                    make = (lambda i, o=o.Name, name=name: model_relation(self.obj, "OnEdge", i, o, name))
                     for a, _b in pairs:
                         p = (a.x, a.y, a.z)
                         d = self._screen_dist(p, x, y)
@@ -2045,7 +2384,7 @@ if GUI:
             """(object, edge name, edge) of the model edge under the pointer, or of the face edge within the
             snap distance of it, else None."""
             try:
-                info = self.view.getObjectInfo((int(x), int(y)))
+                info = self.seen(self.view.getObjectInfo((int(x), int(y))))
             except Exception:
                 info = None
             if not info or info.get("Object") in (None, self.obj.Name):
@@ -2056,18 +2395,18 @@ if GUI:
                 return None
             try:
                 if comp.startswith("Edge"):
-                    return o, comp, o.Shape.getElement(comp)
+                    return o, comp, self.shape_of(o).getElement(comp)
                 if comp.startswith("Face"):
                     near = self._face_edge_snap(o, comp, info, x, y)
                     if near is not None:
                         name = near.relation[2]
-                        return o, name, o.Shape.getElement(name)
+                        return o, name, self.shape_of(o).getElement(name)
             except Exception as _fw_err:
                 _fw_log("sketch3d.py:edge_under", _fw_err)
             return None
 
         def _quick_model_snap(self, qs, x, y):
-            """Option FwQuickSnaps3DModel (off by default): SolidWorks' Quick Snaps work on the model too.
+            """Option FwQuickSnaps3DModel (on by default): SolidWorks' Quick Snaps work on the model too.
             Over a model edge, Point goes to its nearer end, Midpoint to its middle, Center Point to a
             circle's or arc's centre, Nearest onto the edge. Off: a Quick Snap ignores the model (as before)."""
             if not quick_snaps_model_on() or qs not in ("Point", "Midpoint", "CenterPoint", "Nearest"):
@@ -2094,7 +2433,7 @@ if GUI:
                         d = self._screen_dist(q, x, y)
                         if best is None or d < best[0]:
                             best = (d, q, v)
-                    vn = self._vertex_name(o.Shape, best[2]) if best is not None else None
+                    vn = self._vertex_name(self.shape_of(o), best[2]) if best is not None else None
                     return Snap(best[1], relation=("AtRef", o.Name, vn), label="Coincident") if vn else None
                 # Nearest: the point of the edge closest to the view ray
                 import Part
@@ -2118,7 +2457,7 @@ if GUI:
             """SolidWorks' inferences on the model near the pointer: the corners of the face or edge under
             it, the middle of its edges, and (woken by passing over a circular edge) a circle's centre."""
             try:
-                sh = o.Shape
+                sh = self.shape_of(o)
                 if comp.startswith("Face"):
                     own = sh.getElement(comp).Edges
                 elif comp.startswith("Edge"):
@@ -2165,7 +2504,7 @@ if GUI:
 
         def model_snap(self, x, y):
             try:
-                info = self.view.getObjectInfo((int(x), int(y)))
+                info = self.seen(self.view.getObjectInfo((int(x), int(y))))
             except Exception:
                 info = None
             if not info or info.get("Object") in (None, self.obj.Name):
@@ -2178,25 +2517,34 @@ if GUI:
             if near is not None:
                 return near
             try:
+                shape = self.shape_of(o)
                 if comp.startswith("Vertex"):
-                    p = o.Shape.getElement(comp).Point
+                    p = shape.getElement(comp).Point
                     return Snap((p.x, p.y, p.z), relation=("AtRef", o.Name, comp), label="Coincident")
                 if comp.startswith("Edge"):
-                    edge = o.Shape.getElement(comp)
+                    edge = shape.getElement(comp)
                     for v in edge.Vertexes:
                         if self._screen_dist((v.Point.x, v.Point.y, v.Point.z), x, y) < self.px():
-                            name = self._vertex_name(o.Shape, v)
+                            name = self._vertex_name(shape, v)
                             if name:
                                 return Snap((v.Point.x, v.Point.y, v.Point.z), relation=("AtRef", o.Name, name),
                                             label="Coincident")
-                    return Snap((info["x"], info["y"], info["z"]), relation=("OnEdge", o.Name, comp),
-                                label="Coincident")
+                    import Part
+                    q = edge.distToShape(Part.Vertex(App.Vector(info["x"], info["y"], info["z"])))[1][0][0]
+                    return Snap((q.x, q.y, q.z), relation=("OnEdge", o.Name, comp), label="Coincident")
                 if comp.startswith("Face"):
                     on_edge = self._face_edge_snap(o, comp, info, x, y)
                     if on_edge is not None:
                         return on_edge
-                    flat = plane_of(self.doc, o.Name, comp) is not None
-                    return Snap((info["x"], info["y"], info["z"]), relation=("OnPlane" if flat else "OnSurface",
+                    pl = plane_of(self.obj, o.Name, comp)
+                    flat = pl is not None
+                    at = _seen_on(info, pl)
+                    if not flat:
+                        # the view shows a curved face as flat facets: the point is on the face itself
+                        surf = shape.getElement(comp).Surface
+                        on = surf.value(*surf.parameter(App.Vector(*at)))
+                        at = (on.x, on.y, on.z)
+                    return Snap(at, relation=("OnPlane" if flat else "OnSurface",
                                                                           o.Name, comp),
                                 label="On Plane" if flat else "On Surface")
             except Exception:
@@ -2207,7 +2555,7 @@ if GUI:
             """The pointer on a face but within the snap distance of one of its edges: On Edge there, as
             SolidWorks (the edge lights up before the face does)."""
             try:
-                sh = o.Shape
+                sh = self.shape_of(o)
                 face = sh.getElement(comp)
                 if len(face.Edges) > 200:
                     return None
@@ -2244,6 +2592,7 @@ if GUI:
         def redraw(self):
             if self.root is None:
                 return
+            self._place()
             col = colours()
             g = self.layer_geo
             g.removeAllChildren()
@@ -2408,7 +2757,7 @@ if GUI:
                 if k >= len(self.ents) or self.ents[k].kind != "S":
                     continue
                 try:
-                    edge = entity_edges(self.ents[k], self.pts, self.rels)[0]
+                    edge = entity_edges(self.ents[k], self.pts, self.rels, self.obj)[0]
                     c = edge.Curve
                     t0, t1 = edge.ParameterRange
                     samples = [t0 + (t1 - t0) * j / 48.0 for j in range(49)]
@@ -2488,7 +2837,7 @@ if GUI:
             if spline_style(e, self.rels):
                 return [self.pts[i] for i in e.points]
             try:
-                c = entity_edges(e, self.pts, self.rels)[0].Curve
+                c = entity_edges(e, self.pts, self.rels, self.obj)[0].Curve
                 return [(p.x, p.y, p.z) for p in c.getPoles()]
             except Exception:
                 return []
@@ -2512,7 +2861,7 @@ if GUI:
                 if not (k in self.inflections or k in self.min_radius):
                     continue
                 try:
-                    infl, mr = spline_marks(entity_edges(e, self.pts, self.rels)[0])
+                    infl, mr = spline_marks(entity_edges(e, self.pts, self.rels, self.obj)[0])
                 except Exception:
                     continue
                 if k in self.inflections and infl:
@@ -2552,7 +2901,7 @@ if GUI:
                 return got
             pts, ents, rels, new = got
             try:
-                c = entity_edges(e, self.pts, self.rels)[0].Curve
+                c = entity_edges(e, self.pts, self.rels, self.obj)[0].Curve
                 tv = c.tangent(c.parameter(App.Vector(*pts[new])))[0]
             except Exception:
                 return "The spline cannot be read."
@@ -2575,7 +2924,7 @@ if GUI:
             if len(e.points) > 3 and e.points[0] == e.points[-1]:
                 return "Convert to Style Spline takes an open spline."
             try:
-                edge = entity_edges(e, self.pts, self.rels)[0]
+                edge = entity_edges(e, self.pts, self.rels, self.obj)[0]
             except Exception as _fw_err:
                 _fw_log("sketch3d.py:1984", _fw_err)
                 return "The spline cannot be read."
@@ -2622,7 +2971,7 @@ if GUI:
             if e.kind != "S" or not spline_style(e, self.rels):
                 return "Pick a Style Spline."
             try:
-                edge = entity_edges(e, self.pts, self.rels)[0]
+                edge = entity_edges(e, self.pts, self.rels, self.obj)[0]
             except Exception as _fw_err:
                 _fw_log("sketch3d.py:2031", _fw_err)
                 return "The Style Spline cannot be read."
@@ -2662,7 +3011,7 @@ if GUI:
             if len(e.points) > 3 and e.points[0] == e.points[-1]:
                 return "Convert to Generic Spline takes an open spline."
             try:
-                edge = entity_edges(e, self.pts, self.rels)[0]
+                edge = entity_edges(e, self.pts, self.rels, self.obj)[0]
             except Exception as _fw_err:
                 _fw_log("sketch3d.py:2071", _fw_err)
                 return "The spline cannot be read."
@@ -2844,7 +3193,7 @@ if GUI:
                 return
             try:
                 x, y = self.cursor()
-                p = self.view.getPoint(int(x + 14 * self.ratio), int(y - 30 * self.ratio))
+                p = self.frame.inverse().multVec(self.view.getPoint(int(x + 14 * self.ratio), int(y - 30 * self.ratio)))
             except Exception:
                 return
             self._text(parent, (p.x, p.y, p.z), self.plane, col["text"], size=15)
@@ -2853,6 +3202,9 @@ if GUI:
         def next_plane(self):
             names = self.planes()
             self.plane = names[(names.index(self.plane) + 1) % len(names)] if self.plane in names else names[0]
+            c = (getattr(self, "custom_set", None) or {}).get(self.plane)
+            if c is not None:
+                self.custom = c
             self.status("Sketch plane: %s (Tab changes it)" % self.plane)
             if self.tool is not None:
                 self.tool.plane_changed()
@@ -2940,7 +3292,7 @@ if GUI:
                         return "The relation would over define the sketch: it holds already."
                     rels.append(r)
                     continue
-                refs = _refs(self.doc, rels + [r])
+                refs = _refs(self.obj, rels + [r])
                 verdict, X = S.relation_adds_freedom_loss(len(self.pts), rels, r, X, refs)
                 if verdict == "conflict":
                     return "The relation cannot be solved with the sketch's other relations."
@@ -2959,7 +3311,7 @@ if GUI:
             new = S.Relation(r.kind, r.points, [float(value)] + list(r.values[1:]), r.ref)
             rels = list(self.rels)
             rels[k] = new
-            pts, ok = solve(self.doc, self.pts, rels)
+            pts, ok = solve(self.obj, self.pts, rels)
             if not ok:
                 return "The dimension cannot be solved with the sketch's other relations."
             self.write("Dimension", pts, self.ents, rels, solve_first=False)
@@ -2969,7 +3321,7 @@ if GUI:
             """Moves several points at once ({index: target}), the relations kept (a circle's centre and
             rim together, a line's end from its Delta X/Y/Z)."""
             fixed = [S.Relation("Fix", [i], list(t)) for i, t in targets.items()]
-            pts, ok = solve(self.doc, self.pts, list(self.rels), extra=fixed)
+            pts, ok = solve(self.obj, self.pts, list(self.rels), extra=fixed)
             if not ok:
                 return "The entity cannot go there: its relations hold it."
             self.write("Move", pts, self.ents, self.rels, solve_first=False)
@@ -2980,7 +3332,7 @@ if GUI:
             spline's shape too)."""
             fixed = [S.Relation("Fix", [i], list(target))] + [
                 S.Relation("Fix", [m], list(v)) for m, v in self.proportional_targets({i}, {i: tuple(target)}).items()]
-            pts, ok = solve(self.doc, self.pts, [r for r in self.rels], extra=fixed)
+            pts, ok = solve(self.obj, self.pts, [r for r in self.rels], extra=fixed)
             if not ok:
                 return "The point cannot go there: its relations hold it."
             self.write("Move Point", pts, self.ents, self.rels, solve_first=False)
@@ -2991,7 +3343,7 @@ if GUI:
             # between virtual sharps: the line itself is shorter by what the fillets cut back
             cut = measured_length(self.pts, self.ents, e) - _len(_sub(self.pts[b], self.pts[a]))
             extra = [S.Relation("Distance", [a, b], [max(1e-6, float(value) - cut)])]
-            pts, ok = solve(self.doc, self.pts, self.rels, extra=extra)
+            pts, ok = solve(self.obj, self.pts, self.rels, extra=extra)
             if not ok:
                 return "The line cannot take that length with its relations."
             self.write("Line Length", pts, self.ents, self.rels, solve_first=False)
@@ -3000,7 +3352,7 @@ if GUI:
         def set_radius(self, e, value):
             c, a = self.ents[e].points[:2]
             extra = [S.Relation("Radius", [c, a], [float(value)])]
-            pts, ok = solve(self.doc, self.pts, self.rels, extra=extra)
+            pts, ok = solve(self.obj, self.pts, self.rels, extra=extra)
             if not ok:
                 return "The arc cannot take that radius with its relations."
             self.write("Radius", pts, self.ents, self.rels, solve_first=False)
@@ -3144,7 +3496,7 @@ if GUI:
                         and k != self.fresh_spline:
                     continue
                 try:
-                    curve = entity_edges(e, self.pts, self.rels)[0].Curve
+                    curve = entity_edges(e, self.pts, self.rels, self.obj)[0].Curve
                 except Exception:
                     continue
                 own = spline_handles(e, self.rels)
@@ -3281,7 +3633,7 @@ if GUI:
             if pos in own:
                 d, w, w2 = own[pos]
             else:
-                c = entity_edges(e, self.pts, self.rels)[0].Curve
+                c = entity_edges(e, self.pts, self.rels, self.obj)[0].Curve
                 t = c.tangent(c.LastParameter if last else c.FirstParameter)[0]
                 d, w, w2 = (t.x, t.y, t.z), 1.0, 1.0
             self.set_handle(k, pos, _mul(_unit(d), -1.0), w, name="Flip Endpoint Tangent", back=w2)
@@ -3327,7 +3679,8 @@ if GUI:
                 lu, lw = _len(u), _len(w)
                 if lu < 1e-12 or lw < 1e-12:
                     continue
-                rot = App.Rotation(App.Vector(*u), App.Vector(*w))
+                from . import leastturn
+                rot = leastturn.onto(App.Vector(*u), App.Vector(*w))
                 k = lw / lu
                 for i in e.points[1:-1]:
                     v = rot.multVec(App.Vector(*_sub(self.pts[i], pa))) * k
@@ -3394,14 +3747,14 @@ if GUI:
             extra = [S.Relation("Fix", [m], list(v)) for m, v in zip(d["moving"], targets)]
             extra += [S.Relation("Fix", [m], list(v)) for m, v in self.proportional_targets(
                 set(d["moving"]), dict(zip(d["moving"], targets))).items()]
-            pts, ok = solve(self.doc, d["pts"], self.rels, extra=extra)
+            pts, ok = solve(self.obj, d["pts"], self.rels, extra=extra)
             if not ok:
                 # the relations do not let it go there: put it there and let the relations pull it back
                 # the least they can (it slides along what it may still do, as in SolidWorks)
                 start = list(d["pts"])
                 for m, v in zip(d["moving"], targets):
                     start[m] = v
-                pts, ok = solve(self.doc, start, self.rels)
+                pts, ok = solve(self.obj, start, self.rels)
             if ok:
                 self.pts = pts
                 d["moved"] = True
@@ -3518,6 +3871,9 @@ if GUI:
                     if grab is not None:
                         # the just-drawn spline's handle while the Spline tool waits: drag it (SolidWorks)
                         self._press = {"at": gp, "dragged": False, "item": ("H", grab)}
+                        return True
+                    if self.tool is not None and t == QtCore.QEvent.MouseButtonPress \
+                            and event.modifiers() & QtCore.Qt.ControlModifier and self.ctrl_plane(x, y):
                         return True
                     if self.tool is not None:
                         self._press = {"at": gp, "dragged": False, "item": None}
@@ -3721,7 +4077,7 @@ if GUI:
             if e.kind != "S":
                 return "Pick a spline."
             try:
-                curve = entity_edges(e, self.pts, self.rels)[0].Curve
+                curve = entity_edges(e, self.pts, self.rels, self.obj)[0].Curve
             except Exception:
                 return "The spline cannot be read."
             tq = curve.parameter(App.Vector(*q))
@@ -3746,7 +4102,7 @@ if GUI:
                 rels.append(r)
             on = spline_surface(e, self.rels)
             if on is not None:
-                rels.append(model_relation(self.doc, "OnSurface", new, on[0], on[1]))
+                rels.append(model_relation(self.obj, "OnSurface", new, on[0], on[1]))
             return pts, ents, rels, new
 
         def segment_spline(self, k, count, mode="points"):
@@ -3756,7 +4112,7 @@ if GUI:
             if len(e.points) > 3 and e.points[0] == e.points[-1]:
                 return "Segment takes an open spline."
             try:
-                edge = entity_edges(e, self.pts, self.rels)[0]
+                edge = entity_edges(e, self.pts, self.rels, self.obj)[0]
             except Exception:
                 return "The spline cannot be read."
             L = edge.Length
@@ -3915,7 +4271,7 @@ if GUI:
             block.setEnabled(False)       # SolidWorks makes blocks from 2D sketch entities only
             block.setToolTip("Make Block: blocks are made in 2D sketches")
             block.setStatusTip("Makes a new block")
-            icon_action(bar, "zoom-selection", "Zoom to Selection", lambda: Gui.runCommand("Std_ViewFitSelection"))
+            icon_action(bar, "zoom-selection", "Zoom to Selection", viewpixel.fit_selection)
             icon_action(bar, "Sketcher_SwitchVirtualSpace", "Replace Entity", lambda: start_tool("replace"))
             if rcextras is not None:
                 num = icon_action(bar, rcextras._icon(rcextras.T_NUMERIC, "SKETCH_NUMERIC_INPUT"), rcextras.T_NUMERIC,
@@ -3947,10 +4303,11 @@ if GUI:
                 sel.addAction("Select All").triggered.connect(self.select_all)
             zoom = sub_item("ZoomPanRotate", "Zoom/Pan/Rotate")
             if zoom is not None:
+                fits = {"Std_ViewFitAll": viewpixel.fit_active, "Std_ViewFitSelection": viewpixel.fit_selection}
                 for text, cmd in (("Zoom to Fit", "Std_ViewFitAll"), ("Zoom to Area", "Std_ViewBoxZoom"),
                                   ("Zoom In", "Std_ViewZoomIn"), ("Zoom Out", "Std_ViewZoomOut"),
                                   ("Zoom to Selection", "Std_ViewFitSelection")):
-                    zoom.addAction(text).triggered.connect(lambda checked=False, c=cmd: Gui.runCommand(c))
+                    zoom.addAction(text).triggered.connect(lambda checked=False, c=cmd: fits[c]() if c in fits else Gui.runCommand(c))
             if full:
                 views = sub_item("SetCurrentViewAs", "Set Current View As...")
                 if views is not None:
@@ -4134,7 +4491,7 @@ if GUI:
             block = icon_action(bar, _row_icon("MakeBlock", "Make Block"), "Make Block", lambda: None,
                                 "Makes a new block")
             block.setEnabled(False)       # SolidWorks makes blocks from 2D sketch entities only
-            icon_action(bar, "zoom-selection", "Zoom to Selection", lambda: Gui.runCommand("Std_ViewFitSelection"))
+            icon_action(bar, "zoom-selection", "Zoom to Selection", viewpixel.fit_selection)
             icon_action(bar, "Sketcher_SwitchVirtualSpace", "Replace Entity", lambda: start_tool("replace"))
             icon_action(bar, "Constraint_Dimension", "Smart Dimension", lambda: start_tool("dimension"))
             icon_action(bar, "Sketcher_LeaveSketch", "Exit Sketch", exit_sketch)
@@ -4481,7 +4838,8 @@ def align_view_to_line(s):
     x = _unit(_sub(b, a))
     try:
         view = Gui.ActiveDocument.ActiveView
-        d = view.getViewDirection()
+        turn = _where(s.obj)[1].Rotation
+        d = turn.inverted().multVec(view.getViewDirection())
         d = (d.x, d.y, d.z)
     except Exception as _fw_err:
         _fw_log("sketch3d.py:3860", _fw_err)
@@ -4492,8 +4850,8 @@ def align_view_to_line(s):
     back = _unit(_mul(n, -1.0))               # the camera's z: towards the viewer
     y = _cross(back, x)
     rot = App.Rotation(App.Vector(*x), App.Vector(*y), App.Vector(*back), "ZXY")
-    view.setCameraOrientation(rot)
-    view.fitAll()
+    view.setCameraOrientation(turn.multiply(rot))
+    viewpixel.fit(view)
     s.status("Align Sketch: the view runs along the picked line.")
     return True
 
@@ -4837,37 +5195,83 @@ def _crossings(s, k, tol):
 LINE_OWN = ("PlaneH", "PlaneV", "AlongDirH", "AlongDirV", "PlaneNormal", "PlaneParallel", "ParallelYZ", "ParallelZX")
 
 
-def _line_pair_relations(rels, a, b, pieces):
-    """The relations of line (a b) carried onto the pieces left after a trim (Along X/Y/Z on each,
-    Parallel, Perpendicular, Equal, Angle and Coincident on the first); its length dimension goes."""
+def _line_pair_relations(rels, a, b, pieces, whole=False):
+    """The relations of line (a b) carried onto the pieces of it a tool leaves (Along X/Y/Z on each; Parallel,
+    Perpendicular, Angle, Coincident and the distance of a point to it on the first, Tangent on the one that has the
+    touching end), each the same way round as before. Its Equal goes. Its length and a Midpoint of it go too, unless
+    the pieces still reach from a to b together (whole: Split, Segment, Jog Line)."""
     out = []
-    first = pieces[0] if pieces else None
+
+    def is_line(q):
+        return {q[0], q[1]} == {a, b}
+
+    def moved(q, near=()):
+        """The pair q of the line on the piece that has one of the points near, else on the first."""
+        piece = next((x for x in pieces if set(x) & set(near)), pieces[0])
+        return list(piece) if q[0] == a else [piece[1], piece[0]]
     for r in rels:
-        p = r.points
-        if r.kind in S.ALONG + LINE_OWN and set(p[:2]) == {a, b}:
-            out += [S.Relation(r.kind, list(x) + p[2:], r.values, r.ref) for x in pieces]
+        p = list(r.points)
+        if r.kind in S.ALONG + LINE_OWN and is_line(p):
+            out += [S.Relation(r.kind, (list(x) if p[0] == a else [x[1], x[0]]) + p[2:], r.values, r.ref) for x in pieces]
             continue
-        if r.kind in ("Tangent", "SplineTangent") and {p[2], p[3]} == {a, b}:
-            if first is None:
-                continue
-            r = S.Relation(r.kind, p[:2] + list(first), r.values)
-        elif r.kind in S.TWO_LINE + ("Angle", "Collinear"):
-            if {p[0], p[1]} == {a, b}:
-                if first is None:
-                    continue
-                r = S.Relation(r.kind, list(first) + p[2:], r.values, r.ref)
-            elif {p[2], p[3]} == {a, b}:
-                if first is None:
-                    continue
-                r = S.Relation(r.kind, p[:2] + list(first), r.values, r.ref)
-        elif r.kind == "OnLine" and {p[1], p[2]} == {a, b}:
-            if first is None:
-                continue
-            r = S.Relation("OnLine", [p[0]] + list(first))
-        elif (r.kind == "Distance" and set(p) == {a, b}) or (r.kind == "Midpoint" and {p[1], p[2]} == {a, b}):
+        if r.kind == "Equal" and (is_line(p) or is_line(p[2:])):
             continue
+        if (r.kind == "Distance" and is_line(p)) or (r.kind == "Midpoint" and is_line(p[1:])):
+            if whole:
+                out.append(r)
+            continue
+        at = None
+        if r.kind in ("Tangent", "SplineTangent") and is_line(p[2:]):
+            at, near = 2, p[:2]
+        elif r.kind in S.TWO_LINE + ("Angle", "Collinear", "PlaneAngle") and is_line(p):
+            at, near = 0, ()
+        elif r.kind in S.TWO_LINE + ("Angle", "Collinear") and is_line(p[2:]):
+            at, near = 2, ()
+        elif r.kind in ("OnLine", "LineDistance") and is_line(p[1:]):
+            at, near = 1, ()
+        if at is not None:
+            if not pieces:
+                continue
+            p[at:at + 2] = moved(p[at:at + 2], near)
+            r = S.Relation(r.kind, p, r.values, r.ref)
         out.append(r)
     return out
+
+
+def loses_whole(rels, lines):
+    """A Midpoint on, or an Equal of, one of the lines (pairs of points): cutting the line deletes it, and 2D's Trim,
+    Sketch Fillet and Sketch Chamfer ask first."""
+    pairs = [set(x) for x in lines]
+    return any((r.kind == "Equal" and (set(r.points[:2]) in pairs or set(r.points[2:4]) in pairs))
+               or (r.kind == "Midpoint" and set(r.points[1:3]) in pairs) for r in rels)
+
+
+def _rim_moved(rels, c, old, new):
+    """The relations that name the circle or arc round c by its rim point old, naming it by its rim point new."""
+    where = {"Tangent": (0,), "TangentArcs": (0, 2), "Coradial": (0, 2), "OnArc": (0,), "SplineTangentArc": (2,)}
+    out = []
+    for r in rels:
+        p = list(r.points)
+        for k in where.get(r.kind, ()):
+            if p[k] == c and p[k + 1] == old:
+                p[k + 1] = new
+        out.append(S.Relation(r.kind, p, r.values, r.ref) if p != list(r.points) else r)
+    return out
+
+
+def _settled(s, pts, ents, rels, new=()):
+    """compact(pts, ents, rels + new) without the relations that do not hold any more where the tool put things (kept, they
+    would pull the sketch out of shape), and without those of new that say nothing the others do not say."""
+    X = S.flat(pts)
+    refs = _refs(s.obj, rels)
+    was = _refs(s.obj, s.rels)
+    # a sketch that was not solved before keeps its relations: only the tool's own doing counts
+    if S.nearly(len(s.pts), s.rels, was, s.pts):
+        off = S.broken(len(pts), rels, refs, pts)
+        rels = [r for i, r in enumerate(rels) if i not in off or r.kind in S.INTERNAL]
+    if new:
+        rels = rels + S.telling(len(pts), rels, new, X, _refs(s.obj, rels))
+    return S.compact(pts, ents, rels)
 
 
 def trim_entity(s, k, x, y, keep=False):
@@ -4902,7 +5306,7 @@ def trim_entity(s, k, x, y, keep=False):
         _, tc = s._seg_dist(pts[a], pts[b], x, y)
         lo = [c for c in cuts if c[0] < tc]
         hi = [c for c in cuts if c[0] > tc]
-        pieces = []
+        pieces, extra = [], []
         ia = point(lo[-1][1], lo[-1][2]) if lo else None
         ib = point(hi[0][1], hi[0][2]) if hi else None
         if ia is not None:
@@ -4912,9 +5316,21 @@ def trim_entity(s, k, x, y, keep=False):
         for p, q in pieces:
             ents.append(S.Entity("L", [p, q], e.construction))
         if keep:
-            ents.append(S.Entity("L", [ia if ia is not None else a, ib if ib is not None else b], True))
+            gone = (ia if ia is not None else a, ib if ib is not None else b)
+            ents.append(S.Entity("L", list(gone), True))
+            extra = [S.Relation("Collinear", list(pieces[0]) + list(gone))]
         rels = _line_pair_relations(rels, a, b, pieces)
-        return S.compact(pts, ents, rels)
+        if len(pieces) == 2:
+            extra.insert(0, S.Relation("Collinear", list(pieces[0]) + list(pieces[1])))    # as Trim in a 2D sketch
+        # two parallel lines keep their distance: it goes to the cut line's new end when it was measured from the old one
+        left = {p for x in ents for p in x.points}
+        for i, r in enumerate(rels):
+            q = r.points
+            if r.kind == "LineDistance" and q[0] in (a, b) and q[0] not in left and \
+                    _len(_cross(_unit(_sub(pts[b], pts[a])), _unit(_sub(pts[q[2]], pts[q[1]])))) < 1e-9:
+                rels[i] = S.Relation(r.kind, [ia if q[0] == b and ia is not None else ib if q[0] == a and ib is not None
+                                              else pieces[0][0]] + q[1:], r.values)
+        return _settled(s, pts, ents, rels, extra)
     rd = _round_of(e, pts, rels)
     n = rd[4]
     line = s.polyline(e)
@@ -4956,22 +5372,58 @@ def trim_entity(s, k, x, y, keep=False):
         r0 = old_radius[0]
         value = r0.values[0] / 2.0 if r0.kind == "Diameter" else r0.values[0]
         rels.append(S.Relation("Radius", [c, arcs[0][0]], [value]))
-    return S.compact(pts, ents, rels)
+    extra = []
+    if arcs and e.points[1] not in arcs[0]:
+        rels = _rim_moved(rels, c, e.points[1], arcs[0][0])
+    if len(arcs) == 2:
+        extra.append(S.Relation("Coradial", [c, arcs[0][0], c, arcs[1][0]]))
+    return _settled(s, pts, ents, rels, extra)
+
+
+def _along_curve(edge):
+    """(parts, points): points along an edge that is no line, circle or arc, from its first corner to its last, as many
+    (8 to 24) as a spline through them takes to lie on it; parts say where each is, 0 to 1 between its parameters."""
+    import Part
+    first, span = edge.FirstParameter, edge.LastParameter - edge.FirstParameter
+    back = len(edge.Vertexes) > 1 and (edge.valueAt(first) - edge.Vertexes[0].Point).Length > \
+        (edge.valueAt(first + span) - edge.Vertexes[0].Point).Length
+    close = max(0.01, 2e-4 * edge.Length)
+    for n in (7, 11, 15, 23):
+        parts = [k / float(n) for k in range(n + 1)]
+        if back:
+            parts.reverse()
+        points = [edge.valueAt(first + span * k) for k in parts]
+        if n == 23:
+            break
+        try:
+            idx = list(range(n)) + [0 if edge.isClosed() else n]
+            line = entity_edges(S.Entity("S", idx), [(p.x, p.y, p.z) for p in points], [])[0]
+            if max(edge.distToShape(Part.Vertex(line.valueAt(line.FirstParameter + (
+                    line.LastParameter - line.FirstParameter) * (k + 0.5) / (2 * n))))[0] for k in range(2 * n)) < close:
+                break
+        except Exception as _fw_err:
+            _fw_log("sketch3d.py:along curve", _fw_err)
+    return parts, points
 
 
 def convert_edges(s, picks, construction=False):
     """(points, entities, relations) with the model edges picked (a face: its edges) as 3D sketch
     entities: lines, circles, arcs (ends Coincident with the model's corners, the centre with the
     edge's centre) and splines through points On Edge."""
-    doc = s.doc
+    doc, shapes = s.doc, {}
     pts, ents, rels = list(s.pts), list(s.ents), list(s.rels)
     corners = {}
     for i, r in enumerate(rels):
         if r.kind == "AtRef" and r.ref:
             corners[tuple(r.ref)] = r.points[0]
 
+    def shape_of(o):
+        if o.Name not in shapes:
+            shapes[o.Name] = s.shape_of(o)
+        return shapes[o.Name]
+
     def corner(o, v):
-        name = s._vertex_name(o.Shape, v)
+        name = s._vertex_name(shape_of(o), v)
         key = (o.Name, name)
         if name and key in corners:
             return corners[key]
@@ -4987,12 +5439,12 @@ def convert_edges(s, picks, construction=False):
         if o is None or not hasattr(o, "Shape"):
             continue
         try:
-            el = o.Shape.getElement(sub)
+            el = shape_of(o).getElement(sub)
         except Exception:
             continue
         if sub.startswith("Face"):
             for fe in el.Edges:
-                idx = next((i for i, x in enumerate(o.Shape.Edges) if x.isSame(fe)), None)
+                idx = next((i for i, x in enumerate(shape_of(o).Edges) if x.isSame(fe)), None)
                 if idx is not None:
                     edges.append((o, "Edge%d" % (idx + 1)))
         else:
@@ -5002,7 +5454,7 @@ def convert_edges(s, picks, construction=False):
         if (o.Name, ename) in seen:
             continue
         seen.add((o.Name, ename))
-        edge = o.Shape.getElement(ename)
+        edge = shape_of(o).getElement(ename)
         curve = edge.Curve
         kind = type(curve).__name__
         if kind in ("Line", "LineSegment"):
@@ -5025,12 +5477,14 @@ def convert_edges(s, picks, construction=False):
                 ents.append(S.Entity("A", [ci, a, b], construction))
                 rels.append(S.Relation("ArcPlane", [ci, a, b], list(n)))
         else:
-            through = edge.discretize(Number=8)
+            at, through = _along_curve(edge)
             idx = [corner(o, edge.Vertexes[0])]
-            for p in through[1:-1]:
+            for k, p in enumerate(through[1:-1], 1):
+                # each point at its own part of the edge: only on the edge, they would slide together when the part
+                # changes and the spline would swing out between them
                 pts.append((p.x, p.y, p.z))
                 idx.append(len(pts) - 1)
-                rels.append(model_relation(doc, "OnEdge", idx[-1], o.Name, ename))
+                rels.append(S.Relation("AtRef", [idx[-1]], list(pts[-1]), (o.Name, "%s#P%.9g" % (ename, at[k]))))
             idx.append(idx[0] if edge.isClosed() else corner(o, edge.Vertexes[-1]))
             ents.append(S.Entity("S", idx, construction))
     if not seen:
@@ -5091,7 +5545,7 @@ def free_edges(s, edges, construction=False, on=None):
         i = len(pts) - 1
         spots[key] = i
         if on is not None and linked:
-            rels.append(model_relation(s.doc, "OnSurface", i, on[0], on[1]))
+            rels.append(model_relation(s.obj, "OnSurface", i, on[0], on[1]))
         return i
     added = 0
     for edge in edges:
@@ -5124,7 +5578,7 @@ def free_edges(s, edges, construction=False, on=None):
                 pts.append((p.x, p.y, p.z))
                 idx.append(len(pts) - 1)
                 if on is not None:
-                    rels.append(model_relation(s.doc, "OnSurface", idx[-1], on[0], on[1]))
+                    rels.append(model_relation(s.obj, "OnSurface", idx[-1], on[0], on[1]))
             idx.append(idx[0] if edge.isClosed() else point(through[-1]))
             ents.append(S.Entity("S", idx, construction))
         added += 1
@@ -5185,19 +5639,19 @@ def equation_curve(s, exprs, t1, t2, construction=False, locks=(True, True)):
     return pts, ents, rels
 
 
-def pick_shape(doc, name, sub, size=1000.0):
+def pick_shape(where, name, sub, size=1000.0):
     """The model shape a pick stands for in Intersection Curve: a face, a datum plane (a big square on
     it), else the whole body."""
     import Part
-    o = doc.getObject(name)
+    o = _where(where)[0].getObject(name)
     if o is None:
         return None
     if sub and sub.startswith("Face"):
         try:
-            return o.Shape.getElement(sub)
+            return model_shape(where, o).getElement(sub)
         except Exception:
             return None
-    pl = plane_of(doc, name, sub if sub and sub != "-" else "")
+    pl = plane_of(where, name, sub if sub and sub != "-" else "")
     if pl is not None and (not hasattr(o, "Shape") or o.Shape.isNull() or not o.Shape.Solids):
         base, n = pl
         n = _unit(n)
@@ -5207,13 +5661,13 @@ def pick_shape(doc, name, sub, size=1000.0):
         corner = _sub(base, _add(_mul(u, size / 2), _mul(v, size / 2)))
         return Part.makePlane(size, size, App.Vector(*corner), App.Vector(*n), App.Vector(*u))
     if hasattr(o, "Shape") and not o.Shape.isNull():
-        return o.Shape
+        return model_shape(where, o)
     return None
 
 
-def intersection_edges(doc, picks):
+def intersection_edges(where, picks):
     """The edges where the picked faces, planes and bodies meet (each pair), SolidWorks' Intersection Curve."""
-    shapes = [x for x in (pick_shape(doc, n, sub) for n, sub in picks) if x is not None]
+    shapes = [x for x in (pick_shape(where, n, sub) for n, sub in picks) if x is not None]
     out = []
     for i in range(len(shapes)):
         for j in range(i + 1, len(shapes)):
@@ -5256,7 +5710,7 @@ def mirror_entities(s, items, about, copy=True):
     """(points, entities, relations) with the entities mirrored about a model plane: each new point
     Symmetric to its original (a point on the plane is its own mirror). copy False: the originals go."""
     name, element = about
-    pl = plane_of(s.doc, name, element)
+    pl = plane_of(s.obj, name, element)
     if pl is None:
         return None
     base, n = pl
@@ -5297,8 +5751,20 @@ def mirror_entities(s, items, about, copy=True):
         keep_e = [x for i, x in enumerate(ents) if i not in drop]
         owned = {tuple(x.points[:2] + ([x.points[2]] if x.kind == "A" else [x.points[1]]))
                  for x in keep_e if x.kind in ("C", "A")}
+        # what the moved entities say of one another still holds for their images (a relation that does not, like Along X
+        # after a mirror about a slanted plane, goes in _settled)
+        there, more = {(r.kind, tuple(r.points)) for r in rels}, []
+        for r in s.rels:
+            if r.kind in S.INTERNAL + S.SPLINE_OWN + S.MODEL + ("Fix",) or not all(p in image for p in r.points):
+                continue
+            q = [image[p] for p in r.points]
+            v = list(reflect(r.values[:3])) + list(r.values[3:]) if r.kind in ("OnArc", "Tangent", "ArcMidpoint",
+                                                                              "SplineTangentArc") else r.values
+            if (r.kind, tuple(q)) not in there:
+                more.append(S.Relation(r.kind, q, v))
         rels = [r for r in rels if r.kind not in S.INTERNAL or tuple(r.points) in owned]
-        return S.compact(pts, keep_e, rels)
+        off = S.broken(len(pts), more, {}, pts)
+        return _settled(s, pts, keep_e, rels, [r for i, r in enumerate(more) if i not in off])
     return pts, ents, rels
 
 # =================================================================== sketch fillet, move, sketch plane
@@ -5408,6 +5874,27 @@ def measured_length(pts, ents, e):
     return _len(_sub(sharp_end(pts, ents, e, b), sharp_end(pts, ents, e, a)))
 
 
+def _cut_corner(ents, rels, p, far, ends, keep):
+    """The relations after the two lines from the points far were cut back from their corner p to ends. What a line says
+    goes with the cut line; its Equal and its Midpoint go (Sketch Fillet and Chamfer ask first). Anything else at the
+    corner, a size above all, needs the corner itself: with keep it stays as a construction point on both lines (Keep
+    constrained corners: SolidWorks' virtual sharp), added to ents."""
+    lines = [{f, p} for f in far]
+
+    def whole(r):
+        return (r.kind == "Equal" and (set(r.points[:2]) in lines or set(r.points[2:4]) in lines)
+                or r.kind == "Midpoint" and set(r.points[1:3]) in lines)
+    rels = [r for r in rels if not whole(r)]
+    cut = rels
+    for f, t in zip(far, ends):
+        cut = _line_pair_relations(cut, f, p, [(f, t)])
+    if keep and (len(cut) < len(rels) or any(p in r.points for r in cut)):
+        ents.append(S.Entity("P", [p], True))
+        sizes = [r for r in rels if r.kind == "Distance" and set(r.points) in lines]
+        cut = cut + sizes + [S.Relation("OnLine", [p, f, t]) for f, t in zip(far, ends)]
+    return cut
+
+
 def fillet_corners(s, corners, radius, keep=True, each=False):
     """((points, entities, relations), corners that failed) after SolidWorks' Sketch Fillet in space:
     each corner's two lines are cut back and joined by a tangent arc (Tangent to each line). The first arc gets the Radius dimension and the others Equal to it,
@@ -5415,7 +5902,6 @@ def fillet_corners(s, corners, radius, keep=True, each=False):
     on both lines (Keep constrained corners: SolidWorks' virtual sharp)."""
     pts, ents, rels = list(s.pts), list(s.ents), list(s.rels)
     failed, first = [], None
-    carried = S.ALONG + S.TWO_LINE + ("Angle",)
     for p in corners:
         got = fillet_geometry(pts, ents, p, radius)
         if got is None:
@@ -5427,17 +5913,7 @@ def fillet_corners(s, corners, radius, keep=True, each=False):
         for k, t in zip(lines, (i1, i2)):
             e = ents[k]
             ents[k] = S.Entity("L", [t if q == p else q for q in e.points], e.construction)
-        # a corner held by a relation or a dimension (a line's own Along/Parallel/Angle, or another
-        # point On Line of it, go with the cut-back line)
-        constrained = any(p in r.points and r.kind not in carried + ("Tangent",)
-                          and not (r.kind == "OnLine" and r.points[0] != p)
-                          for r in rels)
-        if keep and constrained:
-            ents.append(S.Entity("P", [p], True))
-            rels += [S.Relation("OnLine", [p, far[0], i1]), S.Relation("OnLine", [p, far[1], i2])]
-        else:
-            for f, t in zip(far, (i1, i2)):
-                rels = _line_pair_relations(rels, f, p, [(f, t)])
+        rels = _cut_corner(ents, rels, p, far, (i1, i2), keep)
         ents.append(S.Entity("A", [c, i1, i2]))
         rels += [S.Relation("ArcPlane", [c, i1, i2], list(n)),
                  S.Relation("Tangent", [c, i1, far[0], i1], list(n)),
@@ -5447,7 +5923,7 @@ def fillet_corners(s, corners, radius, keep=True, each=False):
             first = first or (c, i1)
         else:
             rels.append(S.Relation("Equal", [first[0], first[1], c, i1]))
-    return S.compact(pts, ents, rels), failed
+    return _settled(s, pts, ents, rels), failed
 
 
 def chamfer_geometry(pts, ents, p, d1, d2=None, angle=None):
@@ -5480,13 +5956,21 @@ def chamfer_geometry(pts, ents, p, d1, d2=None, angle=None):
     return _add(P, _mul(u, d1)), _add(P, _mul(w, d2)), tuple(lines), tuple(far)
 
 
+def _may_cut(s, corners, failed, text):
+    """Sketch Fillet's and Chamfer's question when a line they cut has a Midpoint or Equal; True to go on."""
+    lines = [s.ents[k].points for p in corners if p not in failed for k in corner_lines(s.ents, p) or ()]
+    if not loses_whole(s.rels, lines):
+        return True
+    from . import sketchfillet
+    return sketchfillet.ask_losing(text)
+
+
 def chamfer_corners(s, corners, d1, d2=None, angle=None):
     """((points, entities, relations), corners that failed) after SolidWorks' Sketch Chamfer in space: each
     corner's two lines are cut back and joined by a line. A corner held by relations or dimensions stays as a
     construction point on both lines (SolidWorks' virtual sharp)."""
     pts, ents, rels = list(s.pts), list(s.ents), list(s.rels)
     failed = []
-    carried = S.ALONG + S.TWO_LINE + ("Angle",)
     for p in corners:
         got = chamfer_geometry(pts, ents, p, d1, d2, angle)
         if got is None:
@@ -5498,16 +5982,9 @@ def chamfer_corners(s, corners, d1, d2=None, angle=None):
         for k, i in zip(lines, (i1, i2)):
             e = ents[k]
             ents[k] = S.Entity("L", [i if q == p else q for q in e.points], e.construction)
-        constrained = any(p in r.points and r.kind not in carried
-                          and not (r.kind == "OnLine" and r.points[0] != p) for r in rels)
-        if constrained:
-            ents.append(S.Entity("P", [p], True))
-            rels += [S.Relation("OnLine", [p, far[0], i1]), S.Relation("OnLine", [p, far[1], i2])]
-        else:
-            for f, i in zip(far, (i1, i2)):
-                rels = _line_pair_relations(rels, f, p, [(f, i)])
+        rels = _cut_corner(ents, rels, p, far, (i1, i2), True)
         ents.append(S.Entity("L", [i1, i2], ents[lines[0]].construction))
-    return S.compact(pts, ents, rels), failed
+    return _settled(s, pts, ents, rels), failed
 
 
 def _ray_hits(s, k, start, d, tol):
@@ -5622,11 +6099,17 @@ def extend_entity(s, k, end):
         rels = [r for r in rels if not (r.kind in ("Fix", "Coincident", "AtRef", "OnLine", "OnArc") and
                                         r.points and r.points[0] == p)]
     if e.kind == "L":
-        rels = [r for r in rels if not (r.kind == "Distance" and set(r.points) == set(e.points))]
+        if shared:
+            q = e.points[1] if e.points[0] == p else e.points[0]
+            rels = _line_pair_relations(rels, q, p, [(q, i)])
+        else:
+            rels = [r for r in rels if not (r.kind == "Distance" and set(r.points) == set(e.points))]
+    elif shared and p == e.points[1]:
+        rels = _rim_moved(rels, e.points[0], p, i)
+        rels = [S.Relation(r.kind, [e.points[0], i], r.values) if r.kind == "Radius" and r.points == [e.points[0], p]
+                else r for r in rels]
     r = make(i)
-    if r is not None:
-        rels.append(r)
-    return S.compact(pts, ents, rels)
+    return _settled(s, pts, ents, rels, [r] if r is not None else ())
 
 
 def split_entity(s, k, q, second=None):
@@ -5647,9 +6130,8 @@ def split_entity(s, k, q, second=None):
         del ents[k]
         pieces = [(a, m), (m, b)]
         ents += [S.Entity("L", list(x), e.construction) for x in pieces]
-        rels = _line_pair_relations(rels, a, b, pieces)
-        rels.append(S.Relation("Collinear", [a, m, m, b]))
-        return S.compact(pts, ents, rels)
+        rels = _line_pair_relations(rels, a, b, pieces, whole=True)
+        return _settled(s, pts, ents, rels, [S.Relation("Collinear", [a, m, m, b])])
     if e.kind in ("A", "C"):
         rd = _round_of(e, pts, rels)
         c = e.points[0]
@@ -5677,6 +6159,7 @@ def split_entity(s, k, q, second=None):
         owned = e.points[:2]
         old_radius = [r for r in rels if r.kind in ("Diameter", "Radius") and r.points == e.points[:2]]
         rels = [r for r in rels if not (r.kind == "ArcPlane" and r.points[:2] == owned) and r not in old_radius]
+        rels = _rim_moved(rels, c, e.points[1], m1)
         del ents[k]
         ents += [S.Entity("A", [c, m1, m2], e.construction), S.Entity("A", [c, m2, m1], e.construction)]
         rels += [S.Relation("ArcPlane", [c, m1, m2], n), S.Relation("ArcPlane", [c, m2, m1], n)]
@@ -5716,12 +6199,10 @@ def segment_entity(s, k, count, mode="points"):
         pieces = list(zip(chain[:-1], chain[1:]))
         del ents[k]
         ents += [S.Entity("L", list(x), e.construction) for x in pieces]
-        rels = _line_pair_relations(rels, a, b, pieces)
-        for x, y in zip(pieces[:-1], pieces[1:]):
-            rels.append(S.Relation("Collinear", list(x) + list(y)))
-        for y in pieces[1:]:
-            rels.append(S.Relation("Equal", list(pieces[0]) + list(y)))
-        return S.compact(pts, ents, rels)
+        rels = _line_pair_relations(rels, a, b, pieces, whole=True)
+        extra = [S.Relation("Collinear", list(x) + list(y)) for x, y in zip(pieces[:-1], pieces[1:])]
+        extra += [S.Relation("Equal", list(pieces[0]) + list(y)) for y in pieces[1:]]
+        return _settled(s, pts, ents, rels, extra)
     if e.kind in ("A", "C"):
         rd = _round_of(e, pts, rels)
         c, n = e.points[0], list(rd[4])
@@ -5887,10 +6368,10 @@ def jog_line(s, k, at, width, depth, flip=False, normal=(0.0, 0.0, 1.0)):
     del ents[k]
     sides = [(a, i1), (i1, i2), (i2, i3), (i3, i4), (i4, b)]
     ents += [S.Entity("L", list(x), e.construction) for x in sides]
-    rels = _line_pair_relations(rels, a, b, [(a, i1), (i4, b)])
-    rels += [S.Relation("Collinear", [a, i1, i4, b]), S.Relation("Perpendicular", [a, i1, i1, i2]),
-             S.Relation("Perpendicular", [a, i1, i3, i4]), S.Relation("Parallel", [a, i1, i2, i3])]
-    return S.compact(pts, ents, rels)
+    rels = _line_pair_relations(rels, a, b, [(a, i1), (i4, b)], whole=True)
+    return _settled(s, pts, ents, rels, [
+        S.Relation("Collinear", [a, i1, i4, b]), S.Relation("Perpendicular", [a, i1, i1, i2]),
+        S.Relation("Perpendicular", [a, i1, i3, i4]), S.Relation("Parallel", [a, i1, i2, i3])])
 
 
 def repair_sketch(s, gap=None):
@@ -6162,7 +6643,7 @@ def simplify_points(s, k, tolerance):
     """SolidWorks' Simplify Spline: the fewest through points (ends kept) whose spline stays within the
     tolerance of spline k."""
     e = s.ents[k]
-    edge = entity_edges(e, s.pts, s.rels)[0]
+    edge = entity_edges(e, s.pts, s.rels, s.obj)[0]
     samples = [tuple(v) for v in edge.discretize(Number=120)]
     closed = len(e.points) > 3 and e.points[0] == e.points[-1]
     chosen = [0, len(samples) - 1] if not closed else [0, 40, 80]
@@ -6183,11 +6664,11 @@ def simplify_points(s, k, tolerance):
     return [samples[i] for i in chosen]
 
 
-def move_entities(doc, pts, ents, rels, items, delta, keep=False):
+def move_entities(sketch, pts, ents, rels, items, delta, keep=False):
     """(points, entities, relations) with the entities moved by delta, else None (Keep relations is on
     and the relations hold them where they are). Keep relations off: the moved entities come loose from
     the rest (shared ends are split) and their relations to it, Fix and the model go."""
-    return transform_entities(doc, pts, ents, rels, items, lambda q: _add(q, delta), keep)
+    return transform_entities(sketch, pts, ents, rels, items, lambda q: _add(q, delta), keep)
 
 
 # directions kept in a relation's values (a circle's plane normal...): (start, ...) of each x y z; Rotate turns them
@@ -6206,7 +6687,7 @@ def _turned(r, turn, pmap=None):
     return S.Relation(r.kind, points, values, r.ref)
 
 
-def transform_entities(doc, pts, ents, rels, items, where, keep=False, copy=False, turn=None):
+def transform_entities(sketch, pts, ents, rels, items, where, keep=False, copy=False, turn=None):
     """(points, entities, relations) with the entities moved (Move, Rotate) or copies of them added (Copy):
     where(point) is a point's new place, turn(direction) turns a direction (Rotate); else None (Keep
     relations holds them). The relations among the entities go with them (turned); Keep relations off,
@@ -6235,7 +6716,7 @@ def transform_entities(doc, pts, ents, rels, items, where, keep=False, copy=Fals
         new = [tuple(where(q)) if i in mset else q for i, q in enumerate(pts)]
         out = [_turned(r, turn) if r.points and all(i in mset for i in r.points) else r for r in rels]
         extra = [S.Relation("Fix", [i], list(new[i])) for i in moving]
-        got, ok = solve(doc, new, out, extra)
+        got, ok = solve(sketch, new, out, extra)
         if not ok:
             return None
         return got, list(ents), out
@@ -6340,7 +6821,7 @@ def make_sketch_plane(s, refs, size=None, how=None):
         return pts, ents, rels
     if model is not None:
         (name, element), rel, value, flip = model
-        pl = plane_of(s.doc, name, element)
+        pl = plane_of(s.obj, name, element)
         if pl is None:
             return "Pick a plane or a flat face of the model."
         base, n = pl
@@ -6390,7 +6871,7 @@ def make_sketch_plane(s, refs, size=None, how=None):
             a = pids[0] if pids else new(base)
             b, c = new(_add(pts[a], _mul(u, size))), new(_add(pts[a], _mul(v, size)))
             for i in (a, b, c):
-                rels.append(model_relation(s.doc, "OnPlane", i, name, element))
+                rels.append(model_relation(s.obj, "OnPlane", i, name, element))
         ents.append(S.Entity("Q", [a, b, c]))
         return pts, ents, rels
     if lines:
@@ -6536,7 +7017,8 @@ if GUI:
             if sn.point is not None:
                 return sn.point
             plane = plane or self.s.plane
-            on_custom = self.s.custom is not None and plane == self.s.custom["name"]
+            custom = self.s.custom_for(plane)
+            on_custom = custom is not None
             on_sketch_plane = self.s.sketch_planes().get(plane)
             pts.append(sn.pos)
             i = len(pts) - 1
@@ -6556,12 +7038,12 @@ if GUI:
                         if r is not None:
                             rels.append(r)
                 elif kind in S.MODEL:
-                    rels.append(model_relation(self.s.doc, kind, i, sn.relation[1], sn.relation[2]))
+                    rels.append(model_relation(self.s.obj, kind, i, sn.relation[1], sn.relation[2]))
                 else:
                     rels.append(S.Relation(kind, [i, sn.relation[1], sn.relation[2]]))
             elif sn.free and on_custom and not self.plain():
-                obj_name, sub = self.s.custom["ref"]
-                rels.append(model_relation(self.s.doc, "OnPlane", i, obj_name, sub))
+                obj_name, sub = custom["ref"]
+                rels.append(model_relation(self.s.obj, "OnPlane", i, obj_name, sub))
             elif sn.free and on_sketch_plane is not None and not self.plain():
                 a, b, c = self.s.ents[on_sketch_plane].points[:3]
                 rels.append(S.Relation("OnSketchPlane", [i, a, b, c]))
@@ -6624,7 +7106,7 @@ if GUI:
             else:
                 a = start
             b = self.place(sn, pts, rels)
-            if a == b:
+            if a == b or _len(_sub(pts[a], pts[b])) < 1e-7:       # (two middles of one line: another point, no line)
                 return
             ents.append(S.Entity("L", [a, b], self.construction))
             force, self.force = getattr(self, "force", None), None
@@ -6638,7 +7120,12 @@ if GUI:
                 # Along X/Y/Z with the Coincident
                 along = _axis_along(_sub(pts[b], pts[a]), self.s.axes()[1])
                 if along is not None:
-                    rels.append(S.Relation(along, [a, b]))
+                    # not between two corners of the part, which hold the line already: the line would no longer
+                    # follow them once they are not level any more
+                    along = S.Relation(along, [a, b])
+                    refs = _refs(s.obj, rels + [along])
+                    if S.relation_adds_freedom_loss(len(pts), rels, along, S.flat(pts), refs)[0] == "ok":
+                        rels.append(along)
             if getattr(self, "fix_first", False) and not any(r.kind == "Fix" and r.points == [a] for r in rels):
                 rels.append(S.Relation("Fix", [a], list(pts[a])))
             self.fix_first = False
@@ -6742,6 +7229,8 @@ if GUI:
                 self.through.append(self.through[0])
                 self.finish(closed=True)
                 return
+            if self.through and _len(_sub(sn.pos, self.through[-1].pos)) < 1e-7:
+                return                     # the same place again: no spline goes through one point twice running
             self.through.append(sn)
             self.draw(sn)
 
@@ -7105,7 +7594,7 @@ if GUI:
             if not self._is_line(s, hit) or s.ents[hit[1]].construction:
                 return hit
             try:
-                info = s.view.getObjectInfo((int(x), int(y))) or {}
+                info = s.seen(s.view.getObjectInfo((int(x), int(y)))) or {}
                 component = str(info.get("Component", ""))
                 if info.get("Object") != s.obj.Name or not component.startswith("Edge"):
                     return hit
@@ -7178,7 +7667,7 @@ if GUI:
             return None
 
         def _plane_distance(self, p, name, element):
-            pl = plane_of(self.s.doc, name, element)
+            pl = plane_of(self.s.obj, name, element)
             if pl is None:
                 return None
             b, n = pl
@@ -7231,7 +7720,7 @@ if GUI:
                 # a line and a plane or flat face of the model: the angle between them
                 a, b = s.ents[first[1]].points[:2]
                 name, element = self._model_plane(x, y)
-                pl = plane_of(s.doc, name, element)
+                pl = plane_of(s.obj, name, element)
                 if pl is None:
                     return
                 n = _unit(pl[1])
@@ -7843,6 +8332,10 @@ if GUI:
             got = trim_entity(s, k, x, y, self.keep_construction)
             if got is None:
                 return
+            if e.kind == "L" and loses_whole(s.rels, [e.points]):
+                from .fwsketch import trim
+                if not trim.confirm_relation_loss():
+                    return
             pts, ents, rels = got
             s.hover = None
             s.selection = []
@@ -7937,7 +8430,7 @@ if GUI:
 
         def _preview(self):
             out = []
-            for e in intersection_edges(self.s.doc, self.picks) if len(self.picks) > 1 else []:
+            for e in intersection_edges(self.s.obj, self.picks) if len(self.picks) > 1 else []:
                 try:
                     out.append([(p.x, p.y, p.z) for p in e.discretize(Number=24)])
                 except Exception as _fw_err:
@@ -7975,7 +8468,7 @@ if GUI:
         def apply(self):
             if len(self.picks) < 2:
                 return "Pick at least two faces, planes or bodies that meet."
-            edges = intersection_edges(self.s.doc, self.picks)
+            edges = intersection_edges(self.s.obj, self.picks)
             got = free_edges(self.s, edges, self.construction)
             if got is None:
                 return "The picked faces and planes do not meet."
@@ -8008,7 +8501,7 @@ if GUI:
                 return []
             o = self.s.doc.getObject(self.picks[0][0])
             try:
-                face = o.Shape.getElement(self.picks[0][1])
+                face = self.s.shape_of(o).getElement(self.picks[0][1])
             except Exception:
                 return []
             return face_curve_edges(face, self.mode, self.counts[0], self.counts[1], self.pos, self.dirs[0],
@@ -8080,7 +8573,7 @@ if GUI:
         def _face_under(self, x, y):
             """The model face under the pointer, behind whatever sketch is drawn in front of it."""
             try:
-                infos = self.s.view.getObjectsInfo((int(x), int(y))) or []
+                infos = [self.s.seen(i) for i in self.s.view.getObjectsInfo((int(x), int(y))) or []]
             except Exception:
                 infos = []
             for info in infos:
@@ -8090,8 +8583,9 @@ if GUI:
                 o = self.s.doc.getObject(name)
                 if o is None or not hasattr(o, "Shape") or is_sketch3d(o):
                     continue
-                flat = plane_of(self.s.doc, name, comp) is not None
-                sn = Snap((info["x"], info["y"], info["z"]), relation=("OnPlane" if flat else "OnSurface", name, comp),
+                pl = plane_of(self.s.obj, name, comp)
+                flat = pl is not None
+                sn = Snap(_seen_on(info, pl), relation=("OnPlane" if flat else "OnSurface", name, comp),
                           label="On Plane" if flat else "On Surface")
                 if self._face_of(sn) is not None and (self.face is None or self._face_of(sn) == self.face):
                     return sn
@@ -8099,11 +8593,11 @@ if GUI:
 
         def _face_with(self, name, sub):
             try:
-                obj = App.ActiveDocument.getObject(name)
-                el = obj.Shape.getElement(sub)
+                shape = App.ActiveDocument.getObject(name).Shape
+                el = shape.getElement(sub)
             except Exception:
                 return None
-            faces = [(i, f) for i, f in enumerate(obj.Shape.Faces)
+            faces = [(i, f) for i, f in enumerate(shape.Faces)
                      if any(el.isSame(x) for x in (f.Edges if sub.startswith("Edge") else f.Vertexes))]
             if self.face is not None and self.face[0] == name:
                 if any("Face%d" % (i + 1) == self.face[1] for i, _f in faces):
@@ -8119,7 +8613,7 @@ if GUI:
             lines = []
             if len(pos) >= 2 and (self.face or self._face_of(sn)):
                 try:
-                    e = surface_spline_edge(pos, self.face or self._face_of(sn))
+                    e = surface_spline_edge(pos, self.face or self._face_of(sn), where=self.s.obj)
                     lines = [[(v.x, v.y, v.z) for v in e.discretize(Number=60)]]
                 except Exception:
                     lines = [pos]
@@ -8223,10 +8717,13 @@ if GUI:
             across it; a face alone: all its edges, inward; an edge alone: across its first face."""
             out = []
             got = []
+            shapes = {}
             for name, sub in self.picks:
                 o = self.s.doc.getObject(name)
                 try:
-                    got.append((sub, o.Shape.getElement(sub), o))
+                    if name not in shapes:
+                        shapes[name] = self.s.shape_of(o)
+                    got.append((sub, shapes[name].getElement(sub), o))
                 except Exception:
                     continue
             faces = [(el, o) for sub, el, o in got if sub.startswith("Face")]
@@ -8238,7 +8735,7 @@ if GUI:
             for e, o in edges:
                 if any(f is not None and any(x.isSame(e) for x in f.Edges) for f, fo in faces if fo is o):
                     continue
-                around = [f for f in o.Shape.Faces if any(x.isSame(e) for x in f.Edges)]
+                around = [f for f in shapes[o.Name].Faces if any(x.isSame(e) for x in f.Edges)]
                 if around:
                     out.append((around[0], e, None))
             return out
@@ -8469,6 +8966,9 @@ if GUI:
             (pts, ents, rels), failed = fillet_corners(self.s, self.corners, self.radius, self.keep, self.each)
             if len(failed) == len(self.corners):
                 return "The radius does not fit these corners."
+            from . import sketchfillet
+            if not _may_cut(self.s, self.corners, failed, sketchfillet.LOSING):
+                return "Nothing was changed."
             self.corners = []
             self.s.selection = []
             self.s.write("Sketch Fillet", pts, ents, rels)
@@ -8514,6 +9014,9 @@ if GUI:
             (pts, ents, rels), failed = chamfer_corners(self.s, self.corners, *self._args())
             if len(failed) == len(self.corners):
                 return "The distances do not fit these corners."
+            from . import sketchchamfer
+            if not _may_cut(self.s, self.corners, failed, sketchchamfer.LOSING):
+                return "Nothing was changed."
             self.corners = []
             self.s.selection = []
             self.s.write("Sketch Chamfer", pts, ents, rels)
@@ -8686,7 +9189,7 @@ if GUI:
                 rd = _round_of(e, s.pts, s.rels)
                 return [_at_angle(rd, rd[5] * i / float(n)) for i in range(0 if e.kind == "C" else 1, n)]
             try:
-                edge = entity_edges(e, s.pts, s.rels)[0]
+                edge = entity_edges(e, s.pts, s.rels, s.obj)[0]
                 return [tuple(edge.valueAt(edge.getParameterByLength(edge.Length * i / float(n))))
                         for i in range(1, n)]
             except Exception:
@@ -9180,7 +9683,7 @@ if GUI:
                 return "Click the start point, then where it goes; or pick X/Y/Z and type the distances."
             s = self.s
             copy = self.VERB == "Copy"
-            got = transform_entities(s.doc, s.pts, s.ents, s.rels, self.items, lambda q: _add(q, d), self.keep,
+            got = transform_entities(s.obj, s.pts, s.ents, s.rels, self.items, lambda q: _add(q, d), self.keep,
                                      copy=copy)
             if got is None:
                 s.status("%s: the relations hold these entities where they are (turn Keep relations off)."
@@ -9268,7 +9771,7 @@ if GUI:
             if o is None or not comp.startswith("Edge"):
                 return None
             try:
-                e = o.Shape.getElement(comp)
+                e = self.s.shape_of(o).getElement(comp)
                 if type(e.Curve).__name__ not in ("Line", "LineSegment"):
                     return None
                 p, q = e.Vertexes[0].Point, e.Vertexes[-1].Point
@@ -9321,7 +9824,7 @@ if GUI:
                 return "Pick the Rotation Reference: a line or a straight model edge to turn about."
             s = self.s
             where, turn = self.turning()
-            got = transform_entities(s.doc, s.pts, s.ents, s.rels, self.items, where, self.keep, turn=turn)
+            got = transform_entities(s.obj, s.pts, s.ents, s.rels, self.items, where, self.keep, turn=turn)
             if got is None:
                 s.status("Rotate: the relations hold these entities where they are (turn Keep relations off).")
                 return "The relations hold these entities where they are."

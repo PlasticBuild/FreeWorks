@@ -4,7 +4,7 @@ PropertyManager on it, with its settings. Each change redraws the symbol in plac
 step), Cancel takes them back, a click off it closes the PM keeping them. Format and Layer act on it as when it
 was placed. (Balloons: drawballoonedit.py.)
 
-Off by default until the PC check passes: Preferences parameter "SymbolPickPM" (Mod/FreeWorks/Drawings) = True;
+On by default. Switch: Preferences parameter "SymbolPickPM" (Mod/FreeWorks/Drawings) = True;
 Datum Target also needs "DatumTargetPickPM" = True; Revision Cloud "RevisionCloudPickPM" = True (drawcloudedit.py). Its Datum Target PM shows Target area, size, height, the three
 datum references, Target symbol, size outside and Bent leader, and redraws the target (symbol, leader and the
 target area on the part) as they change.
@@ -22,7 +22,7 @@ from PySide import QtCore, QtWidgets
 
 PARAM_GROUP = "User parameter:BaseApp/Preferences/Mod/FreeWorks/Drawings"
 PARAM = "SymbolPickPM"
-# Datum Target: also opens on a pick when "DatumTargetPickPM" is on too (off by default until the PC check passes)
+# Datum Target: also opens on a pick when "DatumTargetPickPM" is on too (on by default)
 PARAM_TARGET = "DatumTargetPickPM"
 SETTINGS = "SWPMSettings"
 KINDS = ("SurfaceFinish", "GeometricTolerance", "DatumFeature", "WeldSymbol", "DatumTarget", "RevisionCloud")
@@ -43,14 +43,14 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
 
 def target_enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM_TARGET, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM_TARGET, True)
     except Exception:
         return False
 
@@ -357,10 +357,15 @@ def edit_symbol(obj, page=None):
             # editingFinished could run after OK or Cancel had closed it.
             w.textChanged.connect(lambda _text: changed())
             continue
+        if isinstance(w, QtWidgets.QLineEdit):
+            # drawn as it is typed, as SolidWorks does. editingFinished waits for the focus to leave, which a click
+            # on OK does not make happen, so the last value typed was lost.
+            w.textChanged.connect(lambda _text: changed())
+            continue
         for sig in _changed_signals(w):
             sig.connect(later)
     pn.say(message)
-    D._show(pn)
+    D.show_picked(pn, obj)
     EDIT[:] = [pn]
     return pn
 
@@ -368,10 +373,9 @@ def edit_symbol(obj, page=None):
 def close_edit():
     """A click off the picked symbol (the pick cleared) closes its PM, keeping the changes (SolidWorks)."""
     from . import drawings as D
-    import FreeCADGui as Gui
     if not EDIT:
         return
     pn = EDIT[0]
     EDIT[:] = []
-    if D.SHOWN and D.SHOWN[0] is pn and Gui.Control.activeDialog():
-        pn.accept()
+    if D.picked_pm() is pn:
+        D.end_picked()

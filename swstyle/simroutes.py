@@ -288,6 +288,9 @@ def _patch_ccx():
     cls = ccxtools.FemToolsCcx
     if getattr(cls, "_fw_elastic", False):
         return True
+    from . import fcupdate
+    if not fcupdate.fits("Connectors, supports and drop tests of a study"):
+        return False
     write0 = cls.write_inp_file
 
     def write_inp_file(self, *args, **kw):

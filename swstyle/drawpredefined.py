@@ -5,7 +5,7 @@ parts and assemblies and Browse...; a pick there puts that model in the view, an
 the PM's other changes).
 
 FreeWorks made empty predefined views (Predefined View with "Insert a model now" off) but nothing filled them
-afterwards (only Replace Model, under another name). Off by default until the PC check passes: Preferences
+afterwards (only Replace Model, under another name). On by default. Switch: Preferences
 parameter "PredefinedInsertModel" (Mod/FreeWorks/Drawings) = True.
 """
 
@@ -32,7 +32,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 

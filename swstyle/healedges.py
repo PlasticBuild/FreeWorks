@@ -13,6 +13,7 @@ import math
 import FreeCAD as App
 import Part
 
+from . import bodynames
 from . import simplefeature as sf
 from .simplefeature import Field
 
@@ -88,7 +89,7 @@ def _compute(obj, base):
     result = heal(base, faces, obj.AngleTolerance.Value, obj.EdgeLength.Value)
     if not result.Solids or not result.isValid():
         raise RuntimeError("Healing would break the body: try a smaller tolerance")
-    result = result.Solids[0] if len(result.Solids) == 1 else Part.makeCompound(result.Solids)
+    result = result.Solids[0] if len(result.Solids) == 1 else bodynames.compound(result.Solids)
     obj.Healed = "%d edges merged" % max(0, len(base.Edges) - len(result.Edges))
     return result, None
 

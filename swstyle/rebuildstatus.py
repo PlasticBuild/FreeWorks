@@ -48,6 +48,14 @@ def rebuild_text():
     return TEXT
 
 _observer = None
+NAMES_FEATURE = "RebuildNamesFeature"
+NEXT_GAP = 0.25         # s: the feature in the message changes at most this often
+
+
+def feature_text(text, obj, number, count):
+    """The message with the feature that is being built: "Rebuilding Fillet3 (12 of 45), press Esc to stop it ..."."""
+    label = obj.Label if len(obj.Label) <= 40 else obj.Label[:38] + "..."
+    return "Rebuilding %s (%d of %d)" % (label, number, count) + text[len("Rebuilding"):]
 
 
 QUIET_QUICK = "RebuildMessageQuietWhenQuick"
@@ -111,6 +119,22 @@ def _paint_waits():
         return False
 
 
+def _steps(doc, first):
+    """The names of what this rebuild builds from first on, in FreeCAD's order: what is touched, and what hangs on it. Not planes
+    and axes, folders or the body itself."""
+    todo = {first.Name}
+    for obj in doc.Objects:
+        if obj is first or "Touched" in obj.State:
+            todo.add(obj.Name)
+            todo.update(o.Name for o in obj.InListRecursive)
+    return [o.Name for o in App.getDependentObjects(doc.Objects, 1) if o.Name in todo and o.isDerivedFrom("Part::Feature")
+            and not o.isDerivedFrom("Part::BodyBase") and not o.isDerivedFrom("Part::Datum")]
+
+
+def _ours(text):
+    return text in (TEXT, ESC_TEXT, PREVIEW_TEXT) or text.startswith("Rebuilding ") and text.endswith(" ...")
+
+
 class _Observer:
     def __init__(self):
         self.shown = []         # for checks: each message shown
@@ -119,6 +143,11 @@ class _Observer:
         self._started = {}      # document name -> time.monotonic() its rebuild began
         self._took = {}         # document name -> how long its last rebuild took
         self._showing = False   # the message is up (only then is it cleared)
+        self._line = None       # the features of the rebuild that is shown, in FreeCAD's order: (document name, names, places)
+        self._named = 0.0       # time.monotonic() of the last change of the feature in the message
+        self._done = 0.0        # time.monotonic() of the last finished feature
+        self._said = 0.0        # time.monotonic() when the message was last put into the status bar
+        self._each = {}         # (document name, feature) -> how long it took the last time
 
     def slotBeforeRecomputeDocument(self, doc):
         if not enabled():
@@ -142,8 +171,8 @@ class _Observer:
                 self._late(name)      # r2 (review R1): this one may turn out slow after all
                 return
             text = PREVIEW_TEXT if PREVIEW[0] else rebuild_text()
-            bar.showMessage(text)
             self._showing = True
+            self._say(bar, text)
             self._watch()
             if self._took.get(name, first) < SLOW:
                 self.skipped += 1       # its rebuilds are quick: the message shows, no forced paint
@@ -154,9 +183,83 @@ class _Observer:
             elif _safe_to_paint(doc, bar):
                 bar.repaint()           # painted now: no events run during the rebuild
                 self._last_paint = now
-            self.shown.append(text)
         except Exception as _fw_err:
             _fw_log("rebuildstatus.py:120", _fw_err)
+
+    def slotRecomputedObject(self, obj):
+        """One feature is done: the message names the next one. FreeCAD lets the window paint right after this call. A long
+        rebuild said only that it runs; now it shows where it is, and which feature takes long. Switch RebuildNamesFeature."""
+        now, began = time.monotonic(), self._done
+        self._done = now
+        if not self._showing or PREVIEW[0]:
+            return
+        try:
+            doc = obj.Document
+            name = doc.Name
+            if name not in self._started or not _in_front(doc) or not paths.params().GetBool(NAMES_FEATURE, True):
+                return
+            self._each[name, obj.Name] = now - max(began, self._started[name])
+            if self._line is None or self._line[0] != name:
+                names = _steps(doc, obj)
+                self._line = name, names, {n: i for i, n in enumerate(names)}
+            _doc, names, places = self._line
+            after = {o.Name for o in obj.InList}
+            for i in range(places.get(obj.Name, -1) + 1, len(names)):
+                ahead = doc.getObject(names[i])
+                if ahead is not None and (names[i] in after or "Touched" in ahead.State):
+                    break
+            else:
+                return
+            # a quick one right after another isn't named, one that took long the last time always is
+            known = self._each.get((name, names[i]))
+            if now - self._named < NEXT_GAP and (known < SLOW if known is not None else ahead.isDerivedFrom("Sketcher::SketchObject")):
+                return
+            bar = _bar()
+            if bar is None or bar.currentMessage() and not _ours(bar.currentMessage()):
+                return
+            self._named = now
+            self._say(bar, feature_text(rebuild_text(), ahead, i + 1, len(names)))
+        except Exception as _fw_err:
+            _fw_log("rebuildstatus.py:feature", _fw_err)
+
+    def _say(self, bar, text):
+        """The message, and again when FreeCAD empties the status bar after each boolean inside the rebuild."""
+        if getattr(self, "_heard", None) is not bar:
+            self._heard = bar
+            bar.messageChanged.connect(self._emptied)
+        self._text = text
+        self._said = time.monotonic()
+        bar.showMessage(text)
+        self.shown.append(text)
+
+    def _emptied(self, text):
+        """FreeCAD emptied the bar. Each time the message shows, the window paints and its waiting events run, and a sheet metal
+        part empties the bar a hundred times in a rebuild, which took a third longer. So it comes back NEXT_GAP later at most."""
+        if text or not self._showing or not getattr(self, "_text", None):
+            return
+        try:
+            wait = NEXT_GAP - (time.monotonic() - self._said)
+            if wait <= 0:
+                self._again()
+                return
+            from PySide import QtCore
+            t = getattr(self, "_again_timer", None)
+            if t is None:
+                t = self._again_timer = QtCore.QTimer()
+                t.setSingleShot(True)
+                t.timeout.connect(self._again)
+            if not t.isActive():
+                t.start(int(wait * 1000) + 1)       # FreeCAD lets events through while it builds, to catch Esc
+        except Exception as _fw_err:
+            _fw_log("rebuildstatus.py:emptied", _fw_err)
+
+    def _again(self):
+        try:
+            if self._showing and getattr(self, "_text", None) and not self._heard.currentMessage():
+                self._said = time.monotonic()
+                self._heard.showMessage(self._text)
+        except Exception as _fw_err:
+            _fw_log("rebuildstatus.py:again", _fw_err)
 
     def _late(self, name):
         """speed053d r2: a rebuild skipped as quick that is still running after SLOW seconds gets the message then.
@@ -187,10 +290,9 @@ class _Observer:
             if bar is None:
                 return
             text = PREVIEW_TEXT if PREVIEW[0] else rebuild_text()
-            bar.showMessage(text)
             self._showing = True
+            self._say(bar, text)
             self._watch()
-            self.shown.append(text)
             self.late = getattr(self, "late", 0) + 1     # for checks
         except Exception as _fw_err:
             _fw_log("rebuildstatus.py:late show", _fw_err)
@@ -221,9 +323,10 @@ class _Observer:
     def _clear(self):
         try:
             bar = _bar()
-            if bar is not None and bar.currentMessage() in (TEXT, ESC_TEXT, PREVIEW_TEXT):
-                bar.clearMessage()
             self._showing = False
+            self._line = self._text = None
+            if bar is not None and _ours(bar.currentMessage()):
+                bar.clearMessage()
         except Exception as _fw_err:
             _fw_log("rebuildstatus.py:137", _fw_err)
         self._watch_stop()
@@ -271,6 +374,8 @@ class _Observer:
         try:
             self._took.pop(doc.Name, None)
             self._started.pop(doc.Name, None)
+            for key in [k for k in self._each if k[0] == doc.Name]:
+                self._each.pop(key)
         except Exception as _fw_err:
             _fw_log("rebuildstatus.py:144", _fw_err)
 

@@ -12,6 +12,13 @@ class NameRecord:
     offset: int
     value: str
     object_id: int | None
+    listed: tuple[int, int] | None = None   # see tree_places; None = the tree has it where the record is
+    held: bool = False                      # see held_records: where the record is says nothing about the tree
+
+    @property
+    def place(self) -> tuple[int, int]:
+        """Sorts the records of one stream in FeatureManager order."""
+        return self.listed or (self.offset, 0)
 
 
 @dataclass(frozen=True)

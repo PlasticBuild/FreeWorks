@@ -45,7 +45,7 @@ PAGES = {
     "Curve Driven Pattern": "Pick a curve or edge for the direction, then the features to pattern",
     "Sketch Driven Pattern": "Pick the reference sketch, then the features to pattern",
     "Table Driven Pattern": "Pick the features to pattern, then type the X and Y of each instance",
-    "Fill Pattern": "Pick the face to fill, then the features to pattern",
+    "Fill Pattern": "Pick the face or the closed sketch to fill, then the features to pattern",
     "Wrap": "Pick the sketch to wrap, then the face to wrap it on",
     "Intersect": "Pick the bodies, surfaces or planes that intersect",
     "Surface-Revolve": "Pick the axis of revolution",
@@ -162,6 +162,8 @@ OURS = (FILLET, SECTION, FILLET_EMPTY, SKETCH_IDLE, IDLE) + SWEEP + tuple(PAGES.
 ASM_PAGES = {"Interference Detection": "Pick the components to check, then press Calculate"}
 OURS = OURS + tuple(ASM_PAGES.values())
 OURS = OURS + tuple(DRAW_TYPES.values()) + tuple(DRAW_PAGES.values())
+REVOLVE_AXIS = "Pick an axis of revolution"      # Revolve and Cut-Revolve while the axis box is empty
+OURS = OURS + (REVOLVE_AXIS,)
 MEASURE_IN_SECTION = ("A graphics-only section does not cut the model, so these measurements are of the whole model; "
                       "make a real section cut to measure the cut faces and edges.")
 SWEEP_TITLES = ("Sweep", "Cut-Sweep", "Swept Boss/Base", "Swept Cut")
@@ -322,6 +324,17 @@ def _task_tool():
     return None
 
 
+def _wants_axis():
+    """A Revolve page whose Axis of Revolution box is empty: no angle can be set before the axis is there."""
+    try:
+        from . import pmkeys, revolvepm
+        obj = pmkeys._editing()
+        return obj is not None and obj.TypeId in pmkeys.REVOLVES and revolvepm.waiting_for_axis(obj)
+    except Exception as _fw_err:
+        _fw_log("pmprompts.py:_wants_axis", _fw_err)
+        return False
+
+
 def prompt():
     """The prompt for the page open now, or None."""
     if _section_open():
@@ -369,6 +382,8 @@ def prompt():
         first = _page_message(views[0])
         if first:
             return first
+    if _wants_axis():
+        return REVOLVE_AXIS
     if title == "Flatten" and views and any(l.isVisible() and l.text() == "Face/Surface to Flatten"
                                             for l in views[0].findChildren(QtWidgets.QLabel)):
         return "Pick the face or surface to flatten, then a vertex or point to flatten from"     # pkg470: Surface Flatten

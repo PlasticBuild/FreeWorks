@@ -134,7 +134,7 @@ def panel_class():
             except Exception as _fw_err:
                 _fw_log("holealignpm:menu", _fw_err)
             base.results_menu(self, self.results, "FW_HoleAlignmentResultsMenu", self._hole_shapes, can_ignore=True)
-            for s in Gui.Selection.getSelectionEx(asm.Document.Name):
+            for s in Gui.Selection.getSelectionEx(asm.Document.Name, 0):
                 for sub in (s.SubElementNames or ("",)):
                     c = self._component_of(s.ObjectName, sub)
                     if c is not None and c not in self.picked:

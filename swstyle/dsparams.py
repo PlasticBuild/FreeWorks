@@ -160,7 +160,7 @@ class ParametersDialog(QtWidgets.QDialog):
         value.setDecimals(3)
         value.setRange(-1e9, 1e9)
         value.setValue(e[3] if e else 0.0)
-        value.setProperty("sw_original", e[3] if e else 0.0)
+        value.setProperty("sw_original", value.value())       # as shown: OK writes only a value that was edited
         self.table.setCellWidget(r, 3, value)
         unit = QtWidgets.QTableWidgetItem(units(e) if e else "")
         unit.setFlags(QtCore.Qt.ItemIsEnabled)
@@ -176,7 +176,7 @@ class ParametersDialog(QtWidgets.QDialog):
         e = self.entries[index]
         value = self.table.cellWidget(row, 3)
         value.setValue(e[3])
-        value.setProperty("sw_original", e[3])
+        value.setProperty("sw_original", value.value())
         self.table.item(row, 4).setText(units(e))
 
     def _clicked(self, row, col):

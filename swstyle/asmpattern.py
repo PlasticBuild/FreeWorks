@@ -24,6 +24,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import json
 import math
 import os
 
@@ -31,6 +32,7 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
+from . import asmcfginst
 from . import asmcore as ac
 from . import asmtools
 
@@ -112,15 +114,15 @@ def circular_pattern(asm, comps, point, axis, angle, count, equal=True):
     step = angle / count if equal and abs(angle - 360.0) < 1e-9 else \
         (angle / (count - 1) if equal else angle)
     for comp in comps:
-        target = comp.LinkedObject
         for i in range(1, count):
             turn = App.Placement(V(), App.Rotation(V(axis), step * i), V(point))
             placement = turn.multiply(comp.Placement)
-            link = ac.insert(asm, target, placement)
+            link = asmcfginst.another(asm, comp, placement)
             link.Placement = placement
             ac.fix(asm, link)
             out.append(link)
-    asm.Document.recompute()
+    from . import asmcpattern
+    asmcpattern.rebuilt(asm)
     return out
 
 
@@ -224,6 +226,20 @@ def mirror_ref(comp, mirror_type):
         return None
 
 
+_middles = {}       # (part's document, part, mirror type) -> (its shape, mirror_ref)
+
+
+def mirror_ref_now(comp, mirror_type):
+    """mirror_ref(), calculated once for each shape of the part: it is asked at every solve."""
+    part = comp.LinkedObject
+    key = part.Document.Name, part.Name, mirror_type
+    if key not in _middles or not _middles[key][0].isSame(part.Shape):
+        if len(_middles) > 2000:
+            _middles.clear()
+        _middles[key] = part.Shape, mirror_ref(comp, mirror_type)
+    return _middles[key][1]
+
+
 def _points(shape, most=300):
     pts = [v.Point for v in shape.Vertexes]
     for e in shape.Edges[:most]:
@@ -255,6 +271,20 @@ def best_flip(comp, point, normal):
     return best
 
 
+def _own_original(comp, placement):
+    """What the mirror image of a component in another configuration is made of: a hidden link of its own to the part, in
+    that configuration. The body that the component links is made anew when the part changes or the assembly is opened:
+    the mirror image had no original any more, and the copy could not be rebuilt."""
+    link = comp.Document.addObject("App::Link", "Original")
+    link.LinkedObject = asmcfginst.source(comp)
+    link.Placement = placement
+    asmcfginst.show(link, asmcfginst.configuration(comp))
+    if App.GuiUp and link.ViewObject is not None:
+        link.ViewObject.Visibility = False
+        link.ViewObject.ShowInTree = False
+    return link
+
+
 def opposite_hand(asm, comp, point, normal, name=None):
     """SolidWorks' Create opposite hand version: a new part, the true mirror image of the
     component's part (FreeCAD's Part Mirroring of it, in the part's own document), inserted where
@@ -265,11 +295,12 @@ def opposite_hand(asm, comp, point, normal, name=None):
     lp, ln = local.multVec(V(point)), local.Rotation.multVec(V(normal))
     doc = target.Document
     m = doc.addObject("Part::Mirroring", "%s_Mirror" % target.Name)
-    m.Source = target
+    m.Source = _own_original(comp, own) if asmcfginst.has_copy(comp) else target
     m.Base = own.multVec(lp)                         # ... and in the part document's frame
     m.Normal = own.Rotation.multVec(ln)
     m.Label = name or "%s (opposite hand)" % target.Label
     doc.recompute()
+    target = comp.LinkedObject          # (the rebuild may have made the body of a component in another configuration anew)
     if App.GuiUp and m.ViewObject is not None and doc is asm.Document:
         m.ViewObject.Visibility = False
         if target.ViewObject is not None:
@@ -530,7 +561,7 @@ def mirror_components(asm, comps, point, normal, opposite=(), flips=None, names=
             continue
         flip = (flips or {}).get(comp) or best_flip(comp, point, normal)
         placement = mirrored_placement(comp.Placement, point, normal, flip, mirror_ref(comp, mirror_type))
-        link = ac.insert(asm, comp.LinkedObject, placement)
+        link = asmcfginst.another(asm, comp, placement)
         link.Placement = placement
         ac.fix(asm, link)
         out.append(link)
@@ -1255,8 +1286,10 @@ class MirrorPanel(_Panel):
 
     def take_reference(self, ref, shape):
         found = plane_of(shape)
-        if found is None or (self.comps and ref[0] in self.comps) or self.step != 0:
+        if found is None or self.step != 0:
             return False
+        if self.comps and ref[0] in self.comps and user_box(self) != "plane":
+            return False        # with the Mirror Plane box clicked, a face of the component itself is the plane
         if user_box(self) == "comps":
             return False        # asmpkg364: Components to Mirror clicked: a flat face adds its component
         self.set_plane(found, "%s@%s" % (ref[1].split(".")[-1], ref[0].Label))
@@ -1286,12 +1319,15 @@ class MirrorPanel(_Panel):
         Gui.Selection.removeObserver(self)
         if self.comps:
             doc = self.asm.Document
+            from . import asmcpattern
             opposite = self.opposite_set()
-            premake_hand_docs(self.asm, [c for c in self.comps if c in opposite],
+            editing = getattr(self, "editing", None)
+            stay = asmcpattern.opposite_kept(editing, self.values(), opposite) if editing is not None else {}
+            keys = {c: json.loads(getattr(link, asmcpattern.MIRROR_PROP))["hand"] for c, link in stay.items()}
+            premake_hand_docs(self.asm, [c for c in self.comps if c in opposite and c not in stay],
                               {c: self.part_name(c) for c in self.comps}, self.hand())     # pkg300
             doc.openTransaction("Mirror Components")
             try:
-                from . import asmcpattern
                 label = asmcpattern.replace_old(self)
                 point, normal = self.mirror_plane()
                 opposite = self.opposite_set()
@@ -1299,6 +1335,9 @@ class MirrorPanel(_Panel):
                 hand = self.hand()
 
                 def make(seed):
+                    if seed in stay:
+                        stay[seed].Placement = hand_placement(seed.Placement, point, normal, keys[seed])
+                        return [("(1)", stay[seed])]
                     return [("(1)", l) for l in mirror_components(self.asm, [seed], point, normal,
                                                                   [seed] if seed in opposite else (), self.flips,
                                                                   {seed: self.part_name(seed)}, mtype, hand)]
@@ -1308,8 +1347,9 @@ class MirrorPanel(_Panel):
                         return {"point": list(point), "normal": list(normal),
                                 "hand": hand_key(seed.Placement, link.Placement, point, normal)}
                     flip = self.flips.get(seed) or best_flip(seed, point, normal)
-                    return {"point": list(point), "normal": list(normal), "flip": list(flip),
-                            "ref": mirror_ref(seed, mtype)}
+                    ref = mirror_ref(seed, mtype)
+                    return dict({"point": list(point), "normal": list(normal), "flip": list(flip), "ref": ref},
+                                **({"type": mtype} if ref else {}))
                 asmcpattern.build(self.asm, "mirror", self.comps, make, self.values(), (), label, spec)
             finally:
                 doc.commitTransaction()
@@ -1353,11 +1393,12 @@ def sketch_pattern(asm, comps, points, reference=None):
                 continue
             placement = App.Placement(comp.Placement)
             placement.Base = placement.Base + move
-            link = ac.insert(asm, comp.LinkedObject, placement)
+            link = asmcfginst.another(asm, comp, placement)
             link.Placement = placement
             ac.fix(asm, link)
             out.append(link)
-    asm.Document.recompute()
+    from . import asmcpattern
+    asmcpattern.rebuilt(asm)
     return out
 
 
@@ -1412,17 +1453,19 @@ def curve_pattern(asm, comps, edge, count, spacing=None, equal=True, tangent=Fal
     for comp in comps:
         for move in curve_moves(comp, edge, count, spacing, equal, tangent, reverse, offset, normal_face):
             placement = move.multiply(comp.Placement)
-            link = ac.insert(asm, comp.LinkedObject, placement)
+            link = asmcfginst.another(asm, comp, placement)
             link.Placement = placement
             ac.fix(asm, link)
             out.append(link)
-    asm.Document.recompute()
+    from . import asmcpattern
+    asmcpattern.rebuilt(asm)
     return out
 
 
 def curve_moves(comp, edge, count, spacing=None, equal=True, tangent=False, reverse=False, offset=False,
                 normal_face=None):
     """The move of each instance after the seed along the curve (instance = move x seed)."""
+    from . import leastturn
     stations = curve_stations(edge, count, spacing, equal, reverse)
     if not stations:
         return []
@@ -1439,7 +1482,7 @@ def curve_moves(comp, edge, count, spacing=None, equal=True, tangent=False, reve
                 n = _normal_at(normal_face, p) or n0
                 turn = _frame(t, n).multiply(_frame(t0, n0).inverted())
             else:
-                turn = App.Rotation(t0, t)
+                turn = leastturn.onto(t0, t)
             if tangent:
                 move = App.Placement(p - p0, App.Rotation()).multiply(App.Placement(V(), turn, p0))
             elif offset:
@@ -1528,11 +1571,12 @@ def chain_pattern(asm, comps, wire, spacing, count, fill=False, kind="Distance",
         for src, move in chain_moves(comp, wire, spacing, count, fill, kind, links, plane, flip, reverse, group2, linear,
                                      keep_seed):
             placement = move.multiply(src.Placement)
-            link = ac.insert(asm, src.LinkedObject, placement)
+            link = asmcfginst.another(asm, src, placement)
             link.Placement = placement
             ac.fix(asm, link)
             out.append(link)
-    asm.Document.recompute()
+    from . import asmcpattern
+    asmcpattern.rebuilt(asm)
     return out
 
 
@@ -1541,6 +1585,7 @@ def chain_moves(comp, wire, spacing, count, fill=False, kind="Distance", links=N
     """[(source component, move)] of each chain link after the seed (link = move x source). keep_seed (Distance
     only, SOLIDWORKS's Alignment method "Align to seed"): every link keeps the seed's orientation instead of
     turning tangent to the path."""
+    from . import leastturn
     path = _Path(wire)
     if path.length < 1e-9:
         return []
@@ -1586,7 +1631,7 @@ def chain_moves(comp, wire, spacing, count, fill=False, kind="Distance", links=N
                 t = t * sign
             if not path.closed and not (-1e-6 <= s <= path.length + 1e-6):
                 break
-            turn = _frame(t, up).multiply(r0.inverted()) if up is not None else App.Rotation(t0, t)
+            turn = _frame(t, up).multiply(r0.inverted()) if up is not None else leastturn.onto(t0, t)
             if keep_seed and not linkage:
                 turn = App.Rotation()       # Align to seed: moved along the path, not turned
             src = seeds[i % len(seeds)]
@@ -1700,11 +1745,12 @@ def pattern_driven(asm, comps, face_comp, face_name):
     for move in driving_instances(face_comp, face_name):
         for comp in comps:
             placement = move.multiply(comp.Placement)
-            link = ac.insert(asm, comp.LinkedObject, placement)
+            link = asmcfginst.another(asm, comp, placement)
             link.Placement = placement
             ac.fix(asm, link)
             out.append(link)
-    asm.Document.recompute()
+    from . import asmcpattern
+    asmcpattern.rebuilt(asm)
     return out
 
 
@@ -1748,10 +1794,20 @@ def _plain_sub(sub):
     return re.sub(r"\.?;[^.]*\.", ".", sub)
 
 
-def driving_shape(src):
-    """(shape, sketch, whole sketch) a driving pick's source [doc, object, sub] gives now, or None."""
-    try:
+def driving_top(src, doc):
+    """The object a driving pick [doc, object, sub] was made on, in the pattern's own document doc: the document's name
+    kept with the pick is another one after Save As or a rename, and may be that of the file as it was."""
+    top = doc.getObject(src[1]) if doc is not None else None
+    if top is None:
         top = App.getDocument(src[0]).getObject(src[1])
+    return top
+
+
+def driving_shape(src, doc=None):
+    """(shape, sketch, whole sketch) a driving pick's source [doc, object, sub] gives now, or None. doc: the pattern's
+    document."""
+    try:
+        top = driving_top(src, doc)
         shape = top.getSubObject(src[2])
         path = top.getSubObjectList(src[2])
     except Exception:
@@ -1819,9 +1875,13 @@ class _TakeOver(QtCore.QObject):
 
     def eventFilter(self, obj, event):
         kind = event.type()
-        if kind == QtCore.QEvent.FocusIn and event.reason() not in (
-                QtCore.Qt.TabFocusReason, QtCore.Qt.BacktabFocusReason, QtCore.Qt.ShortcutFocusReason):
-            return False    # focus the program moved (a PM opening, a list filling): not the user's choice
+        if kind == QtCore.QEvent.FocusIn and not (isinstance(obj, QtWidgets.QLineEdit) and obj.isReadOnly() and event.reason() in (
+                QtCore.Qt.TabFocusReason, QtCore.Qt.BacktabFocusReason, QtCore.Qt.ShortcutFocusReason)):
+            return False    # Tab into a pick box starts a pick; elsewhere it only passes by, or the program moved the focus
+        if kind == QtCore.QEvent.KeyPress and event.key() in (
+                QtCore.Qt.Key_Tab, QtCore.Qt.Key_Backtab, QtCore.Qt.Key_Shift, QtCore.Qt.Key_Control, QtCore.Qt.Key_Alt,
+                QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter, QtCore.Qt.Key_Escape):
+            return False    # leaving the box, OK or Cancel: nothing typed
         if kind in (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.KeyPress, QtCore.QEvent.Wheel,
                     QtCore.QEvent.FocusIn):
             try:
@@ -1917,6 +1977,7 @@ class SketchPatternPanel(_DrivenPanel):
                 ref = self.ref_point if self.selected.isChecked() else None
                 values = self.values()
                 values["refs"] = {c.Name: list(V(ref) if ref is not None else centroid(c)) for c in self.comps}
+                values["mid"] = {} if ref is not None else {c.Name: _middle(c) for c in self.comps}
                 asmcpattern.build(self.asm, "sketch", self.comps,
                                   lambda seed: asmcpattern.numbered(sketch_pattern(self.asm, [seed], self.points, ref)),
                                   values, self.skip.skipped(), label)
@@ -2084,11 +2145,11 @@ class CurvePatternPanel(_DrivenPanel):
             move = l2.Placement.multiply(inv)
             for i, l1 in enumerate(first):
                 pl = move.multiply(l1.Placement)
-                link = ac.insert(self.asm, seed.LinkedObject, pl)
+                link = asmcfginst.another(self.asm, seed, pl)
                 link.Placement = pl
                 ac.fix(self.asm, link)
                 out.append(("(%d,%d)" % (i + 2, j + 2), link))
-        self.asm.Document.recompute()
+        asmcpattern.rebuilt(self.asm)
         return out
 
     def values(self):
@@ -2363,6 +2424,11 @@ class ChainPatternPanel(_DrivenPanel):
             if c is not None and c not in self.group2:
                 self.group2.append(c)
                 self.group2_list.addItem(c.Label)
+        if v.get("skip"):       # copies deleted before (asmcpattern.deleted): without this group OK would bring them back
+            from . import asmcpattern
+            self.skip = asmcpattern.SkipBox(lambda: v["skip"])
+            self.skip.set(v["skip"])
+            self.form = list(self.form) + [self.skip.box]
 
     def take_driving(self, label, shape, sketch, whole, comp):
         box = user_box(self)        # asmpkg368: the box the user clicked takes the pick, as in SolidWorks
@@ -2426,7 +2492,7 @@ class ChainPatternPanel(_DrivenPanel):
                                       self.fill.isChecked(), k, links, self.align, self.flip.isChecked(),
                                       self.reverse.isChecked(), self.group2, self.linear.isChecked(),
                                       self.to_seed.isChecked())),
-                                  self.values(), (), label)
+                                  self.values(), self.skip.skipped() if hasattr(self, "skip") else (), label)
             finally:
                 doc.commitTransaction()
             asmtools._refresh()
@@ -2439,6 +2505,7 @@ class PatternDrivenPanel(_DrivenPanel):
         from . import asmpm
         self.asm = asm
         self.driving = None
+        self.exact = False      # Select Seed Position said which instance the seed is at
         box, lay = asmpm._box("Driving Feature or Component", "Pattern Driven", "ASSEMBLIES_PATTERN_DRIVEN_PATTERN")
         self.driving_box = self._pick_box("FW_PatternDriving", "",
                                           "Pick a face of the driving pattern's seed: a hole the seed sits in, or a component of a component pattern")
@@ -2468,14 +2535,27 @@ class PatternDrivenPanel(_DrivenPanel):
             return []
         return ["(%d)" % (i + 2) for i in range(len(driving_instances(*self.driving)))]
 
+    def seat(self):
+        """The driving face the copies start from. As in SOLIDWORKS any hole of the driving pattern can be clicked: the
+        seed sits in one of them, and the copies go to the others, unless Select Seed Position picked one."""
+        if self.driving is None or self.exact:
+            return self.driving
+        return self.driving[0], seed_face(*self.driving, _centre_of(self.comps), self.comps) or self.driving[1]
+
     def values(self):
-        return {"comp": self.driving[0].Name if self.driving else "", "face": self.driving[1] if self.driving else "",
-                "label": self.driving_box.text()}
+        if self.driving is None:
+            return {"comp": "", "face": "", "label": self.driving_box.text()}
+        comp, face = self.seat()
+        v = {"comp": comp.Name, "face": face, "label": self.driving_box.text()}
+        centre = _centre_of(self.comps)
+        if centre is not None:      # the seed seen from that face, in the driving part: a rebuild finds the face by it
+            v["at"] = [round(c, 6) for c in _from_face(comp, face, centre)]
+        return v
 
     def load(self, v):
         c = self.asm.Document.getObject(v.get("comp", "")) if v.get("comp") else None
         if c is not None:
-            self.driving = (c, v["face"])
+            self.driving, self.exact = (c, v["face"]), True
             self.driving_box.setText(v.get("label", ""))
             self.count_label.setText("%d instances" % (len(driving_instances(c, v["face"])) + 1))
         self.skip.refresh()
@@ -2490,7 +2570,7 @@ class PatternDrivenPanel(_DrivenPanel):
         found = driving_instances(comp, ref_name)
         if not found:
             return False
-        self.driving = (comp, ref_name)
+        self.driving, self.exact = (comp, ref_name), self.seed_pos.isChecked()
         self.driving_box.setText(label)
         self.count_label.setText("%d instances" % (len(found) + 1))
         self.seed_pos.setChecked(False)
@@ -2506,7 +2586,7 @@ class PatternDrivenPanel(_DrivenPanel):
                 from . import asmcpattern
                 label = asmcpattern.replace_old(self)
                 asmcpattern.build(self.asm, "driven", self.comps,
-                                  lambda seed: asmcpattern.numbered(pattern_driven(self.asm, [seed], *self.driving)),
+                                  lambda seed: asmcpattern.numbered(pattern_driven(self.asm, [seed], *self.seat())),
                                   self.values(), self.skip.skipped(), label)
             finally:
                 doc.commitTransaction()
@@ -2610,13 +2690,80 @@ def _find_face(comp, sig, near):
 
 def _seed_centre(asm, feat):
     from . import asmcpattern
-    pts = [s.Shape.BoundBox.Center for s in asmcpattern.seeds(feat) if s.Shape.BoundBox.isValid()]
+    return _centre_of(asmcpattern.seeds(feat))
+
+
+def _centre_of(comps):
+    pts = [s.Shape.BoundBox.Center for s in comps if s.Shape.BoundBox.isValid()]
     if not pts:
         return None
     c = V()
     for p in pts:
         c = c + p
     return c * (1.0 / len(pts))
+
+
+def _turned(comp, v, back=False):
+    """v turned into the driving component's own axes (back: out of them)."""
+    turn = comp.Placement.Rotation
+    return (turn if back else turn.inverted()).multVec(v)
+
+
+def _from_face(comp, face, point):
+    return _turned(comp, point - V(comp.getSubObject(face).CenterOfMass))
+
+
+def _line(shape):
+    """(a point, the way) of a round face's axis, or None."""
+    g = ac.geometry(shape) if shape is not None and not shape.isNull() else None
+    return (V(g[1]), V(g[2]).normalize()) if g is not None and g[0] == "axis" else None
+
+
+def _on_axis(comp, face, near, seeds):
+    """The hole like the picked one that a round face of the seeds has its axis in, or that goes through a seed's box; the
+    one next to near when there are several. A peg with a flag has its middle outside its hole."""
+    picked, holes = comp.getSubObject(face), []
+    if _line(picked) is None:
+        return None
+    for i in range(len(comp.LinkedObject.Shape.Faces)):
+        f = picked if "Face%d" % (i + 1) == face else comp.getSubObject("Face%d" % (i + 1))
+        if f is picked or (f is not None and _same_face(picked, f)):
+            holes.append((("Face%d" % (i + 1)), _line(f), V(f.CenterOfMass)))
+    pins = [pin for seed in seeds for pin in map(_line, seed.Shape.Faces) if pin is not None]
+
+    def pinned(hole):
+        at, way = hole[1]
+        return any(abs(way.dot(d)) > 1.0 - 1e-9 and (p - at).cross(way).Length < 1e-3 for p, d in pins)
+
+    def through(hole):
+        return any(seed.Shape.BoundBox.intersect(*hole[1]) for seed in seeds)
+    for fits in (pinned, through):
+        found = [hole for hole in holes if hole[1] is not None and fits(hole)]
+        if found:
+            return min(found, key=lambda hole: (hole[2] - near).Length)[0]
+    return None
+
+
+def seed_face(comp, face, near, seeds=()):
+    """The face like the picked one that the seed sits in (near, its middle, is inside that hole, or see _on_axis), or
+    None."""
+    if near is None or component_pattern_moves(comp):
+        return None
+    return _around(comp, face, near) or _on_axis(comp, face, near, seeds)
+
+
+def _around(comp, face, near):
+    name = _find_face(comp, _face_sig(comp.getSubObject(face)), near)
+    if name is None:
+        return None
+    f = comp.getSubObject(name)
+    g = ac.geometry(f)
+    off = near - V(f.CenterOfMass)
+    if g is not None and g[0] == "axis":
+        off, reach = off - V(g[2]) * off.dot(V(g[2])), g[3]
+    else:
+        reach = 0.5 * f.BoundBox.DiagonalLength
+    return name if off.Length < reach else None
 
 
 def refollow_driven(asm, feat, v):
@@ -2634,6 +2781,8 @@ def refollow_driven(asm, feat, v):
     near = _seed_centre(asm, feat)
     if sig is None or near is None:
         return None
+    if v.get("at"):
+        near = near - _turned(comp, V(*v["at"]), True)
     name = _find_face(comp, sig, near)      # the hole the seed sits in, whatever its number now
     if name is None:
         return None
@@ -2644,22 +2793,36 @@ def refollow_driven(asm, feat, v):
     nv = dict(v, face=name, sig=_face_sig(face)[:2])
     skip = set(v.get("skip", []))
     changed = nv != v
+    moves = {seed.Name: {"(%d)" % (i + 2): m for i, m in enumerate(found)} for seed in asmcpattern.seeds(feat)}
+    if not _set_instances(asm, feat, moves, skip) and not changed:
+        return None
+    return nv
+
+
+def _set_instances(asm, feat, moves, skip=(), parts=None):
+    """The pattern's copies as moves says, {seed's name: {number: move}}: they move, new ones come, the rest go.
+    parts: {number: the component it copies} where that isn't the seed (a chain's Group 2). True when one changed."""
+    from . import asmcpattern
+    changed = False
     insts = asmcpattern.instances(feat)
     keep = []
     for seed in asmcpattern.seeds(feat):
         mine = {getattr(l, asmcpattern.INDEX_PROP, ""): l for l in insts if getattr(l, asmcpattern.SEED_PROP, None) is seed}
-        want = {"(%d)" % (i + 2): m for i, m in enumerate(found)}
+        want = moves.get(seed.Name)
+        if want is None:
+            keep += mine.values()
+            continue
         for index, link in mine.items():
             if index not in want or index in skip:
                 asmcpattern._unfix(asm, link)
-                doc.removeObject(link.Name)
+                asm.Document.removeObject(link.Name)
                 changed = True
         for index, move in want.items():
             if index in skip:
                 continue
             link = mine.get(index)
             if link is None:
-                link = ac.insert(asm, seed.LinkedObject, move.multiply(seed.Placement))
+                link = asmcfginst.another(asm, (parts or {}).get(index, seed), move.multiply(seed.Placement))
                 link.Placement = move.multiply(seed.Placement)
                 asmcpattern._drive(asm, feat, seed, link, index)
                 changed = True
@@ -2667,28 +2830,31 @@ def refollow_driven(asm, feat, v):
                 setattr(link, asmcpattern.MOVE_PROP, move)
                 changed = True
             keep.append(link)
-    if not changed:
-        return None
-    feat.FwPatternInstances = keep
-    return nv
+    if changed:
+        feat.FwPatternInstances = keep
+    return changed
 
 
-def refollow(feat, v):
-    """A curve or sketch driven pattern whose driving sketch changed: its instances' moves made
-    again from the sketch as it is now (SolidWorks updates the pattern with the sketch). Returns
-    the new values to keep, or None when nothing changed."""
+def refollow(asm, feat, v):
+    """A curve or sketch driven pattern whose driving sketch changed: its instances made again from the
+    sketch as it is now (SolidWorks updates the pattern with the sketch): they move, a new point brings
+    one, a point deleted takes its own along. Returns the new values to keep, or None when nothing changed."""
     from . import asmcpattern
     import Part
     kind = getattr(feat, asmcpattern.KIND_PROP, "")
     doc = feat.Document
+    parts = {}
     if kind == "sketch":
-        got = driving_shape(v["src"]) if v.get("src") else None
+        got = driving_shape(v["src"], doc) if v.get("src") else None
         if got is None or not v.get("refs"):
             return None
         shape, sketch, whole = got
         pts = sketch_points(whole if whole is not None else shape)
-        if len(pts) == len(v.get("points", [])) and all((a - V(*b)).Length < 1e-7 for a, b in zip(pts, v["points"])):
+        refs, mid = _refs_now(feat, v)
+        if (refs == v["refs"] and len(pts) == len(v.get("points", []))
+                and all((a - V(*b)).Length < 1e-7 for a, b in zip(pts, v["points"]))):
             return None
+        v = dict(v, refs=refs, mid=mid)
         moves = {}
         for name, ref in v["refs"].items():
             ref = V(*ref)
@@ -2696,14 +2862,14 @@ def refollow(feat, v):
             moves[name] = {"(%d)" % (i + 2): App.Placement(m, App.Rotation()) for i, m in enumerate(own)}
         v = dict(v, points=[list(p) for p in pts])
     elif kind == "curve":
-        got = driving_shape(v["src"]) if v.get("src") else None
+        got = driving_shape(v["src"], doc) if v.get("src") else None
         if got is None or got[0].ShapeType != "Edge":
             return None
         edge = got[0]
         two = v.get("count2", 1) > 1 and v.get("edge2")
         edge2 = None
         if two:
-            got2 = driving_shape(v["src2"]) if v.get("src2") else None
+            got2 = driving_shape(v["src2"], doc) if v.get("src2") else None
             if got2 is not None and got2[0].ShapeType == "Edge":
                 edge2 = got2[0]
             else:
@@ -2735,7 +2901,7 @@ def refollow(feat, v):
             moves[seed.Name] = own
         v = dict(v, stamp=stamp, edge=edge.exportBrepToString())
     elif kind == "chain":
-        got = driving_shape(v["src"]) if v.get("src") else None
+        got = driving_shape(v["src"], doc) if v.get("src") else None
         if got is None:
             return None
         shape, sketch, whole = got
@@ -2764,14 +2930,34 @@ def refollow(feat, v):
                                                      v.get("flip", False), v.get("reverse", False), group2,
                                                      v.get("spacing_method") == "Linear distance",
                                                      v.get("align_method") == "Align to seed")):
+                parts["(%d)" % (i + 2)] = src
                 own["(%d)" % (i + 2)] = m if src is seed else m.multiply(src.Placement).multiply(seed.Placement.inverse())
             moves[seed.Name] = own
         v = dict(v, stamp=stamp, wire=wire.exportBrepToString())
     else:
         return None
-    for link in asmcpattern.instances(feat):
-        seed = getattr(link, asmcpattern.SEED_PROP, None)
-        m = moves.get(getattr(seed, "Name", ""), {}).get(getattr(link, asmcpattern.INDEX_PROP, ""))
-        if m is not None:
-            setattr(link, asmcpattern.MOVE_PROP, m)
+    _set_instances(asm, feat, moves, set(v.get("skip") or []), parts)
     return v
+
+
+def _middle(comp):
+    """The middle of the component's part, in the part's own place; calculated once for each shape of it."""
+    part = comp.LinkedObject
+    key = part.Document.Name, part.Name, "Centroid"
+    if key not in _middles or not _middles[key][0].isSame(part.Shape):
+        _middles[key] = part.Shape, list(comp.Placement.inverse().multVec(centroid(comp)))
+    return _middles[key][1]
+
+
+def _refs_now(feat, v):
+    """A sketch driven pattern's reference points and the middles they were taken with, after the parts changed:
+    Centroid stays the middle of the part."""
+    from . import asmcpattern
+    refs, mid = dict(v["refs"]), dict(v.get("mid") or {})
+    for seed in asmcpattern.seeds(feat) if mid else ():
+        if seed.Name in mid and seed.Name in refs:
+            now = _middle(seed)
+            if (V(*now) - V(*mid[seed.Name])).Length > 1e-6:
+                refs[seed.Name] = list(V(*refs[seed.Name]) + seed.Placement.Rotation.multVec(V(*now) - V(*mid[seed.Name])))
+                mid[seed.Name] = now
+    return refs, mid

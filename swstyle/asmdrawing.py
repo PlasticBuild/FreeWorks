@@ -34,7 +34,10 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import contextlib
+
 import FreeCAD as App
+from PySide import QtCore
 
 from . import asmcore as ac
 
@@ -146,7 +149,8 @@ class ViewModel:
         obj.setEditorMode("Components", 1)
 
     def execute(self, obj):
-        build(obj, switch=False)
+        if build(obj, switch=False) is False and not _up_to_date(obj):
+            _read_later(obj, _in_sight(obj.Document))
 
     def dumps(self):
         return None
@@ -195,8 +199,48 @@ def set_state(vm, config=None, state=None, exploded=None, hidden=None):
             setattr(vm, name, val)
     if hidden is not None and list(vm.HiddenComponents) != list(hidden):
         vm.HiddenComponents = list(hidden)
-    build(vm, switch=True)
+    if build(vm, switch=True) is not False:
+        _was_read(vm)
     return vm
+
+
+def _was_read(vm):
+    _FRESH[(vm.Document.Name, vm.Name)] = vm.Document, _as_it_is(vm)
+
+
+def _as_it_is(vm):
+    """What the view model shows of its assembly, besides the shapes, and every configuration's values there and in its
+    parts. None while the assembly waits for a rebuild. The other display states (kept in Meta) and the steps of an exploded
+    view count too: they are edited without a rebuild of the assembly."""
+    from . import asmexplode as ax
+    from . import configmanager as cm
+    asm = assembly_of_model(vm)
+    if asm is None or _waits(asm.Document):
+        return None
+    try:
+        docs = [asm.Document] + list(asm.Document.getDependentDocuments())
+        tables = [cm.table(d) for d in docs]
+        exploded = asm.Document.getObject(vm.ExplodedView) if vm.ExplodedView else None
+        return (vm.Configuration, vm.DisplayState, vm.ExplodedView, list(vm.HiddenComponents),
+                [(c.Name, _visible(c, None), App.Placement(c.Placement)) for c in ac.components(asm) + ax.nested_parts(asm)],
+                [t.sheet.cells.Content for t in tables if t is not None], [dict(d.Meta) for d in docs],
+                exploded and [(s.Name, ax.step_data(s), App.Placement(s.MovementTransform), list((s.References or (None, []))[1]))
+                              for s in ax.active_steps(exploded)])
+    except Exception as _fw_err:        # a part's file is missing
+        _fw_log("asmdrawing.py:as_it_is", _fw_err)
+        return None
+
+
+def _up_to_date(vm):
+    """The view model was read since the assembly was last rebuilt, and nothing was changed there after it: FreeCAD
+    rebuilds it whenever another view model showed its own configuration for a moment."""
+    doc, was = _FRESH.get((vm.Document.Name, vm.Name), (None, None))
+    return doc is vm.Document and was is not None and was == _as_it_is(vm)
+
+
+def _waits(doc):
+    """Something in doc waits for a rebuild."""
+    return doc.mustExecute() or any("Touched" in o.State for o in doc.Objects)
 
 
 def _visible(comp, look):
@@ -204,6 +248,47 @@ def _visible(comp, look):
         return bool(look[comp.Name].get("v", True))
     vo = getattr(comp, "ViewObject", None)
     return bool(vo.Visibility) if vo is not None else bool(getattr(comp, "Visibility", True))
+
+
+def _taken_apart(asm, views):
+    """The subassemblies whose parts a step of these exploded views moves by themselves: a flexible one, and one with a part
+    picked inside it."""
+    from . import asmexplode as ax
+    out = []
+    for view in views:
+        for step in ax.active_steps(view):
+            for obj in ax.step_components(asm, step):
+                sub = obj if ac.is_flexible(obj) else ax.holder(obj)
+                if sub is not None and sub not in out:
+                    out.append(sub)
+    return out
+
+
+def _same_place(shape, pieces):
+    """The subassembly's own shape shows its parts where they are: it is one rebuild behind."""
+    import Part
+    a, b = shape.BoundBox, Part.makeCompound(pieces).BoundBox
+    return a.isValid() and b.isValid() and (a.getPoint(0) - b.getPoint(0)).Length + (a.getPoint(6) - b.getPoint(6)).Length < 1e-6
+
+
+def _in_pieces(shape, delta, pieces, moved):
+    """A subassembly's shape with each of its parts where the exploded view shows it. pieces: [(part's shape, its move)].
+    Moved in one piece it stays its own shape, with its names."""
+    import Part
+    moves = [move for _s, move in pieces]
+    if moved and moves and all(m.isSame(moves[0], 1e-9) for m in moves) and _same_place(shape, [s for s, _m in pieces]):
+        shape.Placement = moves[0].multiply(shape.Placement)
+        return shape
+    at = delta.multiply(shape.Placement)
+    out = []
+    for piece, move in pieces:
+        if not piece.isNull():
+            piece = piece.copy()
+            piece.Placement = at.inverse().multiply(move).multiply(piece.Placement)
+            out.append(piece)
+    whole = Part.makeCompound(out)
+    whole.Placement = at
+    return whole
 
 
 def component_shapes(asm, config="", state="", exploded="", hidden=(), switch=True):
@@ -215,14 +300,17 @@ def component_shapes(asm, config="", state="", exploded="", hidden=(), switch=Tr
     from . import asmexplode as ax
     from . import configmanager as cm
     from . import displaystates
+    from .cleanfiles import _keep_modified, _modified
     doc = asm.Document
+    was = _modified(doc)        # everything is put back: the assembly has not changed
     t = cm.table(doc)
     old = t.active() if t is not None else None
     other = bool(t is not None and config and config in t.names() and config != old)
     if other and not switch:
         return None
     if other:
-        cm.show(t, config)
+        places = _places(asm)
+        _show_to_read(t, config)
         _rebuild(doc)       # the configuration's component configurations (their copies) built before reading
     try:
         look = None
@@ -233,16 +321,20 @@ def component_shapes(asm, config="", state="", exploded="", hidden=(), switch=Tr
         comps = ac.components(asm)
         movers = comps + ax.nested_parts(asm)
         target = doc.getObject(exploded) if exploded else None
-        cur = _current_exploded(asm)
+        cur = ax.apart(asm)     # (none while a rebuild has the components at their mated places)
         saved = {c.Name: App.Placement(c.Placement) for c in movers}
         moved = target is not cur
+        apart = _taken_apart(asm, [v for v in (_current_exploded(asm), target) if v is not None])
         lines = []
-        pre = {}
+        pre, kids = {}, {}
         for c in comps:
             try:
                 pre[c.Name] = Part.getShape(asm, c.Name + ".")
             except Exception as _fw_err:
                 _fw_log("asmdrawing.py:244", _fw_err)
+            if c in apart:
+                kids[c.Name] = [(k, Part.getShape(asm, "%s.%s." % (c.Name, k.Name)), ax.gplacement(k))
+                                for k in ac.sub_items(c) if _visible(k, None) and not asmcomp.is_suppressed(k)]
         try:
             gpl = asm.getGlobalPlacement()
         except Exception:
@@ -267,8 +359,13 @@ def component_shapes(asm, config="", state="", exploded="", hidden=(), switch=Tr
                 if moved and c.Name in saved:
                     # where the explode (or collapse) puts it: its move, in global coordinates
                     delta = gpl.multiply(c.Placement).multiply(saved[c.Name].inverse()).multiply(gpl.inverse())
-                    if not delta.isIdentity():
-                        s.Placement = delta.multiply(s.Placement)
+                else:
+                    delta = App.Placement()
+                if c.Name in kids:
+                    s = _in_pieces(s, delta, [(shape, gpl.multiply(ax.gplacement(k)).multiply(was_at.inverse()).multiply(gpl.inverse()))
+                                              for k, shape, was_at in kids[c.Name]], moved)
+                elif not delta.isIdentity():
+                    s.Placement = delta.multiply(s.Placement)
                 out.append((c, s))
             if target is not None:
                 from . import asmexplines
@@ -304,9 +401,43 @@ def component_shapes(asm, config="", state="", exploded="", hidden=(), switch=Tr
                         _fw_log("asmdrawing.py:303", _fw_err)
     finally:
         if other:
-            cm.show(t, old)
+            _show_to_read(t, old)
             _rebuild(doc)
+            _put_back(asm, places)
+        _keep_modified(doc, was)
     return out, lines
+
+
+def _show_to_read(t, config):
+    """The configuration's values, and its suppressed components, mates and mate values: configs adds those to show() only."""
+    from . import configmanager as cm
+    from . import configs
+    cm.show_to_read(t, config)
+    configs.apply_assembly(t.sheet.Document)
+
+
+def _places(asm):
+    """Where the components stand, and the mated places while a view is exploded."""
+    from . import asmexplode as ax
+    view = ax.apart(asm)
+    return ([(c.Name, App.Placement(c.Placement)) for c in ac.components(asm) + ax.nested_parts(asm)],
+            view and (view, list(view.FwBaseNames), list(view.FwBasePlacements)))
+
+
+def _put_back(asm, places):
+    """A part that its mates leave free can stand elsewhere after the other configuration was solved: back to where the user
+    has it."""
+    at, exploded = places
+    for name, plc in at:
+        c = asm.Document.getObject(name)
+        if c is not None and not ac.same_place(c.Placement, plc, 1e-9):
+            touched = "Touched" in c.State
+            c.Placement = plc
+            if not touched:
+                c.purgeTouched()
+    if exploded:
+        view, view.FwBaseNames, view.FwBasePlacements = exploded
+        view.purgeTouched()
 
 
 def _rebuild(doc):
@@ -320,21 +451,243 @@ def _rebuild(doc):
         App.Console.PrintLog("FreeCAD: view configuration rebuild: %s\n" % error)
 
 
+def named_now(vm):
+    """(configuration, display state) of the view model as they are called now: a renamed configuration has taken the display
+    state named after it along. None: the configuration is gone."""
+    from . import displaystates, drawpartcfg
+    doc, old, state = assembly_of_model(vm).Document, vm.Configuration, vm.DisplayState
+    if not old or old in configurations(doc)[0]:
+        return old, state
+    new = drawpartcfg.now(doc, old)
+    if new is None:
+        return None
+    stem = "<%s>_" % old
+    if state.startswith(stem) and "<%s>_" % new + state[len(stem):] in displaystates.names(doc):
+        state = "<%s>_" % new + state[len(stem):]
+    return new, state
+
+
+def follow_name(vm):
+    """The view model and its views take a renamed configuration's new name."""
+    name = named_now(vm)
+    if name is None or name == (vm.Configuration, vm.DisplayState):
+        return
+    vm.Configuration, vm.DisplayState = name
+    for v in vm.Document.Objects:
+        if v.isDerivedFrom("TechDraw::DrawViewPart") and model_of(v) is vm:
+            _mark(v, vm)
+
+
+def _shows(vm, names, shapes):
+    """The view model has these components with these shapes already."""
+    from .drawpartcfg import _same
+    if vm.Shape.isNull() or list(vm.Components) != names:
+        return False
+    old = vm.Shape.childShapes(False, False)
+    return len(old) == len(shapes) and all(a.isSame(b) or _same(a, b) for a, b in zip(old, shapes))
+
+
 def build(vm, switch=False):
+    """The view model's shape again. False: not possible now. True: it is what it was."""
     import Part
     asm = assembly_of_model(vm)
     if asm is None:
         return
-    got = component_shapes(asm, vm.Configuration, vm.DisplayState, vm.ExplodedView, list(vm.HiddenComponents),
-                           switch)
+    name = named_now(vm)
+    if name is None and not vm.Shape.isNull():      # deleted: the view stays as it was, and the user is told
+        from . import drawpartcfg
+        drawpartcfg.gone(vm.Document, asm.Document, vm.Configuration)
+        return
+    # Showing the other configuration and going back rebuilds the assembly several times. That changes nothing for the
+    # drawing's views unless the assembly itself still waited for a rebuild.
+    reading, top = _READING[0], asm.Document
+    _READING[0] = reading or not _waits(top)
+    try:
+        got = component_shapes(asm, *(name or (vm.Configuration, vm.DisplayState)), vm.ExplodedView,
+                               list(vm.HiddenComponents), switch)
+    finally:
+        _READING[0] = reading
     if got is None:
-        return          # another configuration: kept as it was last read
+        return False    # another configuration: it can't be shown during a rebuild, _read_later reads it afterwards
     pairs, lines = got
     shapes = [s for _c, s in pairs] + lines
-    vm.Shape = Part.makeCompound(shapes) if shapes else Part.Shape()
     names = [c.Name for c, _s in pairs]
+    if switch and _shows(vm, names, shapes):
+        return True         # nothing to draw again: a big assembly's views take minutes
+    vm.Shape = Part.makeCompound(shapes) if shapes else Part.Shape()
     if list(vm.Components) != names:
         vm.Components = names
+
+
+# A view of another configuration than the active one. Its model changed, and a rebuild can't show that configuration to
+# read it. Without the read after it such a view kept its old sizes without a message, also after Rebuild.
+UNREAD = "SWUnread"
+_WAITING = {}       # (drawing's name, view model's name): the drawing
+_READING = [False]
+_FRESH = {}         # (drawing's name, view model's name): (the drawing, _as_it_is when it was read)
+_TIMED = []         # the drawings whose waiting view models a timer reads
+
+
+def _read_later(vm, now=True):
+    """now False: only when the drawing comes to the front, or is exported or printed (drawready reads what waits)."""
+    if _READING[0]:
+        return
+    _WAITING[(vm.Document.Name, vm.Name)] = vm.Document
+    if now:
+        _read_soon(vm.Document)
+
+
+def _read_soon(doc):
+    if not any(d is doc for d in _TIMED):
+        _TIMED.append(doc)
+        QtCore.QTimer.singleShot(0, lambda name=doc.Name: _read_when_idle(name, doc))
+
+
+def _in_sight(doc):
+    """The drawing is in front, or the windows stand side by side."""
+    if not App.GuiUp or App.ActiveDocument is doc:
+        return True
+    from . import drawings
+    area = drawings._mdi_area()
+    front = area.activeSubWindow() if area is not None else None
+    return front is not None and not front.isMaximized()
+
+
+def in_front(doc):
+    """doc was made the active document."""
+    if any(d is doc for d in _WAITING.values()):
+        _read_soon(doc)
+
+
+def closed(doc):
+    """Drawing doc is closed: nothing of it waits any more."""
+    for key in [k for k, d in _WAITING.items() if d is doc or k[0] == doc.Name]:
+        del _WAITING[key]
+    for key in [k for k, (d, _w) in _FRESH.items() if d is doc or k[0] == doc.Name]:
+        del _FRESH[key]
+
+
+def saving(doc):
+    """Drawing doc is about to be saved with view models that still wait: the file says so, and they are read when it is opened."""
+    for key, d in list(_WAITING.items()):
+        vm = doc.getObject(key[1]) if d is doc else None
+        if vm is not None:
+            if UNREAD not in vm.PropertiesList:
+                vm.addProperty("App::PropertyBool", UNREAD, "FreeCAD", "The assembly changed and this was not read again yet", 4)
+            setattr(vm, UNREAD, True)
+
+
+def read_changed(doc):
+    """Drawing doc is opened. A view model whose assembly, or a part of it, was saved after the drawing is read again: FreeCAD
+    sees nothing to rebuild when the assembly was rebuilt and saved while the drawing was closed. The dates are the ones inside
+    the files, so copying the files does not matter. The same second, no date, and unsaved changes count as later."""
+    from .cleanfiles import _modified
+    mine, dates = getattr(doc, "LastModifiedDate", ""), {}
+    for vm in doc.findObjects("Part::FeaturePython"):
+        asm = assembly_of_model(vm) if is_model(vm) else None
+        if asm is None:
+            continue
+        top = asm.Document
+        if top.Name not in dates:
+            try:
+                files = [top] + list(top.getDependentDocuments())
+            except Exception:           # a part's file is missing
+                files = [top]
+            dates[top.Name] = ["" if _modified(d) else getattr(d, "LastModifiedDate", "") for d in files if d is not doc]
+        if not mine or getattr(vm, UNREAD, False) or any(not date or date >= mine for date in dates[top.Name]):
+            _read_later(vm)
+
+
+def rebuilt(doc):
+    """An assembly, or a part of one, was rebuilt. The view models of its other configurations are read again: FreeCAD sees
+    nothing to rebuild there while the configuration shown looks the same."""
+    if _READING[0]:
+        return
+    for drawing in App.listDocuments().values():
+        # (read at once behind the assembly's window, every change to the assembly would take seconds more)
+        now = _in_sight(drawing)
+        for vm in drawing.findObjects("Part::FeaturePython"):
+            asm = assembly_of_model(vm) if is_model(vm) else None
+            # (the one of the configuration that is shown too: with the drawing behind, nothing rebuilds it by itself)
+            if asm is None or not vm.Configuration:
+                continue
+            try:
+                if doc is asm.Document or doc in asm.Document.getDependentDocuments():
+                    _FRESH.pop((drawing.Name, vm.Name), None)
+                    _read_later(vm, now)
+            except Exception as _fw_err:        # a part's file is missing
+                _fw_log("asmdrawing.py:rebuilt", _fw_err)
+
+
+def _read_when_idle(name, doc):
+    if App.listDocuments().get(name) is not doc:
+        for key in [k for k, d in _WAITING.items() if d is doc]:
+            del _WAITING[key]
+    elif not read_waiting(doc):
+        QtCore.QTimer.singleShot(400, lambda: _read_when_idle(name, doc))
+        return
+    _TIMED[:] = [d for d in _TIMED if d is not doc]
+
+
+def _in_use(doc):
+    """Someone works in doc: another configuration must not be shown there now."""
+    if getattr(doc, "HasPendingTransaction", False) or getattr(doc, "Recomputing", False) or getattr(doc, "Restoring", False):
+        return True
+    if not App.GuiUp:
+        return False
+    import FreeCADGui as Gui
+    return bool(Gui.Control.activeDialog())
+
+
+def _measure(shape):
+    return [(len(s.Faces), len(s.Edges), round(s.Volume, 5), round(s.Area, 5)) + tuple(
+        round(v, 5) for v in (s.BoundBox.XMin, s.BoundBox.YMin, s.BoundBox.ZMin, s.BoundBox.XMax, s.BoundBox.YMax, s.BoundBox.ZMax))
+        for s in shape.SubShapes] if not shape.isNull() else []
+
+
+def read_waiting(doc):
+    """Reads the waiting view models of drawing doc and draws their views again. False: not now, try again later."""
+    names = [k[1] for k, d in _WAITING.items() if d is doc]
+    if not names:
+        return True
+    if _READING[0] or _in_use(doc):
+        return False
+    models = [vm for vm in map(doc.getObject, names) if vm is not None]
+    tops = [a for a in map(assembly_of_model, models) if a is not None]
+    if any(_in_use(a.Document) for a in tops):
+        return False
+    for name in names:
+        _WAITING.pop((doc.Name, name), None)
+    if not tops:
+        return True
+    from . import cleanopen
+    _READING[0] = True
+    back = cleanopen._as_they_are([n for n in App.listDocuments() if n != doc.Name]) if App.GuiUp else None
+    try:
+        with cleanopen.unchanged(doc) if App.GuiUp else contextlib.nullcontext([]) as changed:
+            # what waits for a rebuild of its own (the view of the configuration that is shown) is not to be passed over below
+            again = _waits(doc)
+            for vm in models:
+                before = _measure(vm.Shape)
+                same = build(vm, switch=True)
+                _was_read(vm)
+                if getattr(vm, UNREAD, False):
+                    setattr(vm, UNREAD, False)
+                again = again or not same
+                if not same and _measure(vm.Shape) != before:
+                    changed.append(vm)      # the drawing shows something else now: it counts as changed
+            if again:
+                doc.recompute()
+            else:       # only showing the other configurations touched it: every view would be worked out for nothing
+                for o in doc.Objects:
+                    o.purgeTouched()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: %s: a view of another configuration could not be updated: %s\n" % (doc.Label, error))
+    finally:
+        _READING[0] = False
+        if back is not None:
+            back()
+    return True
 
 
 def shapes_by_component(vm):
@@ -348,6 +701,23 @@ def shapes_by_component(vm):
         o = asm.Document.getObject(name)
         if o is not None:
             out[o] = s
+    return out
+
+
+def moves(vm):
+    """{component: how far the view model shows it from where it stands in the assembly now (an exploded view), None when
+    it does not show it}."""
+    import Part
+    asm = assembly_of_model(vm)
+    shown, out = shapes_by_component(vm), {}
+    for comp in ac.components(asm) if asm is not None else ():
+        out[comp] = None
+        if comp in shown:
+            try:
+                now = Part.getShape(asm, comp.Name + ".").Placement
+                out[comp] = shown[comp].Placement.multiply(now.inverse())
+            except Exception as _fw_err:
+                _fw_log("asmdrawing.py:moves", _fw_err)
     return out
 
 
@@ -442,10 +812,38 @@ def hide_components(view, comps, hide=True):
     return apply_view(view, hidden=names)
 
 
-def component_at(view, p):
+def _on_drawn(view, shapes, q, u):
+    """(component, q, u) for a view of a shape that the drawing made (broken out, mirrored, cut to a depth): the component whose piece
+    the line of sight meets first there, not what was cut away before it, and the line as it runs in the assembly itself."""
+    import Part
+    from . import drawpartcfg, drawviews as DV
+    cuts = drawpartcfg.cuts_of(view)
+    if not cuts:
+        return None, q, u
+    mirrors = DV.mirrors_of(view)[::-1]
+    back = lambda at: DV.across(mirrors, at)
+    ray, met = Part.makeLine(q - u * 1e5, q + u * 1e5), []
+    for o in drawpartcfg._raw(view):
+        faces = [f for f in o.Shape.Faces if _line_box_low(f.BoundBox, q, u) < 1e-6] if o in cuts else []
+        if faces:
+            met += [v.Point for v in Part.makeCompound(faces).section(ray).Vertexes]
+    seen = None
+    if met:
+        at = back(max(met, key=lambda m: m.dot(u)) - u * 0.01)      # a hair inside: two parts can touch there
+        rows = []
+        for c, s, _centre, _radius in shapes:
+            box = App.BoundBox(s.BoundBox)
+            box.enlarge(0.1)
+            if box.isInside(at):
+                rows.append((s.distToShape(Part.Vertex(at))[0], c))
+        seen = min(rows, key=lambda r: r[0])[1] if rows else None
+    return seen, back(q), back(q + u) - back(q)
+
+
+def component_at(view, p, on_model=None):
     """The component of view under sheet point p (the nearest along the line of sight). The
     shapes are kept per view until the model changes; a component whose box is farther from the
-    line than the best one so far is not measured."""
+    line than the best one so far is not measured. on_model: drawviews.to_model(view, p), when known."""
     import Part
     from . import drawings as D
     from . import drawviews as DV
@@ -453,11 +851,15 @@ def component_at(view, p):
     if not shapes:
         return None
     d, x, y = D.view_frame(view)
-    q = DV.to_model(view, p)
+    q = DV.to_model(view, p) if on_model is None else on_model
     u = App.Vector(d)
     if u.Length < 1e-12:
         return None
     u.normalize()
+    seen, q, u = _on_drawn(view, shapes, q, u)
+    if seen is not None:
+        return seen
+    d = u
     near = []
     for c, s, centre, radius in shapes:
         w = centre - q
@@ -572,9 +974,23 @@ _BOX_PAD = 1e-4         # mm: a box the line of sight misses by this much holds 
 _VIEW_SHAPES = {}       # (document, view): (model stamp, [(component, shape, box centre, box half diagonal)])
 
 
-def _model_stamp(view):
+def behind(view):
+    """(view model, assembly) of what view shows. A broken-out, mirrored or cut view draws a shape that the drawing itself made:
+    of what that is made from."""
     vm = model_of(view)
     asm = assembly_of_view(view) if vm is None else assembly_of_model(vm)
+    if asm is None:
+        from . import drawpartcfg
+        if drawpartcfg.cuts_of(view):
+            models = drawpartcfg._models(view)
+            vm = next((o for o in models if is_model(o)), None)
+            asm = next((o for o in models if getattr(o, "TypeId", "") == "Assembly::AssemblyObject"), None) if vm is None \
+                else assembly_of_model(vm)
+    return vm, asm
+
+
+def _model_stamp(view):
+    vm, asm = behind(view)
     try:
         from . import asmgen
         gen = asmgen.gen(asm.Document) if asm is not None else 0
@@ -602,10 +1018,9 @@ def _cached_components(view):
 
 def view_components(view):
     """[(component, shape where the view shows it)] of an assembly view."""
-    vm = model_of(view)
+    vm, asm = behind(view)
     if vm is not None:
         return list(shapes_by_component(vm).items())
-    asm = assembly_of_view(view)
     if asm is None:
         return []
     import Part
@@ -665,7 +1080,7 @@ def bom_numbers(view):
         mine = []
         for t in _bom_tables(page):
             src = doc.getObject(getattr(t, "SWBomView", "") or "")
-            if src is not None and assembly_of_view(src) is asm:
+            if src is not None and behind(src)[1] is asm:
                 mine.append((src is view or view in _family(src), t))
         mine.sort(key=lambda it: not it[0])
         if mine:
@@ -702,7 +1117,7 @@ def bom_numbers(view):
 
 def item_number(view, p):
     """(item number, component) of the component under sheet point p, numbered as the BOM."""
-    asm = assembly_of_view(view)
+    asm = behind(view)[1]
     if asm is None:
         return None
     comp = component_at(view, p)
@@ -747,6 +1162,32 @@ class _Mapped(list):
     raw = ()
 
 
+def shown_by(objs):
+    """objs with the assembly for each view model, and the part's bodies for the copy of a part's configuration."""
+    from . import drawpartcfg
+    out = []
+    for o in objs:
+        if is_model(o):
+            out.append(assembly_of_model(o))
+        else:
+            out += drawpartcfg.bodies_of(o) or [o]
+    return out
+
+
+def view_models(objs):
+    """drawviews.source_shapes' answer with the view model, or the copy of a part's configuration, where the view has one."""
+    return getattr(objs, "raw", ()) or objs
+
+
+def listed(vm):
+    """drawviews.components of a view model: what it draws, where it draws it."""
+    out = []
+    for c, shape in shapes_by_component(vm).items():
+        part = getattr(c, "LinkedObject", None) if c.TypeId == "App::Link" else None
+        out.append({"name": c.Name, "label": c.Label, "part": part.Name if part is not None else c.Name, "shape": shape})
+    return out
+
+
 def _patch_drawviews():
     from . import drawings as D
     from . import drawviews as DV
@@ -782,7 +1223,8 @@ def _patch_drawviews():
     def link_source(view, shapes):
         if isinstance(shapes, _Mapped):
             shapes = shapes.raw
-        shapes = DV.unsplit(list(shapes))
+        from . import drawviewbodies
+        shapes = DV.unsplit(drawviewbodies.as_shown(shapes))
         if len(shapes) == 1 and DV.splits(shapes[0]):
             return DV.split_source(view, shapes[0])     # an assembly is drawn as its parts (fast detail views)
         return link0(view, shapes)
@@ -807,7 +1249,7 @@ def _patch_balloons():
         return got if got is not None else item0(view, p)
 
     def auto_balloon(page, view, *args, **kwargs):
-        asm = assembly_of_view(view)
+        asm = behind(view)[1]
         if asm is None:
             return auto0(page, view, *args, **kwargs)
         # the components where the view draws them (exploded, configured), one per BOM item for
@@ -824,7 +1266,7 @@ def _patch_balloons():
 
 
 def item_number_asm(view, p):
-    if assembly_of_view(view) is None:
+    if behind(view)[1] is None:
         return None
     return item_number(view, p)
 
@@ -844,6 +1286,10 @@ class _Comp:
             self.LinkedObject = _Key(comp.Name)
         self.Shape = shape
         self.TypeId = comp.TypeId
+
+    def hasExtension(self, name):
+        """As the link it stands for: its Shape is where the view draws it, no group's placement comes on top."""
+        return name == "App::LinkBaseExtension"
 
 
 class _Stand:
@@ -1049,7 +1495,8 @@ def edge_point(view, edge):
     e = view.getEdgeByIndex(edge)
     q = e.valueAt((e.FirstParameter + e.LastParameter) / 2.0)
     x0, y0 = drawmenu._place(view)
-    return x0 + q.x, y0 - q.y
+    k = float(getattr(view, "Scale", 1.0) or 1.0)
+    return x0 + q.x * k, y0 + q.y * k           # (getEdgeByIndex: mm of the model, y up; as drawmenu.edge_under)
 
 
 def _patch_menus():
@@ -1133,43 +1580,8 @@ def _top(v):
     return v
 
 
-def _patch_first_save():
-    """A new drawing's first Save moves it from its holding file to the place chosen. FreeCAD keeps a
-    link to another file as a path relative to the file it was saved in, so the view models' links to
-    the assembly kept the holding file's path, and the drawing opened again with the assembly not
-    found ("Link not restored"). The drawings module sets its views' links again; the view models'
-    links are set again the same way."""
-    from . import drawings as D
-    if getattr(D, "_fw_asmdrawing_save", False):
-        return
-    D._fw_asmdrawing_save = True
-    ask0 = D._ask_first
-
-    def ask_first(doc):
-        ok = ask0(doc)
-        if not ok:
-            return ok
-        try:
-            models = [o for o in doc.Objects if is_model(o) and getattr(o, "Assembly", None) is not None]
-            for vm in models:
-                asm = vm.Assembly
-                vm.Assembly = None
-                vm.Assembly = asm
-            if models:
-                D._SAVING.append(doc.Name)
-                try:
-                    doc.save()
-                finally:
-                    D._SAVING.remove(doc.Name)
-                __import__("FreeCADGui").getDocument(doc.Name).Modified = False
-        except Exception as error:
-            App.Console.PrintLog("assembly view models after the first Save: %s\n" % error)
-        return ok
-    D._ask_first = ask_first
-
-
 def install():
-    for fn in (_patch_drawviews, _patch_balloons, _patch_model_view, _patch_view_pm, _patch_menus, _patch_first_save):
+    for fn in (_patch_drawviews, _patch_balloons, _patch_model_view, _patch_view_pm, _patch_menus):
         try:
             fn()
         except Exception as error:

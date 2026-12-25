@@ -6,6 +6,7 @@ the model is hidden and a mesh of it stands on the bed; closing the panel brings
 Bed coordinates are the printer's own (printable_area, origin at its corner), so the mesh written
 for the slicer is already where it prints (the slicer's --arrange 0)."""
 
+from . import viewpixel
 _FW_SEEN = set()
 
 
@@ -127,8 +128,8 @@ class Item:
 
 
 def mesh_of(shape, linear=0.05, angular=0.5):
-    import MeshPart
-    return MeshPart.meshFromShape(Shape=shape, LinearDeflection=linear, AngularDeflection=angular, Relative=False)
+    from . import meshsafe
+    return meshsafe.mesh(shape, linear, angular)
 
 
 def alive_object(obj):
@@ -955,7 +956,7 @@ class Plate:
             return
         try:
             self.view.viewIsometric()
-            self.view.fitAll()
+            viewpixel.fit(self.view)
         except Exception as _fw_err:
             _fw_log("slicerplate.py:857", _fw_err)
         if self.nav is not None:

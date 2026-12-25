@@ -24,7 +24,9 @@ def _fw_log(site, err):
     except Exception:
         return
 
+from . import viewpixel
 import math
+import re
 
 import FreeCAD as App
 import FreeCADGui as Gui
@@ -367,6 +369,7 @@ def set_equal(sketch, group):
 
 
 class ScanEqualPage(sketchtoolpm.ToolPage):
+    TAKES_PICKS = True      # a running sketch tool ends when it opens (sketchtoolpm.end_running_tool)
     TITLE = "Scan Equal"
     ICON = "DIMENSIONS_SCAN_EQUAL"
     PIXMAP = "Constraint_EqualLength"
@@ -519,6 +522,8 @@ class RunningDimensionPage(sketchtoolpm.ToolPage):
     """Baseline: every pick is dimensioned from the first one. Chain: each pick from the one before.
     Ordinate: as Baseline, all from the zero point, the labels in one row (FreeCAD has no
     ordinate dimension: the values show as dimensions from the zero point)."""
+
+    TAKES_PICKS = True      # a running sketch tool ends when it opens (sketchtoolpm.end_running_tool)
 
     MODE = "Baseline"
 
@@ -673,6 +678,8 @@ def _degrees(rad):
 
 class PickDimensionPage(sketchtoolpm.ToolPage):
     """A page that takes a first pick (the reference) and then dimensions each further pick."""
+
+    TAKES_PICKS = True      # a running sketch tool ends when it opens (sketchtoolpm.end_running_tool)
 
     FIRST = "the reference"
     NEXT = "Select the entities to dimension. The check mark or Esc ends the tool."
@@ -902,11 +909,222 @@ class ChamferDimensionPage(PickDimensionPage):
 
 
 # --------------------------------------------------------------------------- Dynamic Mirror
-def mirror_entities(sketch, geos, axis):
+MIRROR_TOGETHER = True
+_TAKES = {"Symmetric": 2, "Coincident": 2, "PointOnObject": 1, "Equal": 1}      # freedom each takes away
+
+
+def _corners(sketch):
+    """find((geometry, point)): the same answer for points held together: by Coincident, or by a Tangent or Perpendicular
+    of two ends, as in a slot."""
+    corner = {}
+
+    def find(p):
+        while p in corner:
+            p = corner[p]
+        return p
+    for c in sketch.Constraints:
+        if c.Type == "Coincident" or c.Type in ("Tangent", "Perpendicular") and c.FirstPos in (1, 2) and c.SecondPos in (1, 2):
+            p, q = find((c.First, c.FirstPos)), find((c.Second, c.SecondPos))
+            if p != q:
+                corner[p] = q
+    return find
+
+
+def _tie(sketch, ties, joins, goal=None):
+    """Adds what holds the mirrored copies: each only when it takes away freedom and over-defines nothing, the same ones
+    as dimtools.attempt gives one after the other. That solves the whole sketch twice for each (80 lines: 10 s), so
+    several are tried at once; when they do not all hold, fewer, down to one.
+    goal: the freedom when every copy is held. FreeCAD's solver now and then calls a tie needless that is not, and
+    takes the same one a moment later: with freedom left over the refused ones are tried again."""
+    if not MIRROR_TOGETHER:
+        for k, tie in enumerate(ties):
+            dimtools.attempt(sketch, tie)
+            if k in joins:
+                dimtools.attempt(sketch, joins[k])
+        return
+    free, bad = dimtools.state(sketch)
+    if bad:
+        return                  # over-defined before: no tie would hold
+    find, held = _corners(sketch), set()
+    at, many, stale, refused = 0, 4, False, []
+    while at < len(ties) and free > 0:
+        some, new, k = [], set(), at
+        while k < len(ties) and len(some) < many and not (some and k in joins):
+            tie = ties[k]
+            pair = tie.Type == "Symmetric" and (find((tie.First, tie.FirstPos)), find((tie.Second, tie.SecondPos)))
+            if not pair or (pair not in held and pair not in new):      # else a corner whose other line has its tie already
+                some.append(k)
+                if pair:
+                    new.add(pair)
+            k += 1
+            if some and some[-1] in joins:
+                break
+        if not some:
+            break
+        first = len(sketch.Constraints)
+        try:
+            sketch.addConstraint([ties[n] for n in some])
+            after, bad = dimtools.state(sketch)
+            good = not bad and (after < free if len(some) == 1 else
+                                free - after == sum(_TAKES[ties[n].Type] for n in some))
+        except Exception as _fw_err:
+            _fw_log("dimcommands.py:mirror ties", _fw_err)
+            good = False
+        if good:
+            free, stale = after, False
+            held |= new
+            if some[0] in joins and dimtools.attempt(sketch, joins[some[0]], free) is not None:
+                free = sketch.DoF       # nothing held the shared point on the mirror line: off it the copy is no mirror image
+            at, many = k, min(2 * many, 256)
+            continue
+        dimtools._drop(sketch, range(first, len(sketch.Constraints)))
+        stale = True
+        if len(some) > 1:
+            many = max(1, len(some) // 2)
+            continue
+        if some[0] in joins:
+            sketch.solve()
+            stale = False
+            if dimtools.attempt(sketch, joins[some[0]], free) is not None:
+                free = sketch.DoF
+        else:
+            refused.append(ties[some[0]])
+        at = some[0] + 1
+    if stale:
+        sketch.solve()
+    for tie in refused * 2:
+        if goal is None or sketch.DoF <= goal:
+            break
+        dimtools.attempt(sketch, tie, sketch.DoF)
+
+
+def whole_curves(sketch, geos):
+    """geos, with the curve in place of its own construction: a spline's points and control circles, an ellipse's axes
+    and foci. FreeCAD copies none of these without the curve, and answers with an entity that was there before."""
+    owner = {c.First: c.Second for c in sketch.Constraints if c.Type == "InternalAlignment" and c.Second >= 0}
+    return list(dict.fromkeys(owner.get(g, g) for g in geos))
+
+
+_AXES = (("EllipseMajorDiameter", 0.0), ("EllipseMinorDiameter", math.pi / 2))
+
+
+def _ellipse_axes(sketch, g):
+    """[major, minor]: the axis lines of ellipse (or elliptic arc) g; hidden helpers where it shows none."""
+    import Part
+    import Sketcher
+    from .fwsketch import helpers as _helpers
+    from .paramedit import _ellipse_members
+    members, lines = _ellipse_members(sketch, g), []
+    e = sketch.Geometry[g]
+    e = getattr(e, "Ellipse", e)
+    for role, u in _AXES:
+        line = members.get(role)
+        if line is None:
+            line = _helpers.add_helper(sketch, Part.LineSegment(e.value(u), e.value(u + math.pi)), "ellmirror", 2)
+            sketch.addConstraint([Sketcher.Constraint("InternalAlignment:" + role, line, g)])
+        lines.append(line)
+    return lines
+
+
+def _ellipse_ties(sketch, g, c, a, b, axis, group):
+    """The Symmetric relation between an ellipse or elliptic arc and its copy. It is a named group, so one row that is
+    deleted as one: both ends of one axis, the length of the other, and for an arc the way from the centre to each end.
+    None of it is there twice: what is needless the solver tells only roughly on an ellipse. An arc's end on the mirror
+    line stays there, so its copy ends in the same place."""
+    import Part
+    import Sketcher
+    from .fwsketch import helpers as _helpers
+
+    def image(g, pos):
+        return _mirror(sketch.getPoint(g, pos), a, b)
+
+    def away(g, pos):
+        return (sketch.getPoint(g, pos) - image(g, pos)).Length
+
+    def match(g, pos, c):
+        return min((1, 2), key=lambda k: (sketch.getPoint(c, k) - image(g, pos)).Length)
+    # an axis with an end on the mirror line holds nothing there: the other one then
+    (one, one_c), (other, other_c) = sorted(zip(_ellipse_axes(sketch, g), _ellipse_axes(sketch, c)),
+                                            key=lambda p: -min(away(p[0], 1), away(p[0], 2)))
+    ties = [dimtools._constraint("Symmetric", one, k, one_c, match(one, k, one_c), axis) for k in (1, 2)]
+    ties.append(dimtools._constraint("Equal", other, other_c))
+    held = []
+    for pos in () if dimtools._kind(sketch.Geometry[g]) == "ellipse" else (1, 2):
+        way = _helpers.add_helper(sketch, Part.LineSegment(sketch.getPoint(c, 3), image(g, pos)), "ellway", 3)
+        if away(g, pos) < 1e-7:
+            held.append(dimtools._constraint("PointOnObject", g, pos, axis))
+            end = Sketcher.Constraint("Coincident", way, 2, g, pos)
+        else:
+            end = dimtools._constraint("Symmetric", g, pos, way, 2, axis)
+        sketch.addConstraint([Sketcher.Constraint("Coincident", way, 1, c, 3), end])
+        ties.append(Sketcher.Constraint("PointOnObject", c, match(g, pos, c), way))
+    for k, tie in enumerate(ties):
+        tie.Name = "%sS%d_%d" % (relationspm.GROUP_PREFIX, group, k)
+    return held + ties
+
+
+def _arc_tie(sketch, g, c, a, b, axis):
+    """What holds the size of c, the copy of the arc g, when both ends are tied. With Equal its centre fits on either side
+    of its ends, so a copy could turn over when a size changed; near half a circle the radius hardly changes with the
+    centre, and at half a circle not at all. A hidden line goes from an end of the copy to where the centre belongs, and
+    the centre stays on it. Where both ends are close together (a short arc, a nearly full circle) that line says no more
+    than the ends do, and Equal is the one that holds."""
+    import Part
+    import Sketcher
+    if abs(math.sin((sketch.Geometry[g].LastParameter - sketch.Geometry[g].FirstParameter) / 2)) < 0.2:
+        return dimtools._constraint("Equal", g, c)
+    from .fwsketch import helpers as _helpers
+    centre = sketch.getPoint(g, 3)
+    image = _mirror(centre, a, b)
+    way = _helpers.add_helper(sketch, Part.LineSegment(sketch.getPoint(c, 1), image), "arcway", 3)
+    end = (Sketcher.Constraint("Coincident", way, 2, g, 3) if (centre - image).Length < 1e-7 else
+           dimtools._constraint("Symmetric", g, 3, way, 2, axis))
+    sketch.addConstraint([Sketcher.Constraint("Coincident", way, 1, c, 1), end])
+    return Sketcher.Constraint("PointOnObject", c, 3, way)
+
+
+def _free_group(sketch):
+    """The number of the next group of Symmetric relations (relationspm._name_group)."""
+    found = [re.match(relationspm.GROUP_PREFIX + r"S(\d+)_", k.Name) for k in sketch.Constraints if k.Name]
+    return max([int(m.group(1)) for m in found if m], default=-1) + 1
+
+
+# What FreeCAD's mirror copies among the copies, beside their Coincident corners
+_FOLLOWS = frozenset(("Distance", "DistanceX", "DistanceY", "Radius", "Diameter", "Angle", "Equal", "Parallel", "Perpendicular",
+                      "Tangent", "Horizontal", "Vertical", "PointOnObject", "Symmetric", "Block", "Weight"))
+
+
+def _leave_to_ties(sketch, first):
+    """Takes out the sizes and relations the copies (constraints from first on) got from FreeCAD's mirror. A copy has
+    them from its original through Symmetric. With both, one Symmetric was one too many and was left out: the copy of
+    a line with a length followed at one end only. Corners stay, also those that Tangent or Perpendicular made."""
+    from .fwsketch import helpers as _helpers
+    out, corners, ids = [], [], _helpers.helper_ids(sketch)
+    arcs = set(i for i, g in enumerate(sketch.Geometry) if dimtools._kind(g) in ("arc", "conic_arc"))
+    for i, c in enumerate(sketch.Constraints):
+        if i < first or _helpers.refers_to_helper(sketch, c, ids):
+            continue
+        if c.Type in _FOLLOWS:
+            out.append(i)
+            if c.Type in ("Tangent", "Perpendicular") and c.FirstPos in (1, 2) and c.SecondPos in (1, 2):
+                corners.append(dimtools._constraint("Coincident", c.First, c.FirstPos, c.Second, c.SecondPos))
+        elif c.Type == "Coincident" and ((c.First in arcs and c.FirstPos == 3) or (c.Second in arcs and c.SecondPos == 3)):
+            out.append(i)       # an arc's ends and size are tied, and its centre with them
+    if out:
+        sketch.delConstraints(out)
+    if corners:
+        find = _corners(sketch)
+        sketch.addConstraint([c for c in corners if find((c.First, c.FirstPos)) != find((c.Second, c.SecondPos))])
+
+
+def mirror_entities(sketch, geos, axis, pairs=None, move=False):
     """Mirrored copies of geos about the line axis, tied to the originals with Symmetric (and Equal
-    for circles) so they stay mirrored. The copies' ids."""
+    for circles) so they stay mirrored. The copies' ids. pairs (a dict) is given every original and its
+    copy, also a curve's own points and axes and the hidden helpers. move: the caller deletes the
+    originals, so the copies keep the sizes and relations FreeCAD copied, and nothing ties them."""
     if not geos:
         return []
+    geos = whole_curves(sketch, geos)
     from .fwsketch import helpers as _helpers
     geos = _helpers.with_helpers(sketch, geos)       # an arc slot's centre line comes along (reviewer 11-19)
     first_geo = sketch.GeometryCount
@@ -919,7 +1137,16 @@ def mirror_entities(sketch, geos, axis):
         if c.Type == "InternalAlignment" and c.Second in asked and c.First not in asked and c.First not in inner:
             inner.append(c.First)
     geos = asked + inner
+    free, bad = dimtools.state(sketch)
     made = sketch.addSymmetric(list(geos), axis, 0)
+    if not move and not bad:                        # (over-defined already: no tie would hold)
+        _leave_to_ties(sketch, first_con)
+    elif move:
+        # a line's typed angle to the horizontal turned the copy back to it: nativepms._carry_relations puts them back turned
+        angles = [i for i, c in enumerate(sketch.Constraints) if i >= first_con and c.Type == "Angle" and c.Third in (None, -2000)
+                  and (c.Second not in (None, -2000) or dimtools._kind(sketch.Geometry[c.First]) == "line")]
+        if angles:
+            sketch.delConstraints(angles)
     # FreeCAD copies the hidden relations too: a block's hold left the copy rigid with nothing to
     # show or remove it (reviewer 11-19); a helper's are kept and hidden again below
     try:
@@ -929,38 +1156,87 @@ def mirror_entities(sketch, geos, axis):
             sketch.delConstraints(stray)
     except Exception as _fw_err:
         _fw_log("dimcommands.py:mirror hidden", _fw_err)
+    # FreeCAD copies Horizontal and Vertical when any such relation names the mirror line, also one between its end and a
+    # point (an end snapped onto a circle's quadrant). About a slanting line the copy is not level, and to make it so the
+    # solver turned the mirror line and moved the original.
+    if axis >= 0 and not any(c.Type in ("Horizontal", "Vertical") and c.First == axis and c.Second == -2000
+                             for c in sketch.Constraints[:first_con]):
+        level = [i for i, c in enumerate(sketch.Constraints) if i >= first_con and c.Type in ("Horizontal", "Vertical")]
+        if level:
+            sketch.delConstraints(level)
+    # an ellipse's typed size sits on a hidden axis line and came along: the copy has its size from the original
+    sizes = [i for i, c in enumerate(sketch.Constraints) if i >= first_con and c.Type == "Distance" and c.FirstPos == 0
+             and _helpers.tag_of(sketch.Geometry[c.First]) and _helpers.tag_of(sketch.Geometry[c.First])[0] == "ellsize"]
+    if sizes:
+        sketch.delConstraints(sizes)
     copies = list(made) if isinstance(made, (tuple, list)) else list(range(len(sketch.Geometry) - len(geos),
                                                                            len(sketch.Geometry)))
+    if pairs is not None:
+        pairs.update(zip(geos, copies))
+    if move:
+        _helpers.hide_new(sketch, first_geo)
+        return copies[:len(asked)]
     a, b = _axis_ends(sketch, axis)
     owners = set(c.Second for c in sketch.Constraints if c.Type == "InternalAlignment" and c.First in inner)
+    ties, joins, group = [], {}, None       # joins: which tie -> the relation in its place when that one cannot be had
+    owner, curves = {c.First: c.Second for c in sketch.Constraints if c.Type == "InternalAlignment"}, {}
     for g, c in zip(geos, copies):
-        if g in owners:
+        if g in owners and dimtools._kind(sketch.Geometry[g]) == "spline":
             continue  # fix271: its control polygon is held below, so its ends need nothing more
-        if g in inner:
+        if g in owner:
             if type(sketch.Geometry[g]).__name__ != "Circle":
-                continue  # a knot point follows its spline
-            dimtools.attempt(sketch, dimtools._constraint("Symmetric", g, 3, c, 3, axis))
-            dimtools.attempt(sketch, dimtools._constraint("Equal", g, c))  # same weight
+                continue  # a knot point follows its spline, an axis its ellipse
+            if (sketch.getPoint(g, 3) - _mirror(sketch.getPoint(g, 3), a, b)).Length < 1e-7:    # on the mirror line, as below
+                joins[len(ties)] = dimtools._constraint("PointOnObject", c, 3, axis)
+                tie = dimtools._constraint("Coincident", g, 3, c, 3)
+            else:
+                tie = dimtools._constraint("Symmetric", g, 3, c, 3, axis)
+            if curves.get(owner.get(g)) is None:
+                curves[owner.get(g)] = group = _free_group(sketch) if group is None else group + 1
+            tie.Name = "%sS%d_%d" % (relationspm.GROUP_PREFIX, curves[owner.get(g)], len(ties))     # one row for the spline
+            ties.append(tie)
+            ties.append(dimtools._constraint("Equal", g, c))  # same weight
             continue
         kind = dimtools._kind(sketch.Geometry[g])
         positions = dimtools._positions(kind)
-        # an arc: both ends first, then Equal holds the radius; centre-first left one end of the
-        # copy free (tester SK9-10: only the centre and one pair of ends were Symmetric)
-        order = (1, 2, 3) if kind in ("arc", "conic_arc") else positions
+        if type(sketch.Geometry[g]).__name__ in ("Ellipse", "ArcOfEllipse"):
+            group = _free_group(sketch) if group is None else group + 1
+            ties += _ellipse_ties(sketch, g, c, a, b, axis, group)
+            continue
+        # an arc: both ends, then Equal holds the radius; centre-first left one end of the copy free (tester SK9-10: only
+        # the centre and one pair of ends were Symmetric), and the centre after them is one relation too many
+        order = {"arc": (1, 2), "conic_arc": (1, 2, 3)}.get(kind, positions)
         for pos in order:
             target = _mirror(sketch.getPoint(g, pos), a, b)
             match = min(positions, key=lambda q: (sketch.getPoint(c, q) - target).Length)
             if (sketch.getPoint(g, pos) - target).Length < 1e-7:
                 # fix273: a point on the mirror line is its own mirror: SolidWorks joins the copy there
                 # (a Symmetric of two points in one place held nothing: the copy stayed Under Defined)
-                if dimtools.attempt(sketch, dimtools._constraint("Coincident", g, pos, c, match)) is None:
-                    dimtools.attempt(sketch, dimtools._constraint("PointOnObject", c, match, axis))
+                joins[len(ties)] = dimtools._constraint("PointOnObject", c, match, axis)
+                ties.append(dimtools._constraint("Coincident", g, pos, c, match))
                 continue
-            dimtools.attempt(sketch, dimtools._constraint("Symmetric", g, pos, c, match, axis))
-        if kind in ("circle", "arc"):
-            dimtools.attempt(sketch, dimtools._constraint("Equal", g, c))
+            ties.append(dimtools._constraint("Symmetric", g, pos, c, match, axis))
+        if kind == "arc":
+            ties.append(_arc_tie(sketch, g, c, a, b, axis))
+        elif kind == "circle":
+            ties.append(dimtools._constraint("Equal", g, c))
+    _tie(sketch, ties, joins, free)
     _helpers.hide_new(sketch, first_geo)
+    _one_symbol(sketch, first_con)
     return copies[:len(asked)]
+
+
+def _one_symbol(sketch, first):
+    """A curve and its copy have one Symmetric relation: of the group that holds them only the first is drawn."""
+    groups = {}
+    for i, c in enumerate(sketch.Constraints):
+        if i >= first and c.Name.startswith(relationspm.GROUP_PREFIX + "S"):
+            groups.setdefault(c.Name.rpartition("_")[0], []).append(i)
+    hide = [i for members in groups.values() for i in members[1:]]
+    if groups:
+        sketch.setVirtualSpace([members[0] for members in groups.values()], False)
+    if hide:
+        sketch.setVirtualSpace(hide, True)
 
 
 def _axis_ends(sketch, axis):
@@ -978,12 +1254,12 @@ def _on_axis(sketch, g, a, b):
     return bool(pts) and kind in ("line", "point") and all((_mirror(p, a, b) - p).Length < 1e-6 for p in pts)
 
 
-DM_SYMBOLS = "FwDynamicMirrorSymbols"      # Sketcher/General, off by default
+DM_SYMBOLS = "FwDynamicMirrorSymbols"      # Sketcher/General, on by default
 
 
 def mirror_symbols_on():
     """SOLIDWORKS shows symmetry symbols (two short ticks across the line) at both ends of the
-    mirror line while Dynamic Mirror is on. Off by default (User parameter .../Sketcher/General,
+    mirror line while Dynamic Mirror is on. On by default (User parameter .../Sketcher/General,
     FwDynamicMirrorSymbols; Options > Sketch)."""
     try:
         return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General").GetBool(DM_SYMBOLS, False)
@@ -1053,7 +1329,7 @@ class _MirrorSymbols:
             a, b = sketch.getPoint(axis, 1), sketch.getPoint(axis, 2)
             m = sketch.getGlobalPlacement()
             ga, gb = m.multVec(a), m.multVec(b)
-            pa, pb = view.getPointOnViewport(ga), view.getPointOnViewport(gb)
+            pa, pb = viewpixel.on_screen(view, ga), viewpixel.on_screen(view, gb)
             ratio = Gui.getMainWindow().devicePixelRatioF() if Gui.getMainWindow() else 1.0
             pix = math.hypot(pb[0] - pa[0], pb[1] - pa[1]) / ratio
             pixel = (b - a).Length / pix if pix > 1e-6 else 0.0
@@ -1243,7 +1519,7 @@ RADIAL = ("Radius", "Diameter")
 
 
 def instant2d_on():
-    return _params().GetBool(INSTANT2D, False)
+    return _params().GetBool(INSTANT2D, True)       # on in a new profile, as in SolidWorks
 
 
 def _nice_step(size):
@@ -1267,6 +1543,8 @@ class Instant2D(QtCore.QObject):
         super().__init__()
         self.widgets = []
         self.drag = None
+        self.swallow = False        # a drag that was refused: the rest of its press is not FreeCAD's either
+        self.index = -1             # the dimension under the pointer
         self.timer = QtCore.QTimer(self)
         self.timer.setInterval(500)
         self.timer.timeout.connect(self.attach)
@@ -1304,9 +1582,8 @@ class Instant2D(QtCore.QObject):
         view = self._view()
         ratio = widget.devicePixelRatioF() if hasattr(widget, "devicePixelRatioF") else 1.0
         x, y = pos.x() * ratio, (widget.height() - pos.y()) * ratio
-        p = view.getPoint(int(round(x)), int(round(y)))
-        local = self.sketch.getGlobalPlacement().inverse().multVec(p)
-        return App.Vector(local.x, local.y, 0)
+        from .fwsketch.toolbase import sketch_point
+        return sketch_point(self.sketch, view, int(round(x)), int(round(y)))
 
     def _pixel_size(self, widget, pos):
         a = self._sketch_point(widget, pos)
@@ -1339,32 +1616,80 @@ class Instant2D(QtCore.QObject):
                     c = sketch.Constraints[index]
                 except (ValueError, IndexError):
                     return None
-                if c.Driving and c.Type in LINEAR + RADIAL:
+                if c.Driving and c.Type in LINEAR + RADIAL + ("Angle",):
                     return sketch, index, c
         return None
 
-    def _direction(self, c):
-        """Unit vector along which the value grows, or None for radial ones (they follow the distance)."""
-        sk = self.sketch
-        if c.Type == "DistanceX":          # signed: the second point's x minus the first's
-            return App.Vector(1, 0, 0)
-        if c.Type == "DistanceY":
-            return App.Vector(0, 1, 0)
-        if c.Type == "Distance":
-            if c.Second == -2000 and c.FirstPos == 0:                 # a line's length
-                d = sk.getPoint(c.First, 2) - sk.getPoint(c.First, 1)
-            elif c.Second == -2000:
+    def _ends(self, c):
+        """The two points (sketch x, y) a linear dimension measures between, as FreeCAD draws it, or None."""
+        sk, V = self.sketch, App.Vector
+        flat = lambda q: V(q.x, q.y, 0)
+        kind = lambda g: type(sk.Geometry[g]).__name__ if g >= 0 else "LineSegment"
+        round_ = ("Circle", "ArcOfCircle")
+        if c.Second == -2000:
+            if c.FirstPos != 0 or kind(c.First) != "LineSegment":
+                return None                              # an arc's length has no straight way to pull
+            p1, p2 = flat(sk.getPoint(c.First, 1)), flat(sk.getPoint(c.First, 2))
+        elif c.Type == "Distance" and (c.FirstPos == 0 or c.SecondPos == 0):
+            from . import dimensionpm
+            if dimensionpm._edge_offset(sk, self.index)[1]:
+                return None                              # shown to the far side of a circle
+            sides = []
+            for g, pos in ((c.First, c.FirstPos), (c.Second, c.SecondPos)):
+                if pos:
+                    sides.append(("at", flat(sk.getPoint(g, pos)), 0.0))
+                elif kind(g) in round_:
+                    sides.append(("rim", flat(sk.getPoint(g, 3)), sk.Geometry[g].Radius))
+                elif kind(g) == "LineSegment":
+                    sides.append(("line", (flat(sk.getPoint(g, 1)), flat(sk.getPoint(g, 2))), 0.0))
+                else:
+                    return None
+            if [q[0] for q in sides].count("line") == 2:
                 return None
-            elif c.SecondPos == 0:                                    # point to line: across the line
-                a, b = sk.getPoint(c.Second, 1), sk.getPoint(c.Second, 2)
-                p = sk.getPoint(c.First, c.FirstPos)
-                t = b - a
-                foot = a + t * ((p - a).dot(t) / t.dot(t))
-                d = p - foot
+            if sides[0][0] == "rim" and sides[1][0] == "line":
+                sides.reverse()                          # drawn from the line, whichever was picked first
+            foot = lambda q, ln: ln[0] + (ln[1] - ln[0]) * ((q - ln[0]).dot(ln[1] - ln[0]) / (ln[1] - ln[0]).dot(ln[1] - ln[0]))
+            at = [q[1] if q[0] != "line" else None for q in sides]
+            at = [foot(at[1 - k], sides[k][1]) if q is None else q for k, q in enumerate(at)]
+            (_k, _q, r1), (_l, _m, r2) = sides
+            p1, p2 = at
+            u = p2 - p1
+            if u.Length < 1e-9:
+                p1, p2 = p1 + V(r1, 0, 0), p2 + V(r2, 0, 0)          # one centre: to the right, as it is drawn
             else:
-                d = sk.getPoint(c.Second, c.SecondPos) - sk.getPoint(c.First, c.FirstPos)
-            return d * (1.0 / d.Length) if d.Length > 0 else None
-        return None
+                gap = u.Length
+                u = u * (1.0 / gap)
+                if gap > max(r1, r2):
+                    p1, p2 = p1 + u * r1, p2 - u * r2
+                elif r1 > r2:
+                    p1, p2 = p1 + u * r1, p2 + u * r2                # one inside the other: the near side
+                else:
+                    p1, p2 = p1 - u * r1, p2 - u * r2
+        else:
+            p1, p2 = flat(sk.getPoint(c.First, c.FirstPos)), flat(sk.getPoint(c.Second, c.SecondPos))
+        if c.Type == "DistanceX":
+            p1 = V(p1.x, p2.y, 0)                        # drawn from the second point's height
+        elif c.Type == "DistanceY":
+            p1 = V(p2.x, p1.y, 0)
+        return p1, p2
+
+    def _corner(self, c):
+        """(corner, direction in radians where the angle starts) of an angle between two lines, or None."""
+        sk = self.sketch
+        if c.Type != "Angle" or c.Second == -2000 or getattr(c, "Third", -2000) != -2000 or not (c.FirstPos and c.SecondPos):
+            return None
+        rays = []
+        for g, pos in ((c.First, c.FirstPos), (c.Second, c.SecondPos)):
+            if g >= 0 and type(sk.Geometry[g]).__name__ != "LineSegment":
+                return None
+            a, b = sk.getPoint(g, pos), sk.getPoint(g, 3 - pos) if g >= 0 else App.Vector(1, 0, 0) if g == -1 else App.Vector(0, 1, 0)
+            rays.append((a, b - a))
+        (a, u), (b, v) = rays
+        cross = u.x * v.y - u.y * v.x
+        if abs(cross) < 1e-9 * u.Length * v.Length:
+            return None
+        d = b - a
+        return a + u * ((d.x * v.y - d.y * v.x) / cross), math.atan2(u.y, u.x)
 
     def _handles(self, c):
         """fix313: where the dimension's arrowheads are (sketch x, y), as FreeCAD draws them: SolidWorks'
@@ -1372,6 +1697,9 @@ class Instant2D(QtCore.QObject):
         sk = self.sketch
         V = App.Vector
         if c.Type in RADIAL:
+            drawn = self._drawn_radial()
+            if drawn is not None:
+                return drawn[0]
             ctr = sk.getPoint(c.First, 3)
             g = sk.Geometry[c.First]
             r = getattr(g, "Radius", None)
@@ -1380,23 +1708,19 @@ class Instant2D(QtCore.QObject):
             a = float(getattr(c, "LabelPosition", 0.0))
             u = V(math.cos(a), math.sin(a), 0)
             return [ctr + u * r] + ([ctr - u * r] if c.Type == "Diameter" else [])
-        if c.Type not in ("Distance", "DistanceX", "DistanceY"):
-            return []
-        if c.Second == -2000:
-            if c.FirstPos != 0:
+        if c.Type == "Angle":
+            corner = self._corner(c)
+            if corner is None:
                 return []
-            p1, p2 = sk.getPoint(c.First, 1), sk.getPoint(c.First, 2)
-        elif c.SecondPos == 0 and c.Type == "Distance":
-            a, b = sk.getPoint(c.Second, 1), sk.getPoint(c.Second, 2)
-            p1 = sk.getPoint(c.First, c.FirstPos)
-            t = b - a
-            p2 = a + t * ((p1 - a).dot(t) / t.dot(t))
-        else:
-            p1, p2 = sk.getPoint(c.First, c.FirstPos), sk.getPoint(c.Second, c.SecondPos)
-        if c.Type == "DistanceX":
-            p2 = V(p2.x, p1.y, 0)
-        elif c.Type == "DistanceY":
-            p2 = V(p1.x, p2.y, 0)
+            at, start = corner
+            r = 2.0 * float(c.LabelDistance)
+            return [at + V(math.cos(a), math.sin(a), 0) * r for a in (start, start + c.Value)]
+        if c.Type not in LINEAR:
+            return []
+        ends = self._ends(c)
+        if ends is None:
+            return []
+        p1, p2 = ends
         d = p2 - p1
         if d.Length < 1e-12:
             return []
@@ -1404,17 +1728,89 @@ class Instant2D(QtCore.QObject):
         n = V(-d.y, d.x, 0) * float(getattr(c, "LabelDistance", 0.0))
         return [p1 + n, p2 + n]
 
+    def _drawn_radial(self):
+        """(arrowheads, straight) of the radius or diameter as its label draws it now, or None. straight: drawn as a
+        linear dimension beside the circle; one with a foreshortened leader has the arrowhead at the rim only."""
+        from .fwsketch import dimension
+        node = dimension._label_node(self.index)
+        if node is None or node.pnts.getNum() < 2:
+            return None
+        p1, p2 = (App.Vector(*tuple(node.pnts[k])[:2], 0) for k in (0, 1))
+        kind = node.datumtype.getValue()
+        if kind == dimension._RADIUS:
+            return [p2], False
+        if kind == dimension._DIAMETER:
+            return [p2, p1], False
+        if kind != dimension._DISTANCE or (p2 - p1).Length < 1e-9:
+            return None
+        way = (p2 - p1).normalize()
+        across = App.Vector(-way.y, way.x, 0) * node.param1.getValue()
+        return [p1 + across, p2 + across], True
+
+    def _selected(self, widget, pos):
+        """(sketch, index, constraint) of the one selected dimension when an arrowhead of it is under the pointer,
+        else None: the arrowhead of a selected dimension is on top of the line or circle it points at."""
+        sketch = contextbar.sketch_in_edit()
+        try:
+            subs = [sub.split(".")[-1] for sel in Gui.Selection.getSelectionEx() for sub in sel.SubElementNames]
+            if sketch is None or len(subs) != 1 or not subs[0].startswith("Constraint"):
+                return None
+            index = int(subs[0][len("Constraint"):]) - 1
+            c = sketch.Constraints[index]
+        except (ValueError, IndexError):
+            return None
+        if not c.Driving or not getattr(c, "IsActive", True) or c.Type not in LINEAR + RADIAL + ("Angle",):
+            return None
+        self.sketch, self.index = sketch, index
+        return (sketch, index, c) if self._on_handle(widget, pos, c) is not None else None
+
+    def _direction(self, c, handle):
+        """Unit vector along which the value grows when that arrowhead is dragged (away from the other one), or
+        None for the ones that follow a distance from the centre or a turn."""
+        if c.Type in RADIAL:
+            drawn = self._drawn_radial()
+            if drawn is None or not drawn[1]:
+                return None
+            return (drawn[0][handle] - drawn[0][1 - handle]).normalize()
+        if c.Type not in LINEAR:
+            return None
+        if c.Type in ("DistanceX", "DistanceY"):          # signed: the second point's x minus the first's
+            d = App.Vector(1, 0, 0) if c.Type == "DistanceX" else App.Vector(0, 1, 0)
+            return d * (1.0 if handle else -1.0)
+        p1, p2 = self._ends(c)
+        d = (p2 - p1) if handle else (p1 - p2)
+        return d * (1.0 / d.Length) if d.Length > 0 else None
+
     def _on_handle(self, widget, pos, c):
+        """The number of the arrowhead under the pointer (_handles), or None."""
         try:
             tips = self._handles(c)
         except Exception as _fw_err:
             _fw_log("dimcommands.py:handles", _fw_err)
-            return False
-        if not tips:
-            return False
+            return None
         here = self._sketch_point(widget, pos)
-        reach = 8.0 * self._pixel_size(widget, pos)
-        return any(math.hypot(here.x - q.x, here.y - q.y) <= reach for q in tips)
+        away = [math.hypot(here.x - q.x, here.y - q.y) for q in tips]
+        if not away or min(away) > 8.0 * self._pixel_size(widget, pos):
+            return None
+        return away.index(min(away))
+
+    def _across(self, c, handle):
+        """([points], [lines]) that stay while arrowhead number handle is dragged, as holdstill takes them: the
+        other end of the dimension, and the direction of a line that is measured or pulled along."""
+        from .fwsketch import holdstill
+        lines = lambda g: g >= 0 and type(self.sketch.Geometry[g]).__name__ == "LineSegment"
+        if c.Second == -2000:
+            ends = [(c.First, 1), (c.First, 2)]
+            keep, turn = [ends[1 - handle]], [c.First] if c.Type == "Distance" else []
+        else:
+            ends = [(c.First, int(c.FirstPos)), (c.Second, int(c.SecondPos))]
+            (g, pos), (moved, at) = ends[1 - handle], ends[handle]
+            if c.Type == "Angle" or (pos == 0 and lines(g)):
+                keep = [(g, 1), (g, 2)]
+            else:
+                keep = [(g, pos or 3)]
+            turn = [moved] if c.Type != "Angle" and at == 0 and lines(moved) else []
+        return holdstill.still(self.sketch, [q for q in keep if q[0] >= 0]), turn
 
     # ------------------------------------------------------------------ events
     def eventFilter(self, obj, event):
@@ -1431,80 +1827,151 @@ class Instant2D(QtCore.QObject):
         t = event.type()
         try:
             if t == QtCore.QEvent.MouseButtonPress and event.button() == Qt.LeftButton and self.drag is None:
+                self.swallow = False
                 return self._press(obj, event)
+            if self.swallow and t in (QtCore.QEvent.MouseMove, QtCore.QEvent.MouseButtonRelease):
+                if t == QtCore.QEvent.MouseButtonRelease or not event.buttons() & Qt.LeftButton:
+                    self.swallow = False
+                return True
             if t == QtCore.QEvent.MouseMove and self.drag is not None:
                 self._move(obj, event)
                 return True
             if t == QtCore.QEvent.MouseButtonRelease and self.drag is not None and event.button() == Qt.LeftButton:
                 self._release()
                 return True
-            if t in (QtCore.QEvent.KeyPress, QtCore.QEvent.ShortcutOverride) and self.drag is not None \
-                    and event.key() == Qt.Key_Escape:
-                if t == QtCore.QEvent.KeyPress:
-                    self._cancel()
-                event.accept()
-                return True
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: Instant2D: %s\n" % error)
-            self.drag = None
+            self._drag_over()
         return False
 
     def _press(self, widget, event):
         shell = sketchtoolpm._shell()
         if shell is not None and contextbar.tool_running(shell):
             return False
-        found = self._hovered()
+        pos = event.pos()
+        found = self._selected(widget, pos) or self._hovered()
         if found is None:
             return False
         self.sketch, index, c = found
-        pos = event.pos()
-        if not self._on_handle(widget, pos, c):
+        self.index = index
+        handle = self._on_handle(widget, pos, c)
+        if handle is None:
             return False        # fix313: the text (or line) drags as FreeCAD's label move, as SolidWorks
         self.drag = {"index": index, "start": c.Value, "type": c.Type, "press": pos, "moved": False,
-                     "from": self._sketch_point(widget, pos), "dir": self._direction(c), "last": c.Value,
-                     "pixel": self._pixel_size(widget, pos), "widget": widget}
+                     "from": self._sketch_point(widget, pos), "dir": self._direction(c, handle), "last": c.Value,
+                     "pixel": self._pixel_size(widget, pos), "widget": widget, "handle": handle}
+        if c.Type == "Angle":
+            corner = self._corner(c)[0]
+            self.drag.update(start=math.degrees(c.Value), last=math.degrees(c.Value), corner=corner, turned=0.0,
+                             ray=self.drag["from"] - corner)
+        # Esc is the drag's while it runs, also with the dimension's page open
+        from . import events
+        events.register("instant2d-keys", (QtCore.QEvent.KeyPress, QtCore.QEvent.ShortcutOverride), self._keys, pre=True)
         return True
+
+    def _keys(self, _obj, event):
+        if self.drag is None or event.key() != Qt.Key_Escape:
+            return False
+        if event.type() == QtCore.QEvent.KeyPress:
+            self._cancel()
+        event.accept()
+        return True
+
+    def _drag_over(self):
+        from . import events
+        d, self.drag = self.drag, None
+        events.unregister("instant2d-keys")
+        return d
+
+    def _unit(self):
+        """One of the part's length units in mm: the steps are round numbers in it."""
+        from . import dimensionpm
+        return dimensionpm.unit_of({}, self.sketch.Document)[1]
+
+    def _dragged_value(self, here, free):
+        """The value for the pointer at here (mm or degrees), or None; free: no steps."""
+        d = self.drag
+        if d["type"] == "Angle":
+            ray, old = here - d["corner"], d["ray"]
+            if ray.Length < 1e-9:
+                return None
+            d["turned"] += math.degrees(math.atan2(old.x * ray.y - old.y * ray.x, old.dot(ray)))
+            d["ray"] = ray
+            value = d["start"] + d["turned"] * (1.0 if d["handle"] else -1.0)
+            step = 0.01 if free else min(_nice_step(math.degrees(d["pixel"] * 8 / ray.Length)), 15.0)
+            return min(max(round(value / step) * step, 0.1), 359.9)     # never through zero: the lines would fold over
+        if d["type"] in RADIAL and d["dir"] is not None:       # the centre stays: each end moves half of the change
+            value = d["start"] + (here - d["from"]).dot(d["dir"]) * 2
+        elif d["type"] in RADIAL:
+            centre = self.sketch.getPoint(self.sketch.Constraints[d["index"]].First, 3)
+            grab = (d["from"] - centre).Length
+            value = d["start"] + ((here - centre).Length - grab) * (2 if d["type"] == "Diameter" else 1)
+        elif d["dir"] is not None:
+            value = d["start"] + (here - d["from"]).dot(d["dir"]) * (-1.0 if d["type"] == "Distance" and d["start"] < 0 else 1.0)
+        else:
+            return None
+        if not free:
+            unit = self._unit()
+            step = _nice_step(d["pixel"] * 8 / unit) * unit
+            value = round(value / step) * step
+        # never through zero: the solver would flip the geometry over
+        return value if value * (d["start"] or 1.0) > 1e-9 else None
+
+    def _set(self, value):
+        """The dimension to value, with the end across from the dragged arrowhead held still."""
+        from .fwsketch import modifybox
+        d = self.drag
+        c = self.sketch.Constraints[d["index"]]
+        if d["type"] == "Angle":
+            quantity = App.Units.Quantity("%.12g deg" % value)
+        else:
+            quantity = App.Units.Quantity("%.12g mm" % value)
+        rim = d["type"] == "Distance" and any(
+            pos == 0 and g >= 0 and type(self.sketch.Geometry[g]).__name__ != "LineSegment"
+            for g, pos in ((c.First, c.FirstPos), (c.Second, c.SecondPos)))
+        if d["type"] in RADIAL or rim:
+            modifybox.set_datum(self.sketch, d["index"], quantity, d["type"])
+        else:
+            from .ordinatealign import keep_outside_rows
+            with keep_outside_rows(self.sketch):
+                modifybox.set_value(self.sketch, d["index"], quantity, hold=self._across(c, d["handle"]))
 
     def _move(self, widget, event):
         d = self.drag
         if not d["moved"]:
             if (event.pos() - d["press"]).manhattanLength() < QtWidgets.QApplication.startDragDistance():
                 return
-            d["moved"] = True
+            from . import equations
             self.sketch.Document.openTransaction("Instant2D")
-        here = self._sketch_point(widget, event.pos())
-        c = self.sketch.Constraints[d["index"]]
-        if d["type"] in RADIAL:
-            centre = self.sketch.getPoint(c.First, 3)
-            grab = (d["from"] - centre).Length
-            value = d["start"] + ((here - centre).Length - grab) * (2 if d["type"] == "Diameter" else 1)
-        elif d["dir"] is not None:
-            value = d["start"] + (here - d["from"]).dot(d["dir"])
-        else:
-            return
-        if not (event.modifiers() & Qt.ControlModifier):
-            step = _nice_step(d["pixel"] * 8)
-            value = round(value / step) * step
-        if d["type"] not in ("DistanceX", "DistanceY") and value <= 0:
-            return
-        if abs(value - d["last"]) < 1e-12:
+            d["back"] = equations.let_go(self.sketch, "Constraints[%d]" % d["index"])
+            if d["back"] is None:
+                self.sketch.Document.abortTransaction()
+                self._drag_over()
+                self.swallow = True     # the rest of this press is ours too
+                _status(equations.HELD)
+                return
+            d["moved"] = True
+        value = self._dragged_value(self._sketch_point(widget, event.pos()), bool(event.modifiers() & Qt.ControlModifier))
+        if value is None or abs(value - d["last"]) < 1e-12:
             return
         try:
-            self.sketch.setDatum(d["index"], App.Units.Quantity("%.9g mm" % value))
+            self._set(value)
             if self.sketch.solve() != 0:
                 raise ValueError("no solution")
             d["last"] = value
         except Exception:
             try:
-                self.sketch.setDatum(d["index"], App.Units.Quantity("%.9g mm" % d["last"]))
+                self._set(d["last"])
                 self.sketch.solve()
             except Exception as _fw_err:
                 _fw_log("dimcommands.py:1252", _fw_err)
             return
-        _status("%s" % _mm(abs(value)))
+        from . import instant3d
+        _status(instant3d._value_text(abs(value), App.Units.Angle if d["type"] == "Angle" else App.Units.Length,
+                                      self.sketch.Document))
 
     def _release(self):
-        d, self.drag = self.drag, None
+        d = self._drag_over()
         if not d["moved"]:
             # a plain click: select the dimension, as without Instant2D
             try:
@@ -1513,11 +1980,14 @@ class Instant2D(QtCore.QObject):
             except Exception as _fw_err:
                 _fw_log("dimcommands.py:1264", _fw_err)
             return
+        d["back"]()
         self.sketch.Document.commitTransaction()
         sketchtoolpm._refresh(self.sketch)
+        from . import dimensionpm
+        dimensionpm.show_current(self.sketch)
 
     def _cancel(self):
-        d, self.drag = self.drag, None
+        d = self._drag_over()
         if d["moved"]:
             self.sketch.Document.abortTransaction()
             sketchtoolpm._refresh(self.sketch)

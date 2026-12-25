@@ -116,16 +116,38 @@ def _drawing_doc(doc):
 
 def _drawing_annotation(o):
     """A drawing's dimension, note, balloon, symbol or hatch: SolidWorks' drawing FeatureManager lists none of
-    them (sheets, sheet formats, views and tables only)."""
+    them (sheets, sheet formats, views and tables only). The same for the shape a cut view is made from: a Broken-out
+    Section has its row under the view (drawviewtree)."""
     if o is None:
         return False
     try:
         if o.TypeId in DRAWING_ANNOTATIONS:
             return True
+        if o.TypeId == "Part::FeaturePython":
+            from . import drawviews
+            return drawviews.is_drawing_shape(o)
         return o.TypeId == "TechDraw::DrawViewSymbol" and bool(getattr(o, "SWAnnotation", "")) \
             and not getattr(o, "SWTable", "")
     except Exception:
         return False
+
+
+def _same_named_planes(body, origin):
+    """Resolve only a one-to-one name collision across the two source parents."""
+    native = {}
+    for feature in getattr(origin, "OriginFeatures", ()) or ():
+        if feature.TypeId == "App::Plane" and getattr(feature, "Role", "") in PLANES:
+            label = feature.Label
+            native[label] = None if label in native else feature
+    if not native:
+        return {}
+    pairs = {}
+    for obj in getattr(body, "Group", ()) or ():
+        label = obj.Label
+        if native.get(label) is not None:
+            pairs[label] = ((native[label], obj)
+                            if label not in pairs and obj.TypeId == "PartDesign::Plane" else None)
+    return {label: pair for label, pair in pairs.items() if pair}
 
 
 def _object(doc, text):
@@ -146,6 +168,51 @@ def _object(doc, text):
         if found:
             return found[0]
     return None
+
+
+_ROW_OBJECTS = [None]   # {FreeCAD's row (internal id): its object} while the tree is being rebuilt
+NAME_COLUMN = 2         # FreeCAD's tree: "Internal name", filled in every row, also while the column is hidden
+
+
+def row_name(index):
+    """The object's own name (not its label) in one of FreeCAD's rows, "" on a document's row."""
+    if index.model().columnCount() <= NAME_COLUMN:
+        return ""
+    return str(index.siblingAtColumn(NAME_COLUMN).data() or "")
+
+
+def rows_home(above):
+    """The document the rows under an object's row belong to: a component shows the rows of its part."""
+    if above.TypeId == "App::Link" and not (getattr(above, "ElementCount", 0) and getattr(above, "ShowElement", False)):
+        target = above.getLinkedObject(True)
+        if target is not None:
+            return target.Document
+    return above.Document
+
+
+def row_object(index, doc):
+    """The object one of FreeCAD's own rows stands for in an assembly's tree. The label does not tell: rows inside a
+    subassembly or a part have the names of parts of the main assembly ("Plate<1>", "Origin"), and a right click on
+    them acted on those. The row has the object's own name, the rows above it say in which document it is."""
+    seen, key = _ROW_OBJECTS[0], index.internalId()
+    if seen is not None and key in seen:
+        return seen[key]
+    try:
+        name = row_name(index) if index.isValid() else ""
+        if doc is None or not name:
+            return _object(doc, index.data(Qt.DisplayRole))
+        up = index.parent()
+        if not up.isValid() or not up.parent().isValid():
+            obj = doc.getObject(name)           # a row of the document itself
+        else:
+            above = row_object(up, doc)
+            obj = rows_home(above).getObject(name) if above is not None else None
+        if seen is not None:
+            seen[key] = obj
+        return obj
+    except Exception as _fw_err:
+        _fw_log("fmtree.py:row object", _fw_err)
+        return None
 
 
 SURFACE_FOLDER_TYPE = "SWStyle::SurfaceBodies"        # surfacebodies.py
@@ -373,13 +440,40 @@ def _failed(obj):
     """The feature's last rebuild failed (SolidWorks puts a red X on its icon). The Equations folder
     too, while an equation is broken (equations.errors, from eqerr-fix01; absent before it lands)."""
     try:
+        from . import importloss
+        if importloss.incomplete(obj):
+            return True
+        if obj is not None and obj.TypeId in ("Sketcher::SketchObject", "PartDesign::Pad"):
+            from . import capguard
+            if capguard.paint_failure(obj):
+                return True
+        if obj is not None and obj.TypeId in ("PartDesign::Body", "PartDesign::Fillet", "App::FeaturePython"):
+            from . import capguard
+            if capguard.dependent_rim_error(obj):
+                return True
         if obj is not None and _is_equations(obj):
             from . import equations
             if hasattr(equations, "errors"):
                 from . import tickcache
                 doc = obj.Document
                 return bool(tickcache.get(("eq_errors", doc.Name, len(doc.Objects)), lambda: equations.errors(doc)))
-        return obj is not None and "Invalid" in obj.State and not _redundant_only(obj)
+        if obj is not None and obj.TypeId == "PartDesign::Draft":
+            from .whatswrong import lost_draft
+            if lost_draft(obj):
+                return True
+        if obj is not None and obj.TypeId in ("PartDesign::Pad", "PartDesign::Pocket"):
+            from .contours import helper_of
+            helper = helper_of(obj)     # hidden in the tree: its failure shows on the feature
+            if helper is not None and "Invalid" in helper.State:
+                return True
+        if obj is None:
+            return False
+        if "Invalid" not in obj.State:
+            from . import weattach
+            from . import emptybody             # the face of a weldment under it is gone, or the body it copies
+            return weattach.is_lost(obj) or bool(emptybody.stale(obj))
+        from .whatswrong import _all_suppressed
+        return not _redundant_only(obj) and not _all_suppressed(obj)
     except Exception:
         return False
 
@@ -408,7 +502,17 @@ def _any_failed(doc):
 
 def _any_failed_now(doc):
     try:
-        return any("Invalid" in o.State and not _redundant_only(o) for o in doc.Objects)
+        from .whatswrong import _all_suppressed, lost_draft
+        from . import capguard
+        from . import importloss
+        if any(importloss.incomplete(o) for o in doc.Objects):
+            return True
+        if any(o.TypeId == "Sketcher::SketchObject" and capguard.paint_failure(o) for o in doc.Objects):
+            return True
+        from . import emptybody
+        return any(("Invalid" in o.State and not _redundant_only(o) and not _all_suppressed(o)) or lost_draft(o)
+                   or emptybody.stale(o)
+                   for o in doc.Objects)
     except Exception:
         return False
 
@@ -464,6 +568,27 @@ def _greyed_icon(icon, size=16):
         done = QtGui.QIcon(QtGui.QPixmap.fromImage(im))
         _greyed[key] = done
     return done
+
+
+def _grey_as_hidden(node, brush):
+    """A part's own steps under a component: FreeCAD greys all but the last, as it hides them. In the part's own tree
+    it does not, and SolidWorks shows them alike in both."""
+    try:
+        if not isinstance(brush, QtGui.QBrush) or \
+                brush.color() != QtWidgets.QApplication.palette().color(QtGui.QPalette.Disabled, QtGui.QPalette.Text):
+            return False
+        comp = node.parent
+        while comp is not None and (comp.obj is None or comp.obj.TypeId != "App::Link"):
+            comp = comp.parent
+        target = comp.obj.getLinkedObject(True) if comp is not None else None
+        if target is None:
+            return False
+        label = sketchstatus.label_of(str(node.src.data(Qt.DisplayRole) or ""))
+        return any(o.isDerivedFrom("PartDesign::Feature") and not _suppressed(o)
+                   for o in target.Document.getObjectsByLabel(label))
+    except Exception as err:
+        _fw_log("fmtree.py:grey row", err)
+        return False
 
 
 def _held_back(obj):
@@ -639,6 +764,17 @@ def _has_comment(obj):
         return bool((getattr(obj, "Comment", "") or "").strip())
     except Exception:
         return False
+
+
+def _plain_tip(obj, tip):
+    """FreeCAD 27.1's own tip of a row tells the object's type, the Python class behind it and its internal name: here a
+    row's tip is its description, as before (known by the type and the name in it, in every language)."""
+    try:
+        if isinstance(tip, str) and obj.TypeId in tip and obj.Name in tip:
+            return obj.Label2 or None
+    except Exception as _fw_err:
+        _fw_log("fmtree.py:plain tip", _fw_err)
+    return tip
 
 
 def comment_tip(obj):
@@ -868,11 +1004,14 @@ def _row_size(text):
 
 
 class Node:
-    __slots__ = ("src", "parent", "children", "row", "text", "icon", "tip", "obj", "link", "number", "__weakref__")
+    __slots__ = ("src", "parent", "children", "row", "text", "icon", "tip", "obj", "link", "number", "plane_suffix",
+                 "far", "__weakref__")
 
     def __init__(self, parent=None, src=None, text=None, icon=None, tip=None, obj=None, link=False):
         self.parent, self.src, self.text, self.icon, self.tip = parent, src, text, icon, tip
         self.obj, self.link = obj, link
+        self.far = None         # an assembly's tree: the feature of a part (in the part's own file) the row stands for
+        self.plane_suffix = ""
         self.children = []
         self.row = 0
         self.number = 0
@@ -1009,7 +1148,12 @@ def _memo_token():
     return (theme, pal, shown, back, notes)
 
 
+_reference_epoch = 0
+
+
 def _memo_forget_all(*args):
+    global _reference_epoch
+    _reference_epoch += 1
     for ref in list(_MEMO_MODELS):
         model = ref()
         if model is None:
@@ -1035,10 +1179,10 @@ def _clear_source():
         _source_overlay = None
 
 
-def _remember_highlight(obj, faces, source=None):
+def _remember_highlight(obj, faces, source=None, row=None):
     global _row_highlight, _source_overlay
     _row_highlight = (obj.Document.Name, obj.Name, obj.Shape.hashCode(), frozenset(faces),
-                      source.Name if source is not None else None)
+                      source.Name if source is not None else None, (row or source or obj).Name)
     _clear_source()
     if source is not None:
         return
@@ -1086,6 +1230,17 @@ def highlighted_hole(selection=None):
             and mark[3] == frozenset(selection[0].SubElementNames)):
         return obj
     return None
+
+
+def highlighted_feature(selection):
+    """The feature of the row clicked in the tree, while the faces that show it are the selection."""
+    mark = _row_highlight
+    if not mark or len(selection) != 1 or not mark[3]:
+        return None
+    obj = selection[0].Object
+    if mark[:2] != _key(obj) or mark[3] != frozenset(selection[0].SubElementNames):
+        return None
+    return obj.Document.getObject(mark[5])
 
 
 def is_rib_highlight(obj, subs):
@@ -1257,6 +1412,18 @@ class _HoldObserver:
         QtCore.QTimer.singleShot(0, _release_when_done)
 
 
+def _own_icons(doc):
+    """FreeCAD makes the rows of a file before our features have their view back, and shows a blue box for each one that has
+    a shape of its own (End Cap, 3D Sketch ...). Their own icon comes with this; the file is not changed by it."""
+    for obj in doc.Objects:
+        try:
+            view = obj.ViewObject
+            if view is not None and "Python" in view.TypeId and hasattr(getattr(view, "Proxy", None), "getIcon"):
+                view.signalChangeIcon()
+        except Exception as _fw_err:
+            _fw_log("fmtree.py:own icons", _fw_err)
+
+
 _HOLD_OBSERVER = []
 
 
@@ -1271,6 +1438,8 @@ def _hold_watch(tree):
             observer = _HoldObserver()
             App.addDocumentObserver(observer)
             _HOLD_OBSERVER.append(observer)
+            from . import restorehook
+            restorehook.on_restored(_own_icons)
         except Exception as _fw_err:
             _fw_log("fmtree.py:hold-observer", _fw_err)
 
@@ -1333,7 +1502,7 @@ class Model(QtCore.QAbstractItemModel):
         self.timer = QtCore.QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.setInterval(SOON)
-        self.timer.timeout.connect(self.rebuild)
+        self.timer.timeout.connect(self._due)
         self.src.rowsInserted.connect(self.soon)
         self.src.rowsRemoved.connect(self.soon)
         self.src.rowsMoved.connect(self.soon)
@@ -1365,6 +1534,15 @@ class Model(QtCore.QAbstractItemModel):
             return          # quitguard r2 G5: modelReset as FreeCAD quits; the rebuild timer stays stopped
         self.timer.start()
 
+    def _due(self):
+        """Not in the middle of a rebuild of the model: some rows measure shapes (an assembly's holes), and FreeCAD 27.1
+        stands still for good when a cut or a common is started there. The rows come as soon as it is over."""
+        from . import safetimer
+        if safetimer.rebuilding():
+            self.timer.start()
+        else:
+            self.rebuild()
+
     # ------------------------------------------------------------------ building
     def rebuild(self):
         self.timer.stop()
@@ -1376,6 +1554,7 @@ class Model(QtCore.QAbstractItemModel):
             _LABEL_INDEX[:] = [_doc, _label_index(_doc) if _doc is not None else None]
         except Exception:
             _LABEL_INDEX[:] = [None, None]
+        _ROW_OBJECTS[0] = {}
         try:
             self._build()
         except Exception as error:
@@ -1384,6 +1563,7 @@ class Model(QtCore.QAbstractItemModel):
             self.ids = {}
         finally:
             _LABEL_INDEX[:] = [None, None]
+            _ROW_OBJECTS[0] = None
         self.endResetModel()
         self.rebuilt.emit()
 
@@ -1410,8 +1590,12 @@ class Model(QtCore.QAbstractItemModel):
                 self._mirror(folder, child, doc)
 
     def _mirror(self, parent, index, doc, link=False, deep=True):
-        node = parent.add(Node(src=QtCore.QPersistentModelIndex(index), link=link,
-                               obj=_object(doc, index.data(Qt.DisplayRole))))
+        obj, far = row_object(index, doc) if getattr(self, "_fw_asm", False) else \
+            _object(doc, index.data(Qt.DisplayRole)), None
+        if obj is not None and obj.Document is not doc:
+            obj, far = None, obj
+        node = parent.add(Node(src=QtCore.QPersistentModelIndex(index), link=link, obj=obj))
+        node.far = far
         self.by_id.setdefault(index.internalId(), []).append(node)
         if deep and not link:
             for child in self._children(index):
@@ -1421,7 +1605,7 @@ class Model(QtCore.QAbstractItemModel):
                 sketchblocktree.add_rows(self, node, Node)
             except Exception as _fw_err:
                 _fw_log("fmtree.py:726", _fw_err)
-            try:    # a drawing view's model and its tree under the view row (drawviewtree, off by default)
+            try:    # a drawing view's model and its tree under the view row (drawviewtree, on by default)
                 from . import drawviewtree
                 drawviewtree.add_rows(self, node, Node)
             except Exception as _fw_err:
@@ -1718,7 +1902,9 @@ class Model(QtCore.QAbstractItemModel):
     def _creation_order(part, doc):
         """surfaceorder-1127: SolidWorks lists every feature in creation order. The body's features come first and
         the document-level ones (surface features) after them, so the rows after the Origin row are put in the
-        order the document made them; a row without an object (a plain row) stays after the one before it."""
+        order the document made them; a row without an object (a plain row) stays after the one before it.
+        Not sorted: Center of Mass and the Sheet-Metal folder stay right after Origin, and a sheet metal part's flat
+        pattern, made with its first feature, stays last. The Weldment row is sorted like a feature."""
         try:
             kids = part.children
             start = max((n for n, k in enumerate(kids) if k.obj is not None and k.obj.TypeId == ORIGIN), default=-1)
@@ -1726,14 +1912,19 @@ class Model(QtCore.QAbstractItemModel):
             if len(tail) < 2 or not any(k.obj is not None and not k.obj.isDerivedFrom("PartDesign::Feature")
                                         and k.obj.TypeId not in (BODY, ORIGIN) for k in tail):
                 return
-            order = {o.Name: n for n, o in enumerate(doc.Objects)}
+            from .smflatten import is_flat_pattern
+            order = _built_order(doc, [k.obj for k in tail if k.obj is not None])
+            lead = [k for k in tail if _is_lead(k.obj) and "SWWeldment" not in k.obj.PropertiesList]
+            flat = [k for k in tail if k.obj is not None and is_flat_pattern(k.obj)]
             keyed, last = [], -1
             for k in tail:
+                if k in lead or k in flat:
+                    continue
                 if k.obj is not None and k.obj.Name in order:
                     last = order[k.obj.Name]
                 keyed.append((last, len(keyed), k))
             keyed.sort(key=lambda t: (t[0], t[1]))
-            new = [k for _a, _b, k in keyed]
+            new = lead + [k for _a, _b, k in keyed] + flat
             if new == tail:
                 return
             part.children[start + 1:] = new
@@ -1794,6 +1985,7 @@ class Model(QtCore.QAbstractItemModel):
         """The body's rows under the part: the planes out of Origin, then Origin, then the leads
         (Sheet-Metal, Weldment), then the features. Returns the feature nodes."""
         origin = getattr(body, "Origin", None)
+        pairs = _same_named_planes(body, origin)
         roles = {}
         for feature in getattr(origin, "OriginFeatures", None) or []:
             roles[feature.Name] = getattr(feature, "Role", "")
@@ -1801,24 +1993,36 @@ class Model(QtCore.QAbstractItemModel):
         for index in self._children(body_index):
             obj = _object(doc, index.data(Qt.DisplayRole))
             if obj is not None and obj.TypeId == ORIGIN:
-                kids = [(i, _object(doc, i.data(Qt.DisplayRole))) for i in self._children(index)]
+                kids = []
+                for i in self._children(index):
+                    label = i.data(Qt.DisplayRole)
+                    pair = pairs.get(label)
+                    kids.append((i, pair[0] if pair else _object(doc, label)))
                 planes = {roles.get(o.Name): i for i, o in kids if o is not None and roles.get(o.Name) in PLANES}
                 for role in PLANES:
                     if role in planes:
-                        self._mirror(part, planes[role], doc)
+                        plane = self._mirror(part, planes[role], doc)
+                        pair = pairs.get(planes[role].data(Qt.DisplayRole))
+                        if pair:
+                            plane.obj = pair[0]
+                            plane.plane_suffix = " (Origin)"
                 # SolidWorks' Origin row has no rows under it (look audit AC6): the planes are listed
                 # above, the origin point is the row itself, and the axes stay pickable in the view
                 self._mirror(part, index, doc, deep=False)
                 for i, _o in leads:
                     self._mirror(part, i, doc)
                 leads = ()
-            elif self._flat_view():
-                # Show Flat Tree View: the sketches and other rows a feature holds sit before it, at its level
-                for child in self._children(index):
-                    self._mirror(part, child, doc)
-                features.append(self._mirror(part, index, doc, deep=False))
             else:
-                features.append(self._mirror(part, index, doc))
+                flat = self._flat_view()
+                if flat:
+                    for child in self._children(index):
+                        self._mirror(part, child, doc)
+                feature = self._mirror(part, index, doc, deep=not flat)
+                pair = pairs.get(index.data(Qt.DisplayRole)) if pairs else None
+                if pair:
+                    feature.obj = pair[1]
+                    feature.plane_suffix = " (Datum)"
+                features.append(feature)
         for i, _o in leads:             # a body without Origin: they still show
             self._mirror(part, i, doc)
         return features
@@ -1919,14 +2123,18 @@ class Model(QtCore.QAbstractItemModel):
         if node.src is not None:
             src = QtCore.QModelIndex(node.src)
             value = src.data(role) if src.isValid() else None
+            if role == Qt.ToolTipRole and value and node.obj is not None:
+                value = _plain_tip(node.obj, value)
             if node.obj is not None and getattr(node.obj, "SWAnnotationsFolder", False):
                 # a drawing's Annotations folder: the A glyph and plain text, as SolidWorks (not a hidden object)
                 if role == Qt.DecorationRole:
                     return self.icons["Annotations"]
                 if role == Qt.ForegroundRole:
                     return None
+            if role == Qt.EditRole and getattr(node.obj, "TypeId", "") == "Sketcher::SketchObject":
+                return node.obj.Label       # the rename box holds the name only, no "(-) " in front that would stay in it
             if role == Qt.DisplayRole and node.obj is not None and node is not self.part:
-                return display_text(node.obj, value)
+                return display_text(node.obj, value) + node.plane_suffix
             if role == Qt.ToolTipRole and node.obj is not None and node is not self.part:
                 tip = _error_tip(node) or pattern_tip(node.obj) or comment_tip(node.obj)
                 if tip:
@@ -1971,6 +2179,8 @@ class Model(QtCore.QAbstractItemModel):
                 return value
             if role == Qt.ForegroundRole and (_held_back(node.obj) or (not node.link and _suppressed(node.obj))):
                 return QtGui.QBrush(QtGui.QColor(DEPENDENT_GREY))
+            if role == Qt.ForegroundRole and _grey_as_hidden(node, value):
+                return None
             if role == Qt.FontRole and isinstance(value, QtGui.QFont) and value.strikeOut() and _suppressed(node.obj):
                 value = QtGui.QFont(value)
                 value.setStrikeOut(False)          # SolidWorks greys a suppressed feature; FreeCAD strikes it out
@@ -2012,7 +2222,7 @@ class Model(QtCore.QAbstractItemModel):
             flags |= Qt.ItemIsDropEnabled
         if not node.link and node.obj is not None and self.doc is not None and \
                 getattr(node.obj, "TypeId", "").startswith("TechDraw::"):
-            try:    # a drawing view drags onto another sheet's row (drawviewdrag, off by default)
+            try:    # a drawing view drags onto another sheet's row (drawviewdrag, on by default)
                 from . import drawviewdrag
                 flags = drawviewdrag.flags(node.obj, flags)
             except Exception as _fw_err:
@@ -2560,6 +2770,41 @@ def _dressup_faces(obj):
     return names
 
 
+def _built_order(doc, listed):
+    """{object name: place} for the order the part is built in. Mostly that is the order the document made its objects.
+    Not after a feature was put in at the rollback bar (made after the ones below it), and not after Undo of a delete
+    (what comes back stands at the end of doc.Objects): so nothing counts as made later than what is built after it, that
+    is the next one in its body, and what uses it."""
+    order = {o.Name: float(n) for n, o in enumerate(doc.Objects)}
+    before = {}         # name -> the names it is built after
+    beside = {o.Name for o in listed}
+    for body in doc.findObjects("PartDesign::Body"):
+        names = [o.Name for o in body.Group]
+        beside.difference_update(names)
+        for a, b in zip(names, names[1:]):
+            before.setdefault(b, []).append(a)
+    for obj in listed:
+        if obj.Name in beside:          # a surface feature: in no body
+            before.setdefault(obj.Name, []).extend(o.Name for o in obj.OutList if o.Document is doc)
+            for user in obj.InList:
+                if user.Document is doc and user.TypeId != BODY:
+                    before.setdefault(user.Name, []).append(obj.Name)
+    waits = {}          # name -> how many built after it are not done yet
+    for names in before.values():
+        for name in names:
+            waits[name] = waits.get(name, 0) + 1
+    ready = [name for name in before if name not in waits]
+    while ready:
+        name = ready.pop()
+        for a in before.get(name, ()):
+            if a in order and name in order:
+                order[a] = min(order[a], order[name] - 1e-6)
+            waits[a] -= 1
+            if not waits[a]:
+                ready.append(a)
+    return order
+
+
 class FeatureTree(QtWidgets.QTreeView):
     """The SolidWorks-ordered view, laid over FreeCAD's tree in the same place."""
 
@@ -2862,6 +3107,13 @@ class FeatureTree(QtWidgets.QTreeView):
         self._syncing = True
         try:
             flags = QtCore.QItemSelectionModel.ClearAndSelect | QtCore.QItemSelectionModel.Rows
+            rows = self.selectionModel().selectedRows()
+            folder = self.fm.node(rows[0]).obj if len(rows) == 1 else None
+            if getattr(folder, "SWAnnotationsFolder", False):
+                # FreeCAD's tree would go from the sheet to the drawing's empty 3D view: the folder is on no sheet
+                Gui.Selection.clearSelection()
+                Gui.Selection.addSelection(folder)
+                return
             self.tree.selectionModel().select(selection, flags)
             if first is not None:
                 self.tree.selectionModel().setCurrentIndex(first, QtCore.QItemSelectionModel.NoUpdate)
@@ -2886,7 +3138,7 @@ class FeatureTree(QtWidgets.QTreeView):
                             if not Gui.Selection.getSelection():
                                 Gui.Selection.addSelection(clicked)
                             else:
-                                _remember_highlight(target, faces, original)
+                                _remember_highlight(target, faces, original, clicked)
                                 if clicked.TypeId == "PartDesign::Pocket" and original is None:
                                     from . import featuredimshow
                                     featuredimshow.picked_cut_row(clicked, faces)
@@ -2977,6 +3229,35 @@ class FeatureTree(QtWidgets.QTreeView):
             Gui.Selection.clearPreselection()
             _tree_hover(None)
 
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        # A property page takes the tree's place with the pointer still on the row (Edit Feature):
+        # no leave event comes, and the old shape's outline stayed over the preview.
+        if self._hover is not None:
+            self._hover = None
+            Gui.Selection.clearPreselection()
+            _tree_hover(None)
+
+    def keyPressEvent(self, event):
+        # SolidWorks: Esc clears the selection from the tree as well as from the graphics area
+        if self._escape_clears(event):
+            Gui.Selection.clearSelection()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def _escape_clears(self, event):
+        """Esc with something picked and nothing else to use it (the 3D view's own rule, viewkeys)."""
+        if event.key() != Qt.Key_Escape or event.modifiers() & (
+                Qt.ShiftModifier | Qt.ControlModifier | Qt.AltModifier):
+            return False
+        try:
+            keys = getattr(self.shell, "viewkeys", None)
+            return keys is not None and self.shell.enabled and keys._may_clear()
+        except Exception as _fw_err:
+            _fw_log("fmtree.py:escape", _fw_err)
+            return False
+
     def mousePressEvent(self, event):
         # SolidWorks' slow double click: a second, slower click on the one selected row renames it
         index = self.indexAt(event.position().toPoint())
@@ -2988,7 +3269,8 @@ class FeatureTree(QtWidgets.QTreeView):
             # Opening the feature menu should select the same faces as a
             # plain left click. Only a second left click starts renaming.
             self._plain_click = obj
-            if event.button() == Qt.LeftButton:
+            # A click on the arrow in front of the name only folds the row.
+            if event.button() == Qt.LeftButton and self.visualRect(index).contains(event.position().toPoint()):
                 picked = {self._row_obj(i) for i in self.selectionModel().selectedIndexes()}
                 if obj is not None and picked == {obj}:
                     self._slow = obj
@@ -3042,7 +3324,7 @@ class FeatureTree(QtWidgets.QTreeView):
         index = self.indexAt(event.position().toPoint())
         node = self.fm.node(index) if index.isValid() else None
         if node is None or node.obj is None:
-            if index.isValid():
+            if index.isValid() and not (node is not None and self._open_edited(node, index)):
                 self.setExpanded(index, not self.isExpanded(index))
             return
         try:    # SolidWorks: a double-click on a feature shows its dimensions (featuredimshow)
@@ -3056,6 +3338,18 @@ class FeatureTree(QtWidgets.QTreeView):
             return              # SolidWorks does not edit a frozen feature
         if not contextbar._open(node.obj):
             self.setExpanded(index, not self.isExpanded(index))
+
+    def _open_edited(self, node, index):
+        """A double-click on a feature of the part edited in the assembly: its page. True when it opened."""
+        try:
+            from . import asmincontext, contextbar, freezebar
+            feature = asmincontext.row_feature(node, str(index.data(Qt.DisplayRole) or ""))
+            if feature is None:
+                return False
+            return not freezebar.can_edit(feature) or contextbar._open(feature)
+        except Exception as _fw_err:
+            _fw_log("fmtree.py:edited-part-row", _fw_err)
+            return False
 
     def contextMenuEvent(self, event):
         """SolidWorks' shortcut menu for the row (fmmenu); with Shift held, FreeCAD's own from its tree."""
@@ -3090,6 +3384,14 @@ class FeatureTree(QtWidgets.QTreeView):
             target = node.obj
         elif node is not None and node is self.fm.part:
             target = self.fm.doc
+        elif node is not None and node.far is not None:
+            try:    # a feature of a part in the assembly: the menu a click on its face has
+                from . import asmviewmenu
+                if asmviewmenu.show_row_menu(node, event.globalPos(), self) is not None:
+                    event.accept()
+                    return
+            except Exception as error:
+                App.Console.PrintWarning("FreeCAD: FeatureManager menu not shown: %s\n" % error)
         elif node is None and self.fm.doc is not None:
             target = ("blank", "")      # under the rows: SolidWorks' short document menu
         if target is not None:

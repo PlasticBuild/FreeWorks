@@ -144,6 +144,74 @@ def _table_rows(win):
 
 
 # --------------------------------------------------------------------------- Check (Check Entity)
+def _spans(surface, way, first, last, most):
+    """Places between first and last along U or V, some in every piece of a spline, most in all."""
+    knots = [first, last]
+    try:
+        knots += [k for k in getattr(surface, "get%sKnots" % way)() if first < k < last]
+    except Exception:               # (not a spline surface)
+        pass
+    knots = sorted(set(knots))
+    each = max(1, min(8, most // max(1, len(knots) - 1)))
+    if len(knots) == 2:
+        each = most
+    return [a + (b - a) * (i + 0.5) / each for a, b in zip(knots, knots[1:]) for i in range(each)]
+
+
+def _tightest(face):
+    """The largest curvature on a curved face, or 0.0."""
+    u0, u1, v0, v1 = face.ParameterRange
+    kind = type(face.Surface).__name__
+
+    def bend(u, v):
+        try:
+            k1, k2 = face.curvatureAt(u, v)
+        except Exception:           # a pole
+            return 0.0
+        k = max(abs(k1), abs(k2))
+        return k if math.isfinite(k) else 0.0
+    # a wall along a curve bends the same all the way up, one turned round an axis the same all the way round
+    much = {"SurfaceOfExtrusion": (400, 3), "SurfaceOfRevolution": (3, 400)}.get(kind, (40, 40))
+    us, vs = _spans(face.Surface, "U", u0, u1, much[0]), _spans(face.Surface, "V", v0, v1, much[1])
+    rows = sorted(((bend(u, v), u, v) for u in us for v in vs), reverse=True)
+    for edge in face.Edges:
+        try:
+            curve, first, last = face.curveOnSurface(edge)
+        except Exception:           # (an edge without its curve on the face)
+            continue
+        for i in range(101):
+            p = curve.value(first + (last - first) * i / 100.0)
+            rows.append((bend(p.x, p.y), p.x, p.y))
+    rows.sort(reverse=True)
+    best, tried = 0.0, []
+    du, dv = (u1 - u0) / len(us), (v1 - v0) / len(vs)
+    for k, u, v in rows:
+        if len(tried) >= 10 or k <= best * 0.2:
+            break
+        if any(abs(u - a) < 2.0 * du and abs(v - b) < 2.0 * dv for a, b in tried) or not face.isPartOfDomain(u, v):
+            continue
+        tried.append((u, v))
+        a, b = du, dv
+        for _k in range(200):       # from there to where it bends most
+            for x, y in ((u + a, v), (u - a, v), (u, v + b), (u, v - b), (u + a, v + b), (u - a, v - b), (u + a, v - b), (u - a, v + b)):
+                more = bend(x, y)
+                if more > k * (1.0 + 1e-9) and face.isPartOfDomain(x, y):
+                    k, u, v = more, x, y
+                    break
+            else:
+                a, b = a / 2.0, b / 2.0
+                if a < 1e-6 * (u1 - u0):
+                    break
+        best = max(best, k)
+    return best
+
+
+def _pointed(face):
+    """The point of the cone lies on the face: that is a corner, not a radius."""
+    import Part
+    return face.distToShape(Part.Vertex(face.Surface.Apex))[0] < 1e-6
+
+
 def min_radius(shape):
     """The smallest radius of curvature on the shape's faces and edges, with its entity, or (None, '')."""
     best, where = None, ""
@@ -157,21 +225,17 @@ def min_radius(shape):
         kind = type(s).__name__
         if kind in ("Cylinder", "Sphere"):
             take(s.Radius, "Face%d" % (i + 1))
-        elif kind == "Toroid":
+        elif kind == "Toroid" and s.MajorRadius >= 2.0 * s.MinorRadius:
             take(s.MinorRadius, "Face%d" % (i + 1))
-        elif kind in ("BSplineSurface", "BezierSurface", "SurfaceOfRevolution", "SurfaceOfExtrusion"):
-            u0, u1, v0, v1 = f.ParameterRange
-            for a in range(4):
-                for b in range(4):
-                    try:
-                        k1, k2 = f.curvatureAt(u0 + (u1 - u0) * (a + .5) / 4, v0 + (v1 - v0) * (b + .5) / 4)
-                        k = max(abs(k1), abs(k2))
-                        if k > 1e-9:
-                            take(1.0 / k, "Face%d" % (i + 1))
-                    except Exception as _fw_err:
-                        _fw_log("evalpm.py:169", _fw_err)
+        elif kind != "Plane" and not (kind == "Cone" and _pointed(f)):
+            try:
+                k = _tightest(f)
+                if k > 1e-9:
+                    take(1.0 / k, "Face%d" % (i + 1))
+            except Exception as _fw_err:
+                _fw_log("evalpm.py:169", _fw_err)
     for i, e in enumerate(shape.Edges):
-        if type(getattr(e, "Curve", None)).__name__ == "Circle":
+        if not e.Degenerated and type(getattr(e, "Curve", None)).__name__ == "Circle":
             take(e.Curve.Radius, "Edge%d" % (i + 1))
     return best, where
 
@@ -572,15 +636,29 @@ DRAFT_LABELS = dict(evaluate.LABELS, positive_steep="Positive steep faces", nega
 DRAFT_COLOURS = dict(evaluate.COLOURS, positive_steep=(0.55, 0.95, 0.55), negative_steep=(1.0, 0.55, 0.55))
 
 
+NEARLY = 0.01        # degrees: a face drafted by 1 degree has 1 degree, whatever the last digits say
+
+
 def classify_draft(face, pull, angle, steep=False):
-    a = evaluate._face_angles(face, pull)
-    k = evaluate.classify_draft(face, pull, angle)
-    if steep and k == "straddle":
-        if min(a) >= -1e-6:
-            return "positive_steep"
-        if max(a) <= 1e-6:
-            return "negative_steep"
-    return k
+    return draft_class(evaluate.draft_range(face, pull), angle, steep)
+
+
+def draft_class(reach, angle, steep=False):
+    """The class of a face by the whole range of its draft angle. steep: a face with enough draft on a part of it only is a class
+    of its own; without it, it counts with the faces of its side (partly() says which these are)."""
+    low, high = reach
+    angle -= NEARLY
+    if low >= angle:
+        return "positive"
+    if high <= -angle:
+        return "negative"
+    if high >= angle and low <= -angle:
+        return "straddle"
+    if high >= angle:
+        return "positive_steep" if steep else "positive"
+    if low <= -angle:
+        return "negative_steep" if steep else "negative"
+    return "requires"
 
 
 def gradual(angle, limit):
@@ -612,6 +690,16 @@ class DraftWindow(evaluate.DraftAnalysisWindow):
         self.layout_.insertWidget(2, self.classes)
         self.classify.toggled.connect(lambda on: self.gradual.setVisible(not on))   # a choice only without classes
         self.gradual.setVisible(False)
+        self.known = {}
+
+    def reach(self, obj, pull):
+        """[(face, (least, most) angle)] of a body. Another draft angle or colour needs no new measuring."""
+        turn = [tuple(box.Placement.Rotation.Q) for box in evaluate.part_containers(obj)] + [tuple(pull)]
+        shape, before, found = self.known.get(obj.Name, (None, None, None))
+        if shape is None or before != turn or not shape.isEqual(obj.Shape):
+            found = [(f, evaluate.draft_range(f, pull)) for f in evaluate.in_place(obj).Shape.Faces]
+            self.known[obj.Name] = obj.Shape, turn, found
+        return found
 
     def compute(self):
         pull, name = evaluate._pull_from_selection()
@@ -621,12 +709,15 @@ class DraftWindow(evaluate.DraftAnalysisWindow):
         pull = self.pull * (-1.0 if self.reverse.isChecked() else 1.0)
         self.colours.restore()
         angle = self.angle.value()
-        counts = dict.fromkeys(DRAFT_CLASSES, 0)
+        counts, partly = dict.fromkeys(DRAFT_CLASSES, 0), dict.fromkeys(DRAFT_CLASSES, 0)
         steep = self.steep.isChecked()
         for obj in evaluate.visible_bodies():
             cols = []
-            for f in obj.Shape.Faces:
-                k = classify_draft(f, pull, angle, steep)
+            for f, reach in self.reach(obj, pull):
+                k = draft_class(reach, angle, True)
+                if not steep and "steep" in k:
+                    k = k.split("_")[0]
+                    partly[k] += 1
                 counts[k] += 1
                 if not self.classify.isChecked() and self.gradual.isChecked():
                     a = evaluate._face_angles(f, pull)
@@ -635,7 +726,12 @@ class DraftWindow(evaluate.DraftAnalysisWindow):
                     cols.append(self.classes.face_colour(k))
             self.colours.paint(obj, cols)
         self.counts = counts
+        self.partly = partly
         self.classes.set_counts(counts)
+        for k, n in partly.items():         # said beside the count, where one sees it
+            self.classes.count[k].setText(self.classes.count[k].text() + (", %d partly" % n if n else ""))
+            self.classes.count[k].setToolTip("%d of them with less than the draft angle on a part of the face. Find steep faces "
+                                             "colors them." % n if n else "")
         for k in ("positive_steep", "negative_steep"):
             self.classes.shown[k].setVisible(steep)
             self.classes.buttons[k].setVisible(steep)
@@ -688,12 +784,13 @@ def _parting_window():
             self.found, rows_line, edges = {}, [], []
             doc = App.ActiveDocument.Name if App.ActiveDocument else ""
             for obj in evaluate.visible_bodies():
-                kinds, line = partingline.analyse(obj.Shape, pull, self.angle.value())
+                shape = evaluate.in_place(obj).Shape
+                kinds, line = partingline.analyse(shape, pull, self.angle.value())
                 self.found[obj.Name] = (kinds, line)
                 for k in kinds:
                     counts[k] += 1
                 self.colours.paint(obj, [self.classes.face_colour(k) for k in kinds])
-                edges += [obj.Shape.Edges[k] for k in line]
+                edges += [shape.Edges[k] for k in line]
                 rows_line += [(doc, obj.Name, "Edge%d" % (k + 1)) for k in line]
             counts["line"] = len(rows_line)
             self.counts = counts
@@ -714,8 +811,7 @@ def _parting_window():
 def _parting_plane():
     """The plane of the picked edges (a parting line): (point, normal), else None."""
     import Part
-    edges = [shp for s in Gui.Selection.getSelectionEx() for n, shp in zip(s.SubElementNames, s.SubObjects)
-             if n.startswith("Edge")]
+    edges = [shape for _name, shape, _obj, _place in evaluate.picked_shapes() if shape is not None and shape.ShapeType == "Edge"]
     if not edges:
         return None
     try:
@@ -761,24 +857,10 @@ def _undercut_window():
                 self.pull = normal
                 self.direction.setText("Parting line")
                 pull = normal * (-1.0 if self.reverse.isChecked() else 1.0)
-                self.colours.restore()
-                counts = dict.fromkeys(undercut.CLASSES, 0)
-                self.kinds = {}
-                for obj in evaluate.visible_bodies():
-                    kinds = []
-                    for f in obj.Shape.Faces:
-                        # above the parting line the face is judged against direction 1, below against direction 2
-                        side = (f.CenterOfMass - base).dot(pull)
-                        k = undercut.classify(obj.Shape.Solids[0] if obj.Shape.Solids else obj.Shape, f,
-                                              pull if side >= 0 else pull * -1.0)
-                        if side < 0 and k == "dir1":
-                            k = "dir2"
-                        kinds.append(k)
-                    self.kinds[obj.Name] = kinds
-                    for k in kinds:
-                        counts[k] += 1
-                self.counts = counts
-                self.set_rows([((undercut.LABELS[k], counts[k]), []) for k in undercut.CLASSES])
+                # above the parting line a face is judged against direction 1, below against direction 2
+                if self.judge(pull, base):
+                    self.summary.setText(undercut.LEGEND + " Faces above the parting line are checked against direction "
+                                         "1, faces below it against direction 2.")
             else:
                 super().compute()
             self.repaint_faces()
@@ -809,25 +891,39 @@ def _thickness_targets():
     return out or evaluate.visible_bodies()
 
 
-RESOLUTION = {"Low": 3, "Medium": 5, "High": 8}
+RESOLUTION = {"Low": 16, "Medium": 36, "High": 100}        # points on a face
+
+
+def _edge_faces(shape):
+    """[(edge, [(number, face), ...])]: the faces at each edge, in the shape's order."""
+    out, at = [], {}
+    for i, f in enumerate(shape.Faces):
+        for e in f.Edges:
+            rows = at.setdefault(e.hashCode(), [])
+            row = next((r for r in rows if r[0].isSame(e)), None)
+            if row is None:
+                row = (e, [])
+                rows.append(row)
+                out.append(row)
+            if not row[1] or row[1][-1][0] != i:       # a round face's seam is there twice
+                row[1].append((i, f))
+    return out
 
 
 def _concave_faces(shape):
     """Faces meeting another face at an inside corner (a concave edge)."""
-    import Part
     out = set()
-    for e in shape.Edges:
-        faces = shape.ancestorsOfType(e, Part.Face)
-        if len(faces) != 2:
+    for e, at in _edge_faces(shape):
+        if len(at) != 2:
             continue
+        faces = [f for _i, f in at]
         try:
             p = e.valueAt((e.FirstParameter + e.LastParameter) / 2)
             n1 = faces[0].normalAt(*faces[0].Surface.parameter(p))
             n2 = faces[1].normalAt(*faces[1].Surface.parameter(p))
             c1 = faces[0].CenterOfMass - p
             if n2.dot(c1) > 1e-6 and abs(n1.dot(n2)) < 0.999:
-                for f in faces:
-                    out.add(next(i for i, g in enumerate(shape.Faces) if g.isSame(f)))
+                out.update(i for i, _f in at)
         except Exception:
             continue
     return out
@@ -889,15 +985,18 @@ def _thickness_window():
             old = thickness.SAMPLES
             thickness.SAMPLES = RESOLUTION[self.resolution.currentText()]
             try:
-                self.walls = {}
-                for obj in _thickness_targets():
-                    rows = thickness.analyse(obj.Shape, self.corners.isChecked())
-                    if self.corners.isChecked():
-                        zero = _concave_faces(obj.Shape)
-                        rows = [(i, 0.0 if i in zero else t, a) for i, t, a in rows]
-                    self.walls[obj.Name] = (obj, rows)
+                measured = self.measure(_thickness_targets(), self.corners.isChecked())
             finally:
                 thickness.SAMPLES = old
+            if not measured:
+                self.ranges = []
+                return
+            if self.corners.isChecked():
+                for name, (obj, rows) in self.walls.items():
+                    zero = _concave_faces(obj.Shape)
+                    self.walls[name] = (obj, [(i, 0.0 if i in zero else t, a) for i, t, a in rows])
+                    self.spread[name] = {i: (0.0, [(0.0, a) for _t, a in spots]) if i in zero else (most, spots)
+                                         for i, (most, spots) in self.spread.get(name, {}).items()}
             self._paint()
 
         def _colour(self, t, target, low, high, thin):
@@ -909,7 +1008,7 @@ def _thickness_window():
                 lo, hi = low, high
                 frac = (t - lo) / (hi - lo) if hi > lo else 0.0
             else:
-                if thin and t >= target or not thin and t <= target:
+                if thin and t >= target * (1.0 - thickness.SAME) or not thin and t <= target * (1.0 + thickness.SAME):
                     return thickness.GREY
                 lo, hi = (low, target) if thin else (target, high)
                 frac = (t - lo) / (hi - lo) if hi > lo else 0.0
@@ -927,22 +1026,22 @@ def _thickness_window():
             if not self.walls:
                 return
             target = evaluate.mm_of(self.target)
-            found = [t for _o, rows in self.walls.values() for _i, t, _a in rows if t is not None]
-            if not found:
+            limits = self.limits()
+            if limits is None:
                 return
-            low, high = min(found), max(found)
+            low, high = limits
             thin = self.thin.isChecked()
             self.colours.restore()
-            for _name, (obj, rows) in self.walls.items():
-                self.colours.paint(obj, [self._colour(t, target, low, high, thin) for _i, t, _a in rows])
+            for name, (obj, rows) in self.walls.items():
+                self.colours.paint(obj, [self._colour(self.shown(name, i, t, thin), target, low, high, thin) for i, t, _a in rows])
             # SolidWorks' thickness ranges table: share of the area in each band
-            n = self.ncolours.value() if high - low > 1e-9 else 1     # one wall thickness: one band, not n equal rows
-            total = sum(a for _o, rows in self.walls.values() for _i, _t, a in rows) or 1.0
+            n = self.ncolours.value() if high - low > thickness.SAME * high else 1     # one wall thickness: one band, not n equal rows
+            spots = self.spots()
+            total = sum(a for _t, a in spots) or 1.0
             edges = [low + (high - low) * k / n for k in range(n + 1)]
             self.ranges = []
             for k in range(n):
-                a = sum(ar for _o, rows in self.walls.values() for _i, t, ar in rows
-                        if t is not None and (edges[k] <= t < edges[k + 1] or k == n - 1 and t == edges[-1]))
+                a = sum(much for t, much in spots if (t >= edges[k] or not k) and (t < edges[k + 1] or k == n - 1))
                 self.ranges.append(("%s - %s" % (("%.4f" if evaluate.doc_unit()[1] > 1 else "%.3f") % evaluate.in_doc(edges[k]),
                                                  evaluate.len_text(edges[k + 1])), 100.0 * a / total))
             rows = [((r, "%.1f %%" % s), []) for r, s in self.ranges]
@@ -1025,13 +1124,16 @@ SYM_LABELS = {"symmetric": "Symmetric faces", "asymmetric": "Asymmetric faces", 
 SYM_COLOURS = {"symmetric": evaluate.SYMMETRIC, "asymmetric": evaluate.ASYMMETRIC, "unique": (0.25, 0.4, 1.0)}
 
 
-def symmetry_classes(shape, base, normal, tol=1e-3):
+def symmetry_classes(shape, base, normal, tol=1e-3, partners=None):
     """Each face: symmetric (its mirror image is a face of the part), asymmetric (a face of the same kind
-    and size sits near its mirror place, but not on it) or unique (nothing like it on the other side)."""
-    mirrored = shape.mirror(base, normal)
-    exact = evaluate.symmetric_faces(shape, base, normal, tol)
+    and size sits near its mirror place, but not on it) or unique (nothing like it on the other side). partners: the faces of
+    every body that is checked, a body can be the mirror image of another one; none: the shape's own."""
+    partners = shape.Faces if partners is None else partners
+    exact = evaluate.symmetric_faces(shape, base, normal, tol, partners)
     diag = shape.BoundBox.DiagonalLength
-    keys = [(type(f.Surface).__name__, f.Area, f.CenterOfMass) for f in mirrored.Faces]
+    way = V(normal).normalize()
+    keys = [(type(f.Surface).__name__, f.Area, f.CenterOfMass) for f in partners]
+    keys = [(kind, area, c - way * (2.0 * (c - base).dot(way))) for kind, area, c in keys]
     out = []
     for f, ok in zip(shape.Faces, exact):
         if ok:
@@ -1066,13 +1168,16 @@ class SymmetryWin(evaluate.SymmetryWindow):
         if i == 3 and pick is None:
             self.summary.setText("Select a plane or a planar face, then press Check.")
             return
-        base, normal, name = pick if i == 3 else (V(), [V(1, 0, 0), V(0, 1, 0), V(0, 0, 1)][i], self.plane.currentText())
         objs = [o for o in evaluate.picked_or_visible()]
+        point, normals = evaluate.main_planes(objs)
+        base, normal, name = pick if i == 3 else (point, normals[i], self.plane.currentText())
         self.bodies.setText("Bodies: " + ", ".join(o.Label for o in objs))
         counts = dict.fromkeys(SYM_CLASSES, 0)
         self.kinds = {}
-        for obj in objs:
-            kinds = symmetry_classes(obj.Shape, base, normal)
+        shapes = [evaluate.in_place(o).Shape for o in objs]
+        partners = [f for shape in shapes for f in shape.Faces]
+        for obj, shape in zip(objs, shapes):
+            kinds = symmetry_classes(shape, base, normal, partners=partners)
             self.kinds[obj.Name] = kinds
             for k in kinds:
                 counts[k] += 1

@@ -17,7 +17,7 @@ most shown, the scales, sheet formats and BOM templates used, the title block fi
 Before this Design Checker had Document, Feature, Dimension (3D annotations) and Assembly checks only: nothing
 looked at a drawing's dimensions, notes, layers or views.
 
-Off by default until the PC check passes: Preferences parameter "DrawingChecks" (Mod/FreeWorks/DesignChecker) =
+On by default. Switch: Preferences parameter "DrawingChecks" (Mod/FreeWorks/DesignChecker) =
 True, read when FreeCAD starts. install() (designchecker calls it when it loads) adds the checks and the "Drawing
 Checks" category to designchecker's lists and wraps designchecker.learn.
 """
@@ -63,7 +63,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -130,14 +130,16 @@ def worked_out(dim):
 
 
 def overridden(dim):
-    if not getattr(dim, "Arbitrary", False) or worked_out(dim):
+    from . import breakkeep
+    spec, plain = breakkeep.own_text(dim)
+    if not plain or worked_out(dim):
         return False
-    spec = str(dim.FormatSpec or "")
     return not re.search(r"%[-+ #0]*\d*(\.\d+)?[wWfeEgG]", spec.replace("%%", ""))
 
 
 def decimals(dim):
-    m = re.search(r"%[-+ #0]*\d*\.(\d+)[wWfeEgG]", str(dim.FormatSpec or ""))
+    from . import breakkeep
+    m = re.search(r"%[-+ #0]*\d*\.(\d+)[wWfeEgG]", str(breakkeep.own_text(dim)[0] or ""))
     return int(m.group(1)) if m else None
 
 

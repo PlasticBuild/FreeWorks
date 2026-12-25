@@ -427,6 +427,7 @@ def dragged(state, grab, p0, p1, lock):
 
 
 class SketchPicturePage(sketchtoolpm.ToolPage):
+    TAKES_PICKS = True      # a running sketch tool ends when it opens (sketchtoolpm.end_running_tool)
     TITLE = "Sketch Picture"
     PIXMAP = "Std_ViewLoadImage"
     TRANSACTION = "Sketch Picture"
@@ -683,9 +684,8 @@ class SketchPicturePage(sketchtoolpm.ToolPage):
 
     def _cursor_point(self):
         view = Gui.ActiveDocument.ActiveView
-        p = view.getPoint(*view.getCursorPos())
-        local = self.sketch.getGlobalPlacement().inverse().multVec(p)
-        return App.Vector(local.x, local.y, 0)
+        from .fwsketch.toolbase import sketch_point
+        return sketch_point(self.sketch, view, *view.getCursorPos())
 
     def _scale_click(self):
         try:
@@ -773,6 +773,8 @@ class AutotracePage(sketchtoolpm.ToolPage):
     (Identification tolerance, Gap tolerance: smallest area traced). Begin Trace draws the
     outlines as sketch lines to look at; Apply keeps them and lets another colour be traced; Clear
     takes back the lines not applied; the check keeps them, the cross takes back all the page did."""
+
+    TAKES_PICKS = True      # a running sketch tool ends when it opens (sketchtoolpm.end_running_tool)
     TITLE = "Autotrace"
     PIXMAP = "Std_ViewLoadImage"
     TRANSACTION = "Autotrace"
@@ -933,9 +935,8 @@ class AutotracePage(sketchtoolpm.ToolPage):
     def _click(self):
         try:
             view = Gui.ActiveDocument.ActiveView
-            p = view.getPoint(*view.getCursorPos())
-            local = self.sketch.getGlobalPlacement().inverse().multVec(p)
-            self.picture_click(App.Vector(local.x, local.y, 0))
+            from .fwsketch.toolbase import sketch_point
+            self.picture_click(sketch_point(self.sketch, view, *view.getCursorPos()))
         except Exception as error:
             self.show_note("Autotrace: %s" % error, True)
 

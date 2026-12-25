@@ -33,6 +33,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+from . import viewpixel
 import math
 
 import FreeCAD as App
@@ -213,29 +214,76 @@ def _axis_edge(face):
     return Part.LineSegment(c - n * reach, c + n * reach).toShape()
 
 
-def _farthest(a, b):
-    """Maximum distance between two shapes: across circles through their centres, else vertices."""
-    ca, cb = _circle(a) if a.ShapeType == "Edge" else None, _circle(b) if b.ShapeType == "Edge" else None
-    if ca is not None and cb is not None and _full(a) and _full(b):
-        d = cb.Center - ca.Center
-        if abs(d.dot(ca.Axis)) < TOL and abs(d.dot(cb.Axis)) < TOL:     # same plane: along the centre line
-            u = d.normalize() if d.Length > TOL else V(1, 0, 0)
-            return ca.Center - u * ca.Radius, cb.Center + u * cb.Radius
-        def far_on_a(q):        # the point of circle a farthest from q (exact)
-            r = q - ca.Center
-            r = r - ca.Axis * r.dot(ca.Axis)
-            u = r.normalize() if r.Length > TOL else (ca.XAxis if hasattr(ca, "XAxis") else V(1, 0, 0))
-            return ca.Center - u * ca.Radius
-        qs = [b.valueAt(b.FirstParameter + (b.LastParameter - b.FirstParameter) * i / 360.0) for i in range(360)]
-        return max(((far_on_a(q), q) for q in qs), key=lambda pq: (pq[1] - pq[0]).Length)
-    pa = [v.Point for v in a.Vertexes] or [a.CenterOfMass]
-    pb = [v.Point for v in b.Vertexes] or [b.CenterOfMass]
-    if ca is not None and _full(a):
-        pa = [a.valueAt(a.FirstParameter + (a.LastParameter - a.FirstParameter) * i / 72.0) for i in range(72)]
-    if cb is not None and _full(b):
-        pb = [b.valueAt(b.FirstParameter + (b.LastParameter - b.FirstParameter) * i / 72.0) for i in range(72)]
-    best = max(((p, q) for p in pa for q in pb), key=lambda pq: (pq[1] - pq[0]).Length)
+def _far_on(edge, circle, q):
+    """The point of a circle's or arc's edge farthest from q."""
+    r = q - circle.Center
+    r = r - circle.Axis * r.dot(circle.Axis)
+    if r.Length <= TOL:
+        return edge.valueAt(edge.FirstParameter)
+    p = circle.Center - r.normalize() * circle.Radius
+    if not _full(edge) and Part.Vertex(p).distToShape(edge)[0] > 1e-6:     # the arc does not go that far round
+        p = max((v.Point for v in edge.Vertexes), key=lambda c: (c - q).Length)
+    return p
+
+
+def _outermost(shape):
+    """[(point, edge or face or None, parameters, steps)] among which the farthest point of a shape from anything is, or is
+    next to: its corners, and points along its curved edges and over its curved faces."""
+    if shape.ShapeType == "Vertex":
+        return [(shape.Point, None, None, None)]
+    out = [(v.Point, None, None, None) for v in shape.Vertexes]
+    for e in shape.Edges:
+        if not e.Degenerated and _line(e) is None and e.Length > TOL:      # (a ball's pole is an edge without a curve)
+            a, n = e.FirstParameter, 180
+            step = (e.LastParameter - a) / n
+            out += [(e.valueAt(a + step * i), e, (a + step * i,), (step,)) for i in range(n + 1)]
+    for f in shape.Faces:
+        if _plane(f) is None:
+            # not its triangles: fine enough ones of a ball or a ring take minutes
+            a, b, c, d = f.ParameterRange
+            du, dv = (b - a) / 40.0, (d - c) / 40.0
+            out += [(f.valueAt(u, v), f, (u, v), (du, dv)) for u in (a + du * i for i in range(41))
+                    for v in (c + dv * k for k in range(41)) if f.isPartOfDomain(u, v)]
+    return out or [(shape.CenterOfMass, None, None, None)]
+
+
+def _close_in(owner, at, steps, reach):
+    """The point of a curved edge or face near its parameters at for which reach is the greatest."""
+    on_edge = owner.ShapeType == "Edge"
+    best, far = owner.valueAt(*at), reach(owner.valueAt(*at))
+    ways = [(1,), (-1,)] if on_edge else [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)]
+    for _i in range(32):            # half the step each time that no way leads farther
+        moved = True
+        while moved:
+            moved = False
+            for way in ways:
+                there = tuple(x + k * step for x, k, step in zip(at, way, steps))
+                if not (owner.FirstParameter <= there[0] <= owner.LastParameter if on_edge else owner.isPartOfDomain(*there)):
+                    continue
+                point = owner.valueAt(*there)
+                if reach(point) > far + 1e-12:
+                    best, far, at, moved = point, reach(point), there, True
+        steps = tuple(step / 2.0 for step in steps)
     return best
+
+
+def _farthest(a, b):
+    """The two points of a and b that are farthest apart (Maximum Distance; one of them is a circle or an arc)."""
+    if a.ShapeType != "Edge" or _circle(a) is None:
+        q, p = _farthest(b, a)
+        return p, q
+    ca = _circle(a)
+
+    def reach(q):
+        return (_far_on(a, ca, q) - q).Length
+
+    # the farthest of the points looked at, and the farthest that lies between them near the best few: those of the faces
+    # by themselves, because the best of all can be on a ring's seam alone and the farthest point just beside it
+    found = sorted(_outermost(b), key=lambda c: -reach(c[0]))
+    near = [c for c in found if c[1] is not None and c[1].ShapeType == "Edge"][:4] + \
+           [c for c in found if c[1] is not None and c[1].ShapeType == "Face"][:4]
+    q = max([found[0][0]] + [_close_in(owner, at, steps, reach) for _q, owner, at, steps in near], key=reach)
+    return _far_on(a, ca, q), q
 
 
 def _project(delta, normal):
@@ -275,8 +323,113 @@ def projected_area(shapes, normal, deflection=None):
     plane square to normal (the screen, or a picked face or plane), where they overlap counted once.
     Each face's part that looks at the plane is outlined (its triangles' outer edges), the outlines are
     laid flat, and the flat pieces are fused."""
+    if deflection is None:
+        try:
+            return _shadow_area(shapes, normal)
+        except Exception as _fw_err:
+            _fw_log("measure.py:shadow area", _fw_err)
     got = shadow(shapes, normal, deflection)
     return got[0].Area if got is not None else 0.0
+
+
+def _outline(face, per_edge):
+    """A flat face's boundary as closed loops of points, its curved edges in per_edge pieces."""
+    loops = []
+    for wire in face.Wires:
+        loop = []
+        for e in wire.OrderedEdges:
+            if e.Length <= TOL:
+                continue
+            pts = [v.Point for v in e.Vertexes] if _line(e) is not None and len(e.Vertexes) == 2 else \
+                e.discretize(per_edge + 1)
+            if e.Orientation == "Reversed" and _line(e) is None:
+                pts = pts[::-1]
+            if loop and (pts[-1] - loop[-1]).Length < (pts[0] - loop[-1]).Length:
+                pts = pts[::-1]
+            elif not loop and len(wire.OrderedEdges) > 1:       # the first one: it ends where the next begins
+                ends = [v.Point for v in wire.OrderedEdges[1].Vertexes]
+                if min((pts[-1] - q).Length for q in ends) > min((pts[0] - q).Length for q in ends):
+                    pts = pts[::-1]
+            loop += pts
+        if len(loop) > 2:
+            loops.append(loop)
+    return loops
+
+
+def _covered(faces, normal, finer=1):
+    """The area faces cover on the plane square to normal, overlaps counted once: the covered length along each of
+    some thousand parallel lines, added up. The lines run askew to the plane's own axes, so that no straight
+    edge of a part lies along them. A flat face goes in by its outline, a curved one by its triangles."""
+    import numpy as np
+    n = V(normal).normalize()
+    u = n.cross(V(1, 0, 0) if abs(n.x) < 0.9 else V(0, 1, 0)).normalize()
+    w = n.cross(u).normalize()
+    c, s = math.cos(0.618), math.sin(0.618)
+    axes = np.array([tuple(u * c + w * s), tuple(w * c - u * s)]).T
+
+    def laid(points):
+        return np.array([(p.x, p.y, p.z) for p in points]).dot(axes)
+    ends, owner, count = [], [], 0      # the sides of every outline and triangle, and which of these each is of
+    for f, tol in faces:
+        if tol is None:
+            for loop in _outline(f, 96 * finer):
+                q = laid(loop)
+                ends.append(np.stack([q, np.roll(q, -1, axis=0)], axis=1))
+                owner.append(np.full(len(q), count))
+            count += 1
+            continue
+        pts, tris = f.tessellate(tol / finer ** 2)
+        if tris:
+            t = laid(pts)[np.array(tris)]
+            ends.append(np.stack([t, np.roll(t, -1, axis=1)], axis=2).reshape(-1, 2, 2))
+            owner.append(np.repeat(np.arange(count, count + len(t)), 3))
+            count += len(t)
+    if not ends:
+        return 0.0
+    ends, owner = np.concatenate(ends), np.concatenate(owner)
+    low, high = ends[:, :, 1].min(axis=1), ends[:, :, 1].max(axis=1)
+    bottom, height, width = low.min(), high.max() - low.min(), np.ptp(ends[:, :, 0])
+    if height <= TOL or width <= TOL:
+        return 0.0
+    lines = 4000
+    while True:
+        gap = height / lines
+        first = np.ceil((low - bottom) / gap - 0.5).astype(np.int64)
+        many = np.maximum(np.ceil((high - bottom) / gap - 0.5).astype(np.int64) - first, 0)
+        total = int(many.sum())
+        if total <= 1500000 or lines <= 500:
+            break
+        lines //= 2
+    if not total:
+        return 0.0
+    which = np.repeat(np.arange(len(ends)), many)
+    line = np.arange(total) - np.repeat(np.cumsum(many) - many, many) + first[which]
+    a, b = ends[which, 0], ends[which, 1]
+    x = a[:, 0] + (bottom + (line + 0.5) * gap - a[:, 1]) * (b[:, 0] - a[:, 0]) / (b[:, 1] - a[:, 1])
+    x += line * (width * 2.0)               # each line's pieces on their own stretch of one long axis
+    x = x[np.lexsort((x, owner[which]))]
+    left, right = x[0::2], x[1::2]          # a closed outline is crossed in, out, in, out
+    order = np.argsort(left)
+    left, right = left[order], right[order]
+    reached = np.maximum.accumulate(right)
+    left[1:] = np.maximum(left[1:], reached[:-1])
+    return float(np.maximum(right - left, 0.0).sum() * gap)
+
+
+def _shadow_area(shapes, normal):
+    """The projected area. The straight pieces stay inside a round outline: with twice as many of them a quarter
+    of what is missing is left, which gives the rest."""
+    faces = [f for s in shapes for f in ([s] if s.ShapeType == "Face" else s.Faces)]
+    if not faces:
+        return 0.0
+    size = max(Part.makeCompound(faces).BoundBox.DiagonalLength, 1e-6)
+    # copies, so that the fine triangles do not replace the ones on the screen; all made 36 mm large: FreeCAD goes by
+    # the size too, so that a ball of 1 mm got millions of triangles and a large one too few
+    grown, middle = 36.0 / size, Part.makeCompound(faces).BoundBox.Center
+    faces = [f.copy().scale(grown, middle) for f in faces]
+    faces = [(f, None if _plane(f) is not None else 0.036) for f in faces]
+    rough, fine = _covered(faces, normal), _covered(faces, normal, 2)
+    return (fine + (fine - rough) / 3.0 if abs(fine - rough) < 0.01 * fine else fine) / grown ** 2
 
 
 def shadow(shapes, normal, deflection=None):
@@ -445,6 +598,7 @@ def measure_shapes(shapes, units=None, arc_mode=ARC_MODES[0], xyz=False, project
 
     shapes: global shape elements. points: picked points, used instead in Point-to-Point mode.
     projection: None, or the normal of the plane distances are projected onto."""
+    from . import exactmass
     units = units or Units()
     lines, draw = [], []
     if points is not None:
@@ -480,7 +634,7 @@ def measure_shapes(shapes, units=None, arc_mode=ARC_MODES[0], xyz=False, project
             else:
                 lines.append(("Length", units.len(s.Length)))
         elif s.ShapeType == "Face":
-            lines.append(("Area", units.len(s.Area, 2)))
+            lines.append(("Area", units.len(exactmass.area(s), 2)))
             if type(s.Surface).__name__ == "Cylinder":
                 lines.append(("Diameter", units.len(2 * s.Surface.Radius)))
                 # The seam closes a periodic surface but is not a physical boundary.
@@ -490,7 +644,8 @@ def measure_shapes(shapes, units=None, arc_mode=ARC_MODES[0], xyz=False, project
             elif _plane(s) is not None:
                 lines.append(("Perimeter", units.len(sum(e.Length for e in s.OuterWire.Edges))))
         elif s.ShapeType in ("Solid", "Shell", "Compound", "CompSolid"):
-            lines += [("Volume", units.len(s.Volume, 3)), ("Surface area", units.len(s.Area, 2))]
+            volume, area = exactmass.total(s)
+            lines += [("Volume", units.len(volume, 3)), ("Surface area", units.len(area, 2))]
         return lines, draw
     if len(shapes) > 2:
         if any(refs):
@@ -498,7 +653,7 @@ def measure_shapes(shapes, units=None, arc_mode=ARC_MODES[0], xyz=False, project
         elif kinds == {"Edge"}:
             lines.append(("Total Length", units.len(sum(s.Length for s in shapes))))
         elif kinds == {"Face"}:
-            lines.append(("Total Area", units.len(sum(s.Area for s in shapes), 2)))
+            lines.append(("Total Area", units.len(sum(exactmass.area(s) for s in shapes), 2)))
         else:
             lines.append(("Items", "%d picked: pick two to measure between them" % len(shapes)))
         return lines, draw
@@ -509,7 +664,7 @@ def measure_shapes(shapes, units=None, arc_mode=ARC_MODES[0], xyz=False, project
     elif kinds == {"Edge"}:
         total.append(("Total Length", units.len(a.Length + b.Length)))
     elif kinds == {"Face"}:
-        total.append(("Total Area", units.len(a.Area + b.Area, 2)))
+        total.append(("Total Area", units.len(exactmass.area(a) + exactmass.area(b), 2)))
     # angle / normal distance between straight edges and flat faces
     da, db = _direction(a), _direction(b)
     na = _plane(a) if a.ShapeType == "Face" else None
@@ -708,7 +863,7 @@ def element(doc_name, obj_name, sub):
         # descendants. During Measure the observer may supply a resolved
         # feature instead of the full path supplied by preselection.
         if shape is not None and not shape.isNull() and hasattr(obj, "Placement"):
-            parent = obj.getGlobalPlacement().multiply(obj.Placement.inverse())
+            parent = _above(obj)
             if not parent.isIdentity():
                 shape.Placement = parent.multiply(shape.Placement)
     except Exception as _fw_err:
@@ -720,18 +875,28 @@ def element(doc_name, obj_name, sub):
 CS_TYPES = ("PartDesign::CoordinateSystem", "App::LocalCoordinateSystem", "Part::LocalCoordinateSystem")
 
 
+def _above(obj):
+    """The global placement of what holds obj. A link (a component) has no getGlobalPlacement of its own."""
+    if hasattr(obj, "getGlobalPlacement"):
+        return obj.getGlobalPlacement().multiply(obj.Placement.inverse()) if hasattr(obj, "Placement") \
+            else App.Placement()
+    for group in obj.InList:
+        if obj in (getattr(group, "Group", None) or ()) and hasattr(group, "getGlobalPlacement"):
+            return group.getGlobalPlacement()
+    return App.Placement()
+
+
 def _held(obj, sub):
     """(the object a pick path ends on, its global matrix), walked through links and other documents
     (an assembly component's part); None when the path does not resolve."""
     try:
         if not sub:
-            return obj, obj.getGlobalPlacement().toMatrix()
+            return obj, _above(obj).multiply(obj.Placement).toMatrix()
         found = obj.getSubObject(sub, retType=2)
         if not found or found[0] is None:
             return None
         # the matrix includes obj's own placement; obj's parents (when it is not top level) come on top
-        above = obj.getGlobalPlacement().multiply(obj.Placement.inverse()) if hasattr(obj, "Placement") else App.Placement()
-        return found[0], above.toMatrix().multiply(found[1])
+        return found[0], _above(obj).toMatrix().multiply(found[1])
     except Exception as _fw_err:
         _fw_log("measure.py:held", _fw_err)
         return None
@@ -1007,7 +1172,7 @@ class _Drawing:
         # Keep the face visible. Prefer the outside of the model, flipping
         # toward the middle if there is too little room at the viewport edge.
         try:
-            x, y = view.getPointOnScreen(at)
+            x, y = viewpixel.on_screen(view, at)
             w, h = view.getSize()
             width, height = label_image(text)[:2]
             gap = 82 * _label_scale()
@@ -1021,7 +1186,7 @@ class _Drawing:
             rot = cam.orientation.getValue()
             scale = cam.height.getValue() if hasattr(cam, "height") else (
                 2 * cam.focalDistance.getValue() * math.tan(cam.heightAngle.getValue() / 2))
-            return V(*rot.multVec(coin_vec(dx, dy, 0)).getValue()) * (scale / h)
+            return V(*rot.multVec(coin_vec(dx, dy, 0)).getValue()) * (scale / viewpixel.across(w, h))
         except Exception:
             return _Drawing._offset(view, 145)
 
@@ -1033,7 +1198,7 @@ class _Drawing:
             rot = cam.orientation.getValue()
             right = V(*rot.multVec(coin_vec(1, 0, 0)).getValue())
             up = V(*rot.multVec(coin_vec(0, 1, 0)).getValue())
-            height = view.getSize()[1] or 600
+            height = viewpixel.across(*view.getSize())
             if hasattr(cam, "height"):
                 world = cam.height.getValue()
             else:
@@ -1283,13 +1448,16 @@ class MeasureWindow(QtWidgets.QDialog):
         self._expanded(self.expand.isChecked())
         self._place()
         self.refresh()
-        Gui.Selection.addObserver(self)
+        # 0: the pick with its whole path. Without it FreeCAD names the feature in the part's own file, and a component
+        # of an assembly was measured at its part's origin instead of where it sits.
+        Gui.Selection.addObserver(self, 0)
         # measure-1119: unpinned, another command's PropertyManager or task panel closes this window (SolidWorks)
         self._sensor_until = 0.0
         self._pm_before = self._pm_open()
         self._pin_timer = QtCore.QTimer(self)
         self._pin_timer.setInterval(400)
-        self._pin_timer.timeout.connect(self._watch_commands)
+        from . import safetimer
+        self._pin_timer.timeout.connect(safetimer.calm(self._watch_commands))
         self._pin_timer.start()
         # what was picked before the command counts
         for sel in Gui.Selection.getSelectionEx("", 0):

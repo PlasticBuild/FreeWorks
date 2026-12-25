@@ -38,6 +38,7 @@ from PySide import QtCore, QtWidgets
 from . import pickguard
 from . import pmboxes
 from . import naming
+from . import ownframe
 
 V = App.Vector
 COMMAND = "SWStyle_BoundarySurface"
@@ -64,6 +65,20 @@ class Curve:
             self.edge = spline.toShape()
         self.length = self.edge.Length
         self.reversed = False
+        self.pick = (None, "")      # what it was picked from
+        self.hold = None            # its Tangent Type as an outer curve (boundaryhold.Hold)
+
+    def way(self, p):
+        """The curve's own way at its point nearest p."""
+        e = self.edge
+        return e.tangentAt(max(e.FirstParameter, min(e.LastParameter, e.Curve.parameter(p))))
+
+    def smooth(self):
+        """One edge, or edges that run on into each other without a corner."""
+        if len(self.source.Edges) == 1:
+            return True
+        runs = _edge_runs(self.source, 40)
+        return all((a[-1] - a[-2]).getAngle(b[1] - b[0]) < 0.05 for a, b in zip(runs, runs[1:]))
 
     def _point(self, f):
         e = self.edge
@@ -249,6 +264,7 @@ def _map(knots, values, t):
 
 # --------------------------------------------------------------------------- options
 TANGENTS = ("None", "Direction Vector", "Normal To Profile", "Tangency To Face", "Curvature To Face")
+ENDS = {"Direction1": ("Start", "End"), "Direction2": ("Start2", "End2")}     # the outer curves' options begin with these
 OPTIONS = (("StartTangent", "App::PropertyEnumeration", "Tangent type at the first Direction 1 curve"),
            ("EndTangent", "App::PropertyEnumeration", "Tangent type at the last Direction 1 curve"),
            ("StartDraft", "App::PropertyAngle", "Draft angle at the first curve"),
@@ -260,12 +276,29 @@ OPTIONS = (("StartTangent", "App::PropertyEnumeration", "Tangent type at the fir
            ("CloseSurface", "App::PropertyBool", "Close surface: the last curve joins back to the first"),
            ("MergeTangentFaces", "App::PropertyBool", "Merge tangent faces"),
            ("TrimDirection1", "App::PropertyBool", "Trim by direction 1: the surface stops at the outer Direction 2 curves"),
-           ("TrimDirection2", "App::PropertyBool", "Trim by direction 2: the surface stops at the outer Direction 1 curves"))
+           ("TrimDirection2", "App::PropertyBool", "Trim by direction 2: the surface stops at the outer Direction 1 curves"),
+           ("StartInfluence", "App::PropertyFloat", "Tangent influence at the first Direction 1 curve, percent"),
+           ("EndInfluence", "App::PropertyFloat", "Tangent influence at the last Direction 1 curve, percent"),
+           ("Start2Tangent", "App::PropertyEnumeration", "Tangent type at the first Direction 2 curve"),
+           ("End2Tangent", "App::PropertyEnumeration", "Tangent type at the last Direction 2 curve"),
+           ("Start2Draft", "App::PropertyAngle", "Draft angle at the first Direction 2 curve"),
+           ("End2Draft", "App::PropertyAngle", "Draft angle at the last Direction 2 curve"),
+           ("Start2Length", "App::PropertyLength", "Tangent length at the first Direction 2 curve"),
+           ("End2Length", "App::PropertyLength", "Tangent length at the last Direction 2 curve"),
+           ("Start2Direction", "App::PropertyLinkSubGlobal", "Direction vector at the first Direction 2 curve"),
+           ("End2Direction", "App::PropertyLinkSubGlobal", "Direction vector at the last Direction 2 curve"),
+           ("Start2Influence", "App::PropertyFloat", "Tangent influence at the first Direction 2 curve, percent"),
+           ("End2Influence", "App::PropertyFloat", "Tangent influence at the last Direction 2 curve, percent"),
+           ("CreateSolid", "App::PropertyBool", "Create solid: a boundary surface that closes a volume becomes a solid"))
 
 
 def ensure_options(obj):
     """SolidWorks' Direction 1 tangent options and Options and Preview, added to older features."""
     have = obj.PropertiesList
+    if "StartTangent" in have and "Start2Tangent" not in have and obj.Direction1 and obj.Direction2:
+        # a file from before the tangent types worked with curves both ways: they did nothing there, so
+        # they say None now and the part keeps its shape
+        obj.StartTangent = obj.EndTangent = "None"
     for name, kind, tip in OPTIONS:
         if name in have and kind == "App::PropertyEnumeration":
             values = obj.getEnumerationsOfProperty(name) or []
@@ -280,6 +313,8 @@ def ensure_options(obj):
                 setattr(obj, name, "None")
             elif kind == "App::PropertyLength":
                 setattr(obj, name, 5.0)
+            elif kind == "App::PropertyFloat":
+                setattr(obj, name, 100.0)
             elif name in ("MergeTangentFaces", "TrimDirection1", "TrimDirection2"):
                 setattr(obj, name, True)        # Trim: older features were always trimmed (new ones start off)
     for name in ("Direction1Influence", "Direction2Influence"):
@@ -331,10 +366,10 @@ def _vector_of(link):
     sub = (subs[0] if isinstance(subs, (list, tuple)) and subs else subs) or ""
     try:
         if not sub and src.TypeId in ("App::Plane", "PartDesign::Plane"):
-            return src.getGlobalPlacement().Rotation.multVec(V(0, 0, 1))
+            return ownframe.placement(src).Rotation.multVec(V(0, 0, 1))
         if not sub and src.TypeId in ("App::Line", "PartDesign::Line"):
-            return src.getGlobalPlacement().Rotation.multVec(V(0, 0, 1))
-        shape = Part.getShape(src)
+            return ownframe.placement(src).Rotation.multVec(V(0, 0, 1))
+        shape = ownframe.shape(src)
         el = shape.getElement(sub) if sub else (shape.Edges[0] if shape.Edges else None)
         if el is None:
             return None
@@ -375,7 +410,7 @@ def _face_section(wire, pick, towards, length, kind):
     src, sub = pick
     if not sub or not sub.startswith("Edge"):
         raise RuntimeError("%s needs the end curve to be an edge of a face" % kind)
-    shape = Part.getShape(src)
+    shape = ownframe.shape(src)
     edge = shape.getElement(sub)
     faces = [f for f in shape.Faces if any(e.isSame(edge) for e in f.Edges)]
     if not faces:
@@ -406,30 +441,58 @@ def _end_section(obj, end, wire, nxt, pick):
     if kind == "Direction Vector":
         n = _vector_of(getattr(obj, end + "Direction", None))
         if n is None:
-            raise RuntimeError("Pick the direction vector for the %s curve" % ("first" if end == "Start" else "last"))
+            raise RuntimeError("Pick the direction vector for the %s curve" % ("first" if end.startswith("Start") else "last"))
         return _moved_section(wire, n, nxt.CenterOfMass, draft, length)
     if kind in ("Tangency To Face", "Curvature To Face"):
         return _face_section(wire, pick, nxt.CenterOfMass, length, kind)
     return None
 
 
-def sections(wires, obj=None):
-    """The Direction 1 wires with SolidWorks' end tangency sections added at the ends."""
+def sections(wires, obj=None, key="Direction1"):
+    """One direction's wires with SolidWorks' end tangency sections added at the ends."""
     wires = list(wires)
-    if obj is None or len(wires) < 2 or "StartTangent" not in obj.PropertiesList:
+    head_end, tail_end = ENDS[key]
+    if obj is None or len(wires) < 2 or head_end + "Tangent" not in obj.PropertiesList:
         return wires
-    picks = _items(getattr(obj, "Direction1", None))
+    picks = _items(getattr(obj, key, None))
     first = picks[0] if picks else (None, "")
     last = picks[-1] if picks else (None, "")
     out = list(wires)
-    tail = _end_section(obj, "End", wires[-1], wires[-2], last)
+    tail = _end_section(obj, tail_end, wires[-1], wires[-2], last)
     if tail is not None:
         tail = tail if isinstance(tail, list) else [tail]
         out[len(out) - 1:len(out) - 1] = list(reversed(tail))   # the far row first, the near row by the curve
-    head = _end_section(obj, "Start", wires[0], wires[1], first)
+    head = _end_section(obj, head_end, wires[0], wires[1], first)
     if head is not None:
         out[1:1] = head if isinstance(head, list) else [head]
     return out
+
+
+def closes(shape):
+    """The surface closes a volume (one shell without an open edge, or a solid made of it)."""
+    try:
+        if shape.isNull():
+            return False
+        if shape.Solids:
+            return True
+        shells = shape.Shells or ([Part.Shell(shape.Faces)] if shape.Faces else [])
+        return len(shells) == 1 and shells[0].isClosed()
+    except Exception as _fw_err:
+        _fw_log("boundarysurface.closes", _fw_err)
+        return False
+
+
+def as_solid(shape):
+    """Create solid: the closed surface as a solid."""
+    if not closes(shape):
+        raise RuntimeError("Create solid: the surface does not close a volume")
+    if shape.Solids:
+        return shape
+    shell = (shape.Shells or [Part.Shell(shape.Faces)])[0]
+    solid = Part.Solid(shell)
+    if solid.Volume < 0:
+        solid = solid.reversed()
+    return solid
 
 
 def closed(obj):
@@ -437,9 +500,9 @@ def closed(obj):
 
 
 # --------------------------------------------------------------------------- surfaces
-def loft(first, obj=None, merge=False):
-    """Direction 1 only: a loft through the curves, ends lined up. merge (Merge tangent faces): the
-    tangent runs of each curve loft as one face."""
+def loft(first, obj=None, merge=False, key="Direction1"):
+    """One direction only: a loft through the curves, ends lined up. merge (Merge tangent faces): the
+    tangent runs of each curve loft as one face. key: the direction whose curves these are."""
     if len(first) < 2:
         raise RuntimeError("Pick at least two curves for Direction 1")
     if merge:
@@ -447,21 +510,41 @@ def loft(first, obj=None, merge=False):
         for c in first:
             c.source = merge_tangent_chains(c.source)
     _line_up(first)
-    mode = str(getattr(obj, "Direction1Influence", "Global")) if obj is not None else "Global"
+    mode = str(getattr(obj, key + "Influence", "Global")) if obj is not None else "Global"
     ruled = mode == "Linear"
     wires = [c.wire() for c in first]
-    held = None if ruled else _held(wires, obj)
+    held = None if ruled else _held(wires, obj, key=key)
     if held is not None:
         return held
+    if one_way_held(first, obj, key):
+        from . import boundaryhold
+        hold(obj, key, first)
+        return boundaryhold.surface(first, [], boundaryhold.Across(first), mode)
     if not closed(obj):
         wires = influenced_sections(wires, mode)
-    return Part.makeLoft(sections(wires, obj), False, ruled, closed(obj))
+    return Part.makeLoft(sections(wires, obj, key), False, ruled, closed(obj))
 
 
 HANDLE = {"Curvature To Face": 1.5}      # Curvature To Face holds the face's way further in
 
 
-def _ways(obj, end, wire, other, pts):
+def _held_face(pick, kind, towards):
+    """(edge, face): the end curve and the face beside it the surface carries on from (of the two, the
+    one that runs on towards the other curves)."""
+    src, sub = pick
+    if not sub or not sub.startswith("Edge"):
+        raise RuntimeError("%s needs the end curve to be an edge of a face" % kind)
+    shape = ownframe.shape(src)
+    edge = shape.getElement(sub)
+    faces = [f for f in shape.Faces if any(e.isSame(edge) for e in f.Edges)]
+    if not faces:
+        raise RuntimeError("%s: the end curve is not an edge of a face" % kind)
+    from .surfacefeatures import _out_at
+    mid_t = (edge.FirstParameter + edge.LastParameter) / 2.0
+    return edge, max(faces, key=lambda f: _out_at(f, edge, mid_t).dot(towards - edge.valueAt(mid_t)))
+
+
+def _ways(obj, end, wire, other, pts, key="Direction1"):
     """The unit way the surface leaves an end curve with, at each of its points."""
     kind = str(getattr(obj, end + "Tangent"))
     towards = other.CenterOfMass
@@ -470,22 +553,13 @@ def _ways(obj, end, wire, other, pts):
     if kind == "Direction Vector":
         n = _vector_of(getattr(obj, end + "Direction", None))
         if n is None:
-            raise RuntimeError("Pick the direction vector for the %s curve" % ("first" if end == "Start" else "last"))
+            raise RuntimeError("Pick the direction vector for the %s curve" % ("first" if end.startswith("Start") else "last"))
         n = V(n)
         n.normalize()
         return [n if (towards - wire.CenterOfMass).dot(n) >= 0 else n * -1] * len(pts)
-    picks = _items(getattr(obj, "Direction1", None))
-    src, sub = picks[0] if end == "Start" else picks[-1]
-    if not sub or not sub.startswith("Edge"):
-        raise RuntimeError("%s needs the end curve to be an edge of a face" % kind)
-    shape = Part.getShape(src)
-    edge = shape.getElement(sub)
-    faces = [f for f in shape.Faces if any(e.isSame(edge) for e in f.Edges)]
-    if not faces:
-        raise RuntimeError("%s: the end curve is not an edge of a face" % kind)
+    picks = _items(getattr(obj, key, None))
+    edge, face = _held_face(picks[0] if end.startswith("Start") else picks[-1], kind, towards)
     from .surfacefeatures import _out_at
-    mid_t = (edge.FirstParameter + edge.LastParameter) / 2.0
-    face = max(faces, key=lambda f: _out_at(f, edge, mid_t).dot(towards - edge.valueAt(mid_t)))
     out = []
     for p in pts:
         t = min(max(edge.Curve.parameter(p), edge.FirstParameter), edge.LastParameter)
@@ -495,20 +569,21 @@ def _ways(obj, end, wire, other, pts):
     return out
 
 
-def _held(wires, obj, m=40):
+def _held(wires, obj, m=40, key="Direction1"):
     """Two Direction 1 curves with a tangent type at an end (no draft): SolidWorks holds the surface
     to the way exactly all along the curve (Tangency To Face: tangent to the face at every point of
     the edge). Built as a cubic across the two curves whose inner rows of poles are the curve points
     pushed along the way at each point by the tangent length. None: not this case."""
-    if obj is None or len(wires) != 2 or closed(obj) or "StartTangent" not in obj.PropertiesList:
+    ends = ENDS[key]
+    if obj is None or len(wires) != 2 or closed(obj) or ends[0] + "Tangent" not in obj.PropertiesList:
         return None
-    kinds = [str(getattr(obj, e + "Tangent")) for e in ("Start", "End")]
+    kinds = [str(getattr(obj, e + "Tangent")) for e in ends]
     if all(k == "None" for k in kinds):
         return None
     a, b = wires
     if a.isClosed() != b.isClosed():
         return None
-    if any(float(getattr(obj, e + "Draft")) for e, k in zip(("Start", "End"), kinds) if k != "None"):
+    if any(float(getattr(obj, e + "Draft")) for e, k in zip(ends, kinds) if k != "None"):
         return None
     from .surfacepms import held_points, held_surface, held_closed_ok
     if a.isClosed() and not held_closed_ok(a, b, kinds):
@@ -516,14 +591,123 @@ def _held(wires, obj, m=40):
     pa, pb = held_points(a, b, m)
     gap = (b.CenterOfMass - a.CenterOfMass).Length
     inner = []
-    for end, wire, other, pts, opp, kind in (("Start", a, b, pa, pb, kinds[0]), ("End", b, a, pb, pa, kinds[1])):
+    for end, wire, other, pts, opp, kind in ((ends[0], a, b, pa, pb, kinds[0]), (ends[1], b, a, pb, pa, kinds[1])):
         if kind == "None":
             inner.append([p + (q - p) * (1.0 / 3.0) for p, q in zip(pts, opp)])
             continue
         reach = min(max(float(getattr(obj, end + "Length")), 0.01) * HANDLE.get(kind, 1.0), gap)
-        ways = _ways(obj, end, wire, other, pts)
+        ways = _ways(obj, end, wire, other, pts, key)
         inner.append([p + w * reach for p, w in zip(pts, ways)])
     return held_surface(pa, inner[0], inner[1], pb, a.isClosed())
+
+
+def _profile_normal(pick, wire, towards):
+    """The way square to an end curve's own plane (Normal To Profile), pointing to the other curves:
+    its sketch's plane, or the plane a bent curve lies in."""
+    src, n = pick[0], None
+    if getattr(src, "TypeId", "") == "Sketcher::SketchObject":
+        n = ownframe.placement(src).Rotation.multVec(V(0, 0, 1))
+    else:
+        points = wire.discretize(Number=17)
+        chord = points[8] - points[0]
+        if any((p - points[0]).cross(chord).Length > 1e-4 * wire.Length * chord.Length for p in points):
+            plane = wire.findPlane(1e-4)
+            n = V(plane.Axis) if plane is not None else None
+    if n is None:
+        raise RuntimeError("Normal To Profile needs a sketch or a curve that lies in one plane. Use Direction Vector "
+                           "for a straight edge")
+    return n if (towards - wire.CenterOfMass).dot(n) >= 0 else n * -1
+
+
+def _face_bend(face):
+    """bend(p, way, normal): how the face bends at p along way (the normal curvature, positive towards
+    normal), read off its surface just inside the edge."""
+    surface = face.Surface
+    size = max(face.BoundBox.DiagonalLength, 1e-6)
+
+    def bend(p, way, normal):
+        def at(d):
+            q = surface.value(*surface.parameter(p - way * d))
+            r = q - p
+            along = r - normal * r.dot(normal)
+            return 2.0 * r.dot(normal) / max(along.dot(along), 1e-300)
+        d = 2e-3 * size
+        return 2.0 * at(d) - at(2 * d)
+    return bend
+
+
+def _off_face(edge, face):
+    """way(p): how the face runs on past its edge at p. Which side is off the face is asked once (slow)."""
+    from .surfacefeatures import _out_at
+
+    def side(p):
+        t = min(max(edge.Curve.parameter(p), edge.FirstParameter), edge.LastParameter)
+        return face.normalAt(*face.Surface.parameter(p)).cross(edge.tangentAt(t))
+    middle = (edge.FirstParameter + edge.LastParameter) / 2.0
+    sign = 1.0 if _out_at(face, edge, middle).dot(side(edge.valueAt(middle))) > 0 else -1.0
+    return lambda p: side(p) * sign
+
+
+def hold(obj, key, chain):
+    """Gives a direction's first and last curve the Tangent Type set for them (Curve.hold). True when
+    there is one."""
+    if obj is None or len(chain) < 2 or ENDS[key][0] + "Tangent" not in obj.PropertiesList:
+        return False
+    from . import boundaryhold
+    found = False
+    both = bool(getattr(obj, "Direction1", None)) and bool(getattr(obj, "Direction2", None))
+    for end, curve, other in ((ENDS[key][0], chain[0], chain[1]), (ENDS[key][1], chain[-1], chain[-2])):
+        kind = str(getattr(obj, end + "Tangent"))
+        curve.hold = None
+        if kind == "None":
+            continue
+        towards, bend = other.source.CenterOfMass, None
+        if kind == "Normal To Profile":
+            n = _profile_normal(curve.pick, curve.source, towards)
+            way = lambda p, n=n: n
+        elif kind == "Direction Vector":
+            n = _ways(obj, end, curve.source, other.source, [None], key)[0]
+            way = lambda p, n=n: n
+        else:
+            edge, face = _held_face(curve.pick, kind, towards)
+            way = _off_face(edge, face)
+            if kind == "Curvature To Face":
+                bend = _face_bend(face)
+        draft = float(getattr(obj, end + "Draft")) if kind in ("Normal To Profile", "Direction Vector") else 0.0
+        mode = str(getattr(obj, key + "Influence"))
+        part = float(getattr(obj, end + "Influence")) / 100.0 if mode in boundaryhold.INFLUENCED else 1.0
+        curve.hold = boundaryhold.Hold(kind, curve.name, way, draft, part,
+                                       None if both else max(float(getattr(obj, end + "Length")), 0.01),
+                                       curve.source.CenterOfMass, bend, curve.way)
+        found = True
+    return found
+
+
+def one_way_held(chain, obj, key):
+    """Three or more open, smooth curves in one direction only, with a tangent type at an end: the
+    surface is held to it exactly (boundaryhold). Corners and closed outlines keep the loft with a
+    helper section, which keeps their corners sharp."""
+    if obj is None or len(chain) < 3 or closed(obj) or ENDS[key][0] + "Tangent" not in obj.PropertiesList:
+        return False
+    if all(str(getattr(obj, e + "Tangent")) == "None" for e in ENDS[key]) or \
+            str(getattr(obj, key + "Influence", "Global")) == "Linear":
+        return False
+    return all(not c.source.isClosed() and c.smooth() for c in chain)
+
+
+def influences(obj, key):
+    """Tangent Influence has a say: curves both ways, or three or more in one held exactly (else the
+    tangent length alone sets how far the tangent type reaches)."""
+    from . import boundaryhold
+    if str(getattr(obj, key + "Influence", "Global")) not in boundaryhold.INFLUENCED:
+        return False
+    if _items(obj.Direction1) and _items(obj.Direction2):
+        return True
+    try:
+        return one_way_held(curves(getattr(obj, key)), obj, key)
+    except Exception as _fw_err:
+        _fw_log("boundarysurface.influences", _fw_err)
+        return False
 
 
 def _line_up(chain):
@@ -564,6 +748,27 @@ def _untrimmed(knots, rows, ext):
     r2 = [([0.0] if a >= 1e-3 else []) + list(r) + ([1.0] if b >= 1e-3 else []) for r in rows]
     lo, hi = k2[0], k2[-1]
     return k2, r2, [lo + (hi - lo) * k / (GRID - 1.0) for k in range(GRID)]
+
+
+class _Lay:
+    """How the curves of a net lie: X their crossings, Uc and Vc the crossings' places in u and v, map1
+    and map2 a curve's fraction at u or v."""
+
+    def __init__(self, X, U, t1, Vv, t2, Uc, Vc, us, vs):
+        self.X, self.Uc, self.Vc = X, Uc, Vc
+        self.u0, self.u1, self.v0, self.v1 = us[0], us[-1], vs[0], vs[-1]
+        self.map1 = lambda i, u: _map(U, t1[i], u)
+        self.map2 = lambda j, v: _map(Vv, t2[j], v)
+
+
+def _held_ends(chain):
+    """Which outer curves of a direction carry a Tangent Type (first, last). One inside the net is a
+    pick order SolidWorks does not take either: the outer curves are the first and last picked."""
+    for c in chain[1:-1]:
+        if c.hold is not None:
+            raise RuntimeError("%s has a Tangent Type but lies between the other curves. Put the curves in order"
+                               % c.name)
+    return chain[0].hold is not None, chain[-1].hold is not None
 
 
 def net(first, second, grid=GRID, trim1=True, trim2=True, influence1="Global", influence2="Global"):
@@ -612,10 +817,14 @@ def net(first, second, grid=GRID, trim1=True, trim2=True, influence1="Global", i
     vs = us
     # SolidWorks' Trim by direction: on, the surface ends at the outer crossing curves; off, it
     # runs on to the ends of the curves that reach past them (the crossings carried on)
-    if not trim1 and m > 1:
-        U, t1, us = _untrimmed(U, t1, _overhang(t1))
+    held1, held2 = _held_ends(first), _held_ends(second)
+    if not trim1 and m > 1:         # a curve with a Tangent Type is where the surface ends
+        U, t1, us = _untrimmed(U, t1, [0.0 if h else x for h, x in zip(held2, _overhang(t1))])
     if not trim2 and n > 1:
-        Vv, t2, vs = _untrimmed(Vv, t2, _overhang(t2))
+        Vv, t2, vs = _untrimmed(Vv, t2, [0.0 if h else x for h, x in zip(held1, _overhang(t2))])
+    if any(held1 + held2):
+        from . import boundaryhold
+        return boundaryhold.surface(first, second, _Lay(X, U, t1, Vv, t2, Uc, Vc, us, vs), influence1, influence2, grid)
     # points on the curves at the grid's u (Direction 1) and v (Direction 2)
     P1 = [[first[i].point(_map(U, t1[i], u)) for u in us] for i in range(n)]
     P2 = [[second[j].point(_map(Vv, t2[j], v)) for v in vs] for j in range(m)]
@@ -648,21 +857,25 @@ def curves(links):
     out = []
     for obj, subs in links or []:
         subs = subs if isinstance(subs, (list, tuple)) else [subs]
-        shape = Part.getShape(obj)
+        shape = ownframe.shape(obj)
         for sub in subs or [""]:
             if sub:
                 edge = shape.getElement(sub)
                 out.append(Curve(Part.Wire([edge]), "%s.%s" % (obj.Label, sub)))
+                out[-1].pick = (obj, sub)
             else:
                 edges = [e for e in shape.Edges]
                 if not edges:
                     continue
                 out.append(Curve(Part.Wire(Part.__sortEdges__(edges)), obj.Label))
+                out[-1].pick = (obj, "")
     return out
 
 
 # --------------------------------------------------------------------------- the feature
 class BoundarySurface:
+    FRAME_FROM = ("Direction1", "Direction2")
+
     def __init__(self, obj):
         obj.addProperty("App::PropertyLinkSubListGlobal", "Direction1", "Boundary Surface",
                         "Direction 1 curves, in order")
@@ -670,6 +883,10 @@ class BoundarySurface:
                         "Direction 2 curves (optional), crossing the Direction 1 curves")
         obj.Proxy = self
 
+    def mustExecute(self, obj):
+        return ownframe.left_behind(obj)
+
+    @ownframe.worked
     def execute(self, obj):
         ensure_options(obj)
         first = curves(obj.Direction1)
@@ -679,10 +896,12 @@ class BoundarySurface:
             return
         merge = bool(getattr(obj, "MergeTangentFaces", True))
         if len(second) == 0 or len(first) == 0:
-            shape = loft(first or second, obj if first else None, merge)
+            shape = loft(first or second, obj, merge, "Direction1" if first else "Direction2")
         elif len(first) < 2 and len(second) < 2:
             raise RuntimeError("Pick at least two curves for Direction 1")
         else:
+            hold(obj, "Direction1", first)
+            hold(obj, "Direction2", second)
             shape = net(first, second, trim1=bool(getattr(obj, "TrimDirection1", True)),
                         trim2=bool(getattr(obj, "TrimDirection2", True)),
                         influence1=str(getattr(obj, "Direction1Influence", "Global")),
@@ -692,7 +911,9 @@ class BoundarySurface:
                 shape = shape.removeSplitter()
             except Exception as _fw_err:
                 _fw_log("boundarysurface.py:626", _fw_err)
-        obj.Shape = shape
+        if obj.CreateSolid:
+            shape = as_solid(shape)
+        ownframe.put(obj, shape)
 
     def onDocumentRestored(self, obj):
         obj.Proxy = self
@@ -744,6 +965,16 @@ class View:
         Gui.ActiveDocument.setEdit(vobj.Object.Name)
         return True
 
+    def onDelete(self, vobj, subelements):
+        """The sketches the surface was made from show again (SolidWorks)."""
+        try:
+            from . import surfacefeatures
+            surfacefeatures.begin(vobj.Object, _sketches(vobj.Object))      # made by an older version
+            surfacefeatures.give_back(vobj.Object)
+        except Exception as _fw_err:
+            _fw_log("boundarysurface.py:delete", _fw_err)
+        return True
+
     def dumps(self):
         return None
 
@@ -757,6 +988,10 @@ _open = {"panel": None}
 
 def current():
     return _open["panel"]
+
+
+def _sketches(obj):
+    return [o for o, _ in _items(obj.Direction1) + _items(obj.Direction2) if o.TypeId == "Sketcher::SketchObject"]
 
 
 def _items(links):
@@ -799,6 +1034,17 @@ def _sketch_edge_at(doc, point, own=None):
     return found
 
 
+class _Rows:
+    """The tangent rows of one direction."""
+
+
+VECTOR_BOXES = {"Direction": "Direction1", "Direction2vector": "Direction2"}      # the vector box: its direction
+
+
+def _vector_box(key):
+    return "Direction" if key == "Direction1" else "Direction2vector"
+
+
 class Panel:
     """Direction 1 and Direction 2 boxes, each a list of curves with Up/Down, as in SolidWorks."""
 
@@ -806,7 +1052,7 @@ class Panel:
         _open["panel"] = self
         self.obj = obj
         self.busy = False
-        self.boxes = {}
+        self.boxes, self.rows = {}, {}
         pages = []
         for key, title in (("Direction1", "Direction 1"), ("Direction2", "Direction 2")):
             page = QtWidgets.QWidget()
@@ -845,12 +1091,14 @@ class Panel:
             combo.setCurrentText(str(getattr(obj, key + "Influence")))
             combo.currentTextChanged.connect(lambda text, k=key: self._influence_changed(k, text))
             inf_row.addWidget(combo)
+            if key == "Direction2" and "SWStyleKind" in obj.PropertiesList:
+                for i in range(inf_row.count()):        # a solid is built from guide to guide: nothing to influence
+                    inf_row.itemAt(i).widget().hide()
             lay.addLayout(inf_row)
             setattr(self, "influence_" + key, combo)
             self.boxes[key] = box
             pages.append(page)
-            if key == "Direction1":
-                self._tangent_rows(page, lay)
+            self._tangent_rows(key, page, lay)
         ensure_options(obj)
         options = QtWidgets.QWidget()
         options.setWindowTitle("Options and Preview")
@@ -867,12 +1115,17 @@ class Panel:
         self.trim2 = QtWidgets.QCheckBox("Trim by direction 2")
         self.trim2.setObjectName("SWStyle_BoundaryTrim2")
         self.trim2.setChecked(bool(obj.TrimDirection2))
-        for w in (self.merge_faces, self.close_surface, self.trim1, self.trim2):
+        self.create_solid = QtWidgets.QCheckBox("Create solid")
+        self.create_solid.setObjectName("SWStyle_BoundaryCreateSolid")
+        self.create_solid.setToolTip("The surface closes a volume: make it a solid")
+        self.create_solid.setChecked(bool(obj.CreateSolid))
+        for w in (self.merge_faces, self.close_surface, self.trim1, self.trim2, self.create_solid):
             olay.addWidget(w)
             w.toggled.connect(self._options_changed)
         self.preview = QtWidgets.QCheckBox("Show preview")
         self.preview.setObjectName("SWStyle_BoundaryPreview")
         self.preview.setChecked(True)
+        self._shown = obj.ViewObject.Visibility
         self.preview.toggled.connect(lambda on: setattr(obj.ViewObject, "Visibility", on))
         olay.addWidget(self.preview)
         # SolidWorks' Drag sketch / Undo sketch drag: move a 3D-placed sketch profile in the view
@@ -897,7 +1150,7 @@ class Panel:
         display = QtWidgets.QWidget()
         display.setWindowTitle("Curvature Display")
         QtWidgets.QVBoxLayout(display)
-        self.curv = curvdisplay.CurvatureDisplay(lambda: obj.Shape)
+        self.curv = curvdisplay.CurvatureDisplay(lambda: curvdisplay.shown(obj))
         self.curv.setTitle("")           # the group's title already says Curvature Display (look audit AA4)
         self.curv.setFlat(True)
         display.layout().addWidget(self.curv)
@@ -908,103 +1161,129 @@ class Panel:
         self.note.setWordWrap(True)
         pages[1].layout().addWidget(self.note)
         self.form = pages
-        self.boxes["Direction1"].currentRowChanged.connect(lambda row: self._show_tangent())
+        for key, box in self.boxes.items():
+            box.currentRowChanged.connect(lambda row, k=key: self._show_tangent(k))
         self.active = "Direction1" if not obj.Direction1 else "Direction2"
         self._show()
         Gui.Selection.clearSelection()
         Gui.Selection.addObserver(self)
 
-    def _tangent_rows(self, page, lay):
-        """Tangent Type, Draft angle and Tangent length for the curve picked in the Direction 1
-        list (SolidWorks shows them for the first and last curve)."""
-        self.tangent_widget = QtWidgets.QWidget(page)
-        form = QtWidgets.QFormLayout(self.tangent_widget)
+    def _tangent_rows(self, key, page, lay):
+        """Tangent Type, Draft angle, Tangent length and Tangent influence for the curve picked in a
+        direction's list (SolidWorks shows them for the first and last curve of either direction)."""
+        more = "" if key == "Direction1" else "2"
+        rows = self.rows[key] = _Rows()
+        rows.widget = QtWidgets.QWidget(page)
+        form = QtWidgets.QFormLayout(rows.widget)
         form.setContentsMargins(0, 0, 0, 0)
-        self.tangent = QtWidgets.QComboBox()
-        self.tangent.setObjectName("SWStyle_BoundaryTangentType")
-        self.tangent.addItems(list(TANGENTS))
-        self.draft = QtWidgets.QDoubleSpinBox()
-        self.draft.setObjectName("SWStyle_BoundaryDraft")
-        self.draft.setRange(-89.0, 89.0)
-        self.draft.setSuffix(" °")
-        self.draft.setKeyboardTracking(False)
-        self.length = QtWidgets.QDoubleSpinBox()
-        self.length.setObjectName("SWStyle_BoundaryTangentLength")
-        self.length.setRange(0.01, 100000.0)
-        self.length.setSuffix(" mm")
-        self.length.setKeyboardTracking(False)
-        self.direction = QtWidgets.QListWidget()
-        self.direction.setObjectName("SWStyle_BoundaryDirectionVector")
-        self.direction.setMaximumHeight(26)
-        self.direction.setToolTip("Direction vector: a line, edge, face or plane")
-        self.direction.installEventFilter(self._focus("Direction"))
-        form.addRow("Tangent Type:", self.tangent)
-        form.addRow("Direction vector:", self.direction)
-        form.addRow("Draft angle:", self.draft)
-        form.addRow("Tangent length:", self.length)
-        lay.addWidget(self.tangent_widget)
-        self.tangent_widget.hide()
-        self.tangent.currentIndexChanged.connect(self._tangent_changed)
-        self.draft.valueChanged.connect(self._tangent_changed)
-        self.length.valueChanged.connect(self._tangent_changed)
+        rows.tangent = QtWidgets.QComboBox()
+        rows.tangent.setObjectName("SWStyle_BoundaryTangentType" + more)
+        rows.tangent.addItems(list(TANGENTS))
+        rows.draft = QtWidgets.QDoubleSpinBox()
+        rows.draft.setObjectName("SWStyle_BoundaryDraft" + more)
+        rows.draft.setRange(-89.0, 89.0)
+        rows.draft.setSuffix(" °")
+        rows.draft.setKeyboardTracking(False)
+        rows.length = QtWidgets.QDoubleSpinBox()
+        rows.length.setObjectName("SWStyle_BoundaryTangentLength" + more)
+        rows.length.setRange(0.01, 100000.0)
+        rows.length.setSuffix(" mm")
+        rows.length.setKeyboardTracking(False)
+        rows.influence = QtWidgets.QDoubleSpinBox()
+        rows.influence.setObjectName("SWStyle_BoundaryTangentInfluence" + more)
+        rows.influence.setRange(5.0, 100.0)
+        rows.influence.setDecimals(0)
+        rows.influence.setSuffix(" %")
+        rows.influence.setKeyboardTracking(False)
+        rows.influence.setToolTip("How far towards the next curve the tangent type shapes the surface")
+        rows.direction = QtWidgets.QListWidget()
+        rows.direction.setObjectName("SWStyle_BoundaryDirectionVector" + more)
+        rows.direction.setMaximumHeight(26)
+        rows.direction.setToolTip("Direction vector: a line, edge, face or plane")
+        rows.direction.installEventFilter(self._focus(_vector_box(key)))
+        form.addRow("Tangent Type:", rows.tangent)
+        form.addRow("Direction vector:", rows.direction)
+        form.addRow("Draft angle:", rows.draft)
+        form.addRow("Tangent influence:", rows.influence)
+        form.addRow("Tangent length:", rows.length)
+        lay.addWidget(rows.widget)
+        rows.widget.hide()
+        changed = lambda *args, k=key: self._tangent_changed(k)
+        rows.tangent.currentIndexChanged.connect(changed)
+        for box in (rows.draft, rows.length, rows.influence):
+            box.valueChanged.connect(changed)
 
-    def _tangent_end(self):
-        """'Start', 'End' or None for the Direction 1 row picked."""
-        box = self.boxes.get("Direction1")
+    def _tangent_end(self, key="Direction1"):
+        """The end ("Start", "End", "Start2", "End2": what its options begin with) of the row picked in a
+        direction's list, or None for a curve between them."""
+        box = self.boxes.get(key)
         if box is None:
             return None
         row, count = box.currentRow(), box.count()
         if count < 2 or row < 0:
             return None
-        return "Start" if row == 0 else ("End" if row == count - 1 else None)
+        return ENDS[key][0] if row == 0 else (ENDS[key][1] if row == count - 1 else None)
 
-    def _show_tangent(self):
-        end = self._tangent_end()
-        if not hasattr(self, "tangent_widget"):
+    def _show_tangents(self):
+        for key in self.rows:
+            self._show_tangent(key)
+
+    def _show_tangent(self, key="Direction1"):
+        rows = self.rows.get(key)
+        if rows is None or not hasattr(rows, "influence"):
             return
-        self.tangent_widget.setVisible(end is not None)
+        end = self._tangent_end(key)
+        rows.widget.setVisible(end is not None)
         if end is None:
             return
         obj = self.obj
-        self.busy = True
+        was, self.busy = self.busy, True
         try:
-            self.tangent.setCurrentText(str(getattr(obj, end + "Tangent")))
-            self.draft.setValue(float(getattr(obj, end + "Draft")))
-            self.length.setValue(float(getattr(obj, end + "Length")))
-            kind = self.tangent.currentText()
+            rows.tangent.setCurrentText(str(getattr(obj, end + "Tangent")))
+            rows.draft.setValue(float(getattr(obj, end + "Draft")))
+            rows.length.setValue(float(getattr(obj, end + "Length")))
+            rows.influence.setValue(float(getattr(obj, end + "Influence")))
+            kind = rows.tangent.currentText()
             on = kind != "None"
             flare = kind in ("Direction Vector", "Normal To Profile")     # SolidWorks: no draft for face tangency
             vector = kind == "Direction Vector"
-            self.direction.clear()
+            # curves both ways: the crossing curves say how fast the surface leaves, so no tangent length
+            both = bool(_items(obj.Direction1)) and bool(_items(obj.Direction2))
+            rows.direction.clear()
             link = getattr(obj, end + "Direction", None)
             if link:
                 subs = link[1] if len(link) > 1 else []
                 sub = (subs[0] if isinstance(subs, (list, tuple)) and subs else subs) or ""
-                self.direction.addItem("%s%s" % (link[0].Label, ("." + sub) if sub else ""))
-            pmboxes.mark(self.direction, self.active == "Direction")
-            form = self.tangent_widget.layout()
-            for w, show in ((self.direction, vector), (self.draft, flare), (self.length, on)):
+                rows.direction.addItem("%s%s" % (link[0].Label, ("." + sub) if sub else ""))
+            pmboxes.mark(rows.direction, self.active == _vector_box(key))
+            form = rows.widget.layout()
+            for w, show in ((rows.direction, vector), (rows.draft, flare), (rows.length, on and not both),
+                            (rows.influence, on and influences(obj, key))):
                 w.setVisible(show)
                 label = form.labelForField(w)
                 if label is not None:
                     label.setVisible(show)
         finally:
-            self.busy = False
+            self.busy = was
 
-    def _tangent_changed(self, *args):
-        end = self._tangent_end()
+    def _tangent_changed(self, key="Direction1"):
+        end = self._tangent_end(key)
         if self.busy or end is None:
             return
         self._begin()
-        obj = self.obj
-        setattr(obj, end + "Tangent", self.tangent.currentText())
-        if self.tangent.currentText() == "Direction Vector" and not getattr(obj, end + "Direction", None):
-            self.active = "Direction"          # the next pick is the vector, as in SolidWorks
-        setattr(obj, end + "Draft", self.draft.value())
-        setattr(obj, end + "Length", self.length.value())
+        obj, rows = self.obj, self.rows[key]
+        kind = rows.tangent.currentText()
+        setattr(obj, end + "Tangent", kind)
+        if kind == "Direction Vector" and not getattr(obj, end + "Direction", None):
+            self.active = _vector_box(key)          # the next pick is the vector, as in SolidWorks
+        elif self.active == _vector_box(key) and kind != "Direction Vector":
+            self.active = key
+        for name, box in (("Draft", rows.draft), ("Length", rows.length), ("Influence", rows.influence)):
+            if abs(float(getattr(obj, end + name)) - box.value()) > 0.0051:       # a shown value is rounded
+                setattr(obj, end + name, box.value())
         obj.Document.recompute()
         self._show()
-        self._show_tangent()
+        self._show_tangents()
 
     def _influence_changed(self, key, text):
         if self.busy:
@@ -1013,6 +1292,7 @@ class Panel:
         setattr(self.obj, key + "Influence", text)
         self.obj.Document.recompute()
         self._show()
+        self._show_tangents()
 
     def _options_changed(self, *args):
         if self.busy:
@@ -1022,8 +1302,21 @@ class Panel:
         self.obj.CloseSurface = self.close_surface.isChecked()
         self.obj.TrimDirection1 = self.trim1.isChecked()
         self.obj.TrimDirection2 = self.trim2.isChecked()
+        self.obj.CreateSolid = self.create_solid.isChecked()
         self.obj.Document.recompute()
         self._show()
+        self._show_tangents()
+
+    def _show_options(self):
+        """Only the rows that do something here: Close surface joins the curves of one direction, the two
+        Trim rows cut curves that run past each other, Create solid needs a surface that closes a volume."""
+        obj = self.obj
+        both = bool(_items(obj.Direction1)) and bool(_items(obj.Direction2))
+        solid_page = "SWStyleKind" in obj.PropertiesList        # Boundary Boss/Base and Cut share this page
+        self.close_surface.setVisible(not both)
+        self.trim1.setVisible(both and not solid_page)
+        self.trim2.setVisible(both and not solid_page)
+        self.create_solid.setVisible(not solid_page and (closes(obj.Shape) or bool(obj.CreateSolid)))
 
     def _focus(self, key):
         panel = self
@@ -1043,6 +1336,8 @@ class Panel:
         doc = self.obj.Document
         if not doc.HasPendingTransaction:
             doc.openTransaction("Boundary Surface")
+        from . import surfacefeatures
+        surfacefeatures.begin(self.obj, _sketches(self.obj))        # an older file's surface; Cancel takes it back
 
     def _set(self, key, items):
         # one entry per curve; "" = the whole object (an empty sub list would be dropped)
@@ -1058,8 +1353,11 @@ class Panel:
             if 0 <= row < box.count():
                 box.setCurrentRow(row)
             pmboxes.mark(box, key == self.active)
-        if hasattr(self, "direction"):
-            pmboxes.mark(self.direction, self.active == "Direction")
+        for key, rows in self.rows.items():
+            if hasattr(rows, "direction"):
+                pmboxes.mark(rows.direction, self.active == _vector_box(key))
+        if hasattr(self, "close_surface"):
+            self._show_options()
         if "Invalid" in obj.State:
             self.note.setText(obj.getStatusString())
         elif len(_items(obj.Direction1)) < 2 and len(_items(obj.Direction2)) < 2:
@@ -1102,18 +1400,25 @@ class Panel:
                 if found is not None:
                     holder = found
             element = sub.split(".")[-1]
-            if holder is None or holder is self.obj:
+            if holder is not None and holder.Name == self.obj.Name:
+                # Boundary Boss / Cut: the part on the screen is the new feature itself; the pick is the same edge
+                # or face of the part before it
+                from . import simplefeature
+                element = simplefeature.base_element(holder, element) if "BaseFeature" in holder.PropertiesList else None
+                if element is None:
+                    return
+                holder = holder.BaseFeature
+            if holder is None:
                 return
-            if self.active == "Direction":
-                end = self._tangent_end()
+            if self.active in VECTOR_BOXES:
+                end = self._tangent_end(VECTOR_BOXES[self.active])
                 if end is None or (element and not element.startswith(("Edge", "Face"))):
                     return
                 self._begin()
                 setattr(self.obj, end + "Direction", (holder, [element] if element else []))
                 doc.recompute()
                 self._show()
-                self.busy = False
-                self._show_tangent()
+                self._show_tangents()
                 return
             if element and not element.startswith("Edge"):
                 return
@@ -1133,6 +1438,7 @@ class Panel:
             self._set(self.active, items)
             doc.recompute()
             self._show()
+            self._show_tangents()
         finally:
             self.busy = False
 
@@ -1213,13 +1519,21 @@ class Panel:
             self.note.setText(obj.getStatusString() if "Invalid" in obj.State else
                               "Pick at least two curves for Direction 1.")
             return False
-        for o, _ in _items(obj.Direction1) + _items(obj.Direction2):
-            if o.TypeId == "Sketcher::SketchObject" and o.ViewObject is not None:
-                o.ViewObject.Visibility = False
         if obj.Document.HasPendingTransaction:
+            from . import surfacefeatures
+            surfacefeatures.take(obj, _sketches(obj))
+            self._show_again()
             obj.Document.commitTransaction()
         self._close()
         return True
+
+    def _show_again(self):
+        """Show preview is for the page only: the surface stayed hidden after OK and after Cancel."""
+        try:
+            if not self.preview.isChecked():
+                self.obj.ViewObject.Visibility = self._shown
+        except Exception as _fw_err:
+            _fw_log("boundarysurface.py:show again", _fw_err)
 
     def reject(self):
         doc = self.obj.Document
@@ -1230,6 +1544,11 @@ class Panel:
             Gui.Selection.removeObserver(self)
         except Exception as _fw_err:
             _fw_log("boundarysurface.py:1119", _fw_err)
+        try:
+            self.curv.close()               # Zebra stripes and curvature combs stayed in the view after Cancel
+        except Exception as _fw_err:
+            _fw_log("boundarysurface.py:curvature", _fw_err)
+        self._show_again()
         if doc.HasPendingTransaction:
             doc.abortTransaction()
         doc.recompute()
@@ -1252,6 +1571,8 @@ def make(doc=None, first=(), second=(), edit=True):
     if App.GuiUp and obj.ViewObject is not None:
         View(obj.ViewObject)
     obj.Label = naming.next_label(doc, TITLE)
+    from . import surfacefeatures
+    surfacefeatures.begin(obj)
     if first:
         obj.Direction1 = [(o, s or "") for o, s in first]
     if second:
@@ -1267,7 +1588,8 @@ def make(doc=None, first=(), second=(), edit=True):
 
 def _preselected():
     out = []
-    for sel in Gui.Selection.getSelectionEx("", 0):
+    from . import simplefeature
+    for sel in simplefeature._picked_before():
         obj = sel.Object
         doc = obj.Document
         for sub in sel.SubElementNames or [""]:

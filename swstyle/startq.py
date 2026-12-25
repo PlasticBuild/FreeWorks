@@ -125,13 +125,13 @@ def _fire():
     timers would, and this loop finds them gone)."""
     now = time.monotonic()          # once (review Q1): a call that queues itself again waits for the next pass
     while _heap and _heap[0][0] <= now:
-        _due, _s, fn, owner = heapq.heappop(_heap)
+        due, _s, fn, owner = heapq.heappop(_heap)
         _arm()
-        _call(fn, owner)
+        _call(fn, owner, due)
     _arm()
 
 
-def _call(fn, owner):
+def _call(fn, owner, due=None, waited=False):
     if QtCore.QCoreApplication.closingDown() or (owner is not None and not _valid(owner)):
         COUNTS["dropped"] += 1
         return
@@ -143,6 +143,11 @@ def _call(fn, owner):
         if teardown is not None and teardown.quit_starting():
             heapq.heappush(_heap, (time.monotonic() + 0.25, next(_seq), fn, owner))     # qg r6: held, runs if the
             COUNTS["held"] = COUNTS.get("held", 0) + 1                                  # close is called off
+            return
+        from . import safetimer
+        if not waited and safetimer.after_rebuild(lambda: _call(fn, owner, due, True), owner, due):
+            # inside a rebuild: runs after it
+            COUNTS["held_in_rebuild"] = COUNTS.get("held_in_rebuild", 0) + 1
             return
     except Exception:
         pass

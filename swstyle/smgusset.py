@@ -33,7 +33,8 @@ import FreeCAD as App
 import FreeCADGui as Gui
 import Part
 
-from . import naming, smflatten
+from . import naming, smcopies, smflatten, smlive
+from .facemerge import tidy
 
 COMMAND = "SWStyle_SMGusset"
 TITLE = "Sheet Metal Gusset"
@@ -193,7 +194,7 @@ def _top_edges(solid, normal, point):
     """The edges of the solid's face on the plane (point, normal) that run across the gusset, along it."""
     out = []
     for e in solid.Edges:
-        if e.Curve.TypeId != "Part::GeomLine":
+        if e.Degenerated or e.Curve.TypeId != "Part::GeomLine":
             continue
         a, b = e.Vertexes[0].Point, e.Vertexes[-1].Point
         if abs((a - point).dot(normal)) < 1e-6 and abs((b - point).dot(normal)) < 1e-6:
@@ -254,11 +255,13 @@ def gusset(shape, bend, at, mode="depth", d=10.0, d1=10.0, d2=10.0, a1=45.0, use
     c2 = _line2(o2p, u2, q2, h)
     hollow = _rib([corner, c1, c2], bend.axis, top, q1 + bend.axis * (at - q1).dot(bend.axis), width - 2 * t,
                   draft, max(0.0, outer - t) if full else 0.0, rounded, size)
-    out = shape.fuse(rib).cut(hollow).removeSplitter()
+    out = tidy(shape.fuse(rib).cut(hollow))
     if full and not rounded and inner > 1e-4:
         try:
             out = _inner_fillet(out, shape, rib, inner)
         except Exception:
+            if max(shape.distToShape(Part.Vertex(p))[0] for p in (p1, p2)) > 1e-4:
+                raise ValueError("The gusset is longer than the flange here: make it smaller.")
             raise ValueError("The inner corner fillet is too big.")
     solids = out.Solids
     if len(solids) != 1:
@@ -451,11 +454,14 @@ class SWGusset:
             obj.Shape = shape
             return
         full = not getattr(self, "editing", False) or obj.Preview == "Full"
+        _follow(obj)
         obj.Shape = self.build(obj, shape, full)[0]
 
     def onDocumentRestored(self, obj):
         self.editing = False
         _toggles(obj)
+        from . import pointrefs
+        pointrefs.restored(obj, _follow)
 
     def dumps(self):
         return None
@@ -463,6 +469,24 @@ class SWGusset:
     def loads(self, state):
         self.editing = False
         return None
+
+
+def _picked_on(obj, text):
+    """What the reference line or point is on: the sketch it was picked on (text: Edge3@Sketch2), else the part."""
+    named = obj.Document.getObjectsByLabel(text.partition("@")[2])
+    return next((o for o in named if o.TypeId.startswith("Sketcher::") and obj not in o.InListRecursive and
+                 obj not in o.OutListRecursive), obj.BaseFeature)
+
+
+def _follow(obj):
+    """The picked faces, reference line and point follow an edit before the gusset."""
+    from . import pointrefs
+    pointrefs.follow(obj, obj.BaseFeature, "FacePoints", "face", "FaceNormals", "Faces")
+    if obj.Line:
+        for end in ("LineStart", "LineEnd"):
+            pointrefs.follow(obj, _picked_on(obj, obj.Line), end, "vertex")
+    if obj.Point:
+        pointrefs.follow(obj, _picked_on(obj, obj.Point), "PointAt", "vertex")
 
 
 def is_gusset(obj):
@@ -474,18 +498,16 @@ def without_gussets(body, shape):
     SolidWorks the flat pattern leaves sheet metal gussets out."""
     from .smnormalcut import baked
     out = shape
-    for o in body.Group:
-        if not is_gusset(o) or o.BaseFeature is None or "Invalid" in o.State or len(o.Faces) < 2:
-            continue
+    for o, at, _by in smcopies.standing(body, lambda o: is_gusset(o) and len(o.Faces) >= 2):
         try:
             base = baked(o.BaseFeature.Shape)
             bend = o.Proxy.bend(o, base)
-            at = o.Proxy.at(o, bend)
-            tri = profile_points(bend, at, "depth" if o.ProfileType == "Indent depth" else "dims",
+            along = o.Proxy.at(o, bend)
+            tri = profile_points(bend, along, "depth" if o.ProfileType == "Indent depth" else "dims",
                                  float(o.IndentDepth), float(o.D1), float(o.D2), float(o.A1), bool(o.UseAngle),
                                  bool(o.FlipSides))
-            z = zone(bend, at, tri, float(o.IndentWidth), o.GussetType, *_used(o)[:2])
-            out = out.cut(z).fuse(base.common(z)).removeSplitter()
+            z = zone(bend, along, tri, float(o.IndentWidth), o.GussetType, *_used(o)[:2])
+            out = tidy(out.cut(smcopies.put(z, at)).fuse(smcopies.put(base.common(z), at)))
         except Exception as _fw_err:
             _fw_log("smgusset.py:466", _fw_err)
     if len(out.Solids) == 1:
@@ -493,11 +515,16 @@ def without_gussets(body, shape):
     return out
 
 
+FLAT_ROWS = {"Profile": "Show sheet metal gusset profiles when flattened",
+             "Center": "Show sheet metal gusset centers when flattened"}
+
+
 def shows(obj, what):
-    """Whether the flat pattern shows the gusset's profile or centre (document setting: no)."""
+    """Whether the flat pattern shows the gusset's profile or centre: Document Properties > Sheet Metal, or its own."""
     if not obj.OverrideFlat:
+        from . import optionspages
         p = App.ParamGet("User parameter:BaseApp/Preferences/Mod/SWStyle")
-        return p.GetBool("FlatGusset" + what, False)
+        return bool(optionspages.doc_value(obj.Document, "Sheet Metal", FLAT_ROWS[what], p.GetBool("FlatGusset" + what, False)))
     return bool(getattr(obj, "Show" + what))
 
 
@@ -505,22 +532,22 @@ def flat_lines(body, shape, fixed_point, kfactor):
     """The gussets' profiles and centres on the flat pattern, unfolded with the part's bends."""
     from . import smunfold
     from .smnormalcut import baked
-    wanted = [o for o in body.Group if is_gusset(o) and o.BaseFeature is not None and "Invalid" not in o.State
-              and len(o.Faces) >= 2 and (shows(o, "Profile") or shows(o, "Center"))]
+    wanted = smcopies.standing(body, lambda o: is_gusset(o) and len(o.Faces) >= 2
+                               and (shows(o, "Profile") or shows(o, "Center")))
     if not wanted:
         return []
-    probes = [smunfold.probe(i, o) for i, o in smunfold.bends_of(shape)]
-    _flat, steps = smunfold.unfold(shape, probes, fixed_point, kfactor)
+    bends = smunfold.bends_of(shape)
+    probes = [smunfold.probe(i, o) for i, o in bends]
+    _flat, steps = smunfold.unfold(shape, probes, fixed_point, [kfactor(b) for b in bends] if callable(kfactor) else kfactor)
     edges = []
-    for o in wanted:
+    for o, at, _by in wanted:
         base = baked(o.BaseFeature.Shape)
         bend = o.Proxy.bend(o, base)
-        at = o.Proxy.at(o, bend)
-        _vtx, p1, p2 = profile_points(bend, at, "depth" if o.ProfileType == "Indent depth" else "dims",
+        _vtx, p1, p2 = profile_points(bend, o.Proxy.at(o, bend), "depth" if o.ProfileType == "Indent depth" else "dims",
                                       float(o.IndentDepth), float(o.D1), float(o.D2), float(o.A1),
                                       bool(o.UseAngle), bool(o.FlipSides))
         half = bend.axis * (float(o.IndentWidth) / 2)
-        f = [point_flat(steps, p) for p in (p1 - half, p2 - half, p2 + half, p1 + half, p1, p2)]
+        f = [point_flat(steps, at.multVec(p)) for p in (p1 - half, p2 - half, p2 + half, p1 + half, p1, p2)]
         if shows(o, "Profile"):
             edges += [Part.makeLine(f[k], f[(k + 1) % 4]) for k in range(4)]
         if shows(o, "Center"):
@@ -530,6 +557,8 @@ def flat_lines(body, shape, fixed_point, kfactor):
 
 def point_flat(steps, p):
     """A point of the folded part -> the flat pattern, through the unfold steps."""
+    if hasattr(steps, "point_flat"):
+        return steps.point_flat(p)
     for step in steps:
         bend = step["bend"]
         if step["A"].isInside(p, 1e-4, True):
@@ -811,19 +840,20 @@ class Panel:
         if o.Point:
             self.point.addItem(o.Point)
         dims = o.ProfileType != "Indent depth"
-        self.depth.setEnabled(not dims)
-        for w in (self.d1, self.d2_mode, self.a1_mode, self.flip):
-            w.setEnabled(dims)
-        self.d2.setEnabled(dims and not o.UseAngle)
-        self.a1.setEnabled(dims and bool(o.UseAngle))
+        # a row that does not apply is not shown
+        smlive.row(self.depth, not dims)
+        smlive.row(self.d1, dims)
+        smlive.row(self.flip, dims)
+        for mode, spin, on in ((self.d2_mode, self.d2, not o.UseAngle), (self.a1_mode, self.a1, bool(o.UseAngle))):
+            mode.setVisible(dims)
+            spin.setVisible(dims and on)
         flat = o.GussetType == FLAT
         for box, spin in zip(self.toggles, (self.draft, self.inner, self.outer)):
-            box.setEnabled(flat)
-            spin.setEnabled(flat)
-            spin.setVisible(box.isChecked())    # a value switched off is not shown
-        self.offset.setEnabled(bool(o.UseOffset))
-        self.offset_reverse.setEnabled(bool(o.UseOffset))
-        self.show_center.setEnabled(self.show_profile.isChecked())
+            box.setVisible(flat)
+            spin.setVisible(flat and box.isChecked())
+        smlive.row(self.offset, bool(o.UseOffset))
+        self.offset_reverse.setVisible(bool(o.UseOffset))
+        self.show_center.setVisible(self.show_profile.isChecked())
 
     def remove_current(self, w):
         o = self.obj
@@ -848,6 +878,8 @@ class Panel:
         QtCore.QTimer.singleShot(0, lambda: self._picked(doc, name, sub, at))
 
     def _picked(self, doc_name, name, sub, at):
+        from . import smedgegeom
+        at = smedgegeom.click(doc_name, name, sub, at)
         try:
             Gui.Selection.clearSelection()
         except Exception as _fw_err:

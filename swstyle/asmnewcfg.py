@@ -78,7 +78,7 @@ def new_component(comp):
         done = True
     sup = _others(t, SUPPRESS_NEW_COMP)
     if sup:
-        alias = configs.COMP + configs._safe(comp.Name)
+        alias = configs.alias_of(comp, configs.COMP, t=t)
         configs.ensure_column(t, alias, "0")
         configs.set_cell(t, alias, "1", sup)
         done = True

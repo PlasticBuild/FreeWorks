@@ -33,6 +33,7 @@ def _fw_log(site, err):
         return
 
 
+from . import viewpixel
 import FreeCAD as App
 
 PARAM = "CtrlDragPlane"
@@ -106,7 +107,7 @@ def normal_of(plane):
 
 
 def _screen(view, p):
-    x, y = view.getPointOnScreen(p)
+    x, y = viewpixel.on_screen(view, p)
     return float(x), float(y)
 
 

@@ -738,11 +738,11 @@ class RoutePanel(_Panel):
             w.valueChanged.connect(lambda *a: self._preview())
         self.doc.openTransaction("Route")
         try:
-            for sel in Gui.Selection.getSelectionEx(self.doc.Name):
+            for sel in Gui.Selection.getSelectionEx(self.doc.Name, 0):
                 for sub in (sel.SubElementNames or ("",)):
                     self._add(sel.Object, sub)
             self._kind()
-            Gui.Selection.addObserver(self)
+            Gui.Selection.addObserver(self, 0)      # 0: the pick as the assembly sees it, not as the part's own file does
             OPEN.append(self)
         except BaseException:
             try:

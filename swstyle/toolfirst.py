@@ -347,7 +347,8 @@ class WaitPanel:
             self.actions.append(b)
         self.timer = QtCore.QTimer(self.form)
         self.timer.setInterval(300)
-        self.timer.timeout.connect(self._poll)
+        from . import safetimer
+        self.timer.timeout.connect(safetimer.calm(self._poll))
         self.timer.start()
         self.tried = None                       # a pick the command already turned down: wait for another
         OPEN[:] = [self]
@@ -443,7 +444,8 @@ class _SketchWait(QtCore.QObject):
         QtWidgets.QApplication.instance().installEventFilter(self)
         self.timer = QtCore.QTimer(self)
         self.timer.setInterval(300)
-        self.timer.timeout.connect(self._poll)
+        from . import safetimer
+        self.timer.timeout.connect(safetimer.calm(self._poll))
         self.timer.start()
         self._say("%s: select the sketch entities it works on." % label)
 

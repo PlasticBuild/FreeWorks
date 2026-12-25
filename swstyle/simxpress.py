@@ -701,7 +701,8 @@ def results_file(doc, folder=None):
     except Exception as error:
         App.Console.PrintLog("FreeCAD: SimulationXpress VTK export: %s\n" % error)
     path = path[:-4] + ".png"
-    Gui.ActiveDocument.ActiveView.saveImage(path, 1200, 800, "Current")
+    from . import viewpicture
+    viewpicture.save(Gui.ActiveDocument.ActiveView, path, 1200, 800, "Current")
     return path
 
 
@@ -1938,7 +1939,8 @@ if Gui is not None:
                     show_plot(self.doc, kind, getattr(self, "fos", None).value() if hasattr(self, "fos") else 1.0)
                     QtWidgets.QApplication.processEvents()
                     img = os.path.join(folder, "%s-%s.png" % (self.doc.Label or self.doc.Name, KINDS[kind].replace(" ", "")))
-                    view.saveImage(img, 1000, 700, "White")
+                    from . import viewpicture
+                    viewpicture.save(view, img, 1000, 700, "White")
                     images.append((title, img))
                 path = report(self.doc, folder, images)
             except Exception as error:

@@ -17,7 +17,7 @@ With this on, on a FreeWorks Loft or Cut-Loft page with a centerline, and on a S
   every change of the number;
 - a loft with no centerline yet has no row (left out, not greyed); the outline goes with the page.
 
-Off by default: User parameter:BaseApp/Preferences/Mod/FreeWorks/LoftSweepShowSections (bool; read at start-up,
+On unless User parameter:BaseApp/Preferences/Mod/FreeWorks/LoftSweepShowSections is off (bool; read at start-up,
 when the pages are set up).
 """
 
@@ -49,9 +49,9 @@ EPS = 1e-9
 
 def enabled():
     try:
-        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(PARAM, False)
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(PARAM, True)
     except Exception:
-        return False
+        return True
 
 
 # ---------------------------------------------------------------- what a section is
@@ -89,15 +89,10 @@ def count(obj):
 
 def station(wire, number, total):
     """(point, unit tangent) of section number (1 = the start, total = the end) along the wire."""
-    import Part
-    edge = Part.Edge(wire.approximate(1e-4, 1e-4, 200, 3)) if len(wire.Edges) > 1 else wire.Edges[0]
-    length = edge.Length
-    along = length * (number - 1) / float(max(total - 1, 1))
-    try:
-        u = edge.getParameterByLength(min(max(along, 0.0), length * (1 - 1e-9)))
-    except Exception:
-        u = edge.FirstParameter if along < length / 2 else edge.LastParameter
-    return App.Vector(edge.valueAt(u)), App.Vector(edge.tangentAt(u)).normalize()
+    from . import patterns
+    length, at = patterns.along(wire)
+    point, tangent = at(length * (number - 1) / float(max(total - 1, 1)))
+    return point, tangent.normalize()
 
 
 def material(obj):
@@ -112,6 +107,21 @@ def material(obj):
     except Exception as _fw_err:
         _fw_log("showsections.py:material", _fw_err)
         return None
+
+
+def backwards(obj, wire):
+    """A loft's centerline was drawn from its last profile to the first one: section 1 is at the first profile."""
+    if kind_of(obj) != "loft":
+        return False
+    try:
+        from . import simplefeature as sf
+        first, last = [sf.elements(obj, "Profiles")[i][1] for i in (0, -1)]
+        start, end = [wire.OrderedVertexes[i].Point for i in (0, -1)]
+        near = lambda shape, p: (shape.BoundBox.Center - p).Length
+        return near(first, start) + near(last, end) > near(first, end) + near(last, start)
+    except Exception as _fw_err:
+        _fw_log("showsections.py:backwards", _fw_err)
+        return False
 
 
 def nearest_loops(wires, point):
@@ -135,14 +145,21 @@ def section(obj, number):
         return []
     total = count(obj)
     number = min(max(int(number), 1), total)
+    if backwards(obj, wire):
+        number = total + 1 - number
     point, tangent = station(wire, number, total)
     if tangent.Length < EPS:
         return []
-    try:
-        wires = shape.slice(tangent, tangent.dot(point))
-    except Exception as _fw_err:
-        _fw_log("showsections.py:slice", _fw_err)
-        return []
+    # the first and last sections lie in the feature's end faces, where a cut finds nothing: just inside them
+    inside = -1.0 if number > total / 2.0 else 1.0
+    for nudge in (0.0, 1e-5, 1e-3):
+        try:
+            wires = shape.slice(tangent, tangent.dot(point) + inside * nudge * wire.Length)
+        except Exception as _fw_err:
+            _fw_log("showsections.py:slice", _fw_err)
+            return []
+        if wires:
+            break
     return nearest_loops(wires, point)
 
 

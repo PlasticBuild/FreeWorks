@@ -36,10 +36,10 @@ from .native_obround_thumbnails import omit_stale_thumbnails
 from .sldtree.archive import read_names, read_scalars
 
 KINDS = {   # kind -> (resource file, sha256, record class); tools/make_loose_dim_add.py on runs\sw-dims-01 <ladder> 00-source -> 01-added
-    "vertical": ("loose-dim-vertical-add-2024.bin",
-                 "33bab9944ddf880f1e45852c65a556c5b32ac55aa71e2b37e64822442e4315ff", b"sgPntPntVertDist"),
-    "aligned": ("loose-dim-aligned-add-2024.bin",
-                "fe8f957590bb98fbf3401a74a0553294003f5d60435a4af483946d335bcb2cec", b"sgPntPntDist"),
+    "vertical": ("loose-dim-vertical-add-2024-clean.bin",
+                 "c5f9e594074d42d8bfaa917833c1d73e19b53500e2bf19b36b73502c6c0d44c2", b"sgPntPntVertDist"),
+    "aligned": ("loose-dim-aligned-add-2024-clean.bin",
+                "f005b7aea14e612643155f999a97f5867f2a5383faa01d1263cfca838d2e8a2c", b"sgPntPntDist"),
 }
 SEGMENT = 1                                 # measured: the second segment (sketch points 1 and 2)
 _COPIES = (0, 1198, 1222, 1286, 1302)
@@ -230,16 +230,16 @@ def add_first_dim_file(source, target, kind, anchor_mm=None):
 #   vertical:   fraction (callout y - p y) / value, offset |callout x - p x|, normal (+-1, cos 90deg), direction (0, 1)
 # Only these point pairs are measured; any other pair is refused.
 POINTS = {   # kind -> (resource file, sha256, record class, (first point, second point), sketch)
-    "hor-points": ("loose-dim-hor-points-add-2024.bin",
-                   "e9c9ceabc9e58cd76b215ee2279c88fb4a7247faf74eec26430229c3a7de8751", b"sgPntPntHorDist", (0, 2), "lines"),
-    "vert-points": ("loose-dim-vert-points-add-2024.bin",
-                    "962ab566257d5278c09f167b98add7f9c8cc172ce0631d8ed6815c05ce10351c", b"sgPntPntVertDist", (0, 3), "lines"),
+    "hor-points": ("loose-dim-hor-points-add-2024-clean.bin",
+                   "8c16e4afc9036d734d28732b5a40caa0908c0418ca08f4229eb33906280c667f", b"sgPntPntHorDist", (0, 2), "lines"),
+    "vert-points": ("loose-dim-vert-points-add-2024-clean.bin",
+                    "0f9c15a728549da45a411660648bca32e056904ec9f420ad2a8de2b40aad8814", b"sgPntPntVertDist", (0, 3), "lines"),
     # the circle and arc sketch (sw-dims-05 P-hor-center / P-vert-center 00g -> 01): point 0 to the circle's center
     # (point 4).  As the diameter, these keep the source's own display list and take the dimension's entries as hunks.
-    "hor-center": ("loose-dim-hor-center-add-2024.bin",
-                   "95507c31163f66b8c846b67d3d51133b3d6586da13e6640d00c3287c58548df4", b"sgPntPntHorDist", (0, 4), "circle"),
-    "vert-center": ("loose-dim-vert-center-add-2024.bin",
-                    "d2419b3b2254aa9eabb66b13e8d90a8b8ba0838fe0e81fb53043d0b499f73e87", b"sgPntPntVertDist", (0, 4), "circle"),
+    "hor-center": ("loose-dim-hor-center-add-2024-clean.bin",
+                   "753f8384a82138729807096902bd3edfe2eebbe1421e1b2fa454fdf83ff2fab1", b"sgPntPntHorDist", (0, 4), "circle"),
+    "vert-center": ("loose-dim-vert-center-add-2024-clean.bin",
+                    "6d1dfada0269487d45721b744d5b29d09de2b1ccdbb65234a23aeae73f41cf62", b"sgPntPntVertDist", (0, 4), "circle"),
 }
 
 
@@ -370,8 +370,8 @@ def add_point_dim(source_bytes, kind, anchor_mm=None, value=None):
 # normal +2389/+2397; fraction +2413; offset +2421; endpoints +2445/+2469 (start), +2493/+2517 (end).
 # horizontal: direction (1, 0), normal (cos 90deg, +-1) by the callout side of the start point (as the first D1).
 SECOND = {   # kind -> (resource file, sha256, record class, segment)
-    "second-horizontal": ("loose-dim-h2-add-2024.bin", "8150f3f6469e231d0f40ed3ca5a9093d06de00020177f78c9623450d3de8d2b4", b"sgPntPntHorDist", 2),
-    "second-vertical": ("loose-dim-v2-add-2024.bin", "5416448c5c49284ed4c8de1d6d76e39bc704e7a08fa5e012150c4eda17a64496", b"sgPntPntVertDist", 1),
+    "second-horizontal": ("loose-dim-h2-add-2024-clean.bin", "9cd1796964a60a0a8959b1f9218742311afa1a7cc999749d276e6c30e45e890c", b"sgPntPntHorDist", 2),
+    "second-vertical": ("loose-dim-v2-add-2024-clean.bin", "c9bb68f9eab2f152bf16daf064e2aff0f1bbf91fdd5f3008e211d2caeff4bf01", b"sgPntPntVertDist", 1),
 }
 _D2_COPIES = (0, 2663, 2687, 2729, 2745)
 _D2_ENDS = (2445, 2469, 2493, 2517)
@@ -623,7 +623,7 @@ def readd_second_dim(source_bytes, kind="second-horizontal", anchor_mm=None, val
 # re-placed D1's callout when the radius was added).  Only this order is measured: D1
 # horizontal (first segment), D2 vertical (second), D3 aligned (third); any other is refused.
 THIRD = {   # kind -> (resource file, sha256, record class, segment)
-    "third-aligned": ("loose-dim-a3-add-2024.bin", "e57191fd36099a408d7e28fbfc2b5e6d10f135549b65d819b9491a7ef4eebaf4",
+    "third-aligned": ("loose-dim-a3-add-2024-clean.bin", "cb36f230f2a92dc957c30282a071d9bda7a68b281e93db054fe43bf3b3ccb06e",
                       b"sgPntPntDist\x00", 2),
 }
 _D3_COPIES = (0, 4106, 4130, 4172, 4188)
@@ -784,8 +784,8 @@ def _same_points(a, b):
 #   sector rays +1644 and +1668 (x, y, z), their extents along each ray +1692/+1700 and +1708/+1716.
 #   "a": rays (first line direction, second line direction), extents (-first length, 0), (0, second length)
 #   "b": rays (second line direction, -first line direction), extents (0, second length), (-0, first length)
-ANGLE = {"a": ("loose-dim-angle-a-add-2024.bin", "27e5e88338a2e57d3c46efced8e7a1b67fc3aade838471d7ff7c35329744fa6a"),
-         "b": ("loose-dim-angle-b-add-2024.bin", "4ecff59a28cf42be5d05590772bf275787f1437af79e90a79c9d081c6c19a09f")}
+ANGLE = {"a": ("loose-dim-angle-a-add-2024-clean.bin", "e1c5fb82ebddb3d65b8e472892ecaa0506d0dae0fe7d49f442b5c2488e228d2a"),
+         "b": ("loose-dim-angle-b-add-2024-clean.bin", "eddf83666bfed369d9a6c306abba2693913d4b79bed9cadfec12bb2c1c4cf36d")}
 _A_COPIES = (0, 1221, 1285, 1301)
 _A_TRIPLE, _A_UNIT, _A_DIST = 630, 923, 955
 _A_ENDS = (979, 1003, 1027, 1051, 1075)   # point 0, vertex, point 2, vertex, vertex
@@ -1060,7 +1060,7 @@ def readd_first_dim(source_bytes, kind, anchor_mm=None, value=None):
 # vertex point 2, point 1), where the turn is to the left, and stores sector "b" of that reading: ends (point 3,
 # vertex, point 1, vertex, vertex), rays (-second line direction, third line direction), extents (-0, second line
 # length, 0, third line length).  Only that sector is measured; the other one is refused.
-CORNER2 = ("loose-dim-angle-corner2-add-2024.bin", "bbbc5e0f89a35f792aaef2cb8990262fc0adc9d4eb813b4856a23542a4256aa5")
+CORNER2 = ("loose-dim-angle-corner2-add-2024-clean.bin", "e126867fd611ffd8e16fe6e69e00d159c5fc2212d2731f714cda20b2ab9f48c6")
 
 
 def corner2_sectors(pts):
@@ -1154,7 +1154,7 @@ def add_corner2_angle(source_bytes, anchor_mm=None, value=None):
 # The first angle's record layout, its fields after D1's display record: value +0, +2712, +2754, +2770; callout
 # +2145; unit vector vertex -> callout +2414; its length +2446; ends +2470 (point 0), +2494 (vertex), +2518 (point 2),
 # +2542, +2566 (vertex); rays +3113 and +3137; extents +3161.  D1's fields follow D2's scalar 176 bytes on.
-ANGLE_D2 = ("loose-dim-angle-d2-add-2024.bin", "10cb78be2b1690597b3dfa443d8801e6be044dcbcd0644ae5a11991775f76e86")
+ANGLE_D2 = ("loose-dim-angle-d2-add-2024-clean.bin", "9085a8875b4c2929f0f2d5cb461accc198427398431cb9d2d4fa9f0918a320f1")
 _G2_COPIES = (0, 2712, 2754, 2770)
 _G2_TRIPLE, _G2_UNIT, _G2_DIST = 2145, 2414, 2446
 _G2_ENDS = (2470, 2494, 2518, 2542, 2566)
@@ -1617,11 +1617,11 @@ def edit_values(source_bytes, points_mm, d1_mm=None):
 #   center + unit * (radius + that distance): C-circle-arc 02-diameter-edited).
 # Config-0 shows the value (inches, n * 0.01) at +878 and +7494.  The dimension's display entries are taken as edit
 # hunks onto the source's own display list (the circle's tessellation stays the source's).
-CIRCLE = {"a": ("loose-dim-diameter-a-add-2024.bin", "4879c7d88c14bd91b61baa56de30c47856bee46a9aef29b745bb2abc33f7dcdc"),
-          "b": ("loose-dim-diameter-b-add-2024.bin", "f931a1ab52f09d01f8eaf61b075ca6dd5ec5b9a5c1441caf154af5b4888e959e"),
+CIRCLE = {"a": ("loose-dim-diameter-a-add-2024-clean.bin", "205fa21bde6b9130a6712b6b078957a20bc0d77292770b06329d0a1111799b7f"),
+          "b": ("loose-dim-diameter-b-add-2024-clean.bin", "7d76dba5fc2c4ce9eac5047674c2ff0830f488265e2c003fc67d684bba5246d0"),
           # three lines and a circle, no arc (runs\\sw-dims-02 C-circle-only 00g -> 01): callout up-right only
-          "only": ("loose-dim-diameter-circle-only-2024.bin",
-                   "5f7f1602efb45251dab39a64117d4d75ce3dcf1a3594b6ef1484a59e37b37c69")}
+          "only": ("loose-dim-diameter-circle-only-2024-clean.bin",
+                   "a88fbbb2ace241a8dc3310dff2678b17acfc246be142e3d57f19418b988b137a")}
 _C_COPIES = (0, 1002, 1260, 1324, 1340)
 _C_TRIPLE, _C_UNITS, _C_RATIO, _C_BEYOND = 648, (962, 1156), 986, 994
 _C_CFG_SHOWN = (878, 7494)
@@ -1820,7 +1820,7 @@ def add_first_diameter(source_bytes, anchor_mm=None, value=None):
 # value +0, +984, +1242, +1306, +1322; callout +648; unit center -> callout +944 and +1138; distance over the
 # radius +968; distance beyond it +976; the arc's center +1000 and +1048, its distance from the origin +1218; the
 # arc's end +1712 and start +1736.  Config-0 shows the radius at +878 and +5434.
-RADIUS_FIRST = ("loose-dim-radius-first-2024.bin", "19bb3c03fc0e6e5e77a7e165ce16754acdca82442d3b47d2b72b71511eaec36c")
+RADIUS_FIRST = ("loose-dim-radius-first-2024-clean.bin", "6fe1dba1cd5aee63268536497f4c4baefa2204a7eb01b97e722328464153073d")
 _RF_COPIES = (0, 984, 1242, 1306, 1322)
 _RF_TRIPLE, _RF_UNITS, _RF_RATIO, _RF_BEYOND = 648, (944, 1138), 968, 976
 _RF_CENTERS, _RF_CENTER_NORM, _RF_ENDS = (1000, 1048), 1218, (1712, 1736)
@@ -2066,7 +2066,7 @@ def _radius_semantic(leaf, label, value):
 # arc's center + unit * (radius + distance beyond), z 0.  Offsets from D2's scalar: value +0, +2528, +2786, +2828,
 # +2844; callout +2199; circle center +2544, +2592, its distance from the origin +2762; unit center -> callout +2488
 # and +2682; distance over the radius +2512; beyond the rim +2520.  Config-0 shows the diameter at +878 and +7494.
-DIAMETER_AFTER_RADIUS = ("loose-dim-diameter-after-radius-2024.bin", "1095c42fd5f6fb8d9bd61cf36bdafde056dae39417ce3eec182437656cff3274")
+DIAMETER_AFTER_RADIUS = ("loose-dim-diameter-after-radius-2024-clean.bin", "d303ba72f3b72ff3b584ad496bc4196e9a7d0904d9cb3dd810f1cd1520ff9768")
 _CR_COPIES, _CR_TRIPLE, _CR_CENTERS, _CR_CENTER_NORM = (0, 2528, 2786, 2828, 2844), 2199, (2544, 2592), 2762
 _CR_UNITS, _CR_RATIO, _CR_BEYOND, _CR_CFG_SHOWN = (2488, 2682), 2512, 2520, (878, 7494)
 
@@ -2479,7 +2479,7 @@ def diameter_of(source_bytes):
 # +2544, +2592; unit vector center -> callout +2488 and +2682; distance over the radius +2512; distance beyond the
 # radius +2520.  On that save SOLIDWORKS also re-placed D1's callout at center + unit * (radius + distance beyond),
 # z 0; Config-0 shows the radius at +878 and +5434 and D1 at +7494.
-RADIUS = ("loose-dim-radius-add-2024.bin", "4e6e277259caf931e596ef5a36d4a4597068386aa1ef061c1c9a42f7916d671e")
+RADIUS = ("loose-dim-radius-add-2024-clean.bin", "8ac69188544600df63fda5f7c011245fbfb77992363b9587d8e590426baa0ba2")
 _R_COPIES = (0, 2528, 2786, 2828, 2844)
 _R_TRIPLE, _R_CENTERS, _R_UNITS, _R_RATIO, _R_BEYOND = 2217, (2544, 2592), (2488, 2682), 2512, 2520
 _R_CFG_SHOWN, _R_CFG_D1 = (878, 5434), 7494

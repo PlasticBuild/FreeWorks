@@ -133,7 +133,9 @@ def feature_data(f):
         d.update(kind="extrude", cut=t.endswith("Pocket"), profile=f.Profile[0].Label if f.Profile else None,
                  end=str(f.Type), length=float(f.Length), length2=float(getattr(f, "Length2", 0)),
                  midplane=bool(f.Midplane), reversed=bool(f.Reversed),
-                 side=str(getattr(f, "SideType", "One side")))
+                 side=str(getattr(f, "SideType", "One side")), end2=str(getattr(f, "Type2", "Length")))
+        if d["side"] == "Two sides" and d["end"] == d["end2"] == "ThroughAll":
+            d["side"] = "Symmetric"         # one end condition there: Through All - Both
     elif t in ("PartDesign::Revolution", "PartDesign::Groove"):
         axis = f.ReferenceAxis
         d.update(kind="revolve", cut=t.endswith("Groove"), profile=f.Profile[0].Label if f.Profile else None,

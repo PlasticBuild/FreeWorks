@@ -25,18 +25,30 @@ import FreeCADGui as Gui
 VIEW = "User parameter:BaseApp/Preferences/View"
 KEPT = "FreeWorksSelectionColorOutsideSketch"
 DEFAULT = 0x53A9FFFF
+ON_DARK = 0x60E6FFFF             # beside the light blue that lines have on a dark background, DEFAULT hardly shows
 
 
 def _p():
     return App.ParamGet(VIEW)
 
 
-def swap_in():
+def picked():
+    """The colour of a picked line in an open sketch, as FreeCAD keeps colours. The look's own light blue gives way to a
+    lighter one where the sketch's lines are drawn in nearly the same colour; one chosen in Options stays."""
     p = _p()
     want = p.GetUnsigned("SketchSelectionColor", DEFAULT)
+    line = p.GetUnsigned("EditedEdgeColor", 0x0000FFFF)
+    if want == DEFAULT and sum(abs((want >> s & 255) - (line >> s & 255)) for s in (24, 16, 8)) < 120:
+        return ON_DARK
+    return want
+
+
+def swap_in():
+    p = _p()
+    want = picked()
     now = p.GetUnsigned("SelectionColor", 0x1CAD1CFF)
     if p.GetBool(KEPT + "Set", False):
-        if now != want:          # changed in Options while a sketch was open: that is the new one
+        if now != want and now not in (DEFAULT, ON_DARK):          # changed in Options while a sketch was open: that is the new one
             p.SetUnsigned(KEPT, now)
     else:
         p.SetUnsigned(KEPT, now)

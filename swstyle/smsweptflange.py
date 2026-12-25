@@ -36,7 +36,8 @@ import FreeCAD as App
 import FreeCADGui as Gui
 import Part
 
-from . import naming
+from . import naming, smlive, smrelief
+from .facemerge import tidy
 
 COMMAND = "SWStyle_SMSweptFlange"
 TITLE = "Swept Flange"
@@ -76,9 +77,24 @@ def _plane_normal(wire):
         if n.Length > best.Length:
             best = n
     if best.Length < 1e-9:
-        # a straight profile: any normal will do; the caller gives the sweep direction
-        return None
+        return None                 # a straight profile: _section_normal() takes the path's direction
     return best.normalize()
+
+
+def _section_normal(profile, path):
+    """The normal of the plane the profile is thickened in. A straight profile has no plane of its own: it gets the
+    one that looks along the path's start."""
+    normal = _plane_normal(profile)
+    if normal is not None:
+        return normal
+    e0, fw = _chain(path)[0]
+    line = profile.Edges[0]
+    way = (line.Vertexes[-1].Point - line.Vertexes[0].Point).normalize()
+    normal = _dir_at(e0, fw, True).normalize()
+    normal = normal - way * normal.dot(way)
+    if normal.Length < 1e-6:
+        raise ValueError("The profile must not run along the path.")
+    return normal.normalize()
 
 
 def _points(wire):
@@ -167,16 +183,7 @@ def section(wire, normal, side, thickness, radius):
 
 def swept(profile, path, thickness, radius, reverse):
     """The swept flange solid: the profile's thickened section swept along the path."""
-    normal = _plane_normal(profile)
-    if normal is None:
-        # a straight profile: its plane holds the path's start tangent
-        e0, fw = _chain(path)[0]
-        t = _dir_at(e0, fw, True)
-        line = profile.Edges[0]
-        normal = (line.Vertexes[-1].Point - line.Vertexes[0].Point).cross(t)
-        if normal.Length < 1e-9:
-            raise ValueError("The profile must not run along the path.")
-        normal.normalize()
+    normal = _section_normal(profile, path)
     face = section(profile, normal, -1 if reverse else 1, thickness, radius)
     spine = path if isinstance(path, Part.Wire) else Part.Wire(path)
     sweep = Part.BRepOffsetAPI.MakePipeShell(spine)
@@ -251,6 +258,113 @@ def strip(widths, length, thickness):
     return solid, lines, top
 
 
+def _curve_through(points, closed):
+    """The edge through points: a line when they are in line, else one smooth curve."""
+    a, b = points[0], points[-1]
+    if not closed and (b - a).Length > 1e-7:
+        way = (b - a).normalize()
+        if all((p - a - way * (p - a).dot(way)).Length < 1e-5 for p in points):
+            return Part.makeLine(a, b)
+    curve = Part.BSplineCurve()
+    if closed:
+        curve.interpolate(points[:-1], True)
+    else:
+        curve.interpolate(points)
+    return curve.toShape()
+
+
+class Unroll:
+    """Takes points of a flange swept along a planar path into its flat strip: x along the developed profile, y along
+    the path."""
+
+    def __init__(self, segs, normal, side, thickness, k, widths, path, length):
+        self.path = [(e, fw) for e, fw in _chain(path)]
+        self.scale = length / path.Length if path.Length > 0 else 1.0
+        e0, fw0 = self.path[0]
+        self.start = e0.valueAt(e0.FirstParameter if fw0 else e0.LastParameter)
+        self.tangent = _dir_at(e0, fw0, True)
+        plane = path.findPlane()
+        up = plane.Axis if plane is not None else None
+        if up is None or abs(up.dot(self.tangent)) > 1e-6 or all(e.Curve.TypeId == "Part::GeomLine" for e, _f in self.path) \
+                and len(self.path) == 1:
+            up = self.tangent.cross(V(0, 0, 1) if abs(self.tangent.z) < 0.9 else V(1, 0, 0))
+        self.up = up.normalize()
+        self.layers = []            # (the middle line of the material as an edge, its start in the strip, its width)
+        x = 0.0
+        for seg, (width, bend) in zip(segs, widths):
+            d = thickness / 2.0
+            if bend:
+                arc = Part.Arc(seg[1], seg[2], seg[3]).toShape()
+                left = (seg[3] - seg[1]).cross(seg[2] - seg[1]).dot(normal) < 0
+                d = thickness * ((1 - k) if left == (side > 0) else k)      # as developed() has it
+                if arc.Curve.Radius + (-d if left == (side > 0) else d) < 1e-6:
+                    x += width
+                    continue
+            self.layers.append((_edge(_offset_seg(seg, normal, side * d)), x, width))
+            x += width
+
+    def layer(self, line):
+        """The surface a line of the profile sweeps."""
+        sweep = Part.BRepOffsetAPI.MakePipeShell(Part.Wire([e if fw else e.reversed() for e, fw in self.path]))
+        sweep.setFrenetMode(True)
+        sweep.setTransitionMode(1)
+        sweep.add(Part.Wire([line]), False, False)
+        sweep.build()
+        return sweep.shape()
+
+    def flat_point(self, p, line, x0, width):
+        """Where a point of a line's layer lies in the strip."""
+        best, s = None, 0.0
+        for e, fw in self.path:
+            u = e.Curve.parameter(p)
+            if e.Curve.TypeId == "Part::GeomCircle":
+                while u < e.FirstParameter - 1e-9:
+                    u += 2 * math.pi
+                if u > e.LastParameter + 1e-9 and u - e.LastParameter > e.FirstParameter + 2 * math.pi - u:
+                    u -= 2 * math.pi
+            inside = min(max(u, e.FirstParameter), e.LastParameter)
+            out = abs(u - inside)
+            on = e.valueAt(inside)
+            run = e.Curve.length(e.FirstParameter, inside)
+            if not fw:
+                run = e.Length - run
+            key = (out > 1e-6, (p - on).Length)
+            if best is None or key < best[0]:
+                tangent = e.tangentAt(inside) * (1 if fw else -1)
+                best = key, on, tangent, s + run
+            s += e.Length
+        _key, on, tangent, run = best
+        d = p - on
+        q = self.start + self.up * d.dot(self.up) + self.up.cross(self.tangent) * d.dot(self.up.cross(tangent))
+        u = line.Curve.parameter(q)
+        if line.Curve.TypeId == "Part::GeomCircle":
+            middle = (line.FirstParameter + line.LastParameter) / 2.0
+            u += 2 * math.pi * round((middle - u) / (2 * math.pi))
+        if (line.Curve.value(u) - q).Length > 0.05:
+            raise RuntimeError("Flat-Pattern: the cuts in this swept flange cannot be laid flat along its path")
+        part = (u - line.FirstParameter) / (line.LastParameter - line.FirstParameter)
+        if line.Orientation == "Reversed":
+            part = 1 - part
+        return V(x0 + part * width, run * self.scale, 0)
+
+    def cuts(self, removed):
+        """The faces, in the strip, of what later features took out of the flange."""
+        out = []
+        for line, x0, width in self.layers:
+            for face in self.layer(line).common(removed).Faces:
+                wires = []
+                for w in face.Wires:
+                    edges = []
+                    for e in w.OrderedEdges:
+                        if e.Length < 1e-6:
+                            continue
+                        points = [self.flat_point(p, line, x0, width) for p in e.discretize(25)]
+                        edges.append(_curve_through(points, (points[0] - points[-1]).Length < 1e-6))
+                    wires.append(Part.Wire(Part.sortEdges(edges, 1e-3)[0]))
+                out += Part.makeFace(wires, "Part::FaceMakerBullseye").Faces
+        return out
+
+
 def path_length(path, thickness, inside):
     """The path's length, or with inside, the length of the material's inside along a planar path."""
     if not inside or thickness <= 0:
@@ -285,6 +399,12 @@ def _part_values(base):
     return t, r, k
 
 
+def _follow(obj):
+    """The picked path edges follow an edit before the flange."""
+    from . import pointrefs
+    pointrefs.follow(obj, obj.BaseFeature, "PathPoints", "anyedge")
+
+
 class SWSweptFlange:
     def __init__(self, obj):
         add = obj.addProperty
@@ -313,6 +433,7 @@ class SWSweptFlange:
         obj.SWAutoRelief = p.GetString("AutoRelief", "Rectangular")
         obj.SWUseReliefRatio = p.GetBool("UseReliefRatio", True)
         obj.SWReliefRatio = p.GetFloat("ReliefRatio", 0.5)
+        smrelief.load(obj, p)
         t, r, k = _defaults()
         obj.Thickness, obj.Radius, obj.SWKFactor = t, r, k
         obj.Proxy = self
@@ -352,10 +473,11 @@ class SWSweptFlange:
         if base_shape is not None:
             t, r, k = _part_values(base)
             obj.Thickness, obj.Radius, obj.SWKFactor = t, r, k
+            _follow(obj)
         path = _orient_path(self.path(obj, base_shape), profile)
         solid = swept(profile, path, float(obj.Thickness), float(obj.Radius), bool(obj.Reverse))
         if base_shape is not None:
-            out = base_shape.fuse(solid).removeSplitter()
+            out = tidy(base_shape.fuse(solid))
             if len(out.Solids) == 1:
                 out = out.Solids[0]
         else:
@@ -388,15 +510,44 @@ class SWSweptFlange:
         profile = baked(obj.Profile.Shape).Wires[0]
         path = _orient_path(self.path(obj, None if obj.PathSketch is not None else baked(obj.BaseFeature.Shape)),
                             profile)
-        normal = _plane_normal(profile)
-        if normal is None:
-            e0, fw = _chain(path)[0]
-            line = profile.Edges[0]
-            normal = (line.Vertexes[-1].Point - line.Vertexes[0].Point).cross(_dir_at(e0, fw, True)).normalize()
+        normal = _section_normal(profile, path)
         side = -1 if obj.Reverse else 1
         t, r, k = float(obj.Thickness), float(obj.Radius), float(obj.SWKFactor)
-        widths = developed(rounded(profile, normal, side, r, t), normal, side, t, r, k)
-        return strip(widths, path_length(path, t, bool(obj.MaterialInside)), t)
+        segs = rounded(profile, normal, side, r, t)
+        widths, length = developed(segs, normal, side, t, r, k), path_length(path, t, bool(obj.MaterialInside))
+        solid, lines, face = strip(widths, length, t)
+        body = next((p for p in obj.InList if p.TypeId == "PartDesign::Body"), None)
+        if body is None or body.Tip is None or body.Tip is obj:
+            return solid, lines, face
+        from . import smflatten                 # what later features took out shows in the strip too
+        shape = smflatten.sheet_shape(body)
+        if shape.cut(obj.Shape).Volume > 1e-4 * shape.Volume:
+            raise RuntimeError("Flat-Pattern: a flange added to a flange that flattens along its path cannot be laid "
+                               "flat yet")
+        removed = obj.Shape.cut(shape)
+        if removed.isNull() or removed.Volume < 1e-6:
+            return solid, lines, face
+        holes = Unroll(segs, normal, side, t, k, widths, path, length).cuts(removed)
+        if not holes:
+            return solid, lines, face
+        tools = []
+        for h in holes:
+            h.translate(V(0, 0, -1))
+            tools.append(h.extrude(V(0, 0, t + 2)))
+        solid = solid.cut(tools[0].multiFuse(tools[1:]) if len(tools) > 1 else tools[0]).removeSplitter()
+        if not solid.Solids:
+            raise RuntimeError("Flat-Pattern: nothing is left of the swept flange")
+        solid = max(solid.Solids, key=lambda x: x.Volume)
+        top = max((f for f in solid.Faces if f.Surface.TypeId == "Part::GeomPlane" and abs(f.CenterOfMass.z - t) < 1e-6),
+                  key=lambda f: f.Area)
+        kept = []
+        for line in lines:
+            kept += [e for e in line.common(top).Edges if e.Length > 1e-6]
+        return solid, kept, top
+
+    def onDocumentRestored(self, obj):
+        from . import pointrefs
+        pointrefs.restored(obj, _follow)
 
     def dumps(self):
         return None
@@ -493,6 +644,8 @@ class Panel:
         self.pick_error = ""
         self.busy = True
         self.first = obj.BaseFeature is None
+        # the flanges on the part's default radius and relief follow a change made here
+        self.followers = smrelief.Followers(obj) if self.first and not new else None
         from .smbaseflange import ALLOWANCES, RELIEFS
 
         material = _box("Sheet Metal Parameters From Material")
@@ -530,13 +683,13 @@ class Panel:
 
         smp = _box("Sheet Metal Parameters")
         f = smp.layout()
-        self.thick = _spin("SWSMSweptThickness", float(obj.Thickness), 0.001, 1000.0, decimals=3, step=0.1)
+        self.thick = _spin("SWSMSweptThickness", float(obj.Thickness), 0.001, 1000.0, step=0.1)
         self.thick.setToolTip("Thickness")
         f.addRow("T:", self.thick)
         self.reverse = QtWidgets.QCheckBox("Reverse direction")
         self.reverse.setObjectName("SWSMSweptReverse")
         f.addRow(self.reverse)
-        self.radius = _spin("SWSMSweptRadius", float(obj.Radius), 0.0, 1000.0, decimals=3, step=0.1)
+        self.radius = _spin("SWSMSweptRadius", float(obj.Radius), 0.0, 1000.0, step=0.1)
         self.radius.setToolTip("Bend radius")
         f.addRow("R:", self.radius)
 
@@ -546,7 +699,7 @@ class Panel:
         self.allowance.setObjectName("SWSMAllowance")
         self.allowance.addItems(ALLOWANCES)
         f.addRow(self.allowance)
-        self.kfactor = _spin("SWSMSweptKFactor", float(obj.SWKFactor), 0.0, 1.0, suffix="", decimals=4, step=0.05)
+        self.kfactor = _spin("SWSMSweptKFactor", float(obj.SWKFactor), 0.0, 1.0, suffix="", step=0.05)
         self.kfactor.setToolTip("K-Factor")
         f.addRow("K", self.kfactor)
         from . import smallowance, smgauge
@@ -562,15 +715,27 @@ class Panel:
         self.relief.addItems(RELIEFS)
         self.ratio_on = QtWidgets.QCheckBox("Use relief ratio")
         self.ratio_on.setObjectName("SWSMReliefRatioOn")
-        self.ratio = _spin("SWSMReliefRatio", float(obj.SWReliefRatio), 0.05, 2.0, suffix="", decimals=2, step=0.05)
+        self.ratio = _spin("SWSMReliefRatio", float(obj.SWReliefRatio), 0.05, 2.0, suffix="", step=0.05)
         self.ratio.setToolTip("Relief ratio")
         f.addRow(self.relief)
         f.addRow(self.ratio_on)
         f.addRow("Ratio:", self.ratio)
+        smrelief.ensure(obj)
+        self.relief_w = _spin("SWSMReliefWidth", float(obj.SWReliefWidth), 0.01, 1000.0)
+        self.relief_w.setToolTip("Relief width")
+        self.relief_d = _spin("SWSMReliefDepth", float(obj.SWReliefDepth), 0.0, 1000.0)
+        self.relief_d.setToolTip("Relief depth")
+        f.addRow("Width:", self.relief_w)
+        f.addRow("Depth:", self.relief_d)
 
         material.setProperty("swstyle_pm_title", TITLE)
         material.setProperty("swstyle_pm_icon", ICON)
         self.form = [material, pp, cyl, gauges, smp, ba, relief]
+        if not self.first:      # on a sheet metal part the flange takes the part's thickness, radius, bend allowance
+            self.unused = [material, cyl, gauges, ba, relief]                                           # and relief
+            self.form = [pp, smp]
+            pp.setProperty("swstyle_pm_title", TITLE)
+            pp.setProperty("swstyle_pm_icon", ICON)
         self.active = self.profile
         self.keys = _DeleteKey(self)
         for w in (self.profile, self.path, self.cyl):
@@ -585,7 +750,7 @@ class Panel:
             w.toggled.connect(self._changed)
         self.cyl_on.toggled.connect(self._cylindrical)
         self.relief.currentIndexChanged.connect(self._changed)
-        for sp in (self.thick, self.radius, self.kfactor, self.ratio):
+        for sp in (self.thick, self.radius, self.kfactor, self.ratio, self.relief_w, self.relief_d):
             sp.valueChanged.connect(self._changed)
         self.busy = False
         self._fill()
@@ -611,17 +776,21 @@ class Panel:
         self.cyl.clear()
         if o.CylindricalBodies and o.CylindricalPoint.Length > 0:
             self.cyl.addItem("Fixed edge")
-        # on a sheet metal part the flange takes the part's thickness, radius, K-Factor and relief
-        for w in (self.thick, self.radius, self.kfactor, self.relief, self.ratio_on, self.along, self.cyl_on):
-            w.setEnabled(self.first)
-        self.inside.setEnabled(self.first and self.along.isChecked())
-        self.ratio.setEnabled(self.first and self.ratio_on.isChecked())
-        self.cyl.setEnabled(self.first and self.cyl_on.isChecked())
+        for w in (self.thick, self.radius, self.along):
+            smlive.row(w, self.first)
+        self.inside.setVisible(self.first and self.along.isChecked())
+        tear, ratio = self.relief.currentText() == "Tear", self.ratio_on.isChecked()
+        self.ratio_on.setVisible(not tear)
+        smlive.row(self.ratio, ratio and not tear)
+        smlive.row(self.relief_w, not ratio and not tear)
+        smlive.row(self.relief_d, not ratio and not tear)
+        self.cyl.setVisible(self.cyl_on.isChecked())
         self.thick.setValue(float(o.Thickness))
         self.radius.setValue(float(o.Radius))
         self.kfactor.setValue(float(o.SWKFactor))
-        self.custom.show(self.first)
-        self.gauges.show(self.first)
+        if self.first:
+            self.custom.show(True)
+            self.gauges.show(True)
         self.busy = False
 
     def remove_current(self, w):
@@ -729,6 +898,9 @@ class Panel:
             o.SWAutoRelief = self.relief.currentText()
             o.SWUseReliefRatio = self.ratio_on.isChecked()
             o.SWReliefRatio = self.ratio.value()
+            o.SWReliefWidth, o.SWReliefDepth = self.relief_w.value(), self.relief_d.value()
+            if self.followers is not None:
+                self.followers.apply()
         self._apply()
 
     def _apply(self):
@@ -796,6 +968,7 @@ class Panel:
             p.SetString("AutoRelief", o.SWAutoRelief)
             p.SetBool("UseReliefRatio", bool(o.SWUseReliefRatio))
             p.SetFloat("ReliefRatio", float(o.SWReliefRatio))
+            smrelief.keep(o, p)
             smflatten.ensure(body)      # the part's first sheet metal feature brings Flat-Pattern1
         o.Document.commitTransaction()
         _close_transaction(False)

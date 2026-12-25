@@ -27,6 +27,8 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import math
+
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
@@ -461,6 +463,10 @@ def _element(comp, obj, sub):
         return None
     if not sub:
         return None
+    if ac.is_subassembly(comp):         # picked on a component in the subassembly's file: on the same one as it is here
+        from . import asmremake
+        here = next((mine for mine, its in ac.pair(ac.sub_components(comp), ac.components(target)) if its is obj), None)
+        return "%s.%s" % (here.Name, asmremake.along(obj, here, sub)) if here is not None else None
     if obj == target or getattr(target, "Tip", None) == obj:
         return sub
     try:
@@ -493,6 +499,11 @@ def _element(comp, obj, sub):
     return None
 
 
+def _placed(comp, sub):
+    """The element sub of the component as it stands in the assembly; of a subassembly too, which has no Shape."""
+    return ac.element(comp, sub) if ac.is_subassembly(comp) else comp.Shape.getElement(sub)
+
+
 def _source_doc(comp):
     target = getattr(comp, "LinkedObject", None)
     return target.Document if target is not None else None
@@ -522,7 +533,7 @@ def _kinds(comp, rows):
     out = []
     for sub, _t, _a in rows:
         try:
-            s = comp.Shape.getElement(sub)
+            s = _placed(comp, sub)
             out.append((s.ShapeType, getattr(getattr(s, "Surface", None), "TypeId", "") or
                         getattr(getattr(s, "Curve", None), "TypeId", "")))
         except Exception:
@@ -544,20 +555,6 @@ def _pair(comp, mine, mfeat, other, theirs, tfeat):
                 continue
             if _kinds(comp, rows) == _kinds(other, trows):
                 return a, b
-    return None
-
-
-def _normal(comp, sub):
-    try:
-        s = comp.Shape.getElement(sub)
-        if s.ShapeType == "Face":
-            return s.normalAt(*s.Surface.parameter(s.CenterOfMass)) if hasattr(s.Surface, "parameter") else s.normalAt(0, 0)
-        if s.ShapeType == "Edge" and type(s.Curve).__name__ in ("Line", "LineSegment"):
-            return (s.Vertexes[-1].Point - s.Vertexes[0].Point).normalize()
-        if s.ShapeType == "Edge" and hasattr(s.Curve, "Axis"):
-            return App.Vector(s.Curve.Axis)
-    except Exception as _fw_err:
-        _fw_log("asmrefgeom.py:457", _fw_err)
     return None
 
 
@@ -596,30 +593,53 @@ def _mate_to(asm, comp, other, name, tname):
     return _mate_rows(asm, comp, other, mine[name], theirs[tname], lock, name)
 
 
+def _asked_ways(comp, sub, other, their_sub, align):
+    """(the way the component's entity points, the way the alignment asks for), or None where it asks for none."""
+    a, b = ac.element(comp, sub), ac.element(other, their_sub)
+    da, db = (ac._direction(ac.geometry(x)) for x in (a, b))
+    if align not in ("Aligned", "Anti-Aligned") or da is None or db is None or _is_plane(a) != _is_plane(b):
+        return None
+    return da.normalize(), db.normalize() * (1 if align == "Aligned" else -1)
+
+
+def _face_as_asked(asm, comp, ways):
+    """The component turned the least way, about its middle, until its entities point as asked. Every mate takes the
+    nearer of its two ways round, which is then the one asked for."""
+    if not ways or comp in ac.grounded(asm):
+        return
+    from . import leastturn
+    (mine, want), rest = ways[0], ways[1:]
+    turn = leastturn.onto(mine, want)
+    for a, b in rest:                           # the next one about the first, which stays
+        a, b = (d - want * want.dot(d) for d in (turn.multVec(a), b))
+        if min(a.Length, b.Length) > 1e-6:
+            turn = App.Rotation(want, math.degrees(math.atan2(want.dot(a.cross(b)), a.dot(b)))) * turn
+            break
+    try:
+        middle = comp.Shape.BoundBox.Center
+    except Exception:                           # a subassembly has no Shape
+        middle = comp.Placement.Base
+    comp.Placement = App.Placement(App.Vector(), turn, middle).multiply(comp.Placement)
+
+
 def _mate_rows(asm, comp, other, my_rows, their_rows, lock, name):
-    rows = []
+    rows, ways = [], []
     for (sa, ta, la), (sb, tb, lb) in zip(my_rows, their_rows):
         kind = ta if ta != "Default" else (tb if tb != "Default" else
-                                           default_type(comp.Shape.getElement(sa), other.Shape.getElement(sb)))
-        align = la if la != "Any" else lb
-        # FreeCAD's joint lines the two entities up aligned; turning one part over makes them
-        # anti-aligned. Closest keeps the way they face now. Any: as the other entities need.
-        flip = None if align == "Any" else align == "Anti-Aligned"
-        if align == "Closest":
-            na, nb = _normal(comp, sa), _normal(other, sb)
-            flip = bool(na is not None and nb is not None and na.dot(nb) < 0)
-        rows.append([kind, sa, sb, flip])
-    # an axis with no alignment of its own goes the way an aligned entity turns the part, or the
-    # mates would fight (a Concentric holds its axis direction in FreeCAD)
-    turned = any(r[3] for r in rows)
+                                           default_type(_placed(comp, sa), _placed(other, sb)))
+        rows.append((kind, sa, sb))
+        # Any, Closest: the nearer way round, or as the other entities need
+        way = _asked_ways(comp, sa, other, sb, la if la != "Any" else lb)
+        if way is not None and kind not in ("Tangent", "Perpendicular"):
+            ways.append(way)
+    _face_as_asked(asm, comp, ways)
     added = []
-    for kind, sa, sb, flip in rows:
+    from . import asmremake
+    part_of = asmremake._reaching(lambda pick: pick)        # of a flexible subassembly: the part in it
+    for kind, sa, sb in rows:
         try:
-            if kind == "Concentric" and lock:
-                added.append(ac.add_mate(asm, kind, (other, sb), (comp, sa), flip=turned if flip is None else flip,
-                                         lock_rotation=True))
-            else:
-                added.append(ac.add_mate(asm, kind, (other, sb), (comp, sa), flip=turned if flip is None else flip))
+            added.append(ac.add_mate(asm, kind, part_of((other, sb)), part_of((comp, sa)),
+                                     lock_rotation=lock and kind == "Concentric"))
         except Exception as error:
             App.Console.PrintWarning("Mate Reference %s: %s\n" % (name, error))
     added = [a for a in added if a is not None]
@@ -707,7 +727,7 @@ def flat_match(asm, comp, point, rows, name):
     """The geometry_match for a primary that is a flat face, a straight edge or a vertex: its row mated to the
     entity of that kind under the drop (the primary only, as the other rows have nothing under the pointer)."""
     try:
-        first = comp.Shape.getElement(rows[0][0])
+        first = _placed(comp, rows[0][0])
     except Exception:
         return None
     if _is_plane(first):
@@ -722,7 +742,7 @@ def flat_match(asm, comp, point, rows, name):
     if hit is None:
         return None
     other, sub = hit
-    return other, [(sub, "Default", "Any")], name
+    return other, [(ac.own_name(other, sub), "Default", "Any")], name
 
 
 def geometry_match(asm, comp, point):
@@ -739,7 +759,7 @@ def geometry_match(asm, comp, point):
     if getattr(mfeat.get(name), "NamesMatch", False):
         return None         # Create mates only when names match
     try:
-        first = comp.Shape.getElement(rows[0][0])
+        first = _placed(comp, rows[0][0])
     except Exception:
         return None
     if _axis_of(first) is None:
@@ -769,7 +789,7 @@ def geometry_match(asm, comp, point):
     hole_face = oshape.Faces[hole - 1]
     for sub, _t, _al in rows[1:]:
         try:
-            mineshape = comp.Shape.getElement(sub)
+            mineshape = _placed(comp, sub)
         except Exception:
             return None
         if not _is_plane(mineshape):
@@ -786,7 +806,7 @@ def geometry_match(asm, comp, point):
         if seat is None:
             break
         out.append(("Face%d" % seat[1], "Default", "Any"))
-    return other, out, name
+    return other, [(ac.own_name(other, sub), t, al) for sub, t, al in out], name
 
 
 def auto_mate(asm, comp, point=None):
@@ -917,11 +937,12 @@ def _patch_insert():
         return old_clicked(self, cb)
 
     def _options(self, comp):
-        old(self, comp)
+        comp = old(self, comp)
         try:
             auto_mate(self.asm, comp, getattr(self, "_fw_drop_at", None))
         except Exception as error:
             App.Console.PrintWarning("Mate Reference: %s\n" % error)
+        return comp
 
     panel._clicked = _clicked
     panel._options = _options
@@ -1087,11 +1108,11 @@ class MateReferencePanel:
             ol.addWidget(self.names_match)
             ol.addWidget(self.lock_rotation)
             self.form = self.groups
-            for sel in Gui.Selection.getSelectionEx(doc.Name):
+            for sel in Gui.Selection.getSelectionEx(doc.Name, 0):
                 for sub in (sel.SubElementNames or ()):
                     self._add(sel.Object, sub)
             self._show()
-            Gui.Selection.addObserver(self)
+            Gui.Selection.addObserver(self, 0)      # 0: the pick as the assembly sees it, not as the part's own file does
             OPEN.append(self)
         except BaseException:
             try:
@@ -1102,7 +1123,7 @@ class MateReferencePanel:
 
     def _resolve(self, obj, sub):
         from . import refplane
-        return refplane.resolve(obj, sub)
+        return refplane.resolve_placed(obj, sub)
 
     def addSelection(self, doc, name, sub, pnt):
         if doc != self.doc.Name or not sub:
@@ -1307,11 +1328,11 @@ class GroundPlanePanel:
             self.form = form
             self.offset.valueChanged.connect(lambda *a: self.update())
             self.flip.toggled.connect(lambda *a: self.update())
-            for sel in Gui.Selection.getSelectionEx(self.doc.Name):
+            for sel in Gui.Selection.getSelectionEx(self.doc.Name, 0):
                 for sub in (sel.SubElementNames or ()):
                     self._add(sel.Object, sub)
             self.update()
-            Gui.Selection.addObserver(self)
+            Gui.Selection.addObserver(self, 0)      # 0: the pick as the assembly sees it, not as the part's own file does
             OPEN.append(self)
         except BaseException:
             try:
@@ -1329,7 +1350,7 @@ class GroundPlanePanel:
 
     def _add(self, obj, sub):
         from . import refplane
-        obj, sub = refplane.resolve(obj, sub or "")
+        obj, sub = refplane.resolve_placed(obj, sub or "")
         if self.obj is not None and obj == self.obj:
             return
         if refplane.kind_of(obj, sub) != "plane" and obj.TypeId not in ("Part::DatumPlane", "App::Plane"):

@@ -33,7 +33,7 @@ import FreeCADGui as Gui
 import Part
 from PySide import QtCore, QtWidgets
 
-from . import naming, wetrim
+from . import naming, wepick, weplace, weplates, werebuild, wetrim
 from . import pmboxes
 
 COMMAND = "SWStyle_WEGusset"
@@ -77,10 +77,10 @@ def face_ref(obj, sub):
         return None
     if face.ShapeType != "Face" or face.Surface.TypeId != "Part::GeomPlane":
         return None
-    ref = wetrim.ref_of(obj)
+    ref = weplates.tip_ref(obj)
     if ref is not None:
         n, p = face.normalAt(0, 0), face.CenterOfMass
-        return {"kind": "body", "ref": ref, "normal": [n.x, n.y, n.z], "point": [p.x, p.y, p.z]}
+        return wepick.keep({"kind": "body", "ref": ref, "normal": [n.x, n.y, n.z], "point": [p.x, p.y, p.z]}, obj)
     return {"kind": "face", "obj": obj.Name, "sub": sub}
 
 
@@ -89,17 +89,16 @@ def resolve(doc, item, source=None):
     if item.get("kind") == "face":
         obj = doc.getObject(item.get("obj", ""))
         try:
-            return obj.Shape.getElement(item["sub"])
+            return weplace.solid_of(obj).getElement(item["sub"])
         except Exception:
             return None
     body = source if source is not None else wetrim.current_tip(doc, item["ref"])
     if body is None:
         return None
+    item = wepick.now(item, body)
     n, p = _v(item["normal"]), _v(item["point"])
     best, best_d = None, None
-    for f in body.Shape.Faces:
-        if f.Surface.TypeId != "Part::GeomPlane" or f.normalAt(0, 0).dot(n) < 1 - 1e-6:
-            continue
+    for f in wepick.facing(body.Shape.Faces, n):
         d = abs((f.CenterOfMass - p).dot(n)) * 1000 + (f.CenterOfMass - p).Length
         if best_d is None or d < best_d:
             best, best_d = f, d
@@ -219,7 +218,7 @@ class Gusset:
     def __init__(self, obj):
         add = obj.addProperty
         add("App::PropertyString", "Faces", GROUP, "Supporting faces (JSON)")
-        add("App::PropertyLinkList", "Sources", GROUP, "The member shapes the faces are on")
+        add("App::PropertyLinkListGlobal", "Sources", GROUP, "The member shapes the faces are on")
         add("App::PropertyString", "Profile", GROUP, "Polygonal or Triangular")
         add("App::PropertyDistance", "D1", GROUP, "Profile distance 1")
         add("App::PropertyDistance", "D2", GROUP, "Profile distance 2")
@@ -251,6 +250,9 @@ class Gusset:
         obj.Proxy = self
 
     def execute(self, obj):
+        from . import wesuppress
+        if wesuppress.without(obj):
+            return
         items = _load(obj.Faces, [])
         if len(items) != 2:
             obj.Shape = Part.Shape()
@@ -261,7 +263,7 @@ class Gusset:
         for item in items:
             src = None
             if item.get("kind") == "body":
-                src = next((s for s in sources if wetrim.ref_of(s) == item["ref"]), None)
+                src = next((s for s in sources if weplates.tip_ref(s) == item["ref"]), None)
                 if src is None:
                     src = wetrim.current_tip(obj.Document, item["ref"], obj)
             try:
@@ -271,8 +273,13 @@ class Gusset:
         if None in faces:
             if wemember.refreshing():
                 return          # the members are being rebuilt: build() links the new ones next
+            obj.Shape = Part.Shape()
+            werebuild.check(obj)
             raise RuntimeError("Gusset: a supporting face is gone")
         obj.Shape = gusset_shape(obj, *faces)
+
+    def onDocumentRestored(self, obj):
+        wepick.restored(obj)
 
     def dumps(self):
         return None
@@ -311,6 +318,10 @@ class ViewProviderGusset:
 
     def attach(self, vobj):
         self.Object = vobj.Object
+
+    def onChanged(self, vobj, prop):
+        if prop == "Visibility":
+            weplates.on_visibility(vobj)
 
     def getIcon(self):
         try:
@@ -372,7 +383,7 @@ def _spin(name, value, lo=0.0, hi=10000.0, suffix=" mm"):
     w = QtWidgets.QDoubleSpinBox()
     w.setObjectName(name)
     w.setRange(lo, hi)
-    w.setDecimals(2)
+    w.setDecimals(10)       # the value keeps its own digits (3.175 mm); the page shows the part's decimals (pmlength)
     w.setSuffix(suffix)
     w.setValue(value)
     return w
@@ -520,6 +531,8 @@ class Panel:
             w.toggled.connect(self._changed)
         self.busy = False
         Gui.Selection.clearSelection()
+        from . import weendcap
+        weendcap.faces_only(self)
         Gui.Selection.addObserver(self)
 
     def _show(self):
@@ -528,8 +541,7 @@ class Panel:
         self.faces.clear()
         for k, item in enumerate(self.items, 1):
             if item.get("kind") == "body":
-                tip = wetrim.current_tip(doc, item["ref"])
-                label = tip.Label if tip is not None else item["ref"]
+                label = wetrim.label_of(doc, item["ref"])
             else:
                 o = doc.getObject(item.get("obj", ""))
                 label = o.Label if o is not None else item.get("obj", "")
@@ -570,6 +582,8 @@ class Panel:
         obj.Location = LOCATIONS[max(0, self.locations.checkedId())]
         obj.UseOffset = self.use_offset.isChecked()
         obj.Offset = self.offset.value()
+        from . import configedits
+        configedits.keep(obj)       # a number set per configuration goes into the one shown, else its old one comes back
         self.error.hide()
         self._show()
         try:
@@ -629,7 +643,7 @@ class Panel:
             self.error.setText(HINT)
             self.error.show()
             return
-        if item in self.items:
+        if wepick.known(self.items, item, lambda ref: wetrim.current_tip(self.obj.Document, ref)):
             return
         self.items = (self.items + [item])[-2:]
         self._changed()

@@ -346,64 +346,29 @@ def _direction_items():
             out.append(rcmenus.action("End%d" % i, end.itemText(i), lambda i=i: alive(end) and _pick(end, i),
                                       checked=i == end.currentIndex()))
     second = _visible(QtWidgets.QCheckBox, "SWStyle_Direction2")
-    mode2 = _visible(QtWidgets.QComboBox, "changeMode2")
-    if second is not None and second.isEnabled():
+    if second is not None and second.isEnabled() and not second.isHidden():     # hidden: Mid Plane, Through All - Both
         out.append(rcmenus.header("Direction 2", "HeaderDirection2"))
         on = second.isChecked()
         out.append(rcmenus.action("Direction2Off", "Direction 2 Off",
                                   lambda: alive(second) and second.isChecked() and second.click(), checked=not on))
-        current = _side2_current(mode2) if on else None
-        for text in DIRECTION2_ITEMS:
-            if _side2_index(mode2, text) is None and mode2 is not None:
-                continue
-            out.append(rcmenus.action("End2_" + text.replace(" ", ""), text,
-                                      lambda t=text: _set_side2(second, t), checked=current == text))
+        end2 = _visible(QtWidgets.QComboBox, "SWStyle_EndCondition2")       # the page's own list, also while it is off
+        for i in range(end2.count() if end2 is not None else 0):
+            text = end2.itemText(i)
+            out.append(rcmenus.action("End2_" + text.replace(" ", ""), text, lambda t=text: _set_side2(second, t),
+                                      checked=on and i == end2.currentIndex()))
     return out
 
 
-# SolidWorks' Direction 2 end conditions (screen read 12a) and FreeCAD's side 2 modes for them
-DIRECTION2_ITEMS = ("Blind", "Up To Vertex", "Up To Surface", "Offset From Surface", "Up To Body")
-SIDE2_MODES = {"Blind": ("Blind", "Dimension", "Length"), "Up To Vertex": ("Up To Surface", "Up to face", "UpToFace"),
-               "Up To Surface": ("Up To Surface", "Up to face", "UpToFace"),
-               "Offset From Surface": ("Up To Surface", "Up to face", "UpToFace"),
-               "Up To Body": ("Up To Body", "Up to shape", "UpToShape")}
-
-
-def _side2_index(mode2, text):
-    if mode2 is None:
-        return None
-    for name in SIDE2_MODES.get(text, ()):
-        i = mode2.findText(name)
-        if i >= 0:
-            return i
-    return None
-
-
-def _side2_current(mode2):
-    if mode2 is None:
-        return None
-    now = mode2.currentText()
-    for text in ("Blind", "Up To Surface", "Up To Body"):
-        if now in SIDE2_MODES[text]:
-            return text
-    return None
-
-
 def _set_side2(second, text):
+    """Direction 2 with this end condition, picked in the page's own list."""
     if not alive(second):
         return
     if not second.isChecked():
         second.click()
-
-    def pick(tries=0):
-        mode2 = _visible(QtWidgets.QComboBox, "changeMode2")
-        i = _side2_index(mode2, text)
-        if i is None:
-            if tries < 10:
-                QtCore.QTimer.singleShot(50, lambda: pick(tries + 1))
-            return
-        _pick(mode2, i)
-    pick()
+    end2 = _visible(QtWidgets.QComboBox, "SWStyle_EndCondition2")
+    i = end2.findText(text) if end2 is not None else -1
+    if i >= 0:
+        _pick(end2, i)
 
 
 def _panel_of(widget):
@@ -670,6 +635,16 @@ def _flex_items():
         return None
 
 
+def _loft_items():
+    """Loft: Add Connector on a profile, Show All / Hide All / Reset Connectors, Undo Connector Edit."""
+    try:
+        from . import joinhandles
+        return [rcmenus.action(k, t, run, enabled=on) for k, t, run, on in joinhandles.menu_entries()]
+    except Exception as error:
+        App.Console.PrintLog("FreeCAD: Loft menu: %s\n" % error)
+        return []
+
+
 def items(edge=None):
     """SolidWorks 2024 (screen read 12-14): Box Selection, Lasso Selection, Select Other, Clear
     Selections, Zoom/Pan/Rotate >, OK, Cancel, then the feature's own items, then Customize Menu.
@@ -690,6 +665,9 @@ def items(edge=None):
             out += _shell_items(p)
         elif _flex_items() is not None:
             out += _flex_items()
+        elif (loft := _loft_items()):
+            out += loft
+            edge = None
         else:
             flange = _base_flange_items()
             out += flange if flange is not None else _direction_items()

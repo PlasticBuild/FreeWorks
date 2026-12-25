@@ -78,6 +78,7 @@ def rows(bom):
 class _InConfig:
     """The assembly as a configuration has it: its components suppressed there left out (what
     drawtables.bom_items walks: TypeId, OutList, the rest from the assembly)."""
+    fw_in_config = True
 
     def __init__(self, asm, config):
         self._asm = asm
@@ -94,7 +95,7 @@ def _suppressed_in(comp, config):
         t = cm.table(comp.Document)
         if t is None:
             return False
-        v = configs.cell_value(t, configs.COMP + configs._safe(comp.Name), config)
+        v = configs.cell_value(t, configs.alias_of(comp, configs.COMP, t=t), config)
         if v is None:
             from . import asmcomp
             return asmcomp.is_suppressed(comp)
@@ -517,6 +518,7 @@ class BomPanel:
         self.form.setProperty("swstyle_pm_title", "Bill of Materials")
         self.form.setProperty("swstyle_pm_icon", "ASSEMBLIES_BOM")
         lay = QtWidgets.QVBoxLayout(self.form)
+        lay.setContentsMargins(0, 0, 0, 0)      # fits in a 300 px pane
         v = values_of(bom) if bom is not None else {}
 
         def group(title):
@@ -593,12 +595,14 @@ class BomPanel:
         row.addWidget(QtWidgets.QLabel("Start at:", box))
         self.start = QtWidgets.QSpinBox(box)
         self.start.setObjectName("SWBomStart")
+        self.start.setMinimumWidth(56)          # both boxes and their names fit in a 300 px pane
         self.start.setRange(0, 100000)
         self.start.setValue(v.get("StartAt", 1))
         row.addWidget(self.start)
         row.addWidget(QtWidgets.QLabel("Increment:", box))
         self.step = QtWidgets.QSpinBox(box)
         self.step.setObjectName("SWBomIncrement")
+        self.step.setMinimumWidth(56)
         self.step.setRange(1, 1000)
         self.step.setValue(v.get("Increment", 1))
         row.addWidget(self.step)

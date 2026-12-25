@@ -19,6 +19,8 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import math
+
 import FreeCAD as App
 import FreeCADGui as Gui
 
@@ -153,6 +155,20 @@ def drawn_at(obj, sheet_pt, tol=HIT_MM):
     return False
 
 
+def empty_squares(page, sheet_pt):
+    """The names of page's annotations whose square holds sheet_pt but that draw nothing there."""
+    from . import drawblocks
+    out = set()
+    for o in page.Views:
+        if o.TypeId != "TechDraw::DrawViewSymbol" or not getattr(o, "SWAnnotation", "") or not _shown(o):
+            continue
+        w, h = drawblocks.symbol_box(o)
+        r = math.hypot(w, h) if float(getattr(o, "Rotation", 0.0) or 0.0) else max(w, h)
+        if abs(sheet_pt[0] - float(o.X)) <= r and abs(sheet_pt[1] - float(o.Y)) <= r and not drawn_at(o, sheet_pt):
+            out.add(o.Name)
+    return out
+
+
 def view_element_at(view, sheet_pt, tol=HIT_MM):
     """The view's visible edge (else vertex) within tol of sheet point, as "EdgeN" / "VertexN", else ""."""
     import Part
@@ -169,6 +185,13 @@ def view_element_at(view, sheet_pt, tol=HIT_MM):
     except Exception as _fw_err:
         _fw_log("drawselfilter.py:169", _fw_err)
     return best[1] if best else ""
+
+
+def _shown(o):
+    try:
+        return bool(o.ViewObject.Visibility)
+    except Exception:
+        return True
 
 
 def _filtering():
@@ -254,7 +277,10 @@ class _PickThrough:
                 return
         from . import drawviews as DV
         under, sub = None, ""
-        for v in page.Views:
+        if sym is not None:                # another annotation drawn there, under this one's square
+            under = next((o for o in reversed(page.Views) if o is not sym and getattr(o, "SWAnnotation", "") and
+                          o.TypeId == "TechDraw::DrawViewSymbol" and _shown(o) and drawn_at(o, at)), None)
+        for v in page.Views if under is None else ():
             if v is sym or not v.isDerivedFrom("TechDraw::DrawViewPart"):
                 continue
             try:

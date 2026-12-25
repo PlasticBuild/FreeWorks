@@ -27,6 +27,8 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import re
+
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
@@ -41,7 +43,6 @@ PICKED_DRESSUPS = {"PartDesign::Fillet": "Select items to fillet",
 REVOLVES = ("PartDesign::Revolution", "PartDesign::Groove")
 NO_AXIS = "Select an axis of revolution"
 DEPTHS = {"PartDesign::Pad": "LastExtrudeDepth", "PartDesign::Pocket": "LastCutDepth"}
-_new = set()        # (document, name) of Extrudes and Cuts made since the panel last looked
 _keepers = {}       # id(view) -> PickKeeper
 
 
@@ -140,8 +141,10 @@ def no_axis():
             return NO_AXIS
         if "Touched" in obj.State:
             obj.Document.recompute()
-        if obj.isValid():
-            return None
+        from . import axisside
+        hint = axisside.refusal(obj)    # before FreeCAD's own error: it says what to do about it
+        if hint or obj.isValid():
+            return hint
         return obj.getStatusString() or NO_AXIS
     except Exception as _fw_err:
         _fw_log("pmkeys.py:145", _fw_err)
@@ -266,6 +269,12 @@ def _profiles(obj):
     return out
 
 
+def _sound(obj):
+    """The open feature's own solid and its result are both right."""
+    from . import importcheck
+    return importcheck.sound(obj.AddSubShape) and (obj.Shape.isNull() or importcheck.sound(obj.Shape))
+
+
 def bad_result():
     """rv31: the hint when the open Extrude, Revolve, Sweep or Loft would leave a feature SolidWorks
     refuses: a profile that crosses itself, no solid at all (a bow-tie swept), or an invalid,
@@ -282,13 +291,26 @@ def bad_result():
             obj.Document.recompute()
         if not obj.isValid():
             return None
+        from . import uptoends
+        if uptoends.text(obj):      # (0.5.5) it does not end on the face it goes up to
+            return uptoends.text(obj)
+        from . import importcheck
+        if getattr(obj, importcheck.WRONG, ""):     # (0.5.5) part of the model is missing: secondtry found no way
+            return getattr(obj, importcheck.WRONG)
         tool = getattr(obj, "AddSubShape", None)
         if tool is None or tool.isNull():
             return None
         if not tool.Solids or tool.Volume <= 1e-9:
             return NO_SOLID
-        if not tool.isValid() or (not obj.Shape.isNull() and not obj.Shape.isValid()):
-            return BAD_SOLID
+        if not _sound(obj):
+            # The features after this one share its faces, and building them can damage those (OpenCascade changes them in
+            # place): the extrude is right, only what is left of it is not. Judge it as it comes out by itself. The damage can
+            # reach its sketch too (corners of millimetres), and an extrude of that is sound but has a wrong volume.
+            for sk in _profiles(obj):
+                sk.recompute()
+            obj.recompute()
+            if obj.isValid() and not _sound(obj):
+                return BAD_SOLID
     except Exception as _fw_err:
         _fw_log("pmkeys.py:bad_result", _fw_err)
     return None
@@ -352,14 +374,13 @@ def missing(window):
 
 
 def rebuilding():
-    """A document is being rebuilt. FreeCAD lets events through during a rebuild (so Esc can stop
+    """The part is being rebuilt. FreeCAD lets events through during a rebuild (so Esc can stop
     it), so an Enter, a click on OK or a queued timer can arrive while a page's preview is still
     building; closing the page then deleted the widgets the rebuild returns into (the tray
-    tutorial's Linear Pattern crashed FreeCAD that way)."""
-    try:
-        return any(getattr(d, "Recomputing", False) for d in App.listDocuments().values())
-    except Exception:
-        return False
+    tutorial's Linear Pattern crashed FreeCAD that way). So did a depth, Tab and the green check
+    right after each other: a page's feature rebuilds alone, and marks no document."""
+    from . import safetimer
+    return safetimer.rebuilding()
 
 
 def when_idle(fn, widget=None, tries=0):
@@ -374,10 +395,82 @@ def when_idle(fn, widget=None, tries=0):
     return True
 
 
+_PRESSING = []
+
+
+def press(native):
+    """Click the page's own OK or Cancel, one at a time. FreeCAD lets events through while that click still rebuilds
+    the part, so the second half of a double-click (or a second Esc) closed the page a second time under the first
+    and FreeCAD crashed. Such a click is dropped, not queued."""
+    if _PRESSING or not _alive(native):
+        return False
+    _PRESSING.append(True)
+    try:
+        native.click()
+    finally:
+        del _PRESSING[:]
+    return True
+
+
+class _ExactSizes:
+    """OK on a box, cylinder or another primitive (Part or Part Design): FreeCAD writes the sizes to the feature as
+    its fields show them, so 10.125 mm became 10.12 mm for good, with nothing typed. The size the feature had when
+    OK was pressed goes back in at that moment, in the same undo step."""
+
+    KINDS = ("Part::Primitive", "PartDesign::FeaturePrimitive")
+
+    def __init__(self, feature):
+        self.feature = None
+        self.sizes = {}
+        try:
+            if feature is None or not any(feature.isDerivedFrom(kind) for kind in self.KINDS):
+                return
+            for name in feature.PropertiesList:
+                value = feature.getPropertyByName(name)
+                if isinstance(value, App.Units.Quantity) or name == "Placement":
+                    self.sizes[name] = value
+            self.feature = feature
+            App.addDocumentObserver(self)
+        except Exception as error:
+            _fw_log("pmkeys.exact_sizes", error)
+
+    def slotChangedObject(self, obj, prop):
+        if obj is not self.feature or prop not in self.sizes:
+            return
+        try:
+            exact, now = self.sizes[prop], obj.getPropertyByName(prop)
+            if prop == "Placement":
+                if self._rounded_place(exact, now):
+                    setattr(obj, prop, exact)
+            elif now.Value != exact.Value and abs(App.Units.Quantity(exact.UserString).Value - now.Value) < 1e-9:
+                setattr(obj, prop, exact)       # only the rounding of FreeCAD's own text, never another value
+        except Exception as error:
+            _fw_log("pmkeys.exact_size", error)
+
+    @staticmethod
+    def _rounded_place(exact, now):
+        """now is exact with its position, angle and axis rounded, as the Location fields of a Part primitive write them."""
+        from math import degrees
+
+        def numbers(place):
+            turn = place.Rotation
+            return list(place.Base) + [degrees(turn.Angle)] + list(turn.RawAxis)
+        old, new = numbers(exact), numbers(now)
+        places = next((n for n in range(9) if all(abs(x - round(x, n)) < 1e-8 for x in new)), None)
+        return places is not None and old != new and all(abs(x - y) <= 0.5 * 10 ** -places + 1e-8 for x, y in zip(old, new))
+
+    def done(self):
+        if self.feature is not None:
+            self.feature = None
+            App.removeDocumentObserver(self)
+
+
 def accept(native):
     """The green check: press the panel's OK unless SolidWorks would just wait for picks, or a
     field on the page cannot be read (pmmessage). OK is never greyed (NO DEAD CONTROLS): pressed
     before the page is ready it says in red what is still missing."""
+    if _PRESSING:
+        return
     if rebuilding():
         when_idle(lambda: accept(native), native)
         return
@@ -404,14 +497,19 @@ def accept(native):
         if pmmessage.blocked(window) or pmmessage.blocked(pmmessage._view_of(native)):
             Gui.getMainWindow().statusBar().showMessage(BLOCKED, 4000)
             return
-        hint = bad_result()
+        from . import importcheck       # (0.5.5) a result that is wrong on an imported body
+        hint = importcheck.refusal(_editing()) or bad_result()
     if hint is None and not native.isEnabled():
         hint = missing(window)
     if hint is None:
         hint = failed_result()
     if hint is None:
         feature = _editing()
-        native.click()
+        sizes = _ExactSizes(feature)
+        try:
+            press(native)
+        finally:
+            sizes.done()
         _release_axis(feature)
         return
     try:
@@ -462,6 +560,12 @@ def take_typed():
             for spin in dock.findChildren(QtWidgets.QAbstractSpinBox):
                 if spin.isVisible() and spin.isEnabled() and not spin.keyboardTracking() and EnterKey._typing(spin):
                     spin.interpretText()
+                    if EnterKey._typing(spin) and spin.metaObject().className().startswith("Gui::"):
+                        spin.clearFocus()       # FreeCAD 26.3's own quantity boxes take typed text only on Enter or focus out
+            cell = QtWidgets.QApplication.focusWidget()
+            table = cell.parent() if cell is not None and dock.isAncestorOf(cell) else None
+            if table is not None and isinstance(table.parent(), QtWidgets.QAbstractItemView):
+                cell.clearFocus()       # a cell of the page's table (Table Driven Pattern) takes its text when it loses the focus
     except Exception as _fw_err:
         _fw_log("pmkeys.py:take_typed", _fw_err)
 
@@ -766,7 +870,8 @@ class _InitialDepth:
                 obj.Length = self.depth
             if obj.Length.Value == self.depth:
                 # Do not overwrite input typed before the first panel refresh.
-                _new.discard((doc.Name, obj.Name))
+                if _observer is not None:
+                    _observer.forget_depth(obj)
                 self._seed_normal(obj)
         except Exception as exc:
             _fw_log("pmkeys.initial_depth", exc)
@@ -889,10 +994,8 @@ def run_extrusion(native, sketch):
 
 
 def _start_depth(view, obj):
-    key = (obj.Document.Name, obj.Name)
-    if key not in _new:
+    if _observer is None or not _observer.take_depth(obj):
         return
-    _new.discard(key)
     depth = paths.params().GetFloat(DEPTHS[obj.TypeId], 0.0)
     field = view.findChild(QtWidgets.QWidget, "lengthEdit")
     if depth > 0 and field is not None:
@@ -905,7 +1008,10 @@ def finished(doc_name, name):
         obj = App.getDocument(doc_name).getObject(name)
     except Exception:
         return
-    if obj is not None and obj.TypeId in DEPTHS and obj.Type in ("Length", "TwoLengths"):
+    from . import bossthrough
+    if obj is None or bossthrough.owns(obj, "Length"):
+        return      # Through All: nobody typed that depth
+    if obj.TypeId in DEPTHS and obj.Type in ("Length", "TwoLengths"):
         paths.params().SetFloat(DEPTHS[obj.TypeId], float(obj.Length.Value))
 
 
@@ -920,8 +1026,44 @@ class _Observer:
 
     def __init__(self):
         self.restoring = set()
+        self.pending = None
+
+    def forget_depth(self, obj):
+        if self.pending is not None and self.pending[0] is obj:
+            self.pending = None
+
+    def take_depth(self, obj):
+        # Native creation and the first panel refresh must belong to the
+        # same transaction. A rebuilt import also emits slotCreatedObject.
+        if self.pending is None or self.pending[0] is not obj:
+            return False
+        _, transaction = self.pending
+        self.pending = None
+        try:
+            active = App.getActiveTransaction()
+            return bool(active and active[1] == transaction
+                        and obj.Document is App.ActiveDocument
+                        and obj.Type == "Length" and not obj.ExpressionEngine
+                        and getattr(obj, "SideType", "") != "Two sides")
+        except Exception as error:
+            _fw_log("pmkeys.depth_transaction", error)
+            return False
+
+    def slotDeletedObject(self, obj):
+        self.forget_depth(obj)
+
+    def slotDeletedDocument(self, doc):
+        self.pending = None
+        self.restoring.discard(doc.Name)
+
+    def slotUndoDocument(self, doc):
+        self.pending = None
+
+    def slotRedoDocument(self, doc):
+        self.pending = None
 
     def slotStartRestoreDocument(self, doc):
+        self.pending = None
         self.restoring.add(doc.Name)
 
     def slotFinishRestoreDocument(self, doc):
@@ -930,10 +1072,17 @@ class _Observer:
     def slotCreatedObject(self, obj):
         if obj.TypeId not in DEPTHS:
             return
+        self.pending = None
         doc = obj.Document
-        if doc.Name in self.restoring or getattr(doc, "Restoring", False):
+        if (doc.Name in self.restoring or getattr(doc, "Restoring", False)
+                or getattr(doc, "Transacting", False)):
             return
-        _new.add((doc.Name, obj.Name))
+        try:
+            active = App.getActiveTransaction()
+            if active and active[1] is not None:
+                self.pending = (obj, active[1])
+        except Exception as error:
+            _fw_log("pmkeys.created_transaction", error)
 
 
 _observer = None
@@ -1000,9 +1149,22 @@ class WheelGuard(QtCore.QObject):
                     QtCore.QTimer.singleShot(0, lambda b=watched: _respell(b))
                 self._unit_text(watched)
                 return False
-            if kind == QtCore.QEvent.FocusOut and watched.property("fw_deg_text"):
-                _typing(watched, False)
-                QtCore.QTimer.singleShot(0, lambda b=watched: _deg_text(b))
+            if kind == QtCore.QEvent.KeyPress:
+                if event.key() in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter):
+                    box = watched if isinstance(watched, QtWidgets.QAbstractSpinBox) else watched.parent()
+                    if isinstance(box, QtWidgets.QAbstractSpinBox) and fc_text_back(box):       # as for FocusOut below
+                        QtCore.QTimer.singleShot(0, lambda: _respell(box))
+                return False
+            if kind == QtCore.QEvent.FocusOut and isinstance(watched, QtWidgets.QAbstractSpinBox):
+                # FreeCAD's box reads its text again as it loses the focus. It knows its own ("0.06 in") and keeps the
+                # exact value. "0.06in" it takes for typed text: a depth of 1/16 in became 0.06 in when the page was
+                # opened and OK was pressed.
+                back = fc_text_back(watched)
+                if watched.property("fw_deg_text"):
+                    _typing(watched, False)
+                    QtCore.QTimer.singleShot(0, lambda b=watched: _deg_text(b))
+                elif back:
+                    QtCore.QTimer.singleShot(0, lambda b=watched: _respell(b))
                 return False
             if kind != QtCore.QEvent.Wheel:
                 return False
@@ -1100,7 +1262,8 @@ def fc_text_back(box):
     """Before a Gui::QuantitySpinBox's showEvent: put FreeCAD's spelling back, signals held. showEvent writes
     FreeCAD's text again, and a text that changed sends valueChanged: the feature being edited rebuilt once per
     field each time its page showed (a Cut runs its boolean every time). The SolidWorks spelling comes back
-    right after the show. True when the text was put back."""
+    right after the show. Also before the box loses the focus or gets Enter, where it reads its text again.
+    True when the text was put back."""
     try:
         if not box.inherits("Gui::QuantitySpinBox"):
             return False
@@ -1108,7 +1271,8 @@ def fc_text_back(box):
         if edit is None:
             return False
         sw_text, fc_text = edit.property(SW_TEXT), edit.property(FC_TEXT)
-        if not sw_text or fc_text is None or edit.text() != sw_text or box.property("fw_deg_typing"):
+        if not sw_text or fc_text is None or edit.text() != sw_text or box.property("fw_deg_typing") or \
+                edit.property("swtyping"):
             return False
         whole = edit.hasSelectedText() and edit.selectedText() == sw_text
         start, length, pos = edit.selectionStart(), len(edit.selectedText()), edit.cursorPosition()
@@ -1149,16 +1313,18 @@ def _deg_text(box):
         if edit is None or box.property("fw_deg_typing"):
             return                  # the user is typing in it: leave their text alone
         text = edit.text()
+        from . import pmlength
+        spelled = pmlength.halves_up(box, text)
         if box.property("fw_bare_units"):
             # bareunits-1121: a sketch entity's PM (Line Properties, Circle, Point) writes a length with no unit
             # and an angle with the degree sign, "53.06442274" and "40.66173321°" (SW 2025 beginner video, Dark)
-            spelled = text.replace(" °", "°").replace(" deg", "°").replace("deg", "°")
+            spelled = spelled.replace(" °", "°").replace(" deg", "°").replace("deg", "°")
             for unit in (" mm", "mm", " in", "in"):
                 if spelled.endswith(unit):
                     spelled = spelled[:-len(unit)]
                     break
         else:
-            spelled = text.replace(" °", "deg").replace("°", "deg")
+            spelled = spelled.replace(" °", "deg").replace("°", "deg")
             for unit in (" mm", " in"):          # some FreeCAD unit schemas write "40.00 mm": SolidWorks writes 40.00mm
                 if spelled.endswith(unit):
                     spelled = spelled[:-len(unit)] + unit.strip()
@@ -1167,12 +1333,18 @@ def _deg_text(box):
             picked = edit.selectedText() if edit.hasSelectedText() else ""
             start = edit.selectionStart()
             pos = edit.cursorPosition()
+            number = re.match(r"-?[\d.,]+", text)
+            rounded = re.match(r"-?[\d.,]+", spelled)
+            number_picked = bool(picked and number and rounded and start == 0 and picked == number.group())
             blocked = edit.blockSignals(True)
             try:
+                fc_text = edit.property(FC_TEXT) if edit.property(SW_TEXT) == text else text     # FreeCAD's own, once
                 edit.setText(spelled)
-                remember_fc_text(edit, text, spelled)
+                remember_fc_text(edit, fc_text, spelled)
                 if whole:
                     edit.selectAll()        # a PM opens with its first value selected, ready to type over
+                elif number_picked:
+                    edit.setSelection(0, rounded.end())
                 elif picked and spelled[start:start + len(picked)] == picked:
                     # FreeCAD selects the number only ("10.00" of "10.00 mm"): keep it selected, or typed
                     # "60" went after it ("10.0060mm", Triple Clamp TC11 on A600)
@@ -1201,14 +1373,14 @@ def _shared_filter(guard):
     """speed053b: the wheel guard rides on the add-on's one application filter (events.py) instead of being a
     QApplication filter of its own: every Qt event in FreeCAD went through each FreeWorks application filter (a Python
     call and an event type lookup each, ~2 us), and closing a sketch alone sends ~5,000 events. It acts on Show,
-    FocusOut and Wheel only, where the order among application filters does not matter. Switch: Mod/FreeWorks
+    FocusOut, Wheel and Enter only, where the order among application filters does not matter. Switch: Mod/FreeWorks
     SharedEventFilters (default on; off = its own filter, as before). True when registered there."""
     try:
         if not App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(SHARED_FILTERS, True):
             return False
         from . import events
-        events.register("pmkeys.wheelguard", (QtCore.QEvent.Show, QtCore.QEvent.FocusOut, QtCore.QEvent.Wheel),
-                        guard.eventFilter, first=True)
+        events.register("pmkeys.wheelguard", (QtCore.QEvent.Show, QtCore.QEvent.FocusOut, QtCore.QEvent.Wheel,
+                                               QtCore.QEvent.KeyPress), guard.eventFilter, first=True)
         return True
     except Exception as _fw_err:
         _fw_log("pmkeys.py:shared wheel guard", _fw_err)

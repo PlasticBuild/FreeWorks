@@ -17,7 +17,7 @@ moves (drawattach.follow), and when it is copied (drawlibrary.settle). With the 
 jog points go with the view as well (before, they stayed where they were and the leader bent back to them at the
 next redraw).
 
-Off by default until the PC check passes: Preferences parameter "NoteMultipleLeaders" (Mod/FreeWorks/Drawings) =
+On by default. Switch: Preferences parameter "NoteMultipleLeaders" (Mod/FreeWorks/Drawings) =
 True. A note that already has added leaders keeps drawing them with the setting off. install() (drawannot calls it
 when it loads) wraps drawannot.note_svg and NotePanel (sheet_click, fmt, place, retext),
 drawattach.follow and drawlibrary.settle.
@@ -47,7 +47,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -98,29 +98,27 @@ def leaders_svg(DA, args, tips):
     text, at, size = args["text"], args["at"], args["size"]
     if args.get("upper"):
         text = text.upper()
-    lines = DA._wrap(text, args.get("wrap") or 0.0, size)
-    w = max([DA._line_width(line, size) for line in lines] or [size])
-    if args.get("wrap") and args.get("align") == "Fit text":
-        w = args["wrap"]
+    lines, w = DA.note_lines(text, size, args.get("wrap") or 0.0, args.get("align"), DA.drawn_font(args.get("font"), args.get("doc")),
+                             "" if args.get("link") else args.get("look") or "")
     h = size * 1.4 * len(lines)
-    ly = -h / 2 + size * 0.7
+    angle, border, pad = args.get("angle") or 0.0, args.get("border") or "None", args.get("pad", 1.5)
+    fw, fh = DA.frame_size(w, h, size, border, args.get("border_size") or "Tight Fit", args.get("border_user") or 10.0)
     style, attach, arrow = args.get("leader_style") or "Bent", args.get("attach") or "Nearest", args.get("arrow")
     out = []
     for t in tips:
         tx, ty = DA._rel(at, t)
-        left = attach == "Left" or attach == "Nearest" and tx < 0
-        sx = -w / 2 - 1 if left else w / 2 + 1
+        left = DA.at_left(attach, tx, ty, angle)
+        (sx, ly), (s2, y2) = DA.leader_begin(left, w, h, size, angle, border, fw, fh, pad)
         if style == "Straight":
             out.append(DA._arrow(tx, ty, sx, ly, arrow))
         elif style == "Spline":
             out.append(DA._spline_leader(tx, ty, sx, ly, arrow))
         elif style == "Underlined":
-            out.append(DA._arrow(tx, ty, sx, h / 2 + 0.6, arrow))
+            out.append(DA._arrow(tx, ty, *DA._spun(-w / 2 - 1 if left else w / 2 + 1, h / 2 + 0.6, angle), arrow))
         else:                                       # Bent: its own shoulder, then to the point
-            s2 = sx + (-3 if left else 3)
             out.append('<line x1="%g" y1="%g" x2="%g" y2="%g" stroke="#000" stroke-width="%g"/>'
-                       % (sx, ly, s2, ly, DA.STROKE))
-            out.append(DA._arrow(tx, ty, s2, ly, arrow))
+                       % (sx, ly, s2, y2, DA.STROKE))
+            out.append(DA._arrow(tx, ty, s2, y2, arrow))
     lead = "".join(out)
     if args.get("leader_width"):
         lead = lead.replace('stroke-width="%g"' % DA.STROKE, 'stroke-width="%g"' % args["leader_width"])

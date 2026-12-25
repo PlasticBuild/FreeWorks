@@ -4,12 +4,14 @@
 their own format; a pick on one gives an "Edge<n>" name past the view's model edges, which the model-edge format
 (formatGeometricEdge) does not reach, so the buttons did nothing on them.
 
-Off by default until the PC check passes: Preferences parameter "CosmeticLineFormat" (Mod/FreeWorks/Drawings) = True.
+On by default. Switch: Preferences parameter "CosmeticLineFormat" (Mod/FreeWorks/Drawings) = True.
 A cosmetic line on a layer takes the layer's look again when that layer is changed (Layer Properties), as the
 layer's own lines do.
 """
 
 import FreeCAD as App
+
+from . import cosmeticsafe
 
 PARAM_GROUP = "User parameter:BaseApp/Preferences/Mod/FreeWorks/Drawings"
 PARAM = "CosmeticLineFormat"
@@ -29,7 +31,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -80,8 +82,10 @@ def change(items, edge_fn):
             continue
         try:
             f = get_format(it[1], it[2])
-            if f is not None and set_format(it[1], it[2], edge_fn(f)):
-                done += 1
+            if f is None:
+                continue
+            with cosmeticsafe.editing(it[1]):       # Undo and Cancel put the old look back
+                done += bool(set_format(it[1], it[2], edge_fn(f)))
         except Exception as error:
             _fw_log("drawcosmeticfmt change", error)
     return done

@@ -228,17 +228,19 @@ def _solid(doc):
 
 def geometry(ref, mod):
     """{volume/area of each, removed and added volume, and the removed/added shapes}."""
+    from . import exactmass
     a, b = _solid(ref), _solid(mod)
-    out = {"ref_volume": a.Volume if a else 0.0, "mod_volume": b.Volume if b else 0.0,
-           "ref_area": a.Area if a else 0.0, "mod_area": b.Area if b else 0.0,
+    none = (0.0, 0.0)
+    (ref_volume, ref_area), (mod_volume, mod_area) = [exactmass.total(s) if s else none for s in (a, b)]
+    out = {"ref_volume": ref_volume, "mod_volume": mod_volume, "ref_area": ref_area, "mod_area": mod_area,
            "removed": 0.0, "added": 0.0, "removed_shape": None, "added_shape": None}
     if a is not None and b is not None:
         removed, added = a.cut(b), b.cut(a)
-        out.update(removed=removed.Volume, added=added.Volume, removed_shape=removed, added_shape=added)
+        out.update(removed=exactmass.volume(removed), added=exactmass.volume(added), removed_shape=removed, added_shape=added)
     elif a is not None:
-        out.update(removed=a.Volume, removed_shape=a)
+        out.update(removed=ref_volume, removed_shape=a)
     elif b is not None:
-        out.update(added=b.Volume, added_shape=b)
+        out.update(added=mod_volume, added_shape=b)
     return out
 
 
@@ -525,21 +527,9 @@ def drawing_pages():
 
 
 def page_image(page, width=1600):
-    """The sheet drawn to a QImage, white paper, through its SVG export."""
-    import tempfile
-    from PySide import QtGui, QtSvg
-    import TechDrawGui
-    path = os.path.join(tempfile.mkdtemp(prefix="fwdrawcompare"), "page.svg")
-    TechDrawGui.exportPageAsSvg(page, path)
-    renderer = QtSvg.QSvgRenderer(path)
-    size = renderer.defaultSize()
-    height = max(1, int(width * size.height() / max(1, size.width())))
-    image = QtGui.QImage(width, height, QtGui.QImage.Format_RGB32)
-    image.fill(QtGui.QColor("white"))
-    painter = QtGui.QPainter(image)
-    renderer.render(painter)
-    painter.end()
-    return image
+    """The sheet drawn to a QImage, white paper."""
+    from . import drawexport
+    return drawexport.sheet_picture(page, width)
 
 
 def overlay_images(a, b):

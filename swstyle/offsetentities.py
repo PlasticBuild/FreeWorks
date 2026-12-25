@@ -53,6 +53,19 @@ class OffsetError(Exception):
     pass
 
 
+HIDDEN_ENDS = "FwOffsetEndsHidden"     # Sketcher/General, on by default (SW_GENERAL_ON)
+
+
+def hidden_ends():
+    """SolidWorks' Offset Entities on an open chain adds the offset and nothing else (featcap-sk051c OF-1:
+    no joining lines, with or without Cap ends). On: the construction line that holds each open end
+    square to its base end is a hidden helper. Off: a visible construction line, as before."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General").GetBool(HIDDEN_ENDS, False)
+    except Exception:
+        return False
+
+
 def _params():
     return App.ParamGet(PARAMS)
 
@@ -82,7 +95,19 @@ def _ends(geo):
 def _geo(sketch, g):
     """The sketch's own geometry g, or for a model edge (external geometry, g <= -3) its copy in
     the sketch plane."""
-    return sketch.Geometry[g] if g >= 0 else sketch.ExternalGeo[-g - 1]
+    return _turned(sketch.Geometry[g] if g >= 0 else sketch.ExternalGeo[-g - 1])
+
+
+def _turned(geo):
+    """An arc of a model edge can run clockwise. The sketch numbers its ends the other way round then, so
+    this is the same arc running counter-clockwise."""
+    if _kind(geo) != "arc" or geo.Axis.z >= 0:
+        return geo
+    import Part
+    c = geo.Center
+    first, last = (math.atan2(p.y - c.y, p.x - c.x) for p in (geo.EndPoint, geo.StartPoint))
+    return Part.ArcOfCircle(Part.Circle(c, App.Vector(0, 0, 1), geo.Radius), first,
+                            last if last > first else last + math.tau)
 
 
 RELATION_PREFIX = "FWOffset_"   # the relation that holds an offset entity: one SolidWorks Offset Entities row
@@ -253,8 +278,18 @@ def _offset_curve(geo, rev, d):
     return ("circle", geo.Center, r)
 
 
-def _meet(c1, c2, near):
-    """Where two offset curves meet, nearest to `near`."""
+def _same_side(roots, corner, centre, axis):
+    """Of the two places where an offset arc meets the next curve, the one on the corner's side of the axis they mirror
+    about. A corner stays on its side while the distance grows, so this is where it really gets to. The nearest one can
+    be the other one."""
+    side = _cross(axis, corner - centre)
+    if abs(side) < 1e-7 * axis.Length:
+        return roots            # a cusp: both start in the same place
+    return [q for q in roots if _cross(axis, q - centre) * side >= 0] or roots
+
+
+def _meet(c1, c2, near, corner):
+    """Where two offset curves meet: where the corner between them moves to, near `near`."""
     roots = []
     if c1[0] == "line" and c2[0] == "line":
         den = _cross(c1[2], c2[2])
@@ -269,7 +304,7 @@ def _meet(c1, c2, near):
             h = math.sqrt(max(c1[2] ** 2 - a * a, 0.0))
             m = c1[1] + d * (a / L)
             n = _left(d * (1.0 / L))
-            roots += [m + n * h, m - n * h]
+            roots += _same_side([m + n * h, m - n * h], corner, c1[1], d)
     else:
         line, circle = (c1, c2) if c1[0] == "line" else (c2, c1)
         p, t = line[1], line[2]
@@ -278,7 +313,7 @@ def _meet(c1, c2, near):
         disc = b * b - (f.dot(f) - circle[2] ** 2)
         if disc >= -1e-9:
             s = math.sqrt(max(disc, 0.0))
-            roots += [p + t * (-b + s), p + t * (-b - s)]
+            roots += _same_side([p + t * (-b + s), p + t * (-b - s)], corner, circle[1], _left(t))
     if not roots:
         return None
     return min(roots, key=lambda q: (q - near).Length)
@@ -310,7 +345,7 @@ def offset_chain(sketch, items, closed, d):
             p = q + _left(t1) * d
             tangent[k] = True
         else:
-            p = _meet(curves[k], curves[j], q + (_left(t1) + _left(t2)) * (0.5 * d))
+            p = _meet(curves[k], curves[j], q + (_left(t1) + _left(t2)) * (0.5 * d), q)
             if p is None:
                 raise OffsetError("The offset of two joined entities does not meet: try a smaller distance.")
         ends[k] = p
@@ -328,14 +363,16 @@ def offset_chain(sketch, items, closed, d):
             out.append((Part.LineSegment(ps, pe), g, False, tangent[k]))
         else:
             c, r = curves[k][1], curves[k][2]
-            a_s = math.atan2(ps.y - c.y, ps.x - c.x)
-            a_e = math.atan2(pe.y - c.y, pe.x - c.x)
-            lo, hi = (a_e, a_s) if rev else (a_s, a_e)
-            while hi <= lo + 1e-9:
-                hi += 2 * math.pi
-            sweep = geo.LastParameter - geo.FirstParameter
-            if abs((hi - lo) - sweep) > math.pi:
+            # each end turns by less than half a turn on the way, so what is left of the arc is known exactly
+            lo_at, hi_at = (pe, ps) if rev else (ps, pe)
+            angle = lambda q: math.atan2(q.y - c.y, q.x - c.x)
+            first = angle(geo.StartPoint)
+            lo, hi = (u + math.remainder(angle(q) - u, math.tau)
+                      for u, q in ((first, lo_at), (first + geo.LastParameter - geo.FirstParameter, hi_at)))
+            if (hi - lo) * r < 1e-6:
                 raise OffsetError("The offset distance is too large: an arc would turn inside out.")
+            if hi - lo > math.tau - 1e-6:
+                raise OffsetError("The offset distance is too large: an arc would run into itself.")
             out.append((Part.ArcOfCircle(Part.Circle(c, App.Vector(0, 0, 1), r), lo, hi), g, rev, tangent[k]))
     return out
 
@@ -387,13 +424,26 @@ def _tie_dimensions(sketch, distances):
         return None
     name = _free_name(sketch, DIMENSION_NAME)
     sketch.renameConstraint(distances[0], name)
-    if len(distances) > 1:
-        sketch.setVirtualSpace(distances[1:], True)
-        for k, i in enumerate(distances[1:], 1):
-            # named after the shown one, so they can go with it (FollowerWatch)
-            sketch.renameConstraint(i, _free_name(sketch, "%s_t%d" % (name, k)))
-            sketch.setExpression(".Constraints[%d]" % i, ".Constraints.%s" % name)
+    _follow(sketch, name, distances[1:])
     return distances[0]
+
+
+def _follow(sketch, name, distances):
+    """Hides the distances and ties each to the one called name."""
+    if not distances:
+        return
+    from .fwsketch import holdstill
+    sketch.setVirtualSpace(distances, True)
+    taken, k = {c.Name for c in sketch.Constraints}, 0
+    for i in distances:
+        # named after the shown one, so they can go with it (FollowerWatch)
+        k += 1
+        while "%s_t%d" % (name, k) in taken:
+            k += 1
+        sketch.renameConstraint(i, "%s_t%d" % (name, k))
+    with holdstill.at_rest(sketch, len(distances)):
+        for i in distances:
+            sketch.setExpression(".Constraints[%d]" % i, ".Constraints.%s" % name)
 
 
 class FollowerWatch:
@@ -492,12 +542,17 @@ def _keep_direction(sketch, C, g, base):
     return C("Parallel", g, base)
 
 
-def _distance(sketch, base, g, d):
+def _distance(sketch, base, g, d, start=1):
     """The offset's distance from its base. A point-to-line or circle-to-circle distance has no
     side, so a big change to the base can flip the offset across it; for a base line held
-    horizontal or vertical a DistanceY or DistanceX between the start points keeps the side."""
+    horizontal or vertical a DistanceY or DistanceX between the start points keeps the side.
+    An arc's is measured at the end of the base arc (start: 1 or 2). FreeCAD draws a distance between
+    two arcs to the right of their centre, where there may be no arc: as two circles, with the value on
+    the far side."""
     C = dimtools._constraint
     geo = sketch.Geometry[g]
+    if _kind(geo) == "arc":
+        return C("Distance", base, start, g, d)
     if _kind(geo) != "line":
         return C("Distance", base, g, d)
     held = _held(sketch, base)
@@ -526,10 +581,11 @@ def plan_offset(sketch, geos, distance, reverse=False, bidirectional=False, sele
     return plans
 
 
-def _line_constraints(sketch, constraints):
+def _line_constraints(sketch, constraints, solved=False):
     # Parallel and point-to-line dimensions each remove one degree of
     # freedom. Keep a group only when every member was independent.
-    before, bad = dimtools.state(sketch)
+    # solved: the caller's last step was a solve, which need not be made again.
+    before, bad = (sketch.DoF, bool(dimtools._flagged(sketch)[0])) if solved else dimtools.state(sketch)
     if not bad and before >= len(constraints):
         start = len(sketch.Constraints)
         try:
@@ -546,6 +602,24 @@ def _line_constraints(sketch, constraints):
     return [dimtools.attempt(sketch, c) for c in constraints]
 
 
+def _on_one_circle(sketch, parts, closed):
+    """The joints (k: between piece k and the next) of two arcs of one circle, where Tangent is one relation too much:
+    the second piece then got neither its centre nor its distance, and stayed behind when the distance was
+    changed, or the sketch was over-defined. A whole circle in pieces keeps Tangent at its last joint, for the last
+    piece's centre."""
+    n, out = len(parts), set()
+    for k in range(n if closed and n > 1 else n - 1):
+        (p, a, _r, _t), (q, b, _r2, _t2) = parts[k], parts[(k + 1) % n]
+        if _kind(p) == "line" or _kind(q) == "line" or a == b:
+            continue
+        one, two = _geo(sketch, a), _geo(sketch, b)
+        if (one.Center - two.Center).Length < 1e-6 and abs(one.Radius - two.Radius) < 1e-6:
+            out.add(k)
+    if closed and n > 1 and len(out) == n:
+        out.discard(n - 1)
+    return out
+
+
 def make_offset(sketch, geos, distance, reverse=False, bidirectional=False, cap=None,
                 select_chain=True, base_construction=False, offset_construction=False, dimensions=True,
                 plans=None):
@@ -556,7 +630,7 @@ def make_offset(sketch, geos, distance, reverse=False, bidirectional=False, cap=
         plans = plan_offset(sketch, geos, distance, reverse, bidirectional, select_chain)
     new, shown = [], []
     for items, closed, sides in plans:
-        made = []
+        made, dim = [], None
         # with arc caps on an open chain the caps hold the second side (Tangent at both ends, round
         # the base ends): its own distances would make the cap ends redundant, so the solver dropped
         # them and a later distance edit opened the outline (tester SK9-03). One dimension drives both.
@@ -567,11 +641,12 @@ def make_offset(sketch, geos, distance, reverse=False, bidirectional=False, cap=
             made.append((d, parts, ids))
             n = len(parts)
             cons = []
+            one_circle = _on_one_circle(sketch, parts, closed)
             for k in range(n if closed and n > 1 else n - 1):
                 j = (k + 1) % n
                 a = (ids[k], _pos(parts[k][0], parts[k][2], True))
                 b = (ids[j], _pos(parts[j][0], parts[j][2], False))
-                cons.append(C("Tangent" if parts[k][3] else "Coincident", a[0], a[1], b[0], b[1]))
+                cons.append(C("Tangent" if parts[k][3] and k not in one_circle else "Coincident", a[0], a[1], b[0], b[1]))
             if cons:
                 sketch.addConstraint(cons)
             # SolidWorks' Offset relation: parallel lines, shared centres
@@ -580,22 +655,24 @@ def make_offset(sketch, geos, distance, reverse=False, bidirectional=False, cap=
             if batch:
                 _line_constraints(sketch, [_keep_direction(sketch, C, g, part[1]) for part, g in zip(parts, ids)])
             else:
+                free = None         # the freedom left as of the last solve: each attempt ends with one
                 for (p, base, _r, _t), g in zip(parts, ids):
                     if _kind(p) == "line":
-                        held = dimtools.attempt(sketch, _keep_direction(sketch, C, g, base))
+                        held = dimtools.attempt(sketch, _keep_direction(sketch, C, g, base), free)
                     else:
-                        held = dimtools.attempt(sketch, C("Coincident", g, 3, base, 3))
+                        held = dimtools.attempt(sketch, C("Coincident", g, 3, base, 3), free)
+                    free = sketch.DoF
                     if base < 0:        # offset from a model edge: SolidWorks' one Offset Entities relation
                         _name_relation(sketch, held)
             if not dimensions or (arc_caps and side_index == 1):
                 continue
             if batch:
                 dists = _line_constraints(sketch, [_distance(sketch, part[1], g, abs(d))
-                                                   for part, g in zip(parts, ids)])
+                                                   for part, g in zip(parts, ids)], True)
             else:
                 dists = []
-                for (p, base, _r, _t), g in sorted(zip(parts, ids), key=lambda x: _kind(x[0][0]) != "line"):
-                    dists.append(dimtools.attempt(sketch, _distance(sketch, base, g, abs(d))))
+                for (p, base, rev, _t), g in sorted(zip(parts, ids), key=lambda x: _kind(x[0][0]) != "line"):
+                    dists.append(dimtools.attempt(sketch, _distance(sketch, base, g, abs(d), 2 if rev else 1), sketch.DoF))
             if not closed:
                 for k, at_end in ((0, False), (n - 1, True)):
                     base, rev = items[k]
@@ -604,7 +681,13 @@ def make_offset(sketch, geos, distance, reverse=False, bidirectional=False, cap=
                     bp = bgeo.EndPoint if bpos == 2 else bgeo.StartPoint
                     opos = _pos(parts[k][0], parts[k][2], at_end)
                     op = sketch.getPoint(ids[k], opos)
-                    line = sketch.addGeometry(Part.LineSegment(bp, op), True)
+                    if hidden_ends():
+                        # SolidWorks shows only the offset entity (featcap-sk051c OF-1): the line holding
+                        # the end square is a hidden helper (not drawn, not picked, deleted with its owner)
+                        from .fwsketch import helpers as _helpers
+                        line = _helpers.add_helper(sketch, Part.LineSegment(bp, op), "offsetend", 3)
+                    else:
+                        line = sketch.addGeometry(Part.LineSegment(bp, op), True)
                     first = len(sketch.Constraints)
                     sketch.addConstraint([C("Coincident", line, 1, base, bpos), C("Coincident", line, 2, ids[k], opos)])
                     square = C("Perpendicular", line, base) if _kind(bgeo) == "line" else C("PointOnObject", base, 3, line)
@@ -657,6 +740,11 @@ def make_offset(sketch, geos, distance, reverse=False, bidirectional=False, cap=
                         if dimtools.attempt(sketch, C("Tangent", *c)) is not None:
                             continue
                     dimtools.attempt(sketch, C("Coincident", *c))
+            if arc_caps and dimensions and dim is not None and n > 2:
+                # the caps hold the first and the last piece of the second side, nothing the ones between
+                held = [dimtools.attempt(sketch, _distance(sketch, base, g, abs(d2), 2 if rev else 1))
+                        for (_p, base, rev, _t), g in list(zip(p2, i2))[1:-1]]
+                _follow(sketch, sketch.Constraints[dim].Name, [i for i in held if i is not None])
     if base_construction:
         for g in dict.fromkeys(g for items, _c, _s in plans for g, _r in items):
             if g >= 0 and not sketch.getConstruction(g):
@@ -665,12 +753,78 @@ def make_offset(sketch, geos, distance, reverse=False, bidirectional=False, cap=
     return new, shown
 
 
+# --------------------------------------------------------------------------- a new distance
+def _alike(one, two):
+    """Two curves in the same place, whichever way round."""
+    if _kind(one) != _kind(two):
+        return False
+    if _kind(one) == "circle":
+        return (one.Center - two.Center).Length < 1e-5 and abs(one.Radius - two.Radius) < 1e-5
+    middle = [g.value((g.FirstParameter + g.LastParameter) / 2) for g in (one, two)]
+    return (middle[0] - middle[1]).Length < 1e-5 and min(
+        (one.StartPoint - two.StartPoint).Length + (one.EndPoint - two.EndPoint).Length,
+        (one.StartPoint - two.EndPoint).Length + (one.EndPoint - two.StartPoint).Length) < 1e-5
+
+
+def moves_to(sketch, value, was, bases, drawn, piece):
+    """{(curve, point): new place} for an offset of the curves bases whose distance goes from was to value: exactly
+    where Offset Entities would draw it. drawn: the curves that can be pieces of it, piece: one that is (Bi-directional
+    draws a second offset on the other side, with a distance of its own). None when it isn't found as Offset
+    Entities drew it, {} when it is and there is no room for the new distance."""
+    geometry = _Geometry(sketch)
+    groups = chains(geometry, bases)
+    if len(groups) != 1:
+        return None
+    items, closed = groups[0]
+    try:
+        for way in (1, -1):
+            pieces = []
+            for new, _base, _rev, _tangent in offset_chain(geometry, items, closed, way * was):
+                found = [g for g in drawn if _alike(new, geometry[g])]
+                if len(found) != 1:
+                    break
+                pieces += found
+            if len(pieces) == len(items) and piece in pieces:
+                break
+        else:
+            return None
+        ends = [_point_at_start(geometry[items[0][0]], items[0][1]), _point_at_end(geometry[items[-1][0]], items[-1][1])]
+        both = [(way, pieces)]
+        if not closed and any(_kind(geometry[g]) == "arc" and abs(geometry[g].Radius - was) < 1e-5
+                              and any((geometry[g].Center - p).Length < 1e-5 for p in ends)
+                              for g in drawn if g not in pieces):
+            # round caps: the one distance is that of both sides
+            other = []
+            for new, _base, _rev, _tangent in offset_chain(geometry, items, closed, -way * was):
+                other += [g for g in drawn if _alike(new, geometry[g])]
+            if len(other) != len(items):
+                return None
+            both.append((-way, other))
+    except OffsetError:
+        return None
+    moves = {}
+    try:
+        for to, some in both:
+            for g, (new, _base, _rev, _tangent) in zip(some, offset_chain(geometry, items, closed, to * value)):
+                if _kind(new) == "circle":
+                    return None         # the centre stays: nothing for the solver to get wrong
+                ends = [new.StartPoint, new.EndPoint]
+                if _kind(new) == "line" and (new.EndPoint - new.StartPoint).dot(
+                        geometry[g].EndPoint - geometry[g].StartPoint) < 0:
+                    ends.reverse()
+                moves[(g, 1)], moves[(g, 2)] = ends     # an arc's centre stays
+        return moves
+    except OffsetError:
+        return {}
+
+
 # --------------------------------------------------------------------------- the page
 class OffsetPage(sketchtoolpm.ToolPage):
     TITLE = "Offset Entities"
     ICON = "SKETCH_OFFSET_ENTITIES"
     PIXMAP = "Sketcher_Offset"
     TRANSACTION = "Offset Entities"
+    LOOK_PICKED = LOOK_NEW = True
 
     def build(self):
         p = _params()
@@ -738,12 +892,19 @@ class OffsetPage(sketchtoolpm.ToolPage):
     def _picked_before(self):
         if not sketchtoolpm.alive(self):
             return
-        for sub in relationspm.picked_subs(self.sketch):
-            self.picked(sub)
         from . import convertentities
-        for obj, sub in convertentities._picks_before(self.sketch):
-            if sub.startswith(("Edge", "Face")):
-                self.picked_model(obj, sub)
+        filling, self._filling = self._filling, True        # one preview of all the picks, not one after each
+        try:
+            subs, model = relationspm.picked_subs(self.sketch), convertentities._picks_before(self.sketch)
+            for sub in subs:
+                self.picked(sub)
+            for obj, sub in model:
+                if sub.startswith(("Edge", "Face")):
+                    self.picked_model(obj, sub)
+        finally:
+            self._filling = filling
+        if self.entities or self.model_picks:
+            self.changed()
 
     def source_of(self, sub):
         """For the model picker: a click on the sketch's own geometry stays the sketch's."""
@@ -762,33 +923,41 @@ class OffsetPage(sketchtoolpm.ToolPage):
     def _model_geos(self):
         """External geometry for the model picks (in the open history step): their geo ids."""
         from . import convertentities
+        from .fwsketch import frames
         out = []
-        for obj, sub in self.model_picks:
-            for name in convertentities.expand(self.sketch, obj, sub, self.chain.isChecked()):
-                if not name.startswith("Edge"):
+        items = [(obj, name) for obj, sub in self.model_picks
+                 for name in convertentities.expand(self.sketch, obj, sub, self.chain.isChecked()) if name.startswith("Edge")]
+        try:        # another component's, while this part is edited in the assembly: through a reference, as Convert
+            from . import asmextref
+            items = asmextref.in_context_many(self.sketch, items) or items
+        except Exception as _fw_err:
+            _fw_log("offsetentities.py:in context", _fw_err)
+        for obj, name in items:
+            before = len(self.sketch.ExternalGeo)
+            try:
+                if obj.Document is not self.sketch.Document or convertentities.reads_off(self.sketch, obj):
+                    raise ValueError
+                self.sketch.addExternal(obj.Name, name)
+            except ValueError:
+                if convertentities.add_external_linked(self.sketch, obj, name) is not None:
+                    self.sketch.solve()
+                    for k in range(before, len(self.sketch.ExternalGeo)):
+                        if _kind(self.sketch.ExternalGeo[k]) is not None:
+                            out.append(-(k + 1))
                     continue
-                before = len(self.sketch.ExternalGeo)
+                # no binder: a construction copy to offset from
                 try:
-                    self.sketch.addExternal(obj.Name, name)
-                except ValueError:
-                    if convertentities.add_external_linked(self.sketch, obj, name) is not None:
-                        self.sketch.solve()
-                        for k in range(before, len(self.sketch.ExternalGeo)):
-                            if _kind(self.sketch.ExternalGeo[k]) is not None:
-                                out.append(-(k + 1))
-                        continue
-                    # no binder: a construction copy to offset from
-                    try:
-                        out += convertentities.add_plain(self.sketch, obj.Shape.getElement(name).Edges, True)
-                    except Exception as _fw_err:
-                        _fw_log("offsetentities.py:675", _fw_err)
-                    continue
-                except Exception:
-                    continue
-                self.sketch.solve()
-                for k in range(before, len(self.sketch.ExternalGeo)):
-                    if _kind(self.sketch.ExternalGeo[k]) is not None:
-                        out.append(-(k + 1))
+                    edge = frames.in_document(obj, obj.Shape.getElement(name))
+                    out += convertentities.add_plain(self.sketch, edge.Edges, True)
+                except Exception as _fw_err:
+                    _fw_log("offsetentities.py:675", _fw_err)
+                continue
+            except Exception:
+                continue
+            self.sketch.solve()
+            for k in range(before, len(self.sketch.ExternalGeo)):
+                if _kind(self.sketch.ExternalGeo[k]) is not None:
+                    out.append(-(k + 1))
         return out
 
     def _enable(self):
@@ -822,11 +991,21 @@ class OffsetPage(sketchtoolpm.ToolPage):
         if self._filling:
             return
         self._enable()
-        self.undo_work()
+        again = self._open
+        self.undo_work(refresh=False)
         self.made = []
+        if self._preview():
+            sketchtoolpm.settle(self.sketch, True)      # make_offset ends with a solve
+            bad = list(self.sketch.ConflictingConstraints) + list(self.sketch.RedundantConstraints)
+            self.show_note("The offset over-defines the sketch." if bad else "", bool(bad))
+        elif again:
+            sketchtoolpm._refresh(self.sketch)
+
+    def _preview(self):
+        """Makes the offset of what is picked; False when there is nothing to make or it can't be made."""
         if not self.entities and not self.model_picks:
             self.show_note("Select the sketch entities to offset.")
-            return
+            return False
         cap = self.cap_kind.checkedButton().text() if self.bidir.isChecked() and self.cap.isChecked() else None
         entities = list(self.entities)
         if self.model_picks:
@@ -842,12 +1021,12 @@ class OffsetPage(sketchtoolpm.ToolPage):
             if self.model_picks:
                 self.undo_work()
             self.show_note(str(error), True)
-            return
+            return False
         except Exception as error:
             if self.model_picks:
                 self.undo_work()
             self.show_note("Could not offset: %s" % error, True)
-            return
+            return False
         if not self.model_picks:
             self.begin()
         try:
@@ -858,12 +1037,12 @@ class OffsetPage(sketchtoolpm.ToolPage):
         except Exception as error:
             self.undo_work()
             self.show_note("Could not offset: %s" % error, True)
-            return
-        sketchtoolpm._refresh(self.sketch)
-        bad = list(self.sketch.ConflictingConstraints) + list(self.sketch.RedundantConstraints)
-        self.show_note("The offset over-defines the sketch." if bad else "", bool(bad))
+            return False
+        return True
 
     def finish(self):
+        if (self.entities or self.model_picks) and not self.made:
+            return False            # refused (too large a distance): the page stays open with the reason, nothing was made
         p = _params()
         p.SetFloat("Distance", self.distance.value())
         p.SetBool("AddDimensions", self.dims.isChecked())

@@ -9,7 +9,13 @@ ones joined to it by mates, up to the fixed components: those mates are all the 
 the drag, the other mates are switched off (Suppressed) and come back as they were once the drag
 has ended and FreeCAD has closed its undo step, so Undo and the saved file never see it.
 
-Only for assemblies with many mates, no flexible subassembly, and no undo step open."""
+Only for assemblies with many mates, no flexible subassembly, and no undo step open.
+
+The other way round for a flexible subassembly inside a flexible one: FreeCAD's drag leaves its mates out, and the
+dragged component went through its neighbours. They are the assembly's own (asmcore.nested_mates) for the drag. FreeCAD
+looks for them before it opens its Undo step, and writes to the one it drags by in it: taking that one out afterwards
+was a step of its own ("Delete"). So its step is taken back when the button comes up (let_go), and the move is written
+in a step of ours once they are gone."""
 
 _FW_SEEN = set()
 
@@ -30,7 +36,7 @@ from . import asmcore as ac
 
 MIN_MATES = 30      # below this a whole solve is quick: the drag stays as FreeCAD does it
 MIN_OFF = 10        # fewer mates to leave out than this: not worth it
-STATE = {"doc": None, "off": [], "active": False, "frozen": []}
+STATE = {"doc": None, "off": [], "active": False, "frozen": [], "inner": None, "wrote": None}
 THAW_MS = 400       # after the mates are back: FreeCAD's tree re-reads their state, then it paints
 STATS = {"drags": 0, "left_out": 0}
 
@@ -100,8 +106,60 @@ class _Guard:
 
     def slotDeletedDocument(self, doc):
         if STATE["active"] and doc.Name == STATE["doc"]:
-            STATE.update(doc=None, off=[], active=False)
+            STATE.update(doc=None, off=[], active=False, inner=None)
             _thaw_trees()
+
+
+class _Wrote:
+    """What a drag writes in its Undo step."""
+    def __init__(self, doc):
+        self.name, self.props, self.values = doc.Name, {}, []
+
+    def slotChangedObject(self, obj, prop):
+        if obj.Document.Name == self.name and obj.Document.HasPendingTransaction:
+            self.props[(obj.Name, prop)] = True
+
+
+def _inner_begin(asm):
+    doc = asm.Document
+    wrote = _Wrote(doc)
+    STATE.update(doc=doc.Name, off=[], active=True, topo=None, inner=ac.nested_mates(asm).__enter__(), wrote=wrote)
+    App.addDocumentObserver(wrote)
+
+
+def let_go():
+    """The button comes up, FreeCAD has not ended its drag yet."""
+    inner, wrote = STATE["inner"], STATE["wrote"]
+    doc = App.listDocuments().get(STATE["doc"] or "")
+    if inner is None or doc is None or not doc.HasPendingTransaction:
+        return
+    ours = {j.Name for j in inner.joints}
+    after = [(doc.getObject(name), prop) for name, prop in wrote.props if name not in ours]
+    after = [(o, prop, _copy(getattr(o, prop, None))) for o, prop in after if o is not None]
+    doc.abortTransaction()
+    wrote.values = [(o, prop, v) for o, prop, v in after if getattr(o, prop, None) != v]
+
+
+def _copy(value):
+    return App.Placement(value) if isinstance(value, App.Placement) else value
+
+
+def _inner_end(doc):
+    inner, wrote = STATE["inner"], STATE["wrote"]
+    STATE.update(inner=None, wrote=None)
+    if inner is None:
+        return
+    App.removeDocumentObserver(wrote)
+    inner.__exit__()
+    if not wrote.values:
+        return
+    doc.openTransaction("Move part")
+    for obj, prop, value in wrote.values:
+        try:
+            setattr(obj, prop, value)
+        except Exception as error:
+            App.Console.PrintLog("FreeCAD: after the drag, %s of %s: %s\n" % (prop, obj.Label, error))
+    doc.commitTransaction()
 
 
 _guard = []
@@ -120,6 +178,9 @@ def begin(asm, comp):
         doc = asm.Document
         if getattr(doc, "HasPendingTransaction", False):
             return False    # an undo step is open (a PropertyManager): nothing changed under it
+        if ac._nested_flexible(asm):
+            _inner_begin(asm)
+            return True
         if len(ac.mates(asm)) < MIN_MATES:
             return False
         got = island(asm, comp)
@@ -154,7 +215,7 @@ def end(now=False, tries=40):
         return
     doc = App.listDocuments().get(STATE["doc"] or "")
     if doc is None:
-        STATE.update(doc=None, off=[], active=False)
+        STATE.update(doc=None, off=[], active=False, inner=None)
         from . import asmgen
         del asmgen.OVERLAY_HOLD[:]
         _thaw_trees()
@@ -163,6 +224,7 @@ def end(now=False, tries=40):
         QtCore.QTimer.singleShot(50, lambda: end(tries=tries - 1))
         return
     names, STATE["off"] = STATE["off"], []
+    _inner_end(doc)
     STATE.update(doc=None, active=False)
     from . import asmgen
     same = asmgen.topo(doc) == STATE.get("topo_off")     # nothing else changed during the drag

@@ -27,6 +27,7 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
 from . import drawings as D
+from . import symbolbox
 
 BANK = "FlagNoteBank"
 FLAG = "FlagNote"
@@ -79,8 +80,7 @@ def _flag(shape, number, cx, cy, size, colour="#000"):
 
 
 def _wrap(body, R):
-    return ('<svg xmlns="http://www.w3.org/2000/svg" width="%gmm" height="%gmm" viewBox="%g %g %g %g">%s</svg>'
-            % (2 * R, 2 * R, -R, -R, 2 * R, 2 * R, body))
+    return symbolbox.square(body, R)
 
 
 # --------------------------------------------------------------------------- the bank
@@ -263,11 +263,11 @@ def sync(doc):
     """The banks and their flags drawn again (numbers follow the banks' order)."""
     for b in banks(doc):
         svg = bank_svg(b)
-        if b.Symbol != svg:
+        if symbolbox.whole(b.Symbol) != svg:
             b.Symbol = svg
     for f in flags(doc):
         svg = flag_svg(f)
-        if f.Symbol != svg:
+        if symbolbox.whole(f.Symbol) != svg:
             f.Symbol = svg
     doc.recompute()
 
@@ -394,7 +394,7 @@ class FlagNotePanel(D._Panel):
             return True
         try:
             from . import drawviews as DV
-            on_view = DV.view_at(self.page, p, margin=0.0)
+            on_view = DV.any_view_at(self.page, p, margin=0.0)
         except Exception:
             on_view = None
         if on_view is not None and self.tip is None:

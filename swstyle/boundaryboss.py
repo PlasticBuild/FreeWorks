@@ -21,14 +21,20 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import copy
+
 import FreeCAD as App
 import FreeCADGui as Gui
 import Part
 from PySide import QtWidgets
 
+from . import bodynames
 from . import boundarysurface as bs
 from . import naming
+from . import offsetjoin
 from . import simplefeature as sf
+from . import surejoin
+from .facemerge import tidy
 
 V = App.Vector
 KINDS = {
@@ -50,9 +56,9 @@ def _profile(curve):
     return wire
 
 
-def _piece(wire, a, b):
+def _piece(wire, a, b, whole=None):
     """The open piece of closed wire from fraction a to fraction b (going on past the end when
-    b < a), as a Curve."""
+    b < a), as a Curve. whole: the profile's own Curve, whose Tangent Type the piece takes."""
     n = 240
     points = wire.discretize(Number=n + 1)[:-1]
     lengths = [0.0]
@@ -72,7 +78,15 @@ def _piece(wire, a, b):
     pts = [at(a + span * k / (count - 1.0)) for k in range(count)]
     spline = Part.BSplineCurve()
     spline.interpolate(pts)
-    return bs.Curve(Part.Wire([spline.toShape()]))
+    return _like(bs.Curve(Part.Wire([spline.toShape()])), whole)
+
+
+def _like(curve, whole):
+    """curve under whole's name and with its Tangent Type (its own copy: each piece of a profile settles
+    for itself which side a draft leans to)."""
+    if whole is not None:
+        curve.name, curve.pick, curve.hold = whole.name, whole.pick, copy.copy(whole.hold)
+    return curve
 
 
 def _fraction(wire, point):
@@ -136,6 +150,8 @@ def solid(first, second, obj=None):
         return loft if loft.Volume > 0 else loft.reversed()
     if len(second) < 2:
         raise RuntimeError("Pick at least two guide curves for Direction 2, or none")
+    bs.hold(obj, "Direction1", first)
+    bs.hold(obj, "Direction2", second)
     # the guides in order round the first profile, and where each crosses each profile
     def row(c, wire):
         out = []
@@ -167,10 +183,11 @@ def solid(first, second, obj=None):
     faces = []
     for k in range(len(order)):
         j0, j1 = order[k], order[(k + 1) % len(order)]
-        pieces = [_piece(wire, fr[j0], fr[j1]) for wire, fr in zip(wires, crossings)]
-        guides = [bs.Curve(second[j0].source, second[j0].name), bs.Curve(second[j1].source, second[j1].name)]
+        pieces = [_piece(wire, fr[j0], fr[j1], c) for wire, fr, c in zip(wires, crossings, first)]
+        guides = [_like(bs.Curve(second[j].source), second[j]) for j in (j0, j1)]
         span = max((fr[j1] - fr[j0]) % 1.0 for fr in crossings)
-        faces.extend(bs.net(pieces, guides, grid=max(bs.GRID, int(bs.GRID * 4 * span) | 1)).Faces)
+        faces.extend(bs.net(pieces, guides, grid=max(bs.GRID, int(bs.GRID * 4 * span) | 1),
+                            influence1=str(getattr(obj, "Direction1Influence", "Global"))).Faces)
     # the sides, then the end profiles closed with flat faces on the sides' own edges
     for tolerance in SEW:
         sides = _sew(faces, tolerance)
@@ -215,6 +232,10 @@ def ensure_thin(obj):
                 obj.ThinType = "One-Direction"
 
 
+def _wall_asked(obj):
+    return [str(getattr(obj, name, None)) for name, _kind, _tip in THIN]
+
+
 def end_caps(tool, first):
     """The tool's flat faces that close its first and last Direction 1 profiles."""
     ends = [first[0].source, first[-1].source]
@@ -232,8 +253,58 @@ def end_caps(tool, first):
     return out
 
 
-def thin(tool, first, obj):
-    """SolidWorks' Thin Feature: the solid hollowed to a wall, its end faces left open."""
+_SHELLED = {}       # the wall by the measures of its solid -> what the Shell made of it: a preview, OK and a rebuild wait once
+SHELL_SECONDS, LOOSE_SECONDS = 20, 6     # for a wrong wall or none, and for a right one that only has a loose edge or the like
+
+
+def _no_wall(out, tool, caps, t, outward):
+    """Also when the solid came back as full as it was: wrong_shell looks for the walls, not for what is left between them."""
+    from . import multishell
+    return not out.Solids or abs(out.Volume - tool.Volume) < 1e-6 * tool.Volume or multishell.wrong_shell(out, tool, caps, t, outward)
+
+
+def _shelled(tool, caps, t, outward, seconds):
+    """The wall as the Shell makes it, in another FreeCAD that is ended when its time is up, or None."""
+    from . import aside, shelltrial
+    key = aside._key(tool, "wall", (t, outward))
+    if key in _SHELLED or not shelltrial.limit():
+        return _SHELLED.get(key)
+    new = None
+    try:
+        asked = shelltrial.job(tool, caps, t, [], outward, True)
+        asked["hand"], asked["limit"] = True, min(seconds, asked["limit"])
+        new = shelltrial.now(asked).get("shape")
+        if new is not None and (not new.isValid() or _no_wall(new, tool, caps, t, outward)):
+            new = None
+    except Exception as error:
+        _fw_log("boundaryboss.py:wall", error)
+    while len(_SHELLED) >= 20:
+        _SHELLED.pop(next(iter(_SHELLED)))
+    _SHELLED[key] = new
+    return new
+
+
+def _wall(tool, caps, t, outward, sure):
+    """(the wall, it is a wrong one). About one lofted solid in ten comes back as full as it was, or never. sure: what FreeCAD makes
+    wrong or not at all is made the way the Shell makes it, or refused."""
+    why = None
+    try:
+        out = offsetjoin.hollowed(tool, caps, t if outward else -t, 1e-3, False, False, 0, 2)      # join 2: sharp corners stay sharp
+        wrong = _no_wall(out, tool, caps, t, outward)
+    except Exception as error:
+        out, wrong, why = None, True, error
+    if not wrong and out.isValid() or out is not None and not sure:
+        return out, wrong or not out.isValid()
+    new = _shelled(tool, caps, t, outward, SHELL_SECONDS if wrong else LOOSE_SECONDS)
+    if new is not None:
+        return new, False
+    if not wrong:
+        return out, False       # a loose edge or the like, and no better way
+    raise why or RuntimeError("Thin Feature: the wall could not be made at this thickness. Try another thickness or the other side")
+
+
+def thin(tool, first, obj, sure=True):
+    """SolidWorks' Thin Feature: the solid hollowed to a wall, its end faces left open. With sure off: (the wall, it is wrong)."""
     t = float(obj.ThinThickness)
     if t <= 0:
         raise RuntimeError("Thin Feature needs a thickness")
@@ -243,19 +314,19 @@ def thin(tool, first, obj):
     kind = str(getattr(obj, "ThinType", "One-Direction"))
     if kind == "One-Direction":
         # outward, as Extrude, Loft and Sweep thin walls; Reverse Direction takes it inside
-        wall = tool.makeThickness(caps, -t if obj.ThinReverse else t, 1e-3, False, False, 0, 2)
+        wall, wrong = _wall(tool, caps, t, not obj.ThinReverse, sure)
     else:
         # Mid-Plane: half the thickness each side of the boundary; Two-Direction: Thickness outward
         # (inward with Reverse), Thickness 2 the other way, as Extrude, Loft and Sweep
         t_out, t_in = (t / 2.0, t / 2.0) if kind == "Mid-Plane" else (t, float(getattr(obj, "ThinThickness2", t)))
         if kind != "Mid-Plane" and obj.ThinReverse:
             t_in, t_out = t_out, t_in
-        sides = [tool.makeThickness(caps, -t_in, 1e-3, False, False, 0, 2),     # join 2: sharp corners stay sharp
-                 tool.makeThickness(caps, t_out, 1e-3, False, False, 0, 2)]
-        wall = sides[0].fuse(sides[1]).removeSplitter()
+        sides = [_wall(tool, caps, t_in, False, sure), _wall(tool, caps, t_out, True, sure)]
+        wall, wrong = sides[0][0].fuse(sides[1][0]).removeSplitter(), sides[0][1] or sides[1][1]
     if not wall.Solids:
         raise RuntimeError("Thin Feature: the wall could not be made at this thickness")
-    return wall.Solids[0] if len(wall.Solids) == 1 else Part.makeCompound(wall.Solids)
+    wall = wall.Solids[0] if len(wall.Solids) == 1 else Part.makeCompound(wall.Solids)
+    return wall if sure else (wall, wrong)
 
 
 class Feature:
@@ -277,26 +348,36 @@ class Feature:
             return
         tool = solid(first, second, obj)
         ensure_thin(obj)
+        full, wrong = tool, False
         if obj.Thin:
-            tool = thin(tool, first, obj)
-        if obj.SWStyleKind == "BoundaryCut":
-            if base.isNull():
-                raise RuntimeError("Boundary Cut needs a part to cut")
-            result = base.cut(tool)
-        else:
-            result = tool if base.isNull() else base.fuse(tool)
-        if getattr(obj, "MergeTangentFaces", True):
-            try:
-                result = result.removeSplitter()
-            except Exception as _fw_err:
-                _fw_log("boundaryboss.py:283", _fw_err)
+            tool, wrong = thin(full, first, obj, sure=False)
+        result = self._result(obj, base, tool)
+        saved = getattr(self, "_opened", None) == _wall_asked(obj) and not obj.Shape.isNull()
+        if wrong and not (saved and abs(obj.Shape.Volume - result.Volume) <= 1e-6 * abs(result.Volume)):
+            tool = thin(full, first, obj)       # (one saved like this by an older version stays as it is until it changes)
+            result = self._result(obj, base, tool)
         solids = result.Solids
         if not solids:
             raise RuntimeError("Nothing is left of the part")
-        sf.store(obj, solids[0] if len(solids) == 1 else Part.makeCompound(solids), tool)
+        sf.store(obj, solids[0] if len(solids) == 1 else bodynames.compound(solids), tool)
+
+    def _result(self, obj, base, tool):
+        if obj.SWStyleKind == "BoundaryCut":
+            if base.isNull():
+                raise RuntimeError("Boundary Cut needs a part to cut")
+            result = surejoin.cut(base, tool, 0.0)
+        else:
+            result = tool if base.isNull() else surejoin.join(base, tool, 0.0)
+        if getattr(obj, "MergeTangentFaces", True):
+            try:
+                result = tidy(result)
+            except Exception as _fw_err:
+                _fw_log("boundaryboss.py:283", _fw_err)
+        return result
 
     def onDocumentRestored(self, obj):
         obj.Proxy = self
+        self._opened = _wall_asked(obj)
 
     def dumps(self):
         return None
@@ -479,6 +560,8 @@ def make(kind, doc=None, first=(), second=(), edit=True):
     if kind == "BoundaryCut" and body.Tip is None:
         App.Console.PrintWarning("FreeCAD: Boundary Cut needs a part to cut\n")
         return None
+    from . import asmincontext
+    doc = asmincontext.begin(doc)       # the part's own file while it is edited in an assembly
     command, menu, label, icon, typ, pixmap = KINDS[kind]
     doc.openTransaction(menu)
     obj = body.newObject(typ, kind)
@@ -494,7 +577,7 @@ def make(kind, doc=None, first=(), second=(), edit=True):
     doc.recompute()
     if edit and App.GuiUp:
         Gui.Selection.clearSelection()
-        Gui.ActiveDocument.setEdit(obj.Name)
+        asmincontext.open_page(obj)
     else:
         doc.commitTransaction()
     return obj
@@ -512,11 +595,13 @@ class Command:
 
     def IsActive(self):
         doc = App.ActiveDocument
-        return doc is not None and not Gui.Control.activeDialog() and \
-            any(o.TypeId == "PartDesign::Body" for o in doc.Objects)
+        from . import asmincontext, sketchstart
+        return not Gui.Control.activeDialog() and (asmincontext.has_part(doc) or sketchstart.import_waits(doc))
 
     def Activated(self):
-        make(self.kind, first=bs._preselected())
+        from . import sketchstart
+        if not sketchstart.take_imported(KINDS[self.kind][0]):
+            make(self.kind, first=bs._preselected())
 
 
 def register():

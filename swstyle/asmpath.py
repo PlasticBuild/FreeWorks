@@ -324,7 +324,8 @@ def _place(joint, fixed):
     if v["pitch"] == "Follow Path":
         rot = pl.Rotation
         a = rot.multVec(_AXIS[v["pitch_axis"]] * (-1 if v["pitch_flip"] else 1))
-        r1 = App.Rotation(a, t)
+        from . import leastturn
+        r1 = leastturn.onto(a, t)
         rot = r1.multiply(rot)
         if v["roll"] in ("Up Vector", "Along Path") and v["roll_axis"] != v["pitch_axis"]:
             u = _roll_up(joint, v, path, q, t)
@@ -337,7 +338,7 @@ def _place(joint, fixed):
                 if b.dot(u) < -1 + 1e-12:
                     r2 = App.Rotation(t, 180)
                 else:
-                    r2 = App.Rotation(b, u)
+                    r2 = leastturn.onto(b, u)
                 rot = r2.multiply(rot)
         turn = App.Placement(V(), rot.multiply(pl.Rotation.inverted()), q)
         pl = turn.multiply(pl)

@@ -76,18 +76,18 @@ def _solid_feature(obj):
         return False
 
 
-def feature_faces(obj):
+def feature_faces(obj, current=None):
     """The faces of the shown model that a solid feature made (SolidWorks' Dynamic Highlight of a
     feature's tree row): the feature's faces that its base did not have, as they are in the body's
-    current shape. Body-local shapes."""
+    current shape, or in that of the feature current. Body-local shapes."""
     body = obj.getParentGeoFeatureGroup()
-    tip = getattr(body, "Shape", None)
+    tip = getattr(current or body, "Shape", None)
     if (tip is None or tip.isNull() or tip.countElement("Face") > MAX_FACES
             or obj.Shape.countElement("Face") > MAX_FACES):
         return []
     # Reuse the tree click's provenance for mapped native solids. Avoid
     # comparing each face against all of its predecessors on every hover.
-    current = body.Tip
+    current = current or body.Tip
     if (obj.TypeId in ("PartDesign::Fillet", "PartDesign::Chamfer", "PartDesign::Pocket",
                        "PartDesign::Hole", "PartDesign::Pad") and current is not None
             and hasattr(current, "getElementHistory")):

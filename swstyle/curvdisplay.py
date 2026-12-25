@@ -20,7 +20,7 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
-from . import paths
+from . import ownframe, paths
 
 MESH_COLOUR = (0.2, 0.2, 0.2)
 COMB_COLOUR = (0.85, 0.1, 0.85)
@@ -28,6 +28,12 @@ COMB_COLOUR = (0.85, 0.1, 0.85)
 
 def _p():
     return paths.params()
+
+
+def shown(obj):
+    """obj's shape where the 3D view shows it: obj's own is in its body's coordinates."""
+    where = ownframe.holder(obj)
+    return ownframe.moved(obj.Shape, None if where.isIdentity(ownframe.NEAR) else where)
 
 
 def mesh_lines(shape, density=5):

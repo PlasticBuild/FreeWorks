@@ -22,6 +22,8 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import ast
+
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
@@ -62,7 +64,8 @@ def _text(sheet, cell):
         return ""
     if isinstance(v, float) and abs(v - round(v)) < 1e-9:
         v = int(round(v))
-    return str(getattr(v, "UserString", v))
+    from . import drawunits
+    return drawunits.shown(v, sheet.Document)
 
 
 def parameters(model):
@@ -117,7 +120,8 @@ def _number(text):
 
 def _dim_value(dim):
     try:
-        return float(dim.getRawValue())
+        from . import breakkeep
+        return float(breakkeep.measured(dim))
     except Exception:
         return None
 
@@ -164,6 +168,8 @@ def _dims_of(t):
 def show_letter(dim, text):
     """The dimension shows its letter in place of its value (the value is kept to put back)."""
     if not hasattr(dim, "SWFamilyFormat"):
+        from . import breakkeep
+        breakkeep.release(dim)
         dim.addProperty("App::PropertyString", "SWFamilyFormat", "FreeCAD", "the format before the family letter")
         dim.SWFamilyFormat = "%d|%s" % (int(bool(getattr(dim, "Arbitrary", False))), dim.FormatSpec)
     dim.Arbitrary = True               # TechDraw shows FormatSpec as the text, not the value
@@ -211,20 +217,83 @@ def make_family_table(page, view, params=None, configs=None, dims=None, as_lette
         for p, d in dims.items():
             if p in letters:
                 show_letter(d, letters[p])
+    _made_from(t, rs, params)
     return t
 
 
-def refresh(t):
-    """Update Table / the design table changed: the rows again, the letters kept."""
+def _made_from(t, rs, params):
+    """The rows as the model gave them and their parameters, kept with the table: follow() tells by them that the model gives
+    others now."""
+    if "SWFamilyMade" not in t.PropertiesList:
+        t.addProperty("App::PropertyString", "SWFamilyMade", "FreeCAD", "the model's rows the table was made from")
+        t.setPropertyStatus("SWFamilyMade", ["Hidden"])
+    if t.SWFamilyMade != repr((rs, list(params))):
+        t.SWFamilyMade = repr((rs, list(params)))
+
+
+def _rows_now(t):
+    """(the rows that the model gives now, {parameter: letter}, the parameters), None when it is not open or has no design table any more."""
+    from . import drawmodeldocs
     view = t.Document.getObject(getattr(t, "SWBomView", "") or "")
-    model = model_of(view)
-    if model is None:
-        return False
-    allp = [p for p, _c in parameters(model)]
+    model = model_of(view) if view is not None and not drawmodeldocs.lost(view) else None
+    allp = [p for p, _c in parameters(model)] if model is not None else []
     params = [p for p in t.SWFamilyParams if p in allp]
+    if not params:
+        return None
     letters = {p: letter(i) for i, p in enumerate(params)} if t.SWFamilyLetters else {}
-    rs = rows(model, params, list(t.SWFamilyConfigs) or None, letters, t.SWFamilyNames)
-    if rs != DT.rows_of(t):
+    return rows(model, params, list(t.SWFamilyConfigs) or None, letters, t.SWFamilyNames), letters, params
+
+
+_TOLD = set()       # older tables that were found to differ from their model
+
+
+def follow(t):
+    """After a rebuild: the table is made again when its model's design table has changed since. A text that someone wrote into
+    a cell stays until then. True when it changed."""
+    found = _rows_now(t)
+    made = getattr(t, "SWFamilyMade", "")
+    if found is None or made == repr((found[0], found[2])):
+        return False
+    if made:
+        return refresh(t)
+    if DT.as_shown(t, found[0]) == DT.rows_of(t):       # of an older FreeWorks, up to date: kept in mind when it changes
+        _SEEN_OLD[t.Document.Name, t.Name] = repr(found[0])
+        return False
+    if _SEEN_OLD.get((t.Document.Name, t.Name)):
+        return refresh(t)
+    if (t.Document.Name, t.Name) not in _TOLD:          # old values or a text of the user's: that can't be told
+        _TOLD.add((t.Document.Name, t.Name))
+        App.Console.PrintWarning("FreeCAD: %s differs from the design table of its model. Right-click it > Update Table to list "
+                                 "the model's values.\n" % t.Label)
+    return False
+
+
+_SEEN_OLD = {}
+
+
+def forget(name):
+    """The document is closed: a later one of the same name starts clean."""
+    for key in [k for k in _SEEN_OLD if k[0] == name]:
+        del _SEEN_OLD[key]
+    _TOLD.difference_update([k for k in _TOLD if k[0] == name])
+
+
+def refresh(t):
+    """Update Table / the design table changed: the rows again. A dimension keeps the letter of its column."""
+    found = _rows_now(t)
+    if found is None:
+        return False
+    rs, letters, params = found
+    if letters:
+        made = getattr(t, "SWFamilyMade", "")
+        before = ast.literal_eval(made)[1] if made else list(t.SWFamilyParams)
+        for p, d in _dims_of(t).items():                # a column went or came: the ones after it have other letters now
+            old = letter(before.index(p)) if p in before else None
+            if old == letters.get(p) or old and not (hasattr(d, "SWFamilyFormat") and d.FormatSpec == old):
+                continue                                # (or the user has given it another text)
+            show_letter(d, letters[p]) if p in letters else show_value(d)
+    _made_from(t, rs, params)
+    if DT.as_shown(t, rs) != DT.rows_of(t):
         DT.set_rows(t, rs)
         return True
     return False

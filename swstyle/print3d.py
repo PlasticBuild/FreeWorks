@@ -94,9 +94,8 @@ def object_shape(obj):
 
 
 def mesh_of(shape, deviation, angle_deg):
-    import MeshPart
-    return MeshPart.meshFromShape(Shape=shape, LinearDeflection=deviation, AngularDeflection=math.radians(angle_deg),
-                                  Relative=False)
+    from . import meshsafe
+    return meshsafe.mesh(shape, deviation, math.radians(angle_deg))
 
 
 def triangles(mesh):
@@ -598,6 +597,8 @@ class Print3DPanel:
     def __init__(self, objects=None):
         self.objects = list(objects if objects is not None else targets())
         self.doc = self.objects[0].Document if self.objects else App.ActiveDocument
+        from . import exportguard
+        exportguard.fresh(self.objects)
         self.shapes = []
         for o in self.objects:
             try:
@@ -1220,6 +1221,8 @@ class Print3DPanel:
         if not rows:
             self._said("Nothing to send: open or select a body or solid.", True)
             return
+        if self._failed_feature():
+            return
         why = slicer_missing(key)
         if why:
             # never a silent button: say why, offer the download (Slicer Updates), keep the PM open
@@ -1270,6 +1273,14 @@ class Print3DPanel:
         except Exception as error:
             _fw_log("send status", error)
 
+    def _failed_feature(self):
+        """True, with the reason in the panel, when a feature of the model did not rebuild."""
+        from . import exportguard
+        why = exportguard.reason(self.objects, rebuild=False)
+        if why:
+            self._said(why, True)
+        return bool(why)
+
     def _said(self, text, error=False):
         self.save_label.setText(text)
         self.save_label.setStyleSheet("color: #c00000" if error else "")
@@ -1278,6 +1289,8 @@ class Print3DPanel:
         rows = self.print_rows()
         if not rows:
             self.save_label.setText("Nothing to save: open or select a body or solid.")
+            return
+        if self._failed_feature():
             return
         doc = self.doc
         folder = os.path.dirname(doc.FileName) if doc is not None and doc.FileName else os.path.expanduser("~")
@@ -1387,6 +1400,8 @@ def save_file(rows, path, deviation=None, angle=None):
     dev = deviation if deviation is not None else dev
     ang = angle if angle is not None else ang
     rows = [(r[0], r[1], r[2] if len(r) > 2 else None) for r in rows]
+    if not rows:
+        return False, "Nothing to save: open or select a body or solid."
     try:
         if path.lower().endswith(".stl"):
             mesh = Mesh.Mesh()

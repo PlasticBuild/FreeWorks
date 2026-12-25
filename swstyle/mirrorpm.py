@@ -39,7 +39,7 @@ try:
 except Exception:       # headless
     coin = None
 
-from . import pmboxes, refplane
+from . import pmboxes, refplane, smcopies, solidbody
 from . import simplefeature as sf
 
 
@@ -70,8 +70,9 @@ def is_datum_plane(obj):
 
 
 def features_of(body):
-    """The body's solid features, in order."""
-    return [o for o in body.Group if o.isDerivedFrom("PartDesign::Feature") and hasattr(o, "AddSubShape")]
+    """The body's features that can be copied, in order: bosses and cuts, and the sheet metal ones."""
+    return [o for o in body.Group if o.isDerivedFrom("PartDesign::Feature")
+            and (hasattr(o, "AddSubShape") or smcopies.copied(o))]
 
 
 def _hole_group(obj):
@@ -97,17 +98,97 @@ def originals(features):
         for o in (list(getattr(f, "Holes", []) or []) if _hole_group(f) else [f]):
             if o not in out:
                 out.append(o)
-    return out
-
-
-PATTERN_TYPES = ("PartDesign::LinearPattern", "PartDesign::PolarPattern", "PartDesign::MultiTransform",
-                 "PartDesign::Scaled")
+    from . import patterns
+    return patterns.with_options(out)
 
 
 def is_pattern(obj, body):
-    """A FreeCAD pattern in the body: SolidWorks mirrors a pattern as a feature (FreeCAD's own
-    Mirrored cannot take one, so FreeWorks' Mirror copies its instances)."""
-    return obj is not None and obj.TypeId in PATTERN_TYPES and obj in body.Group
+    """A pattern or mirror in the body, FreeCAD's or FreeWorks' own: SolidWorks mirrors and patterns one as a
+    feature (FreeCAD's own cannot, so FreeWorks' Mirror and patterns copy all of it)."""
+    from . import patterns
+    return obj is not None and patterns.is_copier(obj) and obj in body.Group
+
+
+def picked_feature(body, obj, sub, own=None):
+    """The feature a pick in Features to Mirror / Pattern stands for: a feature picked in the tree, else the one
+    that made the face, a pattern or mirror for a face of its copies. None for own, the page's feature, and for
+    what comes after it (said in the status bar)."""
+    feature = None
+    if not sub:
+        feature = obj if is_feature(obj, body) or is_pattern(obj, body) else None
+    elif sub.startswith("Face"):
+        feature = copier_of_face(body, obj, sub) or feature_of_face(body, obj, sub)
+        if feature is own and own is not None:
+            copy_only()
+    if feature is None:
+        _say_why(body, obj, sub)
+    if feature is None or feature is own:
+        return None
+    group = list(body.Group)
+    if own in group and feature in group and group.index(feature) > group.index(own):
+        try:
+            Gui.getMainWindow().statusBar().showMessage(
+                "%s comes after %s. Select something before it." % (feature.Label, own.Label), 4000)
+        except Exception as _fw_err:
+            _fw_log("mirrorpm.py:later pick", _fw_err)
+        return None
+    return feature
+
+
+def _say_why(body, obj, sub):
+    """In the status bar: why a sheet metal feature is not taken, a jog or the Base Flange."""
+    try:
+        if sub:
+            from . import contextbar
+            obj = contextbar.owner_feature(body.Tip if obj is body else obj, sub)
+        if obj in body.Group:
+            smcopies.refused(obj)
+    except Exception as _fw_err:
+        _fw_log("mirrorpm.py:say why", _fw_err)
+
+
+def _touches(shape, points):
+    """Whether one of the points is on a face of shape."""
+    import Part
+    probes = [(p, Part.Vertex(p)) for p in points]
+    for face in shape.Faces:
+        box = face.BoundBox
+        box.enlarge(1e-4)
+        if any(box.isInside(p) and face.distToShape(probe)[0] < 1e-4 for p, probe in probes):
+            return True
+    return False
+
+
+def _face_under(feature, points):
+    """(feature, its face that most of the points are on), or None."""
+    import Part
+    best = (0, None)
+    for i, face in enumerate(feature.Shape.Faces):
+        box = face.BoundBox
+        box.enlarge(1e-4)
+        on = sum(1 for p in points if box.isInside(p) and face.distToShape(Part.Vertex(p))[0] < 1e-4)
+        best = max(best, (on, -i), key=lambda k: k[0])
+    return (feature, "Face%d" % (1 - best[1])) if best[0] else None
+
+
+def copier_of_face(body, obj, sub):
+    """The pattern or mirror whose copy a face belongs to, or None: a face of the seed, or of no pattern. The
+    names of a copy's faces lead back to the seed, so this goes by the place: the last feature without it."""
+    from . import contextbar
+    try:
+        if obj is body:
+            obj = body.Tip
+        points = contextbar._samples(obj.Shape.getElement(sub))
+        at, seen = obj, set()
+        while points and at is not None and at.Name not in seen and at in body.Group:
+            seen.add(at.Name)
+            base = getattr(at, "BaseFeature", None)
+            if base is None or base.Shape.isNull() or not _touches(base.Shape, points):
+                return at if is_pattern(at, body) else None
+            at = base
+    except Exception as _fw_err:
+        _fw_log("mirrorpm.py:copier_of_face", _fw_err)
+    return None
 
 
 def feature_of_face(body, obj, sub):
@@ -117,7 +198,7 @@ def feature_of_face(body, obj, sub):
         from . import contextbar
         owner = contextbar.owner_feature(obj, sub)
         if owner is not None and owner in features_of(body) and owner.TypeId != "PartDesign::Mirrored":
-            return owner
+            return smcopies.cut_of(owner) if smcopies.is_option(owner) else owner
     except Exception as _fw_err:
         _fw_log("mirrorpm.py:94", _fw_err)
     return _maker_by_tool(body, obj, sub)
@@ -139,7 +220,7 @@ def _maker_by_tool(body, obj, sub):
     upto = feats.index(obj) + 1 if obj in feats else len(feats)
     best = None
     for f in feats[:upto]:
-        if f.TypeId == "PartDesign::Mirrored":
+        if f.TypeId == "PartDesign::Mirrored" or not hasattr(f, "AddSubShape"):
             continue
         tool = f.AddSubShape
         if tool is None or tool.isNull() or not tool.Faces:
@@ -174,6 +255,58 @@ def own_face(body, obj, sub):
         except Exception:
             continue
     return obj, sub
+
+
+def element_before(feature, body, obj, sub):
+    """A pick on what an open pattern or mirror page shows, as the same element of the part before the
+    feature. The preview is the feature itself, so a second face, a vertex or a body clicked on it named the
+    feature as its own input: a loop, and FreeCAD crashed on the next rebuild. None: only the copies have it."""
+    if feature is None or not sub or obj is None:
+        return obj, sub
+    if obj is body and body.Tip is not None:
+        obj = body.Tip
+    try:
+        if obj is not feature and feature not in obj.OutListRecursive:
+            return obj, sub
+        before = feature.BaseFeature
+    except Exception as _fw_err:
+        _fw_log("mirrorpm.py:element_before", _fw_err)
+        return obj, sub
+    if before is None:
+        return None
+    try:
+        at, name = obj, sub
+        while name and at is not None and at is not before:
+            at, name = at.BaseFeature, sf.base_element(at, name)
+        if name and at is before:
+            return before, name
+        # a face or edge the copies cut into or joined: the one of the feature that made it
+        if sub.startswith("Face"):
+            from . import contextbar
+            points = contextbar._samples(obj.Shape.getElement(sub))
+            if not _touches(before.Shape, points):
+                return None         # a face of the copies
+            made = own_face(body, obj, sub)
+            if made[0] is feature or feature in made[0].OutListRecursive:       # made by the Base Flange, or imported
+                made = _face_under(before, points)
+        elif sub.startswith("Edge"):
+            from . import patternpm
+            made = patternpm.own_edge(body, obj, sub)
+        else:
+            return None
+        if made is not None and made[0] is not feature and feature not in made[0].OutListRecursive:
+            return made
+    except Exception as _fw_err:
+        _fw_log("mirrorpm.py:element_before", _fw_err)
+    return None
+
+
+def copy_only():
+    """Said in the status bar when a pick is on a copy the open page shows."""
+    try:
+        Gui.getMainWindow().statusBar().showMessage("That belongs to a copy. Select it on the original.", 4000)
+    except Exception as _fw_err:
+        _fw_log("mirrorpm.py:copy_only", _fw_err)
 
 
 def body_of_obj(obj):
@@ -212,7 +345,47 @@ def check(plane, features, whole, faces=(), solids=()):
         return "Select a face or plane to mirror about."
     if not features and not whole and not faces and not solids:
         return "Select the features, faces or the body to mirror."
-    return None
+    return open_faces(faces)
+
+
+def say(label, text):
+    """Why OK does nothing, in the label at the head of the page. It was written there but stayed hidden."""
+    label.setText(text)
+    label.setStyleSheet(_error_css())
+    label.setProperty("fwSaid", text)
+    label.show()
+
+    def scroll():
+        try:
+            w = label.parentWidget()
+            while w is not None and not isinstance(w, QtWidgets.QScrollArea):
+                w = w.parentWidget()
+            if w is not None:
+                w.ensureWidgetVisible(label)
+        except RuntimeError:
+            pass            # the page closed
+    QtCore.QTimer.singleShot(0, scroll)
+
+
+def no_prompt(label, missing):
+    """The page asks for nothing by itself (its blue box waits), but what OK has just said stays while it is still so: a
+    refresh right after a pick took it away, and OK looked as if it did nothing."""
+    if label.property("fwSaid") != missing or label.text() != missing:
+        label.setText("")
+        label.setStyleSheet("")
+        label.setProperty("fwSaid", None)
+
+
+def open_faces(picks):
+    """What to say while the faces picked for Faces to Pattern or Mirror do not close off a solid, else None."""
+    if not picks:
+        return None
+    from . import patterns
+    try:
+        faces = [o.Shape.getElement(s) for o, s in picks]
+    except Exception:
+        return None
+    return patterns.open_faces(faces)
 
 
 def _pocket_wall(seed, mirror):
@@ -243,7 +416,8 @@ def _pocket_wall(seed, mirror):
 def _wall_node(body, pair, rgb):
     """Shade only visible wall triangles. Both rim outlines show through the stock."""
     face, rims = pair
-    frame = body.getGlobalPlacement().toMatrix()
+    from . import asmincontext
+    frame = asmincontext.body_frame(body).toMatrix()
     # An intact cylindrical pocket has matching circular ends. Sample one
     # ring and translate it, keeping the seam aligned even on reversed edges.
     # Retain the trimmed face tessellation for walls pierced by other cuts.
@@ -298,7 +472,8 @@ def source_highlight(mirror, names):
     if node is None:
         return None
     import Part
-    frame = mirror.getParentGeoFeatureGroup().getGlobalPlacement().toMatrix()
+    from . import asmincontext
+    frame = asmincontext.body_frame(mirror.getParentGeoFeatureGroup()).toMatrix()
     points = []
     for name in names:
         face = mirror.Shape.getElement(name)
@@ -323,6 +498,19 @@ def source_highlight(mirror, names):
         overlay.source.addChild(node)
         return overlay
     return None
+
+
+def _meshed(shape):
+    """(points, triangles) of a preview, about as fine as FreeCAD draws a part. Shape.tessellate makes twenty times as many:
+    fifty bosses with a fillet took 4 seconds at every change of the page."""
+    import MeshPart
+    try:
+        points, triangles = MeshPart.meshFromShape(Shape=shape, LinearDeflection=0.1, AngularDeflection=0.4, Relative=False).Topology
+        if triangles:
+            return points, triangles
+    except Exception as _fw_err:
+        _fw_log("mirrorpm.py:_meshed", _fw_err)
+    return shape.tessellate(0.1)
 
 
 class _Ghost:
@@ -350,7 +538,8 @@ class _Ghost:
         except Exception:
             self.root = None
 
-    def show(self, shapes):
+    def show(self, shapes, own=False):
+        """own: the shapes are only for this, so they can be meshed as they are, and what they share is meshed once."""
         if self.root is None:
             return
         self.source.removeAllChildren()
@@ -363,26 +552,26 @@ class _Ghost:
         mat.transparency = 0.5
         hints = coin.SoShapeHints()
         hints.vertexOrdering = coin.SoShapeHints.COUNTERCLOCKWISE
+        hints.creaseAngle = 0.5
         self.body.addChild(mat)
         self.body.addChild(hints)
         for shape in shapes:
-            for face in shape.Faces:
-                try:
-                    points, triangles = face.tessellate(0.1)
-                except Exception as _fw_err:
-                    _fw_log("mirrorpm.py:231", _fw_err)
-                    continue
-                if not triangles:
-                    continue
-                coords = coin.SoCoordinate3()
-                coords.point.setValues(0, len(points), [(p.x, p.y, p.z) for p in points])
-                faceset = coin.SoIndexedFaceSet()
-                index = []
-                for t in triangles:
-                    index += [t[0], t[1], t[2], -1]
-                faceset.coordIndex.setValues(0, len(index), index)
-                self.body.addChild(coords)
-                self.body.addChild(faceset)
+            try:
+                points, triangles = _meshed(shape if own else shape.copy())
+            except Exception as _fw_err:
+                _fw_log("mirrorpm.py:231", _fw_err)
+                continue
+            if not triangles:
+                continue
+            coords = coin.SoCoordinate3()
+            coords.point.setValues(0, len(points), [(p.x, p.y, p.z) for p in points])
+            faceset = coin.SoIndexedFaceSet()
+            index = []
+            for a, b, c in triangles:
+                index += (a, b, c, -1)
+            faceset.coordIndex.setValues(0, len(index), index)
+            self.body.addChild(coords)
+            self.body.addChild(faceset)
 
     def shown(self):
         return self.root is not None and self.body.getNumChildren() > 0
@@ -500,7 +689,7 @@ def _remember_preview(feature, full):
 class MirrorPanel:
     """The task dialog, dressed as SolidWorks' Mirror PropertyManager."""
 
-    def __init__(self, doc, body, picks=()):
+    def __init__(self, doc, body, picks=(), step=None):
         global _current
         _current = self
         self.doc, self.body = doc, body
@@ -524,7 +713,9 @@ class MirrorPanel:
         self.active = "plane"
         self.mirror = None
         self.before = None
-        self.opened = False
+        self.opened = step is not None  # the part's body was made for this page, in the page's step
+        self._own_step = step
+        self.solid = body.BaseFeature if step is not None else None
         self.ok = False
         self.ghost = _Ghost()
         self.boxes = {
@@ -658,13 +849,13 @@ class MirrorPanel:
 
     def _solid_of(self, obj, sub):
         """The index of the solid of the part the pick is on, or None."""
-        from .loftsweep import body_holds
+        from .patternscope import body_of
         try:
             element = obj.Shape.getElement(sub)
             solids = self._part_shape().Solids
         except Exception:
             return None
-        return next((i for i, s in enumerate(solids) if body_holds(s, element)), None)
+        return body_of(solids, element)
 
     def _add_solid(self, obj, sub):
         """A pick in Bodies to Mirror: the body it is on (one solid of a multibody part), or the whole
@@ -688,6 +879,12 @@ class MirrorPanel:
 
     def _add(self, obj, sub):
         obj, sub = refplane.resolve(obj, sub or "")
+        if self.mirror is not None and sub:
+            found = element_before(self.mirror, self.body, obj, sub)
+            if found is None and (self.active != "features" or feature_of_face(self.body, obj, sub) is None):
+                copy_only()
+                return
+            obj, sub = found or (obj, sub)
         if self.active in ("plane", "plane2") and sub and is_plane(obj, sub) and body_of_obj(obj) is not self.body:
             dr = getattr(refplane, "datum_ref", None)    # a face of another moved body: where it is
             if dr is not None:
@@ -747,12 +944,8 @@ class MirrorPanel:
             self.plane = None
             self.active = "plane"
             return
-        feature = None
-        if not sub and (is_feature(obj, self.body) or is_pattern(obj, self.body)):
-            feature = obj
-        elif sub.startswith("Face"):
-            feature = feature_of_face(self.body, obj, sub)
-        if feature is None or feature.TypeId == "PartDesign::Mirrored":
+        feature = picked_feature(self.body, obj, sub, self.mirror)
+        if feature is None:
             return
         if feature in self.features:
             self.features.remove(feature)       # a second pick takes it out, as in SolidWorks
@@ -809,17 +1002,24 @@ class MirrorPanel:
         with features FreeCAD would only copy."""
         if self.faces or self.solids or self.plane2 is not None:
             return True
-        if any(is_pattern(f, self.body) for f in self.features):
-            return True             # FreeCAD's Mirrored takes no pattern: FreeWorks' own Mirror
+        if not self.features and not self._whole_pd():
+            return True             # reference geometry only: FreeCAD's Mirrored needs a feature
         from . import patterns
-        if any(patterns.odd_profile(f) for f in self.features):
-            return True             # nor a Selected Contours / From Offset seed (it copies nothing)
+        if any(patterns._own_ends(f) for f in patterns.with_own_ends(originals(self.features))):
+            return True             # FreeCAD would copy the hole without the ends of its positions
+        if any(patterns.stock_misses(f) for f in self.features):
+            return True             # nor a pattern, a mirror or a Selected Contours / From Offset seed
+        if any(patterns.is_dressup(f) for f in patterns.with_own_ends(originals(self.features))):
+            return True             # a fillet in the list: beside another feature FreeCAD's copy lacks a piece of it
         if not self.geometry.isChecked():
             return any(str(getattr(f, "Type", "")) in UP_TO_KINDS for f in self.features)
         return False
 
     def wanted_type(self):
         from . import patterns
+        edited = getattr(self, "edited", None)
+        if edited is not None and getattr(edited, "SWStyleKind", "") == patterns.MIRROR.internal:
+            return patterns.MIRROR.type     # FreeCAD closes the page of a feature swapped while it is in edit
         return patterns.MIRROR.type if self.needs_own() else "PartDesign::Mirrored"
 
     # --- Feature Scope (multibody parts, SolidWorks): the bodies the mirrored features change
@@ -985,10 +1185,10 @@ class MirrorPanel:
                     sf.View(self.mirror.ViewObject)
             if self.body.Tip is not self.mirror:
                 self.body.Tip = self.mirror
-            try:
-                self.mirror.ViewObject.Visibility = True
+            try:        # it has no shape before the rebuild, which draws the view meanwhile: the part stays (_preview)
+                self.mirror.ViewObject.Visibility = self.before is None
                 if self.before is not None:
-                    self.before.ViewObject.Visibility = False
+                    self.before.ViewObject.Visibility = True
             except Exception as _fw_err:
                 _fw_log("mirrorpm.py:645", _fw_err)
         return self.mirror
@@ -1007,11 +1207,11 @@ class MirrorPanel:
             planes2 = [patterns.mirror_plane(*self.plane2, body=self.body)] if self.plane2 is not None else []
             tools = []
             for f in self.features:
-                shape = patterns._tool_shape(f) if hasattr(f, "AddSubShape") else None
-                if shape is not None:
-                    tools.append(shape)
+                tools.extend(shape for shape, _cut in patterns.tools_of(f))
             if self.faces:
-                tools.append(patterns.faces_solid([o.Shape.getElement(s) for o, s in self.faces]))
+                tools.extend(patterns.faces_solids([o.Shape.getElement(s) for o, s in self.faces],
+                                                   patterns.keeps_faces(self.mirror, self.faces),
+                                                   self.faces[0][0].Shape))
             if self.whole and self.before is not None:
                 tools.append(self.before.Shape)
             if self.solids:
@@ -1107,6 +1307,10 @@ class MirrorPanel:
         if not self.opened and sources:
             self._begin_mirror(TITLE)
         point, normal = patterns.mirror_plane(*self.plane)
+        if self.plane[1]:       # a face is given in its body's coordinates, the bodies here stand in the document's
+            from . import ownframe
+            place = ownframe.holder(self.plane[0])
+            point, normal = place.multVec(point), place.Rotation.multVec(normal)
         ok = True
         for k, src in enumerate(sources):
             if k < len(self.free_made):
@@ -1124,6 +1328,8 @@ class MirrorPanel:
             m.Normal = normal
         if self.free_made:
             self.doc.recompute()
+            from . import wecopies
+            wecopies.made(self.doc)
         for m in self.free_made:
             if "Invalid" in m.State or m.Shape.isNull():
                 ok = False
@@ -1146,6 +1352,9 @@ class MirrorPanel:
                 self.doc.removeObject(m.Name)
             except Exception as _fw_err:
                 _fw_log("mirrorpm.py:797", _fw_err)
+        if self.free_made:
+            from . import wecopies
+            wecopies.made(self.doc)
         self.free_made = []
 
     def _ref_seeds(self):
@@ -1163,7 +1372,7 @@ class MirrorPanel:
             if patterns._stamp(edited) in _FULL_PREVIEWS:
                 with QtCore.QSignalBlocker(self.partial):
                     self.full.setChecked(True)
-        missing = check(self.plane, list(self.features) + list(self.free), self.whole, self.faces, self.solids)
+        missing = self.missing()
         from swfiles.native_pattern_mirror import is_pattern_mirror
         native_pattern = self._native_pattern_selection()
         if is_pattern_mirror(getattr(self, "edited", None)) and not native_pattern:
@@ -1178,14 +1387,13 @@ class MirrorPanel:
             self._drop_free()
             self._drop()
             self.doc.recompute()
-            self.message.setText("")             # pkg124: SolidWorks shows no prompt in the page, the blue box waits
+            no_prompt(self.message, missing)     # pkg124: SolidWorks shows no prompt in the page, the blue box waits
             try:
                 Gui.getMainWindow().statusBar().showMessage(missing, 0)
             except Exception as _fw_err:
                 _fw_log("mirrorpm.py:817", _fw_err)
-            self.message.setStyleSheet("")
             self.ok = False
-        elif not (self.features or self._whole_pd() or self.faces or self.solids):
+        elif not (self.features or self._whole_pd() or self.faces or self.solids or self._ref_seeds()):
             # only bodies outside the active body: no PartDesign mirror, one copy of each
             self._drop()
             try:
@@ -1202,6 +1410,7 @@ class MirrorPanel:
             else:
                 self._drop_free()
             m = self._make(native_pattern)
+            from . import patterns
             try:
                 obj, sub = self.plane
                 if native_pattern:
@@ -1216,13 +1425,14 @@ class MirrorPanel:
                         m.TransformMode = "Features"
                         m.Originals = originals(self.features)
                     m.MirrorPlane = (obj, [sub])
+                    patterns.keep_options(m, self.geometry.isChecked(), self.propagate.isChecked())
                 else:
                     m.Plane = [(obj, [sub])]
                     m.Plane2 = [(self.plane2[0], [self.plane2[1]])] if self.plane2 is not None else []
                     if hasattr(m, "SeedOnly"):
                         m.SeedOnly = self.seed_only.isChecked() and self.plane2 is not None
-                    m.Features = list(self.features)
-                    m.Faces = [(o, [s]) for o, s in self.faces]
+                    patterns.take_features(m, originals(self.features))
+                    patterns.take_faces(m, self.faces)
                     m.Whole = self._whole_pd()
                     if "Bodies" in m.PropertiesList:
                         m.Bodies = [(o, [s]) for o, s in self.solids]
@@ -1245,7 +1455,9 @@ class MirrorPanel:
                 self.message.setStyleSheet(_error_css())
                 self.ok = False
             else:
-                self.message.setText("")
+                from . import lostpicks
+                self.message.setText(lostpicks.alone_note(m))
+                self.message.setStyleSheet("")
                 self.ok = True
                 self._colour(m)
                 self._apply_scope(m)
@@ -1316,7 +1528,8 @@ class MirrorPanel:
             # Toggling Full/Partial changes only the overlays. Reuse at most
             # one pair for this panel, invalidated by any changed input or frame.
             shapes = (seed.BaseFeature.Shape, seed.Shape, mirror.Shape, tool)
-            place = self.body.getGlobalPlacement()
+            from . import asmincontext
+            place = asmincontext.body_frame(self.body)
             view_key = (tuple(place.Base), place.Rotation.Q, Gui.getMainWindow().devicePixelRatioF())
             saved = getattr(self, "_cut_cache", None)
             if (saved is None or saved[0] != view_key or
@@ -1334,7 +1547,8 @@ class MirrorPanel:
             if not partial:
                 pairs.append((shapes[0], shapes[1]))
             points, lengths = [], []
-            frame = self.body.getGlobalPlacement().toMatrix()
+            from . import asmincontext
+            frame = asmincontext.body_frame(self.body).toMatrix()
             for base, result in pairs:
                 if max(base.countElement("Face"), result.countElement("Face")) > 512:
                     return False
@@ -1403,7 +1617,8 @@ class MirrorPanel:
                 partial = False
             if partial:
                 copies = self.copies()
-                frame = self.body.getGlobalPlacement()
+                from . import asmincontext
+                frame = asmincontext.body_frame(self.body)
                 if not frame.isIdentity():
                     for copy in copies:
                         copy.Placement = frame.multiply(copy.Placement)
@@ -1418,6 +1633,9 @@ class MirrorPanel:
                     self.before.ViewObject.Visibility = False
         except Exception as _fw_err:
             _fw_log("mirrorpm.py:901", _fw_err)
+        finally:
+            from . import patternpreview
+            patternpreview.on_page(m)
 
     def _colour(self, m):
         """Propagate visual properties: the copies take the originals' colour."""
@@ -1551,6 +1769,8 @@ class MirrorPanel:
             _current = None
         self._cut_cache = None
         self.ghost.remove()
+        from . import patternpreview
+        patternpreview.on_page(None)
         for w in self._views:
             try:
                 w.removeEventFilter(self._esc)
@@ -1564,8 +1784,15 @@ class MirrorPanel:
         if not external:
             Gui.Control.closeDialog()
 
+    def missing(self):
+        return check(self.plane, list(self.features) + list(self.free) + list(self._ref_seeds()), self.whole,
+                     self.faces, self.solids)
+
     def accept(self):
         if not self.ok:
+            missing = self.missing()
+            if missing:             # OK does nothing: say why on the page
+                say(self.message, missing)
             return False
         try:
             for m in self.free_made:
@@ -1591,8 +1818,16 @@ class MirrorPanel:
             if is_pattern_mirror(getattr(self, "edited", None)) and self.body.Tip != self.mirror:
                 self.mirror.ViewObject.Visibility = False
                 self.body.Tip.ViewObject.Visibility = True
+            tip = self.body.Tip
+            if (getattr(self, "edited", None) == self.mirror and tip is not None and tip != self.mirror
+                    and tip.isDerivedFrom("PartDesign::Feature")):
+                # Edit Feature on an earlier step: the page showed that step, OK goes back to the finished part.
+                self.mirror.ViewObject.Visibility = False
+                tip.ViewObject.Visibility = True
         except Exception as _fw_err:
             _fw_log("mirrorpm.py:1031", _fw_err)
+        from . import lostpicks
+        lostpicks.settle(self.mirror)
         self.doc.commitTransaction()
         _remember_preview(self.mirror, self.full.isChecked())
         self._close()
@@ -1607,9 +1842,11 @@ class MirrorPanel:
         from . import patternpm
         names = patternpm._names(self.mirror, getattr(self, "edited", None))
         if self.opened:
-            self.doc.abortTransaction()
+            from . import asmincontext
+            asmincontext.cancel(self.doc)
         for name in names:          # made by the Mirror spec command: Cancel leaves nothing
             sf.drop_made(self.doc, name)
+        solidbody.show_again(self.solid)
         self.free_made = [m for m in self.free_made if _alive(m) and self.doc.getObject(m.Name) is not None]
         self._drop_free()
         self.doc.recompute()
@@ -1643,9 +1880,14 @@ class MirrorCommand:
         return App.ActiveDocument is not None and not Gui.Control.activeDialog()
 
     def Activated(self):
-        doc = App.ActiveDocument
+        from . import asmincontext
+        doc = asmincontext.begin(App.ActiveDocument)
         body = refplane.body_of(doc)
         if body is None:
+            solid = solidbody.whole_part(doc)
+            if solid is not None:
+                QtCore.QTimer.singleShot(0, lambda: solidbody.open_page(doc, solid, MirrorPanel, TITLE))
+                return
             # SolidWorks 2025: a weldment / multibody part without a Part Design body mirrors its bodies
             # (structure system members included) with Bodies to Mirror
             # (structure system members included) with Bodies to Mirror; a part of surface bodies only too
@@ -1661,6 +1903,9 @@ class MirrorCommand:
 
 def plane_of(obj, sub):
     """(base, normal) of a flat face or a plane object, or None."""
+    if not sub and obj.TypeId in ("App::Plane", "PartDesign::Plane", "Part::DatumPlane"):
+        place = obj.getGlobalPlacement()        # its face has no end, and so no middle either
+        return App.Vector(place.Base), place.Rotation.multVec(App.Vector(0, 0, 1))
     try:
         shape = obj.getSubObject(sub) if sub else None
     except Exception:
@@ -1668,24 +1913,56 @@ def plane_of(obj, sub):
     if shape is None or shape.isNull():
         faces = getattr(getattr(obj, "Shape", None), "Faces", [])
         shape = faces[0] if len(faces) == 1 else None
-        if shape is None and obj.TypeId in ("App::Plane", "PartDesign::Plane"):
-            pl = obj.getGlobalPlacement() if hasattr(obj, "getGlobalPlacement") else obj.Placement
-            return pl.Base, pl.Rotation.multVec(App.Vector(0, 0, 1))
     if shape is None or not hasattr(shape, "Surface") or shape.Surface.TypeId != "Part::GeomPlane":
         return None
-    return shape.CenterOfMass, shape.normalAt(0, 0)
+    from . import weplace
+    place = weplace.place_of(obj)               # (a face is read in the coordinates of the part it stands in)
+    return place.multVec(shape.CenterOfMass), place.Rotation.multVec(shape.normalAt(0, 0))
 
 
-def mirror_bodies(doc, plane, bodies):
-    """A Part Mirror per body about plane (base, normal); a structure member's copy keeps a link to its
-    source (WeldMirrorSource) so the cut list counts it with the member."""
+def _follows(mirror, pick, base, normal):
+    """The copy keeps a link to the picked plane or face, so that it goes along when that moves. FreeCAD reads some planes
+    wrongly (a PartDesign plane as if it stood in the origin): then the copy keeps the place it has now."""
+    if pick is None or "MirrorPlane" not in mirror.PropertiesList or pick[0].TypeId == "PartDesign::Plane":
+        return
+    obj, sub = pick
+    holder = obj.getParentGeoFeatureGroup()
+    ways = [(obj, sub)]
+    if sub and holder is not None and holder.TypeId == "PartDesign::Body":
+        ways.append((holder, "%s.%s" % (obj.Name, sub)))        # its face with the place of the body, if that was moved
+    for link, name in ways:
+        try:
+            mirror.MirrorPlane = (link, [name])
+            mirror.recompute()
+            at, way = mirror.Base, mirror.Normal
+            if mirror.isValid() and abs(way.dot(normal)) > (1 - 1e-9) * way.Length * normal.Length \
+                    and abs((at - base).dot(normal)) < 1e-6:
+                return
+        except Exception as _fw_err:
+            _fw_log("mirrorpm.py:follows", _fw_err)
+    mirror.MirrorPlane = None
+    mirror.Base, mirror.Normal = base, normal
+
+
+def mirror_bodies(doc, plane, bodies, pick=None):
+    """A Part Mirror per body about plane (base, normal), which is that of pick (obj, sub); a structure member's copy
+    keeps a link to its source (WeldMirrorSource) so the cut list counts it with the member."""
     base, normal = plane
     made = []
     for b in bodies:
         m = doc.addObject("Part::Mirroring", "Mirror")
+        part = b.getParentGeoFeatureGroup()
+        at, way = base, normal
+        if part is not None and part.TypeId == "App::Part":
+            # FreeCAD mirrors a body in the coordinates of the part it stands in: the copy goes into that part too, and
+            # along when the part is moved. (Beside it, the copy of a body in a moved part stood somewhere else.)
+            part.addObject(m)
+            back = part.getGlobalPlacement().inverse()
+            at, way = back.multVec(base), back.Rotation.multVec(normal)
         m.Source = b
-        m.Base = base
-        m.Normal = normal
+        m.Base = at
+        m.Normal = way
+        _follows(m, pick, at, way)
         m.Label = "Mirror-%s" % b.Label
         m.addProperty("App::PropertyLink", "WeldMirrorSource", "FreeCAD", "The body this mirrors")
         m.WeldMirrorSource = b
@@ -1693,11 +1970,31 @@ def mirror_bodies(doc, plane, bodies):
         made.append(m)
     doc.recompute()
     try:
-        from . import wecutlist
+        from . import wecopies, wecutlist
+        wecopies.remember(doc)
         wecutlist.update(doc)
     except Exception as _fw_err:
         _fw_log("mirrorpm.py:1126", _fw_err)
     return made
+
+
+class _TakeOut(QtCore.QObject):
+    """The Delete key in the boxes of BodiesMirrorPanel (pmlistmenu's right-click menu uses it as well)."""
+
+    def __init__(self, page):
+        super().__init__(page.plane_list)
+        self.page = page
+        for box in (page.plane_list, page.body_list):
+            box.installEventFilter(self)
+
+    def eventFilter(self, box, event):
+        if event.type() in (QtCore.QEvent.ShortcutOverride, QtCore.QEvent.KeyPress) and \
+                event.key() in (QtCore.Qt.Key_Delete, QtCore.Qt.Key_Backspace):
+            if event.type() == QtCore.QEvent.KeyPress:
+                self.page.take_out(box)
+            event.accept()              # else FreeCAD's own Delete takes the picked body out of the part
+            return True
+        return False
 
 
 class BodiesMirrorPanel:
@@ -1722,7 +2019,13 @@ class BodiesMirrorPanel:
         groups[0].setProperty("swstyle_pm_icon", "FEATURES_MIRROR")
         self.plane_list = groups[0].findChild(QtWidgets.QListWidget)
         self.body_list = groups[1].findChild(QtWidgets.QListWidget)
+        self.message = QtWidgets.QLabel(groups[0])
+        self.message.setObjectName("SWMirrorBodiesMessage")
+        self.message.setWordWrap(True)
+        self.message.hide()
+        groups[0].layout().insertWidget(0, self.message)
         self.form = groups
+        self._keys = _TakeOut(self)
         for obj, sub in [(p[0], p[1]) if isinstance(p, (tuple, list)) else (p, "") for p in picks]:
             self._take(obj, sub)
         Gui.Selection.addObserver(self)
@@ -1747,10 +2050,32 @@ class BodiesMirrorPanel:
             self.plane = (obj, sub)
             self.plane_list.clear()
             self.plane_list.addItem("%s%s" % (obj.Label, ("@" + sub) if sub else ""))
+            self._said()
             return
         if obj not in self.bodies and (getattr(getattr(obj, "Shape", None), "Solids", None) or free_body(obj, None)):
             self.bodies.append(obj)
             self.body_list.addItem(obj.Label)
+            self._said()
+
+    def _missing(self):
+        if self.plane is None:
+            return "Select a face or plane to mirror about."
+        return "" if self.bodies else "Select the bodies to mirror."
+
+    def _said(self):
+        """What OK has said stays while it is still so."""
+        if not self.message.isHidden() and self.message.text() != self._missing():
+            self.message.hide()
+
+    def take_out(self, box):
+        """Delete in a box: the marked pick."""
+        row = box.currentRow()
+        if box is self.plane_list:
+            self.plane = None
+            box.clear()
+        elif row >= 0 and box.selectedItems():
+            box.takeItem(row)
+            del self.bodies[row]
 
     def addSelection(self, doc, name, sub, _pos):
         if doc != self.doc.Name:
@@ -1765,12 +2090,12 @@ class BodiesMirrorPanel:
 
     def accept(self):
         if self.plane is None or not self.bodies:
-            App.Console.PrintWarning("Mirror: pick a face or plane and the bodies to mirror\n")
+            say(self.message, self._missing())      # OK does nothing: say why on the page
             return False
         self._done()
         self.doc.openTransaction(TITLE)
         try:
-            mirror_bodies(self.doc, plane_of(*self.plane), self.bodies)
+            mirror_bodies(self.doc, plane_of(*self.plane), self.bodies, self.plane)
         except BaseException:
             try:
                 self.doc.abortTransaction()
@@ -1802,7 +2127,8 @@ def preselected(doc):
     except Exception:
         entries = []
     if not entries:
-        entries = Gui.Selection.getSelectionEx(doc.Name)
+        from . import asmincontext
+        entries = Gui.Selection.getSelectionEx(doc.Name) or asmincontext.own_selection(doc)
     for entry in entries:
         for sub in (entry.SubElementNames or ("",)):
             p = refplane.resolve(entry.Object, sub)

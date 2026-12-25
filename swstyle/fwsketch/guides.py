@@ -15,7 +15,7 @@ import math
 
 import Part
 
-from .vec import add, sub, mul, dot, cross, length, dist, unit, perp, xy
+from .vec import add, sub, mul, dot, cross, length, dist, unit, perp, xy, FLAT
 from . import inference as I
 
 # Guide kinds
@@ -80,6 +80,7 @@ class GuideQuery:
         self.recent = list(recent)
         self.filter = filter or GuideFilter()
         self.point_filter = point_filter or I.Filter()
+        self.gauge = FLAT                         # distances as they look in the view
 
     @property
     def has_anchor(self):
@@ -300,8 +301,8 @@ def _anchored(entries, anchor):
             ends.append((e, seg))
     for e in entries:
         circ = _circle(e)
-        if not circ:
-            continue
+        if not circ or e[0] <= -3:
+            continue        # a line leaving a part's round edge gets On edge only, as one ending there (snap._circle_point)
         c, r = circ[0], circ[1]
         outward = sub(anchor, c)
         distance = length(outward)
@@ -325,7 +326,7 @@ def find_direction_guide(entries, q):
         return guide
     drawn = sub(q.cursor, q.anchor)
     n = length(drawn)
-    if not n > _tol(length(q.anchor)) or n < q.min_direction_length:
+    if not n > _tol(length(q.anchor)) or q.gauge.length(drawn) < q.min_direction_length:
         return guide
     guide.origin = q.anchor
     if getattr(q, "angle_only", False):
@@ -337,11 +338,11 @@ def find_direction_guide(entries, q):
     nearer_h = abs(drawn[1]) <= abs(drawn[0])
     hv = getattr(q, "hv_tolerance", None)
     hv = q.angle_tolerance if hv is None else hv    # level/upright: SolidWorks' tighter band
-    if angle <= hv or (nearer_h and abs(drawn[1]) <= q.axis_band):
+    if angle <= hv or (nearer_h and q.gauge.beside((1.0, 0.0), drawn) <= q.axis_band):
         guide.kind = HORIZONTAL
         guide.direction = (-1.0 if drawn[0] < 0.0 else 1.0, 0.0)
         return guide
-    if math.pi / 2 - angle <= hv or (not nearer_h and abs(drawn[0]) <= q.axis_band):
+    if math.pi / 2 - angle <= hv or (not nearer_h and q.gauge.beside((0.0, 1.0), drawn) <= q.axis_band):
         guide.kind = VERTICAL
         guide.direction = (0.0, -1.0 if drawn[1] < 0.0 else 1.0)
         return guide
@@ -394,9 +395,40 @@ def find_direction_guide(entries, q):
     return guide if guide.valid() else _angle_step_guide(entries, q, drawn)
 
 
+def _starts_on(entries, anchor):
+    """The segments with the anchor on them, away from their ends (a line started on another line's middle).
+    The sketch's own axes do not count. Kept for the entries list and anchor like _anchored."""
+    hit = _STARTS_ON[0]
+    if hit is not None and hit[0] is entries and hit[1] == anchor:
+        return hit[2]
+    found = []
+    for e in entries:
+        if e[0] in (-1, -2):
+            continue
+        seg = _segment(e)
+        if not seg or _ends_at(seg, anchor):
+            continue
+        along = sub(seg[1], seg[0])
+        n = length(along)
+        if not n > 0.0:
+            continue
+        u = mul(along, 1.0 / n)
+        out = sub(anchor, seg[0])
+        if 0.0 < dot(out, u) < n and abs(cross(u, out)) <= _tol(n):
+            found.append((e, seg))
+    _STARTS_ON[0] = (entries, anchor, found)
+    return found
+
+
+_STARTS_ON = [None]
+
+
 def candidate_directions(entries, q):
-    """The faint candidate lines through the anchor: axes, along/across lines ending at the
-    anchor, tangent/radius of a curve the anchor is on. Each direction once."""
+    """The faint candidate lines through the anchor: along and across the lines the new line starts from, tangent
+    and radius of a curve the anchor is on. Each direction once. As SolidWorks 2024 draws them (our screen shots 33
+    to 36, and the slanted chains of four recorded sessions): two lines after a slanted line, along and square to
+    it, and none for a first line that starts on nothing (shot 32). With q.axis_candidates also a level and an
+    upright line through every anchor, as before."""
     candidates = []
     if not q.has_anchor or not q.filter.directions:
         return candidates
@@ -409,18 +441,40 @@ def candidate_directions(entries, q):
                 return
         candidates.append(Guide(kind, q.anchor, _along_or_against(along, drawn) if drawing else along, geo_id, pos))
 
-    offer(HORIZONTAL, (1.0, 0.0), I.GEO_UNDEF, I.NONE)
-    offer(VERTICAL, (0.0, 1.0), I.GEO_UNDEF, I.NONE)
-    if not q.filter.parallels:
+    if getattr(q, "axis_candidates", True):
+        offer(HORIZONTAL, (1.0, 0.0), I.GEO_UNDEF, I.NONE)
+        offer(VERTICAL, (0.0, 1.0), I.GEO_UNDEF, I.NONE)
+        if not q.filter.parallels:
+            return candidates
+        ends, rounds = _anchored(entries, q.anchor)
+        for e, seg in ends:
+            along = unit(sub(seg[1], seg[0]))
+            offer(PARALLEL, along, e[0], I.NONE)
+            offer(PERPENDICULAR, perp(along), e[0], I.NONE)
+        for e, pos, radial, tangent in rounds:
+            offer(ARC_TANGENT, tangent, e[0], pos)
+            offer(ARC_RADIAL, radial, e[0], pos)
         return candidates
+
+    def from_line(kind, along, geo_id, pos):
+        # a level or upright one belongs to the Horizontal/vertical lines snap, whatever line it comes from
+        if abs(along[1]) <= 1e-9:
+            offer(HORIZONTAL, (1.0, 0.0), I.GEO_UNDEF, I.NONE)
+        elif abs(along[0]) <= 1e-9:
+            offer(VERTICAL, (0.0, 1.0), I.GEO_UNDEF, I.NONE)
+        elif q.filter.parallels:
+            offer(kind, along, geo_id, pos)
+
     ends, rounds = _anchored(entries, q.anchor)
-    for e, seg in ends:
+    for e, seg in list(ends) + _starts_on(entries, q.anchor):
+        if e[0] in (-1, -2):
+            continue
         along = unit(sub(seg[1], seg[0]))
-        offer(PARALLEL, along, e[0], I.NONE)
-        offer(PERPENDICULAR, perp(along), e[0], I.NONE)
+        from_line(PARALLEL, along, e[0], I.NONE)
+        from_line(PERPENDICULAR, perp(along), e[0], I.NONE)
     for e, pos, radial, tangent in rounds:
-        offer(ARC_TANGENT, tangent, e[0], pos)
-        offer(ARC_RADIAL, radial, e[0], pos)
+        from_line(ARC_TANGENT, tangent, e[0], pos)
+        from_line(ARC_RADIAL, radial, e[0], pos)
     return candidates
 
 
@@ -438,11 +492,11 @@ def find_guides(entries, q):
 
     def consider_point(point, geo_id, pos):
         offset = sub(point, q.cursor)
-        if length(offset) <= q.radius:
+        if q.gauge.length(offset) <= q.radius:
             return
         if q.has_anchor and same_point(point, q.anchor):
             return
-        dx, dy = abs(offset[0]), abs(offset[1])
+        dx, dy = q.gauge.beside((0.0, 1.0), offset), q.gauge.beside((1.0, 0.0), offset)
         if dy <= q.radius and (dy < best["level"] - tie
                                or (abs(dy - best["level"]) <= tie and dx < best["level_other"])):
             best["level"], best["level_other"] = dy, dx
@@ -491,7 +545,7 @@ def find_guides(entries, q):
             t = dot(sub(q.cursor, seg[0]), along)
             if 0.0 <= t <= n:
                 continue
-            d = abs(cross(along, sub(q.cursor, seg[0])))
+            d = q.gauge.beside(along, sub(q.cursor, seg[0]))
             if d <= best_d:
                 best_d = d
                 before = t < 0.0
@@ -518,7 +572,7 @@ def find_guides(entries, q):
             x = cross_guides(direction, cand)
             if x is None:
                 continue
-            d = dist(x, q.cursor)
+            d = q.gauge.gap(x, q.cursor)
             if d <= best_d:
                 best_d = d
                 result.position = x
@@ -534,7 +588,7 @@ def find_guides(entries, q):
     alignment = ah or av
     if alignment and extension:
         x = cross_guides(alignment, extension)
-        if x is not None and dist(x, q.cursor) <= crossing_radius:
+        if x is not None and q.gauge.gap(x, q.cursor) <= crossing_radius:
             result.position = x
             result.guides = [alignment, extension]
             result.crossing = True

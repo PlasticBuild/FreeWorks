@@ -116,6 +116,9 @@ def settle(page, o, at, delta=None):
     tip = getattr(o, "SWTip", None)
     if tip is not None and tip.z >= 0 and delta is not None:
         o.SWTip = App.Vector(tip.x + delta[0], tip.y + delta[1], 0)
+    if delta is not None:
+        from . import drawleaderstay
+        drawleaderstay.carry(o, delta[0], delta[1])
     for p in ("SWAttachedTo", "SWAttachAt"):
         if p in o.PropertiesList:
             o.removeProperty(p)
@@ -132,23 +135,7 @@ def relink(page, o):
         return False
     tip = getattr(o, "SWTip", None)
     tip = (tip.x, tip.y) if tip is not None and tip.z >= 0 else None
-    try:
-        f = json.loads(getattr(o, "SWNoteOptions", "") or "{}")
-    except Exception:
-        f = {}
-    if not f:
-        fmt = (getattr(o, "SWNoteFormat", "") or "").split("|")
-        if len(fmt) == 4:
-            f = dict(align=fmt[0], angle=float(fmt[1]), size=float(fmt[2]), border=fmt[3])
-    import inspect
-    names = set(inspect.signature(DA.note_svg).parameters)
-    f = {k: v for k, v in f.items() if k in names and k not in ("text", "at", "tip")}
-    text = DA.resolve_properties(page, raw, tip)
-    body, reach = DA.note_svg(text, (float(o.X), float(o.Y)), tip, **f)
-    R = max(5.0, reach + 5.0)
-    o.Symbol = ('<svg xmlns="http://www.w3.org/2000/svg" width="%gmm" height="%gmm" viewBox="%g %g %g %g">%s</svg>'
-                % (2 * R, 2 * R, -R, -R, 2 * R, 2 * R, body))
-    return True
+    return DA.redraw_note(o, DA.resolve_properties(page, raw, tip))
 
 
 def insert_table(path, page, at):

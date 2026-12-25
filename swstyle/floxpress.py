@@ -31,6 +31,7 @@ import os
 
 import FreeCAD as App
 from FreeCAD import Vector as V
+from .facemerge import tidy
 
 try:
     import FreeCADGui as Gui
@@ -75,7 +76,7 @@ def model_shape(doc):
     if len(solids) > 1:
         shape = solids[0].fuse(solids[1:])
         try:
-            shape = shape.removeSplitter()
+            shape = tidy(shape)
         except Exception as _fw_err:
             _fw_log("floxpress.py:79", _fw_err)
     return shape

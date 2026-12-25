@@ -65,6 +65,13 @@ def _colnum(text):
     return n - 1
 
 
+def words(text):
+    """text as a cell keeps it when it is a name or a sentence: with FreeCAD's own mark for text in
+    front. Without it 001 became 1, -01 became -1, 1/2 became 0.5 and 10mm became 10.0 mm."""
+    text = str(text)
+    return "'" + text if text else ""
+
+
 # --------------------------------------------------------------------------- tables
 class Table:
     """One configuration table: the sheet, its enumeration property and the name cells' range."""
@@ -93,7 +100,8 @@ class Table:
 
     def _text(self, cell):
         try:
-            return str(self.sheet.getContents(cell)).lstrip("'=")
+            text = str(self.sheet.getContents(cell))
+            return text[1:] if text[:1] in ("'", "=") else text
         except Exception:
             return ""
 
@@ -136,6 +144,15 @@ def table(doc):
     return t[0] if t else None
 
 
+def is_link(doc, expr):
+    """expr only takes a value out of doc's configuration table: the dimension has a value for each configuration, which is no
+    equation for the user."""
+    if not re.match(r"^\s*\w+\.\w+\s*$", expr or ""):
+        return False
+    t = table(doc)
+    return t is not None and expr.strip().split(".")[0] == t.sheet.Name
+
+
 def _bind(t):
     """Row 1 follows the active configuration's row (FreeCAD's own binding expression)."""
     sheet = t.sheet
@@ -165,23 +182,76 @@ def _settle(sheet):
         doc.recompute()
 
 
+_JOINED = []            # documents whose open step takes the configuration steps in (joined)
+
+
+class joined:
+    """While it lasts, the configuration steps made in doc go into the step that is open there: an
+    openTransaction of their own would end that step, and what the caller makes after it would be in
+    no step at all (Undo and Cancel left it standing)."""
+
+    def __init__(self, doc):
+        self.name = doc.Name if configs_in_step(doc) else None
+
+    def __enter__(self):
+        if self.name:
+            _JOINED.append(self.name)
+
+    def __exit__(self, *_exc):
+        if self.name:
+            _JOINED.remove(self.name)
+
+
+class one_step:
+    """What is done to doc's configurations while it lasts is one Undo step, called name (or goes into the open one)."""
+
+    def __init__(self, doc, name):
+        self.doc, self.opened = doc, not configs_in_step(doc)
+        if self.opened:
+            doc.openTransaction(name)
+        self.join = joined(doc)
+
+    def __enter__(self):
+        self.join.__enter__()
+
+    def __exit__(self, *_exc):
+        self.join.__exit__()
+        if self.opened:
+            self.doc.commitTransaction()
+
+
+def configs_in_step(doc):
+    from . import configs
+    return configs._in_step(doc)
+
+
+def _open_step(doc, name):
+    if doc.Name not in _JOINED:
+        doc.openTransaction(name)
+
+
+def _close_step(doc):
+    if doc.Name not in _JOINED:
+        doc.commitTransaction()
+
+
 def insert_table(doc, name="Default", design=False):
     """A configuration table with one configuration. design: SolidWorks' Insert Design Table, shown under
     Tables; else the table only holds the configurations (Add Configuration, Configure Feature...) and,
     as SolidWorks has no design table then, no Tables row shows until a design table is inserted."""
-    doc.openTransaction("Insert Design Table")
+    _open_step(doc, "Insert Design Table")
     try:
         sheet = doc.addObject("Spreadsheet::Sheet", "DesignTable")
         sheet.Label = "Design Table"
         sheet.set("A1", "Configuration")
-        sheet.set("A2", name)
+        sheet.set("A2", words(name))
         sheet.addProperty("App::PropertyEnumeration", PROP, "Configuration", "The configuration shown", 0, False, True)
         doc.recompute()
         t = Table(sheet, PROP, "A", 2, 2)
         _set_range(t, 2)
         doc.recompute()
     finally:
-        doc.commitTransaction()
+        _close_step(doc)
     try:
         from . import cmflows
         meta = dict(doc.Meta)
@@ -194,6 +264,11 @@ def insert_table(doc, name="Default", design=False):
             sheet.ViewObject.ShowInTree = bool(design)
     except Exception as _fw_err:
         _fw_log("configmanager.py:insert_table", _fw_err)
+    try:
+        from . import drawpartcfg
+        drawpartcfg.first_table(doc)
+    except Exception as _fw_err:
+        _fw_log("configmanager.py:first_table", _fw_err)
     return t
 
 
@@ -207,18 +282,15 @@ def show(t, name):
     if name not in t.names():
         return False
     doc = t.sheet.Document
-    doc.openTransaction("Show Configuration")
+    _open_step(doc, "Show Configuration")
     try:
         _bind(t)
         held = _suppress_first(t, name)
         setattr(t.sheet, t.prop, name)
         doc.recompute()
-        if held:
-            for obj, expression in held:
-                obj.setExpression("Suppressed", expression)
-            doc.recompute()
+        _suppress_last(t, held)
     finally:
-        doc.commitTransaction()
+        _close_step(doc)
     show_colour(doc, name)
     refresh_all()
     try:
@@ -226,6 +298,19 @@ def show(t, name):
         dimxpertcfg.after_show(doc)
     except Exception as _fw_err:
         _fw_log("configmanager.py:show-dimxpert", _fw_err)
+    return True
+
+
+def show_to_read(t, name):
+    """Shows a configuration for a moment, to read its shape; the caller shows the one before again. The user did nothing, so
+    there is no Undo step (it would empty Redo too), and colours and the configuration list stay as they are."""
+    if name not in t.names():
+        return False
+    _bind(t)
+    held = _suppress_first(t, name)
+    setattr(t.sheet, t.prop, name)
+    t.sheet.Document.recompute()
+    _suppress_last(t, held)
     return True
 
 
@@ -255,12 +340,30 @@ def _suppress_first(t, name):
         on = value.strip() in ("1", "1.0", "True")
         if on != bool(obj.Suppressed):
             # suppressed now, or still suppressed while the values change (unsuppressed last)
+            obj.Suppressed = True
             obj.setExpression("Suppressed", "1 == 1")
             held.append((obj, expression))
             first = first or on
     if first:
+        from . import suppress
+        suppress._sketches_follow(t.sheet.Document)     # a sketch on a face of one stays where it is
         t.sheet.Document.recompute()
     return held
+
+
+def _suppress_last(t, held):
+    """The held features as the shown configuration has them: those it unsuppresses come back, with their sketches."""
+    if not held:
+        return
+    from . import configs, suppress
+    for obj, expression in held:
+        obj.setExpression("Suppressed", None)
+        alias = re.search(r"\.(%s\w+)" % re.escape(configs.SUPPRESS), expression)
+        obj.Suppressed = (configs.cell_value(t, alias.group(1)) or "").strip() in ("1", "1.0", "True")
+    suppress._sketches_follow(t.sheet.Document)
+    for obj, expression in held:
+        obj.setExpression("Suppressed", expression)
+    t.sheet.Document.recompute()
 
 
 OUTSIDE = "FreeWorks:CfgOutsideDesignTable"
@@ -283,10 +386,11 @@ def set_outside_table(doc, name, on):
     doc.Meta = meta
 
 
-def add(t, name, from_table=False):
+def add(t, name, from_table=False, like=None):
     """SolidWorks' Add Configuration: a new row with the values shown now, made the active one. With
     the design table's Options > New configurations off the configuration is still made; only the
-    design table leaves it out (from_table: a row of the design table itself)."""
+    design table leaves it out (from_table: a row of the design table itself). like: the configuration
+    whose values it starts with, when that isn't the one shown."""
     name = (name or "").strip()
     if not name or name in t.names():
         return False
@@ -301,10 +405,10 @@ def add(t, name, from_table=False):
     row = t.last + 1
     if any(sheet.getContents("%s%d" % (c, row)) for c in [t.col] + t.columns()):
         return False                                 # the row under the table is in use
-    src = t.row_of(t.active()) or t.first
-    doc.openTransaction("Add Configuration")
+    src = t.row_of(like or t.active()) or t.first
+    _open_step(doc, "Add Configuration")
     try:
-        sheet.set("%s%d" % (t.col, row), name)
+        sheet.set("%s%d" % (t.col, row), words(name))
         for c in t.columns():
             sheet.set("%s%d" % (c, row), str(sheet.getContents("%s%d" % (c, src))))
         doc.recompute()                              # the new name cell first, then the list
@@ -315,7 +419,7 @@ def add(t, name, from_table=False):
         doc.recompute()
         set_outside_table(doc, name, outside)
     finally:
-        doc.commitTransaction()
+        _close_step(doc)
     _new_marks(doc, name)
     refresh_all()
     return True
@@ -483,7 +587,7 @@ def _delete_one(t, name):
         return False
     active = t.active()
     cols = [t.col] + t.columns()
-    doc.openTransaction("Delete Configuration")
+    _open_step(doc, "Delete Configuration")
     try:
         if name in outside_table(doc):
             set_outside_table(doc, name, False)
@@ -499,7 +603,7 @@ def _delete_one(t, name):
         setattr(sheet, t.prop, active)
         doc.recompute()
     finally:
-        doc.commitTransaction()
+        _close_step(doc)
     meta = dict(doc.Meta)
     up = meta.pop(PARENT + name, "")
     for k in [k for k, v in meta.items() if k.startswith(PARENT) and v == name]:
@@ -731,27 +835,35 @@ class AddPanel:
                 move_extras(self.doc, self.editing, name)
             self._save_extras(name)
         else:
-            if t is None:
-                t = insert_table(self.doc, "Default")   # every part has its Default configuration
-            if self.parent:
-                ok = add_derived(t, self.parent, name)
-            elif getattr(self, "rename_default", False) and name and name != "Default":
-                configs.rename(t, "Default", name)      # SolidWorks: renaming Default there renames it
-                t = table(self.doc)
-                ok = t is not None and name in t.names()
-            else:
-                ok = name == "Default" or add(t, name)
+            with one_step(self.doc, "Add Configuration"):
+                ok = self._add(t, name)
             if not ok:
                 QtWidgets.QMessageBox.warning(self.form, "Add Configuration",
                                               "A configuration with this name exists, or the name is empty.")
                 return False
-            if self.description.text() or self.part_number.text() or self.bom.currentData() != "Document Name" \
-                    or self.suppress_new.isChecked():
-                configs.set_properties(self.doc, name or "Default", self.description.text(), self.part_number.text(),
-                                       self.bom.currentData(), self.suppress_new.isChecked())
-            self._save_extras(name or "Default")
         Gui.Control.closeDialog()
         refresh_all()
+        return True
+
+    def _add(self, t, name):
+        from . import configs
+        if t is None:
+            t = insert_table(self.doc, "Default")   # every part has its Default configuration
+        if self.parent:
+            ok = add_derived(t, self.parent, name)
+        elif getattr(self, "rename_default", False) and name and name != "Default":
+            configs.rename(t, "Default", name)      # SolidWorks: renaming Default there renames it
+            t = table(self.doc)
+            ok = t is not None and name in t.names()
+        else:
+            ok = name == "Default" or add(t, name)
+        if not ok:
+            return False
+        if self.description.text() or self.part_number.text() or self.bom.currentData() != "Document Name" \
+                or self.suppress_new.isChecked():
+            configs.set_properties(self.doc, name or "Default", self.description.text(), self.part_number.text(),
+                                   self.bom.currentData(), self.suppress_new.isChecked())
+        self._save_extras(name or "Default")
         return True
 
     def reject(self):
@@ -900,13 +1012,16 @@ def add_derived(t, parent, name):
     doc = t.sheet.Document
     if parent not in t.names():
         return False
-    if t.active() != parent:
-        show(t, parent)
-    if not add(t, name):
+    if name.strip() in [""] + t.names():
         return False
-    meta = dict(doc.Meta)
-    meta[PARENT + name] = parent
-    doc.Meta = meta
+    with one_step(doc, "Add Derived Configuration"):
+        if t.active() != parent:
+            show(t, parent)
+        if not add(t, name):
+            return False
+        meta = dict(doc.Meta)
+        meta[PARENT + name.strip()] = parent
+        doc.Meta = meta
     refresh_all()
     return True
 

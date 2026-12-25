@@ -77,28 +77,35 @@ def roll(name):
 # --------------------------------------------------------------------- suppress per configuration
 def _with(objs, on, dependents):
     """The features a Suppress / Unsuppress of objs touches (SolidWorks' parent/child rules)."""
-    from . import suppress
+    from . import asmfeature, asmfpattern, suppress
     every = []
     for obj in objs:
-        if on:
-            every += [obj] + suppress.dependents(obj)
+        if asmfeature.is_feature(obj):
+            every += asmfpattern.family(obj, on, dependents)
+        elif on:
+            every.append(obj)
         else:
             every += suppress.parents(obj) + [obj] + (suppress.dependents(obj) if dependents else [])
+    if on:
+        every += suppress.below([o for o in objs if not asmfeature.is_feature(o)])
+    elif dependents:
+        from . import wesuppress
+        every = wesuppress.whole(every, [p for obj in objs for p in suppress.parents(obj) + [obj]])
     return suppress._unique(every)
 
 
 def suppress_in(objs, on, scope, dependents=False):
     """scope: "this", "all" or a list of configuration names."""
-    from . import configs, suppress
+    from . import suppress
     targets = _with(objs, on, dependents)
     if scope == "this" and _configs_none(targets):
         # no configurations yet: a plain Suppress, as SolidWorks does in a part with one configuration
         if on:
             return suppress.suppress(objs)
         return suppress.unsuppress(objs, dependents)
-    for obj in targets:
-        configs.set_suppressed(obj, on, scope)
-    return targets
+    if scope == "this":
+        targets = [o for o in targets if o in objs or bool(o.Suppressed) != bool(on)]
+    return suppress.in_table(targets, on, scope)
 
 
 def _configs_none(objs):
@@ -169,14 +176,21 @@ def _surface(obj):
 class FlipNormalFeature:
     """The Base surface with every face turned round."""
 
+    FRAME_FROM = ("Base",)
+
     def __init__(self, obj, base):
         obj.addProperty("App::PropertyLink", "Base", "Flip Normal", "The surface body to flip")
         obj.Base = base
         obj.Proxy = self
 
+    def mustExecute(self, obj):
+        from . import ownframe
+        return ownframe.left_behind(obj)
+
     def execute(self, obj):
+        from . import ownframe
         if obj.Base is not None:
-            obj.Shape = obj.Base.Shape.reversed()
+            ownframe.put(obj, ownframe.shape(obj.Base, obj).reversed())
 
     def dumps(self):
         return None

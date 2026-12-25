@@ -118,7 +118,11 @@ def _legacy(obj, base):
                       limited=bool(getattr(obj, "WizardEnd", "")) and not through, exact=obj.ExactSection)
         # Do not extend behind the sketch. A reversed cutter pointing
         # away from the stock would otherwise leave a shallow recess.
-        solid = advancedhole._solid(pts, top, down)
+        high = 0.0
+        if obj.Mouth:       # in a bore the face curves over the hole
+            from . import holeoptions
+            high = max([up for _at, up in holeoptions.covered(sketch, base, [top], -down, pts[0][0])] or [0.0])
+        solid = advancedhole._solid(advancedhole.raised(pts, high, high <= holeoptions.LEAST) if high else pts, top, down, -high)
         if solid is not None:
             tools.append(solid)
     if not tools:
@@ -140,8 +144,19 @@ LEGACY_HOLE = sf.Spec(
      Field("TaperAngle", "angle", "Taper angle", 5.0),
      Field("ThroughAll", "bool", "Through All", False),
      Field("Depth", "length", "Depth", 20.0),
-     Field("DrillAngle", "angle", "Drill point angle", 118.0, tip="180 degrees gives a flat bottom")],
+     Field("DrillAngle", "angle", "Drill point angle", 118.0, tip="180 degrees gives a flat bottom"),
+     Field("Mouth", "bool", "Open at the face", True, legacy=False, shown=lambda *args: False,
+           tip="On a face that curves towards the drill: the hole is open up to the face")],
     _legacy, subtractive=True)
+
+
+def _wizard_page(obj):
+    """Edit Feature on one the Hole Wizard made: its Type tab, with the end condition."""
+    from . import holespec
+    return holespec.open_edit(obj)
+
+
+LEGACY_HOLE.opener = _wizard_page
 
 
 def make(sketch, spec, label="Hole"):
@@ -164,7 +179,7 @@ def make(sketch, spec, label="Hole"):
 def configure(obj, spec):
     # Loading and recomputing an older file keeps its original section.
     # Adoption on Hole Wizard edits is part of the same undo transaction.
-    obj.ExactSection = True
+    obj.ExactSection = obj.Mouth = True
     obj.HoleType = spec.get("legacy_type") if spec.get("legacy_type") in TYPES else "Simple"
     obj.Diameter = float(spec.get("legacy_dia") or 10.0)
     obj.HeadDiameter = float(spec.get("legacy_head_dia") or 16.0)

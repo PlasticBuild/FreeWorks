@@ -61,7 +61,7 @@ def _point(p):
     return "(%s)" % ",".join(_number(getattr(p, axis, 0.0)) for axis in ("x", "y", "z"))
 
 
-def _sketch_rows(sketch):
+def _sketch_rows(sketch, *, canonical_axes=False):
     """Geometry and constraints of a sketch.
 
     A sketch edit need not change the solid: an unconsumed sketch, a construction line, a driven dimension.
@@ -75,7 +75,13 @@ def _sketch_rows(sketch):
         parts = [getattr(geo, "TypeId", type(geo).__name__)]
         for name in ("StartPoint", "EndPoint", "Center", "Location", "XAxis", "Axis"):
             if hasattr(geo, name):
-                parts.append(_point(getattr(geo, name)))
+                point = getattr(geo, name)
+                if canonical_axes and name in ("XAxis", "Axis"):
+                    # FCStd may discard the sign of a zero axis component.
+                    components = [float(getattr(point, axis)) for axis in ("x", "y", "z")]
+                    parts.append("(" + ",".join("0" if v == 0.0 else v.hex() for v in components) + ")")
+                else:
+                    parts.append(_point(point))
         for name in ("X", "Y", "Z", "Radius", "MajorRadius", "MinorRadius", "FirstParameter", "LastParameter"):
             if hasattr(geo, name):
                 parts.append(_number(getattr(geo, name)))
@@ -91,7 +97,7 @@ def _sketch_rows(sketch):
     return rows
 
 
-def fingerprint(body):
+def fingerprint(body, *, canonical_axes=False):
     """Shape plus feature tree (names, types, labels, main values, sketch geometry and constraints) of a body,
     and any sketch outside it, to tell 'unchanged' safely.
 
@@ -111,7 +117,7 @@ def fingerprint(body):
                 value = getattr(obj, prop, None)
                 values.append("%s=%s" % (prop, getattr(value, "Value", value)))
         if getattr(obj, "TypeId", "") == "Sketcher::SketchObject":
-            values.extend(_sketch_rows(obj))
+            values.extend(_sketch_rows(obj, canonical_axes=canonical_axes))
         rows.append("%s/%s/%s[%s]" % (obj.Name, obj.TypeId, obj.Label, ";".join(values)))
     return "%s#%s" % (partmod.shape_key(body.Shape), "|".join(rows))
 
@@ -199,6 +205,17 @@ def _linked_names(value):
     return out
 
 
+def _translate_surface(obj):
+    """Translate surface of an Offset From Surface end: on a face square to the extrusion it changes no shape."""
+    out = []
+    for side in ("", "2"):
+        name = "SWTranslateSurface" + side
+        if (name in getattr(obj, "PropertiesList", ()) and getattr(obj, "Type" + side, "") == "UpToFace"
+                and abs(getattr(getattr(obj, "Offset" + side, 0), "Value", 0)) > 1e-12):
+            out.append("%s=%s" % (name, bool(getattr(obj, name))))
+    return out
+
+
 def props_fingerprint(body):
     """Every user-settable data property of the body's features, sketches and datums that fingerprint() leaves out."""
     group = list(getattr(body, "Group", []) or [])
@@ -209,6 +226,7 @@ def props_fingerprint(body):
     for obj in group + loose:
         values = []
         attached = str(getattr(obj, "MapMode", "Deactivated")) != "Deactivated"
+        values += _translate_surface(obj)
         for prop in getattr(obj, "PropertiesList", ()):
             if prop in PROPS_SKIP or prop in _MAIN or prop.startswith(("Fw", "Sw", "SW", "_")):
                 continue
@@ -596,18 +614,20 @@ def run_action(action, doc, path, error, *, ask_path=None):
     save = _save()
     ask_path = ask_path or _ask_path
     if action == STEP:
+        objs = save._solid_objects(list(doc.Objects))
+        save._require_rebuilt(objs)
         target = ask_path("Save as STEP", _sibling(path, ".step"), "STEP (*.step *.stp)")
         if not target:
             return None
-        import Import
-        objs = save._solid_objects(list(doc.Objects))
-        Import.export(objs, target)
+        from swstyle import saveas
+        saveas.write_one(doc, target)
         return target
     if action == FCSTD:
         target = ask_path("Save as FreeCAD file", _sibling(path, ".FCStd"), "FreeCAD (*.FCStd)")
         if not target:
             return None
-        doc.saveAs(target)
+        from swstyle import saveas
+        saveas._save_model_as(doc, target)
         return target
     if action == MAKE_BODY:
         solid, = error.bodies

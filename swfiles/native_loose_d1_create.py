@@ -3,7 +3,7 @@
 
 Production port of Craft Anything's guarded prototype (outputs/craft-sketch-d1-annotation-01/tool/d1_create.py).
 No donor .SLDPRT is read at run time: the measured "undimensioned -> D1 added" records come from the bundled,
-digest-guarded resource native_trial/loose-d1-add-2024.bin (built once by tools/make_loose_d1_add.py).
+digest-guarded resource native_trial/loose-d1-add-2024-clean.bin (built once by tools/make_loose_d1_add.py).
 
 Every source-dependent field is written from the source's own sketch: D1 value (three copies), line start/end copies,
 annotation placement (relative encoding: side sign +932, fraction +948, normal offset +956; absolute cache +631),
@@ -37,7 +37,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 _TRIAL = Path(__file__).resolve().with_name("native_trial")
 RESOURCES = {  # name -> (file, sha256); built by tools/make_loose_d1_add.py from measured native transitions
-    "add": ("loose-d1-add-2024.bin", "1959ec493ff3180a75116b87ba8811d7de6190fc7cff35871e2eb92a1f02b456"),
+    "add": ("loose-d1-add-2024-clean.bin", "d7a57ae98ba6a368ddf1b31d37d42774f35da4562cd614c1d66a2771720574e7"),
     "readd": ("loose-d1-readd-2024.bin", "dc04ba6f9ecc4c4930f760136fe5cf7da0599d46fac20b8eab320988211f4bad"),
     "readd2": ("loose-d1-readd2-2024.bin", "cb7420a7d7ce5ee27891b05aadea44b9861b106412f03f6da2bc08823bfe08b5"),
 }

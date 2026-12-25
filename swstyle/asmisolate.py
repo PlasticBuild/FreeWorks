@@ -56,7 +56,7 @@ def _units(asm, keep):
         out = []
         for c in cs:
             if c in holders:
-                out += walk(ac.sub_components(c))
+                out += walk(ac.sub_items(c))
             else:
                 out.append(c)
         return out

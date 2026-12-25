@@ -30,6 +30,8 @@ import tempfile
 
 import FreeCAD as App
 
+from . import viewpixel
+
 try:
     import FreeCADGui as Gui
     from PySide import QtCore, QtGui, QtWidgets
@@ -107,7 +109,7 @@ def rotate(view, dx, dy, degrees_per_pixel=0.4):
 
 def _world_per_pixel(view, cam):
     widget = _gl(view)
-    h = max(1, widget.height() if widget is not None else 600)
+    h = viewpixel.across(widget.width(), widget.height()) if widget is not None else 600
     if cam.getTypeId().getName() == "OrthographicCamera":
         return cam.height.getValue() / h
     return 2 * cam.focalDistance.getValue() * math.tan(cam.heightAngle.getValue() / 2) / h
@@ -855,7 +857,7 @@ def set_perspective(distance):
     except Exception as _fw_err:
         _fw_log("viewextras.py:632", _fw_err)
     try:
-        view.fitAll()
+        viewpixel.fit(view)
     except Exception as _fw_err:
         _fw_log("viewextras.py:636", _fw_err)
     cam = view.getCameraNode()

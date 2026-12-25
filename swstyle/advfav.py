@@ -20,7 +20,11 @@ With this on, the Advanced Hole page starts with a Favorite group:
 Favorites are kept between sessions (Mod/FreeWorks/AdvancedHole, Favorites), apart from the Hole Wizard's
 (a Hole Wizard favorite is one hole type; an advanced hole is a stack).
 
-Off by default: User parameter:BaseApp/Preferences/Mod/FreeWorks/AdvancedHoleFavorites (bool; the next page).
+An element that ends at a picked face, plane or vertex keeps its end condition in a favorite, not the pick: that
+belongs to one part, so the page asks for it again.
+
+On by default (off: no Favorite group): User parameter:BaseApp/Preferences/Mod/FreeWorks/AdvancedHoleFavorites
+(bool; the next page).
 """
 
 _FW_SEEN = set()
@@ -59,9 +63,9 @@ def _tr(text):
 
 def enabled():
     try:
-        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(PARAM, False)
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(PARAM, True)
     except Exception:
-        return False
+        return True
 
 
 def favorites():
@@ -163,7 +167,7 @@ def _pressed(panel, key):
 
 # ---------------------------------------------------------------- what the buttons do
 def current_text(panel):
-    return _ah().text(panel.near, panel.far)
+    return _ah().text(*[[dict(r, ref=None) for r in rows] for rows in (panel.near, panel.far)])
 
 
 def apply_text(panel, elements):
@@ -172,6 +176,13 @@ def apply_text(panel, elements):
     near, far = ah.rows(elements)
     if not near:
         return False
+    from . import advends
+    for row in near + far:
+        row["ref"] = None
+    for row in near + far:
+        if row["end"] in advends.NEED_REF:
+            row["ref"] = advends.free_ref(panel.obj, near, far)
+        ah.renew(row)
     panel.near[:] = near
     panel.far[:] = far
     panel._kept_far = list(far)
@@ -179,6 +190,7 @@ def apply_text(panel, elements):
     panel.far_on.blockSignals(True)
     panel.far_on.setChecked(bool(far))
     panel.far_on.blockSignals(False)
+    panel._measure()
     panel._write()
     return True
 

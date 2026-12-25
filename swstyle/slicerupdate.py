@@ -1,4 +1,4 @@
-"""Updates of Orca Slicer and Bambu Studio, from their release pages on GitHub.
+"""Updates of Orca Slicer, Bambu Studio and PrusaSlicer, from their release pages on GitHub.
 
 The 3D Slicer tab's Updates button looks at each slicer's latest release, tells which is newer than
 the installed program, and on Update downloads the official Windows release (checked against the
@@ -46,7 +46,7 @@ import FreeCAD as App
 from . import slicer as backend
 
 REPOS = {"orca": "OrcaSlicer/OrcaSlicer", "bambu": "bambulab/BambuStudio", "prusa": "prusa3d/PrusaSlicer"}
-PREVIEW_BY_DEFAULT = ("prusa",)     # PrusaSlicer 3.0 is still a preview (alpha) release: offered unless switched off
+PREVIEW_BY_DEFAULT = ("prusa",)     # PrusaSlicer 3.0 previews include beta releases: offered unless switched off
 API = "https://api.github.com/repos/%s/releases?per_page=15"
 AGENT = "FreeWorks-slicer-updates"
 DAY = 24 * 3600
@@ -371,6 +371,8 @@ def check_space(folder, size):
 def download(asset, folder, progress=None, cancel=None):
     """The asset into folder (name.part while it comes, checked, then its name). Returns the path.
     dl109: the drive's free space is checked first; a broken or short download leaves no .part behind."""
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", asset.get("sha256") or ""):
+        raise RuntimeError("Missing GitHub SHA-256. Download cancelled.")
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     name = re.sub(r"[^\w.\-]", "_", asset["name"])
@@ -406,7 +408,7 @@ def download(asset, folder, progress=None, cancel=None):
         part.unlink(missing_ok=True)
         raise RuntimeError("the download stopped at %s of %s (the connection was lost)" % (megabytes(got), megabytes(whole)))
     want = asset.get("sha256") or ""
-    if want and digest.hexdigest() != want:
+    if digest.hexdigest() != want.lower():
         part.unlink(missing_ok=True)
         raise RuntimeError("the download does not match its published checksum (%s)" % asset["name"])
     if target.exists():
@@ -678,7 +680,7 @@ class UpdateDialog:
                     g.addWidget(bar, 3, 0, 1, 3)
                     row = QtWidgets.QHBoxLayout()
                     if key in PREVIEW_BY_DEFAULT:
-                        pre = QtWidgets.QCheckBox("Preview releases (3.0 alpha)")
+                        pre = QtWidgets.QCheckBox("Include PrusaSlicer 3 previews (beta or RC)")
                         pre.setObjectName("SWStyle_SlicerUpdatePreview_" + key)
                         pre.setToolTip("On: the newest release, previews included. Off: the newest finished release only.")
                         pre.setChecked(wants_preview(key))

@@ -20,6 +20,8 @@ def _fw_log(site, err):
 
 import FreeCAD as App
 
+from . import overpart
+
 VIEW_GROUP = "User parameter:BaseApp/Preferences/View"   # FreeCAD keeps the Sketcher colours here, the add-on writes ours here too
 # Defaults as the FreeWorks C++: faint candidate lines, the relation in use, snap-only lines.
 DEFAULT_COLORS = {"SnapGuideCandidateColor": (0.90, 0.93, 0.63), "SnapGuideRelationColor": (0.41, 0.37, 0.89),
@@ -72,6 +74,17 @@ def _packed(name, default):
     if not packed:
         return default
     return ((packed >> 24) & 0xFF) / 255.0, ((packed >> 16) & 0xFF) / 255.0, ((packed >> 8) & 0xFF) / 255.0
+
+
+def middle_ticks(middle, pixel):
+    """The two pairs of short strokes SolidWorks 2024 draws beside the yellow square on the middle of a lit line, up
+    left and down right of it whichever way the line runs (shots 33 to 35), as point pairs in the sketch."""
+    out = []
+    for side in (-1.0, 1.0):
+        for off in (-2.0, 2.0):
+            a, b = 5.0, 12.0
+            out.append([(middle[0] + (side * t + off) * 0.7071 * pixel, middle[1] - (side * t - off) * 0.7071 * pixel) for t in (a, b)])
+    return out
 
 
 def conflict_color():
@@ -162,7 +175,8 @@ def readout_font(ratio=1.0):
 class Scene:
     """Line sets: candidates, relations, snaps (inference lines), preview, construction (preview
     of construction geometry), hover (the part's edge under the pointer, preselect colour). Marker
-    sets: hints (hollow), active (filled), points, hover; wake_* = midsnap r1. One text readout."""
+    sets: hints (hollow), active (filled), points, hover, middles (yellow squares); wake_* = a lit line (midsnap r1).
+    One text readout."""
 
     def __init__(self, view, matrix, ratio):
         from pivy import coin
@@ -199,7 +213,8 @@ class Scene:
                 ("dangling", 0xFFFF, dangling_color(), 2),
                 ("ghost", 0xFFFF, ghost_color(), 1),
                 ("wake_base", 0xFFFF, WAKE_BASE_COLOR, 2),
-                ("wake_dots", WAKE_DOT_PATTERN, WAKE_DOT_COLOR, 2)):
+                ("wake_dots", WAKE_DOT_PATTERN, WAKE_DOT_COLOR, 2),
+                ("wake_ticks", 0xFFFF, color("CursorTextColor"), 1)):
             sep = coin.SoSeparator()
             c = coin.SoBaseColor()
             c.rgb = col
@@ -226,7 +241,9 @@ class Scene:
                                   ("dangling", dangling_color(), _marker("CIRCLE_FILLED", 7, ratio)),
                                   ("wake_edges", WAKE_EDGE_COLOR, _marker("SQUARE_FILLED", 9, ratio)),
                                   ("wake_ends", WAKE_END_COLOR, _marker("SQUARE_FILLED", 7, ratio)),
-                                  ("wake_mid", WAKE_MID_COLOR, _marker("SQUARE_FILLED", 7, ratio))):
+                                  ("wake_mid", WAKE_MID_COLOR, _marker("SQUARE_FILLED", 7, ratio)),
+                                  ("middle_edges", WAKE_EDGE_COLOR, _marker("SQUARE_FILLED", 9, ratio)),
+                                  ("middles", WAKE_MID_COLOR, _marker("SQUARE_FILLED", 7, ratio))):
             sep = coin.SoSeparator()
             c = coin.SoBaseColor()
             c.rgb = col
@@ -253,7 +270,7 @@ class Scene:
         for n in (c, self.text_tr, font, self.text):
             sep.addChild(n)
         self.root.addChild(sep)
-        view.getSceneGraph().addChild(self.root)
+        overpart.add(view, self.root)
 
     def g(self, p):
         v = self.matrix.multVec(App.Vector(p[0], p[1], 0))
@@ -308,7 +325,10 @@ class Scene:
             self.text.string = text
         self._label = (position, text)
 
+    lit = None      # what toolbase._draw_wake has put on the wake sets
+
     def clear(self):
+        self.lit = None
         for name in self.sets:
             self.lines(name, [])
         for name in self.markers:

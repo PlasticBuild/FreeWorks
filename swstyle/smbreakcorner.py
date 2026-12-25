@@ -21,7 +21,7 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
-from . import naming, paths
+from . import naming, paths, smedgegeom
 from . import pmboxes
 from .smbaseflange import _active_body, _box, _spin
 from .smedgeflange import _DeleteKey, _root, error_label
@@ -41,7 +41,7 @@ def _thickness(obj):
     return None
 
 
-def corner_edges(obj, face_name):
+def corner_edges(obj, face_name, size=0.0):
     """The corner edges at a flange face's corners: straight edges through the sheet's thickness
     that meet the face at one of its vertexes."""
     shape = obj.Shape
@@ -51,15 +51,82 @@ def corner_edges(obj, face_name):
     out = []
     for v in face.Vertexes:
         for i, e in enumerate(shape.Edges, 1):
-            if e.hashCode() in own or e.Curve.TypeId != "Part::GeomLine":
+            if e.Degenerated or e.hashCode() in own or e.Curve.TypeId != "Part::GeomLine":
                 continue
             if thk is not None and abs(e.Length - thk) > 1e-6:
                 continue
-            if any(x.Point.distanceToPoint(v.Point) < 1e-7 for x in e.Vertexes):
+            if any(x.Point.distanceToPoint(v.Point) < 1e-7 for x in e.Vertexes) and _breaks(shape, e, size):
                 name = "Edge%d" % i
                 if name not in out:
                     out.append(name)
     return out
+
+
+def _turns_in(shape, edge):
+    """The two flat walls at the edge make an inner corner."""
+    import Part
+    at = edge.valueAt((edge.FirstParameter + edge.LastParameter) / 2)
+    a, b = shape.ancestorsOfType(edge, Part.Face)
+    return a.Surface.TypeId == b.Surface.TypeId == "Part::GeomPlane" and \
+        (b.CenterOfMass - at).dot(a.normalAt(*a.Surface.parameter(at))) > -1e-6
+
+
+def _breaks(shape, edge, size):
+    """A corner of the picked face to break. Beside a bend a flange face also ends at the bend relief: its inner corners
+    are none, nor is the step to it when that is shorter than the break."""
+    try:
+        import Part
+        if _turns_in(shape, edge):
+            return False
+        for wall in shape.ancestorsOfType(edge, Part.Face):
+            if wall.Area / edge.Length < size + 1e-6 and any(
+                    abs(e.Length - edge.Length) < 1e-6 and not e.isSame(edge) and _turns_in(shape, e) for e in wall.Edges):
+                return False
+    except Exception as _fw_err:
+        _fw_log("smbreakcorner.py:breaks", _fw_err)
+    return True
+
+
+def take_place(old, new):
+    """The features after old use new instead: the same faces and edges, by where they are."""
+    from .filletxpert import _carried
+    body = next((p for p in old.InList if p.TypeId == "PartDesign::Body"), None)
+
+    def names(subs):
+        out = []
+        for sub in ([subs] if isinstance(subs, str) else subs):
+            name = sub.split(".")[-1]
+            lost = "?" in sub       # its number may be another edge by now: it stays marked
+            out.append((_carried(old.Shape, name, new.Shape) if name and not lost else None) or sub)
+        return tuple(out)
+
+    def moved(value):
+        if value is old:
+            return new
+        if isinstance(value, tuple) and len(value) == 2 and value[0] in (old, new) and isinstance(value[1], (str, list, tuple)):
+            return (new, names(value[1]))
+        if isinstance(value, list):
+            return [moved(v) for v in value]
+        return value
+
+    # (putting new in the body has already moved some features' BaseFeature to it)
+    for child in {o.Name: o for o in old.InList + new.InList if o not in (old, new, body)}.values():
+        for prop in child.PropertiesList:
+            if "Link" not in child.getTypeIdOfProperty(prop):
+                continue
+            try:
+                value = getattr(child, prop)
+                if value is new or not value:
+                    continue
+                want = moved(value)
+                if want != value:
+                    setattr(child, prop, want)
+            except Exception as _fw_err:
+                _fw_log("smbreakcorner.py:take_place " + prop, _fw_err)
+    if body is not None:
+        if body.Tip is old:
+            body.Tip = new
+        body.removeObject(old)
 
 
 class Panel:
@@ -128,19 +195,24 @@ class Panel:
     def _edges(self):
         out = []
         for sub in self.subs:
-            names = corner_edges(self.base, sub) if sub.startswith("Face") else [sub]
+            names = corner_edges(self.base, sub, self.size.value()) if sub.startswith("Face") else [sub]
             for n in names:
                 if n not in out:
                     out.append(n)
         return out
 
-    def _make(self):
+    def _make(self, old=None):
+        """A new corner break at the end of the body, or in old's place (its other type)."""
         doc = self.base.Document
         body = next((p for p in self.base.InList if p.TypeId == "PartDesign::Body"), None) or _active_body(doc)
         text, type_id = self._kind()
-        if not doc.HasPendingTransaction:
+        if old is None and not doc.HasPendingTransaction:       # in an edit, the edit's own is open
             doc.openTransaction(TITLE)
-        obj = body.newObject(type_id, "BreakCorner")
+        if old is None:
+            obj = body.newObject(type_id, "BreakCorner")
+        else:
+            obj = doc.addObject(type_id, "BreakCorner")
+            body.insertObject(obj, old, True)
         obj.Base = (self.base, self._edges())
         obj.addProperty("App::PropertyStringList", "SWBreakPicks", "Sheet Metal", "Corner edges and flange faces picked")
         obj.SWBreakPicks = self.subs
@@ -153,14 +225,14 @@ class Panel:
             return
         old, doc = self.obj, self.obj.Document
         label = old.Label
-        body = next((p for p in old.InList if p.TypeId == "PartDesign::Body"), None)
-        if body is not None:
-            body.removeObject(old)
+        new = self.obj = self._make(old)
+        setattr(new, "Size" if new.TypeId == "PartDesign::Chamfer" else "Radius", self.size.value())
+        new.recompute()                 # its shape, for the picks of the features after it
+        take_place(old, new)
         doc.removeObject(old.Name)
-        self.obj = None
-        self.obj = self._make()
-        self.obj.Label = label
-        self._changed()
+        new.Label = label
+        doc.recompute()
+        self._report()
 
     def _changed(self, *args):
         if self.busy or self.obj is None:
@@ -181,7 +253,10 @@ class Panel:
             self.error.setVisible(True)
             return False
         invalid = "Invalid" in self.obj.State
-        self.error.setText(naming.status_text(self.obj, "The corner break") if invalid else "")
+        text = naming.status_text(self.obj, "The corner break") if invalid else ""
+        if "ChFi3d" in text or "BRep_API" in text:
+            text = "A corner can't be broken with this size, or another wall touches it. Use a smaller size or pick the corner edges one by one."
+        self.error.setText(text)
         self.error.setVisible(invalid)
         return not invalid
 
@@ -207,6 +282,8 @@ class Panel:
             match = [i for i, e in enumerate(elements, 1)
                      if e.CenterOfMass.distanceToPoint(element.CenterOfMass) < 1e-6
                      and abs((e.Length if kind == "Edge" else e.Area) - (element.Length if kind == "Edge" else element.Area)) < 1e-6]
+            if not match and kind == "Face":        # a corner of it is broken already
+                match = smedgegeom.part_of(self.base.Shape, element)
             if not match:
                 return
             sub = "%s%d" % (kind, match[0])

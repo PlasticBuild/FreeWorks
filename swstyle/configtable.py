@@ -27,6 +27,7 @@ def _fw_log(site, err):
         return
 
 import json
+import re
 
 import FreeCAD as App
 import FreeCADGui as Gui
@@ -63,7 +64,7 @@ class Column:
 
 
 def _suppress_column(obj):
-    return Column("Suppress", configs.SUPPRESS + configs._safe(obj.Name), "suppress",
+    return Column("Suppress", configs.alias_of(obj, configs.SUPPRESS), "suppress",
                   lambda: "1" if getattr(obj, "Suppressed", False) else "0",
                   lambda sheet, alias: obj.setExpression("Suppressed", "%s.%s == 1" % (sheet.Name, alias)),
                   legacy=[("%s_Suppressed" % obj.Name)[:60]])
@@ -157,8 +158,8 @@ def _dimension_column(sk, index, sw_name):
         return configs._number(sk.Constraints[index].Value)
 
     def bind(sheet, alias):
-        name = _named(sk, index, sw_name)
-        sk.setExpression("Constraints.%s" % name, "%s.%s" % (sheet.Name, alias))
+        path = configs.usable(sk, "Constraints.%s" % _named(sk, index, sw_name))
+        sk.setExpression(path, "%s.%s" % (sheet.Name, alias))
     name = sk.Constraints[index].Name or sw_name
     col = Column("%s@%s" % (sw_name, sk.Label), configs._alias_for(sk, "Constraints." + name), "value", current, bind)
     col.angle = sk.Constraints[index].Type == "Angle"
@@ -187,6 +188,9 @@ def _shown_value(feature, prop):
     t = feature.TypeId
     kind = str(getattr(feature, "Type", ""))
     if t in _EXTRUDES:
+        from . import bossthrough
+        if bossthrough.owns(feature, prop):
+            return False
         first = kind in ("Length", "TwoLengths")
         second = kind == "TwoLengths" or (str(getattr(feature, "SideType", "")) == "Two sides"
                                           and str(getattr(feature, "Type2", "")) == "Length")
@@ -226,6 +230,18 @@ def feature_columns(feature):
     return out
 
 
+def _variable_alias(doc, name):
+    """The column the global variable follows, else the one it will get."""
+    from . import equations
+    t, s = cm.table(doc), equations.sheet(doc)
+    if t is not None and s is not None:
+        for _r, n, raw in equations._rows(s):
+            m = re.match(r"^=\s*%s\.(%s\w+)\s*$" % (re.escape(t.sheet.Name), VAR), str(raw or ""))
+            if n == name and m and configs.column_of(t, m.group(1)) is not None:
+                return m.group(1)
+    return VAR + configs.own(name)
+
+
 def variable_column(doc, name):
     from . import equations
 
@@ -240,7 +256,7 @@ def variable_column(doc, name):
         for r, n, _raw in equations._rows(s):
             if n == name:
                 s.set("B%d" % r, "=%s.%s" % (sheet.Name, alias))
-    return Column('"%s"' % name, VAR + configs._safe(name), "value", current, bind)
+    return Column('"%s"' % name, _variable_alias(doc, name), "value", current, bind)
 
 
 def material_column(doc):
@@ -550,6 +566,10 @@ class ModifyConfigurations(QtWidgets.QDialog):
 
     # ---- write
     def apply(self):
+        with cm.one_step(self.doc, T_CONFIGURE):       # with the configurations of new rows: one Undo
+            return self._apply()
+
+    def _apply(self):
         doc = self.doc
         if self.t is None:
             self.t = cm.insert_table(doc, self.names[0] if self.names else "Default")
@@ -560,34 +580,30 @@ class ModifyConfigurations(QtWidgets.QDialog):
                 cm.add(t, name)                 # the new row's configuration, from the one shown
         if t.active() != active and active in t.names():
             cm.show(t, active)
-        doc.openTransaction(T_CONFIGURE)
         changed = set()
-        try:
-            for c, col in enumerate(self.columns):
-                configs.ensure_column(t, col.alias, col.current() if col.kind != "suppress" else col.current())
-                for r, cname in enumerate(self.names):
-                    row = t.row_of(cname)
-                    if row is None:
-                        continue
-                    item = self.grid.item(r, c)
-                    if col.kind == "suppress":
-                        text = "1" if item.checkState() == Qt.Checked else "0"
-                    elif col.kind == "text":
-                        text = "'" + item.text() if item.text() else ""
-                    else:
-                        text = self._typed(col, item)
-                    cell = "%s%d" % (configs.column_of(t, col.alias), row)
-                    if str(t.sheet.getContents(cell)) != text:
-                        changed.add(cname)
-                    t.sheet.set(cell, text)
-            doc.recompute()
-            cm._bind(t)
-            for col in self.columns:
-                col.bind(t.sheet, col.alias)
-            doc.recompute()
-            _rebuild_kept(t, changed - {t.active()})
-        finally:
-            doc.commitTransaction()
+        for c, col in enumerate(self.columns):
+            configs.ensure_column(t, col.alias, col.current() if col.kind != "suppress" else col.current())
+            for r, cname in enumerate(self.names):
+                row = t.row_of(cname)
+                if row is None:
+                    continue
+                item = self.grid.item(r, c)
+                if col.kind == "suppress":
+                    text = "1" if item.checkState() == Qt.Checked else "0"
+                elif col.kind == "text":
+                    text = "'" + item.text() if item.text() else ""
+                else:
+                    text = self._typed(col, item)
+                cell = "%s%d" % (configs.column_of(t, col.alias), row)
+                if str(t.sheet.getContents(cell)) != text:
+                    changed.add(cname)
+                t.sheet.set(cell, text)
+        doc.recompute()
+        cm._bind(t)
+        for col in self.columns:
+            col.bind(t.sheet, col.alias)
+        doc.recompute()
+        _rebuild_kept(t, changed - {t.active()})
         if any(c.alias == MATERIAL for c in self.columns):
             apply_material(doc)
         cm.refresh_all()
@@ -613,9 +629,7 @@ def _rebuild_kept(t, names):
             held = cm._suppress_first(t, name)
             setattr(t.sheet, t.prop, name)
             doc.recompute()
-            for obj, expression in held:
-                obj.setExpression("Suppressed", expression)
-            doc.recompute()
+            cm._suppress_last(t, held)
             customprops.remember_mass(doc, name)
     except Exception as error:
         App.Console.PrintLog("FreeCAD: configuration mass: %s\n" % error)
@@ -623,9 +637,7 @@ def _rebuild_kept(t, names):
         held = cm._suppress_first(t, active)
         setattr(t.sheet, t.prop, active)
         doc.recompute()
-        for obj, expression in held:
-            obj.setExpression("Suppressed", expression)
-        doc.recompute()
+        cm._suppress_last(t, held)
 
 
 def _run(box):
@@ -685,12 +697,14 @@ def install():
             customprops.remember_mass(t.sheet.Document)        # the configuration being left
         except Exception as error:
             App.Console.PrintLog("FreeCAD: configuration mass: %s\n" % error)
-        ok = old_show(t, name, *more, **named)
+        with cm.one_step(t.sheet.Document, "Show Configuration"):       # Undo brings back the material, too
+            ok = old_show(t, name, *more, **named)
+            if ok:
+                try:
+                    apply_material(t.sheet.Document, name)
+                except Exception as error:
+                    App.Console.PrintLog("FreeCAD: Configure Material: %s\n" % error)
         if ok:
-            try:
-                apply_material(t.sheet.Document, name)
-            except Exception as error:
-                App.Console.PrintLog("FreeCAD: Configure Material: %s\n" % error)
             try:
                 customprops.remember_mass(t.sheet.Document, name)
             except Exception as error:

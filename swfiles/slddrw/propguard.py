@@ -18,7 +18,9 @@ user-settable properties of the items a drawing opens as, item by item:
 0.5.0 RC1 (save matrix 12-09: each property changed in real FreeCAD, saved, and the file compared with a save with
 no edit): also the sheet's projection (first / third angle); a note's caption; a dimension's line angle, extension
 line angle and units shown; a section line's length; a detail view's circle and matting shown; a symbol's rotation, scale and caption; a table's rotation, scale, caption, text
-colour and cell range (not its font, text size or line width: the GUI restyles those after open); a balloon's text wrap; a leader's automatic horizontal end.
+colour, font, text size, line width and cell range; a balloon's text wrap; a leader's automatic horizontal end.
+0.5.5: the model a view shows, the sheet format and drafting standard of a sheet, and file_state() (File > Properties,
+Document Properties, units, a solid, sketch or spreadsheet made beside the drawing).
 record() runs from saveguard.record (open), refusals() from saveguard.refusals (Save As). A property an older
 build did not record is not compared, and an item deleted in FreeCAD is left to the delete writers.
 
@@ -30,8 +32,9 @@ VIEW_TYPES = ("TechDraw::DrawViewPart", "TechDraw::DrawProjGroupItem", "TechDraw
               "TechDraw::DrawViewSection")
 WORDS = {
     "LeaderParent": "parent view", "Scalable": "leader scaling", "SourceView": "source view",
-    "Source": "source spreadsheet",
-    "Perspective": "perspective", "Focus": "perspective focus", "SeamVisible": "seam lines",
+    "Source": "source spreadsheet", "XSource": "shown model", "SWDraftStandard": "drafting standard",
+    "SWOrdinatePoints": "points", "SWOrdinateOptions": "options", "SWOrdinateDirection": "direction",
+    "SWOrdinateLine": "text line", "Perspective": "perspective", "Focus": "perspective focus", "SeamVisible": "seam lines",
     "IsoVisible": "isometric lines", "SmoothHidden": "hidden tangent lines", "SeamHidden": "hidden seam lines",
     "IsoHidden": "hidden isometric lines", "IsoCount": "isometric line count", "CoarseView": "coarse view",
     "Visibility": "shown / hidden", "Rotation": "rotation", "MaxWidth": "wrap width", "LineSpace": "line spacing",
@@ -54,8 +57,8 @@ WORDS = {
     "CellEnd": "cells shown", "TextWrapLen": "text wrap", "AutoHorizontal": "horizontal end",
     "SectionLineStretch": "section line length", "ShowHighlight": "detail circle shown", "ShowMatting": "matting",
 }
-VIEW = ("Perspective", "Focus", "SeamVisible", "IsoVisible", "SmoothHidden", "SeamHidden", "IsoHidden", "IsoCount",
-        "CoarseView")
+VIEW = ("Source", "XSource", "Perspective", "Focus", "SeamVisible", "IsoVisible", "SmoothHidden", "SeamHidden",
+        "IsoHidden", "IsoCount", "CoarseView")
 SECTION = ("CutSurfaceDisplay", "FileHatchPattern", "FileGeomPattern", "NameGeomPattern", "HatchScale",
            "HatchRotation", "HatchOffset", "FuseBeforeCut", "TrimAfterCut", "SectionLineStretch")
 DETAIL = ("ShowHighlight", "ShowMatting")
@@ -64,15 +67,16 @@ NOTE = ("Visibility", "Rotation", "MaxWidth", "LineSpace", "Caption")
 DIM = ("Type", "MeasureType", "References2D", "TheoreticalExact", "Inverted", "AngleOverride", "OverTolerance",
        "UnderTolerance", "EqualTolerance", "ArbitraryTolerances", "FormatSpecOverTolerance",
        "FormatSpecUnderTolerance", "ExtensionAngle", "LineAngle", "ShowUnits")
+LOOSE_DIM = ("Text", "TextSize", "TextColor", "Font", "SWChamferText", "SWChamferFormat", "SWChamferTolerance", "SWChamferPrecision")
+ORDINATES = ("X", "Y", "SWOrdinatePoints", "SWOrdinateOptions", "SWOrdinateDirection", "SWOrdinateLine")
 DIM_TEXT = ("FormatSpec", "Arbitrary")       # compared here only while dimtextsave is off
 DIM_VO = ("FlipArrowheads", "Fontsize", "Arrowsize")
 BALLOON = ("Visibility", "BubbleShape", "ShapeScale", "EndType", "EndTypeScale", "KinkLength", "TextWrapLen")
 SHOWN = ("Visibility",)
 SYMBOL = ("Visibility", "Rotation", "Scale", "Caption")             # weld / finish / datum symbols drawn as SVG
-# not Font / TextSize / LineWidth: in the GUI, Document Properties (swstyle.drawdocprops) restyles each table just
-# after open, so comparing them refused every unchanged drawing with a BOM (GUI check 12-09)
-TABLE = ("Visibility", "Rotation", "Scale", "Caption", "TextColor", "CellStart", "CellEnd")
-PAGE = ("ProjectionType",)
+TABLE = ("Visibility", "Rotation", "Scale", "Caption", "TextColor", "TextSize", "Font", "LineWidth", "CellStart", "CellEnd")
+CUT = ("Visibility", "Rotation", "Scale", "StartSymbol", "EndSymbol")       # a section line or circle and its letters
+PAGE = ("ProjectionType", "Template", "SWDraftStandard")
 LEADER = ("X", "Y", "WayPoints", "StartSymbol", "EndSymbol", "Visibility", "AutoHorizontal")
 # review053 drawings: also watch the link to the owner (balloon/leader parent view, table source spreadsheet).
 REVIEW053_EXTRA = {"BALLOON": ("SourceView",), "TABLE": ("Source",), "LEADER": ("LeaderParent", "Scalable")}
@@ -147,6 +151,9 @@ def _vo_props(obj, names):
                 out[p] = _val(getattr(vo, p))
             except Exception:
                 pass
+    if "FlipArrowheads" in out:         # turned to the side SOLIDWORKS picks (arrowside) is no change
+        from . import arrowside
+        out["FlipArrowheads"] = arrowside.by_user(obj, out["FlipArrowheads"])
     return out
 
 
@@ -160,15 +167,25 @@ def _items(doc, layout):
             section = o.TypeId == "TechDraw::DrawViewSection"
             detail = DETAIL if o.TypeId == "TechDraw::DrawViewDetail" else ()
             yield o, "view %s" % v.get("name"), VIEW + (SECTION if section else ()) + detail, SECTION_VO if section else ()
+        for o in map(get, v.get("cut_objects") or ()):
+            if o is not None:
+                yield o, "the section line or circle of view %s" % v.get("name"), CUT, ()
     for n in layout.get("notes", []):
         o = get(n.get("object"))
         if o is not None and o.TypeId == "TechDraw::DrawViewAnnotation":
             yield o, "note %r" % (n.get("text") or "")[:20], NOTE, ()
+    rows = set()
     for d in layout.get("dimensions", []):
         o = get(d.get("object"))
-        if o is not None and o.TypeId == "TechDraw::DrawViewDimension":
+        if o is not None and "SWOrdinatePoints" in o.PropertiesList:        # one object for all of a row
+            if o.Name not in rows:
+                yield o, "ordinate dimensions in %s" % (d.get("view") or "the sheet"), SYMBOL + ORDINATES, ()
+            rows.add(o.Name)
+        elif o is not None and o.TypeId == "TechDraw::DrawViewDimension":
             text = () if dimtextsave.ENABLED else DIM_TEXT
             yield o, "dimension %s in %s" % (d.get("name"), d.get("view") or "the sheet"), DIM + text, DIM_VO
+        elif o is not None:             # a chamfer's sign, or only the text of one that fits no edge
+            yield o, "dimension %s in %s" % (d.get("name"), d.get("view") or "the sheet"), SYMBOL + LOOSE_DIM, ()
     for a in layout.get("symbols", []):
         o = get(a.get("object"))
         if o is not None:
@@ -180,9 +197,9 @@ def _items(doc, layout):
         if o is not None:
             yield o, "table %s" % t.get("name"), _watched("TABLE", TABLE) if o.TypeId == "TechDraw::DrawViewSpreadsheet" else SHOWN, ()
     for a in layout.get("notes", []):
-        o = get(a.get("leader"))
-        if o is not None and o.TypeId == "TechDraw::DrawLeaderLine":
-            yield o, "the leader of note %r" % (a.get("text") or "")[:20], _watched("LEADER", LEADER), ()
+        for o in map(get, [a.get("leader")] + (a.get("leaders_too") or [])):
+            if o is not None and o.TypeId == "TechDraw::DrawLeaderLine":
+                yield o, "the leader of note %r" % (a.get("text") or "")[:20], _watched("LEADER", LEADER), ()
     for a in layout.get("symbols", []):
         o = get(a.get("leader"))
         if o is not None and o.TypeId == "TechDraw::DrawLeaderLine":
@@ -203,6 +220,33 @@ def record(doc, layout):
     return out
 
 
+USER_META = ("CustomProperty:", "CustomPropertyUnit:", "CfgProp:", "Summary:")      # swstyle.customprops, fileprops
+
+
+def file_state(doc):
+    """What File > Properties, Document Properties (swstyle.drawdocprops, kept on the first sheet) and the unit system
+    hold, and the names of the solids, sketches and spreadsheets in the file."""
+    pages = doc.findObjects("TechDraw::DrawPage")
+    return {"file properties": [doc.CreatedBy, doc.Comment, doc.Company,
+                                {k: v for k, v in doc.Meta.items() if k.startswith(USER_META)}],
+            "Document Properties": [p.SWDocProps for p in pages if getattr(p, "SWDocProps", "")],
+            "unit system": str(getattr(doc, "UnitSystem", "")),
+            "objects": [o.Name for o in doc.Objects
+                        if o.isDerivedFrom("Part::Feature") or o.TypeId == "Spreadsheet::Sheet"]}
+
+
+def file_refusals(doc, was):
+    """Plain sentences for what changed in file_state. An object that is gone, or was made for a view or a table, is
+    told by that view or table."""
+    now = file_state(doc)
+    names = now.pop("objects")
+    out = ["the %s of the drawing changed (not saved yet)" % what for what in now
+           if what in was and now[what] != was[what]]
+    made = [doc.getObject(n) for n in names if n not in was.get("objects", names)]
+    made = [o.Label for o in made if not any(i.isDerivedFrom("TechDraw::DrawView") for i in o.InListRecursive)]
+    return out + (["%s was made in the drawing's file" % ", ".join(made)] if made else [])
+
+
 def refusals(doc, layout, was):
     """Plain sentences for the recorded properties changed since the drawing was opened."""
     out = []
@@ -217,10 +261,12 @@ def refusals(doc, layout, was):
             for p, v in now.items():
                 if p not in st.get(key, {}) or _same(v, st[key][p]):
                     continue
+                if p == "FileGeomPattern" and str(v).endswith("ANSI.pat"):
+                    continue        # not the user: swstyle.drawviews.fix_hatch_files, when a kept drawing is opened
                 if p == "Visibility":
                     out.append("%s was %s (not saved yet)" % (label, "shown" if v else "hidden"))
                     continue
-                w = WORDS.get(p, p)
+                w = "shown model" if p == "Source" and o.TypeId in VIEW_TYPES else WORDS.get(p, p)
                 if w not in changed:
                     changed.append(w)
         if changed:

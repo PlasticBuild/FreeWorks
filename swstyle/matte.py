@@ -163,6 +163,17 @@ def _check_pending(*_args):
         _unwatch()
 
 
+def _clean_gui(name):
+    """The GUI document of name while nothing in it waits to be saved, else None."""
+    try:
+        import FreeCADGui as Gui
+        gdoc = Gui.getDocument(name)
+        return None if gdoc is None or gdoc.Modified else gdoc
+    except Exception as _fw_err:
+        _fw_log("matte.py:clean", _fw_err)
+        return None
+
+
 def smooth_now(name, keep_clean=True):
     """The waiting smooth redraw of document name, now. A document that was clean stays clean."""
     if _pending.pop(name, None) is None:
@@ -170,16 +181,9 @@ def smooth_now(name, keep_clean=True):
     doc = App.listDocuments().get(name)
     if doc is None:
         return 0
-    gdoc = None
-    clean = False
-    try:
-        import FreeCADGui as Gui
-        gdoc = Gui.getDocument(name)
-        clean = gdoc is not None and not gdoc.Modified
-    except Exception as _fw_err:
-        _fw_log("matte.py:smooth_now gui", _fw_err)
+    gdoc = _clean_gui(name) if keep_clean else None
     n = make_smooth(doc, lazy=False)
-    if keep_clean and clean and gdoc is not None:
+    if gdoc is not None:
         try:
             gdoc.Modified = False
         except Exception as _fw_err:
@@ -385,12 +389,22 @@ def grey_shadow_default(material):
 
 def make_matte(doc):
     """Gives every appearance of doc still at FreeCAD's shiny default the matte shine (and its
-    round faces the smooth drawing)."""
+    round faces the smooth drawing). A document that was clean stays clean: cleanopen.py can't clear
+    the mark of an assembly, whose parts are loaded after it opens."""
     if doc is None:
         return 0
+    gdoc = _clean_gui(doc.Name)
     make_smooth(doc)
-    if not enabled():
-        return 0
+    n = _make_matte(doc) if enabled() else 0
+    if gdoc is not None and gdoc.Modified:
+        try:
+            gdoc.Modified = False
+        except Exception as _fw_err:
+            _fw_log("matte.py:keep clean", _fw_err)
+    return n
+
+
+def _make_matte(doc):
     n = 0
     for obj in doc.Objects:
         vo = getattr(obj, "ViewObject", None)

@@ -99,7 +99,7 @@ def _place(v):
     """The view's centre on the sheet (mm): its X, Y plus its projection group's; a dimension or note sits
     relative to the view it belongs to."""
     x, y = _num(v.X), _num(v.Y)
-    for o in v.InList:
+    for o in {q.Name: q for q in v.InList}.values():        # a projection group names its front view twice (Views, Anchor)
         if o.TypeId in ("TechDraw::DrawProjGroup", "TechDraw::DrawViewClip"):
             x, y = x + _num(o.X), y + _num(o.Y)
     if not v.isDerivedFrom("TechDraw::DrawViewPart") and not v.isDerivedFrom("TechDraw::DrawViewSymbol"):
@@ -213,7 +213,7 @@ LINE_NEAR = 1.5     # mm: a model edge, a cutting line or a detail circle counts
 def _base_point(base, p3):
     """A 3D model point -> the base view's sheet point (mm, y up)."""
     from . import drawviews as DV
-    q = base.projectPoint(p3) - base.projectPoint(DV.model_centre(base))
+    q = base.projectPoint(p3) - base.projectPoint(DV.placed_centre(base))
     k = float(getattr(base, "Scale", 1.0) or 1.0)
     x0, y0 = _place(base)
     return x0 + q.x * k, y0 + q.y * k
@@ -225,6 +225,10 @@ def cutting_line(section):
     if base is None or not base.isDerivedFrom("TechDraw::DrawViewPart"):
         return None
     try:
+        from . import drawbrokenlines
+        line = drawbrokenlines.cutting_line(section)
+        if line is not None:
+            return line
         o = section.SectionOrigin
         n = section.SectionNormal
         a = _base_point(base, o)
@@ -261,9 +265,14 @@ def detail_circle(detail):
     if base is None:
         return None
     try:
+        from . import drawbrokenlines, drawdetailcircle
+        circle = drawbrokenlines.circle(detail)
+        if circle is not None:
+            return circle
         k = float(getattr(base, "Scale", 1.0) or 1.0)
         x0, y0 = _place(base)
-        return (x0 + detail.AnchorPoint.x * k, y0 + detail.AnchorPoint.y * k), float(detail.Radius) * k
+        x, y = drawdetailcircle.at(detail)
+        return (x0 + x * k, y0 + y * k), float(detail.Radius) * k
     except Exception:
         return None
 
@@ -272,7 +281,8 @@ def edge_under(v, x, y):
     """The index of the view's model edge under sheet point (x, y), else None."""
     x0, y0 = _place(v)
     import Part
-    p = Part.Vertex(App.Vector(x - x0, -(y - y0), 0))
+    k = float(v.Scale)
+    p = Part.Vertex(App.Vector((x - x0) / k, (y - y0) / k, 0))      # getEdgeByIndex: mm of the model
     best = None
     # never ask for an index past the end: TechDraw can crash on that (Windows) instead of raising
     try:
@@ -287,7 +297,7 @@ def edge_under(v, x, y):
         if e is None:
             continue
         try:
-            d = e.distToShape(p)[0]
+            d = e.distToShape(p)[0] * k
             if d <= LINE_NEAR and (best is None or d < best[0]):
                 best = (d, i)
         except Exception as _fw_err:
@@ -301,17 +311,20 @@ def hits(view, pos, page=None):
     page = page or _page()
     if page is None:
         return []
+    from . import annobox
     x, y = page_point(view, pos)
     found = []
     for v in getattr(page, "Views", []) or []:
         if not _visible(v) or v.TypeId in ("TechDraw::DrawProjGroup", "TechDraw::DrawViewClip"):
             continue
-        if getattr(v, "SWAnnotation", "") == "AutoBorder":     # the sheet format's zone border: the sheet's
-            continue
+        if getattr(v, "SWAnnotation", "") in ("AutoBorder", "DetailCircle"):    # the sheet format's zone border: the sheet's;
+            continue                                                            # a detail's circle: found with its detail
         if v.isDerivedFrom("TechDraw::DrawViewSection"):
             line = cutting_line(v)
             try:
-                shown = v.BaseView.ViewObject.ShowSectionLine
+                from . import drawbrokenlines
+                shown = drawbrokenlines.shown(v) if drawbrokenlines.stand_in(drawbrokenlines.base_of(v)) is not None else \
+                    v.BaseView.ViewObject.ShowSectionLine
             except Exception:
                 shown = True
             if line and shown and _seg_dist((x, y), *line) <= LINE_NEAR:
@@ -325,12 +338,15 @@ def hits(view, pos, page=None):
             continue
         k = _kind(v)
         area = (box[2] - box[0]) * (box[3] - box[1])
+        if k == "annotation" and not annobox.on(v, x, y, LINE_NEAR):    # its square reaches as far as its leader, to all sides
+            continue
         if k == "view":
             e = edge_under(v, x, y)
             if e is not None:
                 found.append((1, area, "edge", v, e))
                 continue
-        found.append(({"table": 2, "view": 3}.get(k, 0), area, k, v, None))
+        hatch = getattr(v, "SWAnnotation", "") in ("AutoHatch", "AreaHatch")        # (an edge beside it goes first)
+        found.append((1 if hatch else {"table": 2, "view": 3}.get(k, 0), area, k, v, None))
     found.sort(key=lambda f: (f[0], f[1]))
     return [(f[2], f[3], f[4]) for f in found]
 
@@ -350,10 +366,22 @@ def on_view(view, pos, page=None):
     return under(view, pos, page)[0] is not None
 
 
+def _picked_names():
+    return [(s.Object.Name, tuple(s.SubElementNames)) for s in Gui.Selection.getSelectionEx("", 0)]
+
+
+def _command_open():
+    """A command's page is open, which has picks of its own; not the page of the picked view or item."""
+    from . import drawings as D
+    return Gui.Control.activeDialog() and D.picked_pm() is None and not (D.VIEW_PM and D.page_is_open(D.VIEW_PM[0]))
+
+
 def pick(obj, sub=None):
     """SolidWorks picks what is right-clicked (alone, unless it is picked already)."""
     try:
-        names = [(s.Object.Name, tuple(s.SubElementNames)) for s in Gui.Selection.getSelectionEx("", 0)]
+        # (TechDraw adds it to what is picked at the press, before this runs: go by what was picked before the press)
+        before, _LAST["before"] = _LAST.get("before"), None
+        names = _picked_names() if before is None else before
         if any(n == obj.Name and (sub is None or sub in subs) for n, subs in names):
             return
         Gui.Selection.clearSelection()
@@ -361,6 +389,21 @@ def pick(obj, sub=None):
             Gui.Selection.addSelection(obj.Document.Name, obj.Name, sub)
         else:
             Gui.Selection.addSelection(obj.Document.Name, obj.Name)
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: drawing menu pick: %s\n" % error)
+
+
+def _as_before(doc):
+    """The menu of the bare sheet: TechDraw picked a symbol at the press all the same, by its square. Back to what was picked."""
+    before, _LAST["before"] = _LAST.get("before"), None
+    try:
+        if before is None or before == _picked_names():
+            return
+        Gui.Selection.clearSelection()
+        for name, subs in before:
+            if doc.getObject(name) is not None:
+                for sub in subs or ("",):
+                    Gui.Selection.addSelection(doc.Name, name, sub)
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: drawing menu pick: %s\n" % error)
 
@@ -702,13 +745,30 @@ def _tangent_mode(v):
     return "Visible" if getattr(v, "SmoothVisible", True) else "Removed"
 
 
+def _shows_assembly(v):
+    try:
+        from . import asmdrawing
+        return asmdrawing.assembly_of_view(v) is not None
+    except Exception:
+        return False
+
+
 def view_items(v, edge=None):
     locked = bool(getattr(v, "LockPosition", False))
     out = head()
     if edge is not None:
         out.insert(1, rcmenus.action("SelectMidpoint", rcmenus.T_SELECT_MIDPOINT, lambda: select_midpoint(v, edge)))
-    comp = X().component_name(v)
-    hidden = X().hidden_components(v)
+    from . import drawviewbodies
+    drawviewbodies.pick(v, edge)
+    bodies = drawviewbodies.menu_names(v)
+    comp = X().component_name(v) if bodies is None else None
+    hidden = X().hidden_components(v) if bodies is None else []
+    if bodies is not None and (bodies[0] or bodies[1]):
+        out += [rcmenus.header("Body (%s)" % (bodies[0] or bodies[1][0]), "HeaderComponent"),
+                rcmenus.submenu("ShowHide", "Show/Hide", _live([
+                    rcmenus.action("HideBody", "Hide Body", lambda: drawviewbodies.hide_picked(v), enabled=bool(bodies[0])),
+                    rcmenus.action("ShowBodies", "Show All Bodies", lambda: drawviewbodies.show_all(v),
+                                   enabled=bool(bodies[1]))]))]
     if comp or hidden:
         out += [rcmenus.header("Component (%s)" % (comp or hidden[0].Label), "HeaderComponent"),
                 rcmenus.submenu("ShowHide", "Show/Hide", _live([
@@ -716,9 +776,6 @@ def view_items(v, edge=None):
                     rcmenus.action("ShowComponents", "Show All Components", lambda: X().show_components(v),
                                    enabled=bool(hidden))])),
                 rcmenus.action("ComponentLineFont", "Component Line Font...", lambda: X().component_line_font(v))]
-        behind = _cmd(P + "HideBehindPlane", "HideBehindPlane")   # drawviewcmds.HIDE_BEHIND_PLANE; None while off
-        if behind is not None:
-            out.append(behind)
     mode = _tangent_mode(v)
     parent = X().parent_view(v)
     out += [rcmenus.header("View (%s)" % v.Label, "HeaderView"),
@@ -729,6 +786,8 @@ def view_items(v, edge=None):
     if hide is not None:
         hide.more = True
         out.append(hide)
+    if _shows_assembly(v):
+        out.append(_cmd(P + "HideBehindPlane", "HideBehindPlane"))   # drawviewcmds.HIDE_BEHIND_PLANE; None while off
     out += [rcmenus.submenu("ViewAlignment", "Alignment", _alignment(v)),
             _reset_sketch_visibility(v),
             rcmenus.submenu("TangentEdge", "Tangent Edge", [
@@ -1404,6 +1463,7 @@ def show_menu(pos, kind=None, obj=None, extra=None):
         editing = drawsheet.editing_format(page)
     except Exception:
         editing = False
+    _as_before(page.Document)
     return rcmenus.show(rcmenus.Builder("DrawSheetFormat" if editing else "DrawSheet", sheet_items(page),
                                         chevron=not editing), pos)
 
@@ -1644,6 +1704,7 @@ class DrawMenu(QtCore.QObject):
         super().__init__(shell)
         self.shell = shell
         self._watched = []
+        self._at_press = None           # what was picked when the right button went down
         self.active = True
         self.mdi = shell.window.findChild(QtWidgets.QMdiArea)
         if self.mdi is not None:
@@ -1686,6 +1747,8 @@ class DrawMenu(QtCore.QObject):
         t = event.type()
         if t in (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonRelease):
             try:
+                if t == QtCore.QEvent.MouseButtonPress and event.button() == Qt.RightButton:
+                    self._at_press = None if event.modifiers() & Qt.ControlModifier or _command_open() else _picked_names()
                 self._left_click(obj, event, t == QtCore.QEvent.MouseButtonPress)
             except Exception as error:
                 App.Console.PrintLog("FreeCAD: drawing context toolbar: %s\n" % error)
@@ -1704,7 +1767,9 @@ class DrawMenu(QtCore.QObject):
             kind, hit, extra = h[0] if h else (None, None, None)
             if kind == "other":
                 return False
-            _LAST.update(view=view, pos=event.pos())
+            by_mouse = event.reason() == QtGui.QContextMenuEvent.Mouse
+            _LAST.update(view=view, pos=event.pos(), before=self._at_press if by_mouse else None)
+            self._at_press = None
             pos = event.globalPos()
             QtCore.QTimer.singleShot(0, lambda: show_menu(pos, kind, hit, extra))
             return True

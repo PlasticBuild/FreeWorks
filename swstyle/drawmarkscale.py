@@ -8,21 +8,23 @@ Here they are cosmetic lines in view geometry, drawn once with the sheet size di
 time: scale a view from 1:2 to 1:1 and every cross, gap and overrun doubled on the paper (to 4:1, eight times).
 
 On, each view with center marks or centerlines keeps the scale they were drawn at (hidden SWMarkK on the view; a
-centerline keeps its own in SWCenterlineK: tag|scale|overrun). On the sheet tick (drawattach.follow_scale), a
-view whose scale changed has its center marks drawn again at their centre with their own size, gap, extended
-lines, angle and font (as drawannot.follow_center_marks does after a model change, the line format of the old
-lines kept), and each centerline's overrun set back to its sheet mm. Lines that only join centres (connection
+centerline keeps its own in SWCenterlineK: tag|scale|overrun). When its scale changes, in the same Undo step (or
+else on the sheet tick, drawattach.follow_scale), its center marks are drawn again at their centre with their own
+size, gap, extended lines and angle, each line keeping its look (as drawannot.follow_center_marks does after a
+model change), and each centerline's overrun set back to its sheet mm. Lines that only join centres (connection
 lines, pattern circles, radial lines) are model geometry and scale with the view, as in SolidWorks.
 
 View rotation is not handled here: Rotate View already turns the marks with the view or keeps them square to the
 sheet (drawrotate, SolidWorks' "Rotate center marks with view").
 
-Off by default until the PC check passes: Preferences parameter "CenterMarkViewScale" (Mod/FreeWorks/Drawings) =
+On by default. Switch: Preferences parameter "CenterMarkViewScale" (Mod/FreeWorks/Drawings) =
 True, read live (off: nothing is remembered or changed). install() (drawannot calls it when it loads) wraps
 drawattach.follow_scale, drawannot.centerline and drawannot.auto_centerlines.
 """
 
 import FreeCAD as App
+
+from . import cosmeticsafe
 
 PARAM_GROUP = "User parameter:BaseApp/Preferences/Mod/FreeWorks/Drawings"
 PARAM = "CenterMarkViewScale"
@@ -43,7 +45,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -99,7 +101,7 @@ def remember_lines(DA, view, tags, over):
 
 def _set_ends(view, tag, a, b):
     ce = view.getCosmeticEdge(tag)
-    ce.Start, ce.End = a, b
+    cosmeticsafe.set_ends(ce, a, b)
     if hasattr(view, "replaceCosmeticEdge"):          # FreeCAD 1.1 has none: the edge is changed in place
         view.replaceCosmeticEdge(ce)
 
@@ -111,7 +113,7 @@ def follow_lines(DA, view, k):
         return False
     rows = line_rows(view)
     k_view = float(getattr(view, VIEW_K, 0.0) or 0.0) if VIEW_K in view.PropertiesList else 0.0
-    changed, out = False, {}
+    moves, out = [], {}
     for t in live:
         k0, over = rows.get(t, (k_view or k, DA.CENTERLINE_OVER[0]))
         out[t] = (k, over)
@@ -128,77 +130,54 @@ def follow_lines(DA, view, k):
             grow = over / k - over / k0                 # geometry units each end grows (shrinks when < 0)
             if d.Length + 2 * grow < 1e-6:
                 continue
-            _set_ends(view, t, a - u * grow, b + u * grow)
-            changed = True
+            moves.append((t, a - u * grow, b + u * grow, k0, over))
         except Exception as error:
             _fw_log("drawmarkscale centerline", error)
             out[t] = (k0, over)
+    if moves:
+        with cosmeticsafe.editing(view):        # Undo of the scale change puts them back
+            for t, a, b, k0, over in moves:
+                try:
+                    _set_ends(view, t, a, b)
+                except Exception as error:
+                    _fw_log("drawmarkscale centerline", error)
+                    out[t] = (k0, over)
     set_line_rows(view, out)
-    return changed
+    return bool(moves)
 
 
 # --------------------------------------------------------------------------- center marks: drawn again
-def _format(view, tag):
-    try:
-        return view.getCosmeticEdge(tag).Format
-    except Exception:
-        return None
-
-
-def _put_format(view, tags, fmt):
-    if fmt is None:
-        return
-    for t in tags:
-        try:
-            ce = view.getCosmeticEdge(t)
-            ce.Format = fmt
-            if hasattr(view, "replaceCosmeticEdge"):
-                view.replaceCosmeticEdge(ce)
-        except Exception as error:
-            _fw_log("drawmarkscale format", error)
+def remember_marks(view):
+    """A mark was just drawn: at which scale."""
+    if enabled() and VIEW_K not in view.PropertiesList:
+        _prop(view, VIEW_K, "App::PropertyFloat", "the view scale its center marks were drawn at")
+        setattr(view, VIEW_K, _scale(view))
 
 
 def follow_marks(DA, view):
     """The view's center marks drawn again at the view's scale (their size and gap in sheet mm). True when
     one was."""
     rows = list(getattr(view, "SWCenterMarkAnchors", []) or [])
-    if not rows:
-        return False
     live = set(getattr(view, "SWCenterMarks", []) or [])
-    keep, todo = [], []
+    out = []
     for row in rows:
         f = row.split("|")
-        tags = [t for t in f[0].split(",") if t] if f else []
+        tags = [t for t in f[0].split(",") if t]
+        out.append(row)
         if len(f) != 8 or not any(t in live for t in tags):
-            keep.append(row)
             continue
         try:
             ce = view.getCosmeticEdge(tags[0])
-            centre = App.Vector((ce.Start.x + ce.End.x) / 2, (ce.Start.y + ce.End.y) / 2, 0)
-        except Exception as error:
-            _fw_log("drawmarkscale centre", error)
-            keep.append(row)
-            continue
-        todo.append((tags, centre, f, _format(view, tags[0])))
-    if not todo:
-        return False
-    for tags, _c, _f, _fmt in todo:
-        for t in tags:
-            try:
-                view.removeCosmeticEdge(t)
-            except Exception as error:
-                _fw_log("drawmarkscale remove", error)
-    gone = {t for tags, _c, _f, _fmt in todo for t in tags}
-    view.SWCenterMarks = [t for t in (getattr(view, "SWCenterMarks", []) or []) if t not in gone]
-    view.SWCenterMarkAnchors = keep
-    for _tags, centre, f, fmt in todo:
-        try:
-            new = DA.center_mark(view, centre, float(f[2]), float(f[3]), bool(int(f[4])), float(f[5]),
-                                 float(f[6]), bool(int(f[7])))
-            _put_format(view, new or [], fmt)
+            lines = DA._mark_lines(view, (ce.Start + ce.End) * 0.5, float(f[2]), float(f[3]), bool(int(f[4])), float(f[5]),
+                                   float(f[6]))
+            now = DA.relined(view, tags, lines)
+            if now is not None:
+                out[-1] = "|".join([",".join(now)] + f[1:])
         except Exception as error:
             _fw_log("drawmarkscale redraw", error)
-    return True
+    if out != rows:
+        view.SWCenterMarkAnchors = out
+    return bool(rows)
 
 
 # --------------------------------------------------------------------------- the tick
@@ -208,8 +187,7 @@ def follow_view(DA, view):
         return False
     k = _scale(view)
     if VIEW_K not in view.PropertiesList:
-        _prop(view, VIEW_K, "App::PropertyFloat", "the view scale its center marks were drawn at")
-        setattr(view, VIEW_K, k)
+        remember_marks(view)
         rows = line_rows(view)
         live = [t for t in (getattr(view, "SWCenterlines", []) or []) if t and t not in rows]
         if live:
@@ -244,10 +222,30 @@ def follow_doc(DA, doc):
     return out
 
 
+class _Observer:
+    """A view's scale changes (its own, its sheet's or its projection group's): its marks and centerlines with it at
+    once, in the same Undo step. What comes another way (a drawing made without this) waits for the sheet tick."""
+
+    def __init__(self, DA):
+        self.DA = DA
+
+    def slotChangedObject(self, obj, prop):
+        if prop != "Scale" or not enabled() or not obj.isDerivedFrom("TechDraw::DrawViewPart"):
+            return
+        doc = obj.Document
+        if doc.Restoring or doc.Transacting or doc.Recomputing or VIEW_K not in obj.PropertiesList:
+            return
+        try:
+            follow_view(self.DA, obj)
+        except Exception as error:
+            _fw_log("drawmarkscale scale", error)
+
+
 def install(DA):
     from . import drawattach as AT
     if getattr(DA, "_fw_mark_scale", False):
         return
+    App.addDocumentObserver(_Observer(DA))
     scale0 = AT.follow_scale
 
     def follow_scale(doc, _scale0=scale0):

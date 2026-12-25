@@ -385,8 +385,24 @@ def _expose(sketch, geo):
                 seen.append(q)
     if extra:
         sketch.delGeometries(sorted(extra))
+    _true_circles(sketch, geo)
     hide_poles(sketch, geo)
     hide_pole_constraints(sketch, geo)
+
+
+def _true_circles(sketch, geo):
+    """The control circles' radii are the poles' weights. FreeCAD makes them in a size that looks well and
+    leaves the rest to the solver, which now and then bent the spline on the way."""
+    curve = sketch.Geometry[geo]
+    poles, weights = curve.getPoles(), curve.getWeights()
+    geos = geomkeep.read(sketch)
+    circles = pole_circles(sketch, geo)
+    for i in circles:
+        at = geos[i].Location
+        k = min(range(len(poles)), key=lambda j: (poles[j] - at).Length)
+        geos[i].Radius = weights[k]
+    if circles:
+        sketch.Geometry = geos
 
 
 def hide_pole_constraints(sketch, geo):

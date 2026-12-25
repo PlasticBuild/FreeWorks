@@ -25,6 +25,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+from . import viewpixel
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
@@ -91,7 +92,8 @@ def _tree_only(items):
 
 
 def mates_of(comp):
-    asm = assembly_of(comp)
+    # (a virtual subassembly is in the same file: its components have their mates in it, not in the top assembly)
+    asm = next((o for o in comp.InList if o.TypeId == "Assembly::AssemblyObject"), None) or assembly_of(comp)
     out = []
     for j in ac.mates(asm) if asm is not None else []:
         refs = [getattr(j, p, None) for p in ("Reference1", "Reference2")]
@@ -100,10 +102,26 @@ def mates_of(comp):
     return out
 
 
+def path_of(comp):
+    """(assembly, "Component002.Component003.") as a pick names the component; a part inside a subassembly goes through
+    the subassembly."""
+    from . import asmrestructure
+    path, last, up = comp.Name + ".", comp, asmrestructure.holder(comp)
+    while up is not None:
+        path, last, up = up.Name + "." + path, up, asmrestructure.holder(up)
+    return assembly_of(last), path
+
+
+def all_mates_of(comp):
+    """mates_of, for a part inside a subassembly with the mates that hold it there."""
+    inner = inner_source(comp)
+    return mates_of(comp) + (mates_of(inner[1]) if inner is not None else [])
+
+
 def _select(comp):
-    asm = assembly_of(comp)
+    asm, path = path_of(comp)
     Gui.Selection.clearSelection()
-    Gui.Selection.addSelection(comp.Document.Name, asm.Name, comp.Name + ".")
+    Gui.Selection.addSelection(comp.Document.Name, asm.Name, path)
 
 
 def _run(comp, command):
@@ -128,8 +146,17 @@ def shown(comp):
     return comp.ViewObject is not None and bool(comp.ViewObject.Visibility)
 
 
+def one_step(doc, on, run):
+    """Hide or Show as one Undo step. While a page or a list of components has its own step open it is part of that."""
+    if doc.HasPendingTransaction:
+        run()
+    else:
+        _in_transaction(doc, "Show Components" if on else "Hide Components", run)
+
+
 def hide_show(comp):
-    comp.ViewObject.Visibility = not shown(comp)
+    on = not shown(comp)
+    one_step(comp.Document, on, lambda: setattr(comp.ViewObject, "Visibility", on))
 
 
 def transparent(comp):
@@ -201,7 +228,8 @@ def _part_object(comp):
                     return src
         except Exception as _fw_err:
             _fw_log("asmmenu.py:part object", _fw_err)
-        return comp.getLinkedObject(True)
+        from . import asmfeature
+        return asmfeature.linked(comp)
     return comp.LinkedObject if ac.is_subassembly(comp) else comp
 
 
@@ -250,7 +278,8 @@ def inner_source(comp):
             return None
         if not any(ac.is_subassembly(o) for o in comp.InList):
             return None
-        src = comp.LinkedObject
+        from . import asmsubcut
+        src = asmsubcut.component(comp)
         if src is None or src.Document is comp.Document or getattr(src, "TypeId", "") not in ("App::Link", "Assembly::AssemblyLink"):
             return None
         asm = assembly_of(src)
@@ -282,13 +311,16 @@ def fix_float(comp):
         asm, src = inner
         doc = src.Document
         fixed = src in ac.grounded(asm)
-        doc.openTransaction("Float" if fixed else "Fix")
-        try:
-            (ac.float_ if fixed else ac.fix)(asm, src)
-            ac.solve(asm)
-        finally:
-            doc.commitTransaction()
-        _after_inner(doc, comp.Document)
+        name = "Float" if fixed else "Fix"
+        from . import asmsteps
+        with asmsteps.along(assembly_of(comp), asm, name):
+            doc.openTransaction(name)
+            try:
+                (ac.float_ if fixed else ac.fix)(asm, src)
+                ac.solve(asm)
+            finally:
+                doc.commitTransaction()
+            _after_inner(doc, comp.Document)
         _refresh()
         return
     asm = assembly_of(comp)
@@ -394,6 +426,58 @@ def assembly_picks():
     return out or None
 
 
+T_UNDO_THERE = "Deleted from %s. To undo it, open that part in its own window."
+
+
+def _components_under():
+    """The component under each pick when faces, edges or vertices are picked: Delete is for the component then, as in
+    SolidWorks (a part inside a subassembly: that part). [] when a pick lies on something else, or is a feature, plane or
+    sketch of a part picked whole in the tree."""
+    out = []
+    for sel in Gui.Selection.getSelectionEx("", 0):
+        for sub in sel.SubElementNames or [""]:
+            chain = [sel.Object] + (sel.Object.getSubObjectList(sub) if sub else [])
+            found = [o for o in chain if is_component(o) or inner_source(o) is not None]
+            if not found or not (sub.split(".")[-1] or found[-1] is chain[-1]):
+                return []
+            if found[-1] not in out:
+                out.append(found[-1])
+    return out
+
+
+def _edited_features():
+    """The features under the picks when all of them lie in the part that is edited in the assembly (Edit Component),
+    else []."""
+    from . import asmtools, confirmdelete as cd
+    editing = asmtools.editing()
+    if not editing:
+        return []
+    out = []
+    for sel in Gui.Selection.getSelectionEx("", 0):
+        for sub in sel.SubElementNames or [""]:
+            chain = sel.Object.getSubObjectList(sub) if sub else []
+            if editing[1] not in chain:
+                return []
+            element = sub.split(".")[-1]
+            obj = cd._maker(chain[-1], element) if element else chain[-1]
+            if obj is None or cd.body_of(obj) is None or cd._helper(obj):
+                return []
+            if obj not in out:
+                out.append(obj)
+    return out
+
+
+def delete_features_here(own):
+    """Delete, for features of the part that is edited in the assembly."""
+    from . import asmsteps, confirmdelete as cd
+    doc = own[0].Document
+    count = len(doc.Objects)
+    cd.delete_features(own)
+    Gui.ActiveDocument.Document.recompute()
+    if len(doc.Objects) < count and doc is not App.ActiveDocument and not asmsteps.enabled():
+        Gui.getMainWindow().statusBar().showMessage(T_UNDO_THERE % doc.Label, 8000)
+
+
 def install_delete():
     """Std_Delete on components and mates asks as SolidWorks does (confirmdelete's own Delete
     handles part features and sketch entities)."""
@@ -409,9 +493,25 @@ def install_delete():
             # an active assembly is "in edit"; a part edited in context or a PM open is not ours
             if Gui.ActiveDocument is not None and (edit is None or edit.TypeId == "Assembly::AssemblyObject") \
                     and not Gui.Control.activeDialog():
+                own = _edited_features()
+                if own:
+                    delete_features_here(own)
+                    return True
                 picks = assembly_picks()
                 if picks:
                     confirm_delete(picks)
+                    return True
+                from . import asmdelete
+                if asmdelete.handle():
+                    return True
+                under = _components_under()
+                if under:
+                    top = [c for c in under if is_component(c)]
+                    if top:
+                        confirm_delete(top)
+                    for inner in under:
+                        if inner not in top:
+                            delete(inner)
                     return True
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: assembly Delete: %s\n" % error)
@@ -428,9 +528,11 @@ def delete(comp, ask=True):
         # a part inside a subassembly: it goes from the subassembly, as SolidWorks
         top = comp.Document
         src = inner[1]
-        done = confirm_delete([src]) if ask else delete(src, ask=False)
-        if done:
-            _after_inner(inner[0].Document, top)
+        from . import asmsteps
+        with asmsteps.along(assembly_of(comp), inner[0], "Delete"):
+            done = confirm_delete([src]) if ask else delete(src, ask=False)
+            if done:
+                _after_inner(inner[0].Document, top)
         return bool(done)
     if ask:
         return bool(confirm_delete([comp]))
@@ -448,6 +550,8 @@ def delete(comp, ask=True):
 
 def _remove_component(asm, comp):
     doc = comp.Document
+    from . import asmcpattern
+    asmcpattern.deleted(asm, comp)
     gone = mates_of(comp)
     ground = ac.grounded(asm).get(comp)
     for j in gone + ([ground] if ground is not None else []):
@@ -455,14 +559,8 @@ def _remove_component(asm, comp):
             doc.removeObject(j.Name)
     from . import asmcomp
     virtual = comp.LinkedObject if asmcomp.is_virtual_sub(comp) else None
-    kids = list(getattr(comp, "Group", []) or []) if ac.is_subassembly(comp) else []
-    doc.removeObject(comp.Name)
-    for k in kids:
-        try:
-            if doc.getObject(k.Name) is not None:
-                doc.removeObject(k.Name)
-        except Exception as _fw_err:
-            _fw_log("asmmenu.py:392", _fw_err)
+    from . import asmreorg
+    asmreorg.take_away(comp)
     if virtual is not None:
         asmcomp.remove_virtual_source(virtual)      # a virtual component is kept nowhere else
 
@@ -473,12 +571,12 @@ class ViewMatesDialog(QtWidgets.QDialog):
     def __init__(self, comp, parent=None):
         super().__init__(parent or Gui.getMainWindow())
         self.setObjectName("FW_ViewMates")
-        self.setWindowTitle("View Mates: %s" % comp.Label)
+        self.setWindowTitle("View Mates: %s" % (ac.source_label(comp) if inner_source(comp) else comp.Label))
         lay = QtWidgets.QVBoxLayout(self)
         self.list = QtWidgets.QListWidget()
         self.list.setObjectName("FW_ViewMatesList")
         from . import asmpm
-        self.mates = mates_of(comp)
+        self.mates = all_mates_of(comp)
         for j in self.mates:
             self.list.addItem(QtWidgets.QListWidgetItem(asmpm.sw_icon(ac.mate_type(j)), ac.mate_text(j)))
         self.list.itemDoubleClicked.connect(self._edit)
@@ -490,6 +588,11 @@ class ViewMatesDialog(QtWidgets.QDialog):
 
     def _edit(self, item):
         joint = self.mates[self.list.row(item)]
+        if joint.Document is not App.ActiveDocument:        # a mate of the subassembly: it is changed there
+            from . import asmcomp
+            asmcomp._tell("View Mates", "%s belongs to the subassembly %s. Open it to change its mates."
+                          % (joint.Label, joint.Document.Label))
+            return
         self.accept()
         QtCore.QTimer.singleShot(0, lambda: edit_mate(joint))
 
@@ -855,8 +958,10 @@ def _subassembly_items(comp):
 
 # ----------------------------------------------------------------------------- SolidWorks' A1 / A2 menus
 def _picked_or(comp):
-    """The components picked with comp (comp first)."""
-    out = [comp]
+    """The components picked with comp, in the order they were picked (comp first when it is not among them). A pick that
+    goes through comp is comp, not the subassembly round it: Suppress on a part inside a subassembly took the whole
+    subassembly along."""
+    out = []
     try:
         # full paths: a component picked in the graphics area or the tree is selected as
         # "Assembly" + "Component.Face3", whose top object is the assembly, not the component
@@ -869,12 +974,12 @@ def _picked_or(comp):
                         chain = root.getSubObjectList(sub)
                     except Exception:
                         chain = []
-                    found = next((o for o in chain[1:] if is_component(o)), None)
+                    found = comp if comp in chain else next((o for o in chain[1:] if is_component(o)), None)
                 if found is not None and found not in out:
                     out.append(found)
     except Exception as _fw_err:
         _fw_log("asmmenu.py:797", _fw_err)
-    return out
+    return out if comp in out else [comp] + out
 
 
 def sw_component_rows(comp):
@@ -895,7 +1000,7 @@ def sw_component_rows(comp):
             ("SuppressComponent", "Set to Resolved" if sup else "Suppress",
              lambda: _in_transaction(comp.Document, "Suppress", lambda: _suppress_picked(comp, not sup)), True),
             ("MateComponent", "Mate", lambda: _run(comp, "SWStyle_Mate"), not sup),
-            ("ViewMates", "View Mates", lambda: view_mates(comp), bool(mates_of(comp))),
+            ("ViewMates", "View Mates", lambda: view_mates(comp), bool(all_mates_of(comp))),
             ("ComponentProperties", "Component Properties...", lambda: component_properties(comp), True)]
     row2 = [("ZoomSelection", "Zoom to Selection", lambda: _zoom_to(comp), not sup),
             ("ComponentPreview", "Component Preview Window", lambda: _run(comp, "SWStyle_ComponentPreview"), not sup),
@@ -1208,7 +1313,7 @@ def _near_triad(comp, event):
         base = comp.Placement.Base
         if asm is not None and hasattr(asm, "getGlobalPlacement"):
             base = asm.getGlobalPlacement().multVec(base)
-        sx, sy = view.getPointOnScreen(base)
+        sx, sy = viewpixel.on_screen(view, base)
         ratio = widget.devicePixelRatioF()
         px, py = event.pos().x() * ratio, (widget.height() - event.pos().y()) * ratio
         return ((px - sx) ** 2 + (py - sy) ** 2) ** 0.5 <= TRIAD_NEAR_PX * ratio
@@ -1272,12 +1377,11 @@ def sw_component_items(comp, long_form=False):
          lambda: _in_transaction(doc, "Temporary Fix/Group",
                                  (lambda: asmcomp.release_temporary(asm)) if temp else (lambda: asmcomp.temporary_fix(asm, picked))),
          True, True),
-        ("FormNewSubassembly", "Form New Subassembly", lambda: form_new_subassembly(comp, asm, picked),
-         not ac.is_subassembly(comp), True),
+        ("FormNewSubassembly", "Form New Subassembly", lambda: form_new_subassembly(comp, asm, picked), True, True),
         ("Reload", "Reload", lambda: asmcomp.reload(comp), part_document(comp) is not None, False),
         ("ReplaceComponents", "Replace Components", lambda: asmcomp.replace_dialog(comp), True, False),
         ("SavePartExternal", "Save Part (in External File)", lambda: _save_external(picked),
-         asminsert.is_virtual(comp) and comp.TypeId == "App::Link", True),
+         asminsert.is_virtual(comp) and comp.TypeId == "App::Link" and comp in ac.components(asm), True),
         ("SaveAssemblyExternal", "Save Assembly (in External File)",
          lambda: _in_transaction(doc, "Save Assembly (in External File)", lambda: asmcomp.save_sub_external(asm, comp)),
          asmcomp.is_virtual_sub(comp), True),
@@ -1473,7 +1577,7 @@ def form_new_subassembly(comp, asm, picked):
     from . import asmcomp
     inner = inner_source(comp)
     if inner is None:
-        comps = [c for c in picked if c is not None and not ac.is_subassembly(c)] or [comp]
+        comps = [c for c in picked if c is not None] or [comp]
         frame = _frame_of(asm)
 
         def make(origin):
@@ -1481,24 +1585,28 @@ def form_new_subassembly(comp, asm, picked):
                                    lambda: asmcomp.form_new_subassembly(asm, picked, origin=origin))
     else:
         sub_asm, src = inner
-        comps = [src]
-        for p in list(picked) + _picked_inner():
-            other = inner_source(p) if p is not comp else None
+        comps = []
+        for p in _picked_inner() + list(picked):        # in the order they were picked, as at the top level
+            other = inner_source(p)
             if other is not None and other[0] is sub_asm and other[1] not in comps:
                 comps.append(other[1])
+        if src not in comps:
+            comps.insert(0, src)
         holder = next((o for o in comp.InList if ac.is_subassembly(o)), None)
         frame = _frame_of(sub_asm, holder)
 
         def make(origin):
+            from . import asmsteps
             sub_doc = src.Document
-            sub_doc.openTransaction("Form New Subassembly")
-            try:
-                made = asmcomp.form_new_subassembly(sub_asm, comps, origin=origin)
-                # the top assembly's copies follow inside the same step: rebuilt after it, their changes made a
-                # "Delete" step of their own (SolidWorks: one Undo step)
-                _after_inner(sub_doc, comp.Document)
-            finally:
-                sub_doc.commitTransaction()
+            with asmsteps.along(asm, sub_asm, "Form New Subassembly"):
+                sub_doc.openTransaction("Form New Subassembly")
+                try:
+                    made = asmcomp.form_new_subassembly(sub_asm, comps, origin=origin)
+                    # the top assembly's copies follow inside the same step: rebuilt after it, their changes made a
+                    # "Delete" step of their own (SolidWorks: one Undo step)
+                    _after_inner(sub_doc, comp.Document)
+                finally:
+                    sub_doc.commitTransaction()
             _refresh()
             return made
 
@@ -1621,6 +1729,10 @@ def mate_items(joint):
     from . import asmconfigure
     if asmconfigure.has_value(joint):
         items.append(("ConfigureDimension", "Configure Dimension", lambda: _configure(joint), True))
+        from . import asmlink
+        items.append(("LinkValues", "Link Values", lambda: asmlink.link_dialog(picked_mates(joint)), True))
+        if asmlink.tag(joint):
+            items.append(("UnlinkValue", "Unlink Value", lambda: asmlink.unlink_command(picked_mates(joint)), True))
     if ac.mate_type(joint) not in ac.MECHANICAL + ac.LIMITS + ("Symmetric", "Width"):
         items.append(("FlipMate", "Flip Mate Alignment", lambda: flip_alignment(joint), not suppressed(joint)))
     from . import asmreplace
@@ -1682,12 +1794,15 @@ def _visible(comp):
 def folder_visibility(folder, on):
     """Hide Components / Show Components on a components folder: every component in it."""
     from . import asmfolder
-    for c in asmfolder.component_members(folder):
-        try:
-            if suppression_state(c) != "Suppressed":
-                c.ViewObject.Visibility = on
-        except Exception as error:
-            App.Console.PrintLog("FreeCAD: folder visibility: %s\n" % error)
+
+    def go():
+        for c in asmfolder.component_members(folder):
+            try:
+                if suppression_state(c) != "Suppressed":
+                    c.ViewObject.Visibility = on
+            except Exception as error:
+                App.Console.PrintLog("FreeCAD: folder visibility: %s\n" % error)
+    one_step(folder.Document, on, go)
     _refresh()
 
 
@@ -1784,6 +1899,35 @@ def row_entries(shell, target):
                 out.append(zoom)
         except Exception as _fw_err:
             _fw_log("asmmenu.py:mate-zoom", _fw_err)
+    return out
+
+
+def is_feature_row(obj):
+    """An assembly's own feature: a cut, hole, fillet, weld bead, belt, or a pattern of features or of components."""
+    from . import asmcpattern, asmfeature
+    return asmfeature.is_feature(obj) or asmcpattern.is_pattern(obj)
+
+
+def feature_row(shell, feat):
+    """The icon row of an assembly's own feature, as a part's feature has it: Edit Feature, Edit Sketch, Rollback and
+    Zoom to Selection (fmmenu adds Suppress and Normal To)."""
+    from . import asmevalpm, asmfeature, contextbar, rollbackbar
+    out = []
+
+    def add(key, label, icon, detail, run):
+        out.append(contextbar.Entry(key, label, icon, contextbar._tip(label, detail), run))
+    add("EditFeature", "Edit Feature", contextbar._feature_icon(feat), feat.Label, lambda: contextbar.edit_feature(feat))
+    sketch = getattr(feat, "Profile", None)
+    if sketch is not None and sketch.isDerivedFrom("Sketcher::SketchObject"):
+        add("EditFeatureSketch", "Edit Sketch", shell.binding("EditSketch").icon(), sketch.Label,
+            lambda: contextbar.edit_feature_sketch(sketch))
+    if rollbackbar.can_roll_back(feat):
+        add("Rollback", "Rollback", shell.binding("Rollback").icon(), "Roll back to before %s" % feat.Label,
+            lambda: rollbackbar.roll_back_to(feat))
+    solid = asmfeature.is_feature(feat) and not getattr(feat, "Suppressed", False) and asmfeature.tool(feat)
+    if solid:
+        add("ZoomSelection", "Zoom to Selection", shell.binding("ZoomSelection").icon(), feat.Label,
+            lambda: asmevalpm.zoom_to([solid]))
     return out
 
 
@@ -2253,6 +2397,12 @@ def picked_component():
     subs = [s for s in sel.SubElementNames if s]
     if len(subs) != 1:
         return None
+    try:        # a subassembly's plane, axis or Origin: its own toolbar, not the subassembly's
+        last = sel.Object.getSubObjectList(subs[0])[-1]
+        if last.TypeId in ("App::Plane", "App::Line", "App::Point", "App::Origin") and last.Document is asm.Document:
+            return None
+    except Exception as _fw_err:
+        _fw_log("asmmenu.py:picked plane", _fw_err)
     ref = ac.reference(asm, sel.Object, subs[0]) if sel.Object is asm else None
     if ref is not None:
         return ref[0]
@@ -2289,14 +2439,24 @@ def install():
             return original_kind(target, *more, **named)
         return k or original_kind(target, *more, **named)
 
+    original_heading = fmmenu.heading
+
+    def heading(target):
+        from . import asmui
+        own = asmui.sub_origin_name(target) if hasattr(target, "TypeId") else None
+        return "Feature (%s)" % own if own else original_heading(target)
+
     fmmenu.entries = entries
     fmmenu.kind_of = kind_of
+    fmmenu.heading = heading
 
     original_part_entries = contextbar.part_entries
 
     def part_entries(shell, obj, sub, *more, **named):
         if kind(obj) in ("component", "mate"):
             return row_entries(shell, obj)
+        if not sub and is_feature_row(obj):
+            return feature_row(shell, obj)
         return original_part_entries(shell, obj, sub, *more, **named)
 
     contextbar.part_entries = part_entries

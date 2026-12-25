@@ -8,9 +8,11 @@ a point to Position on origin (a click on the preview picks the nearest end poin
 also has Merge points closer than and Add constraints (coincident, horizontal, vertical).
 Finish makes the document: a part with the geometry as Sketch1 on the Front plane of its body, a part with
 the curves as one feature, or a drawing with the geometry on Sheet1 at 1:1 in sheet coordinates.
-The file is read once, by FreeCAD's DXF reader, into a hidden document that is closed afterwards.
+The file is read once, by dxfread. What it can't read is named on page 2. A file dxfread does not understand is read by
+FreeCAD's DXF reader, into a hidden document that is closed afterwards.
 """
 
+from . import viewpixel
 _FW_SEEN = set()
 
 
@@ -85,9 +87,24 @@ class Reading(object):
         self.insunits = file_insunits(self.dxf)
         self.layers = {}            # layer name -> [edges]
         self.order = []
-        self._read()
+        self.left_out = {}          # "note" -> how many the file has that do not come in
+        self.looks, self.texts, self.dims, self.read = {}, {}, {}, None         # as in dxfread.Drawing
+        try:
+            from . import dxfread
+            read = dxfread.Drawing(self.dxf)
+        except Exception as error:
+            App.Console.PrintLog("FreeCAD DXF: %s is left to FreeCAD's reader (%s)\n" % (os.path.basename(path), error))
+            self._read_by_freecad()
+        else:
+            self.layers, self.order, self.left_out = dict(read.layers), list(read.layers), read.left_out
+            self.insunits, self.read = read.insunits, read
+            self.looks, self.texts, self.dims = read.looks, read.texts, read.dims
+            for name in list(read.texts) + list(read.dims):         # layers without geometry
+                if name not in self.layers:
+                    self.layers[name] = []
+                    self.order.append(name)
 
-    def _read(self):
+    def _read_by_freecad(self):
         grp = App.ParamGet("User parameter:BaseApp/Preferences/Mod/Draft")
         keys = (("dxfShowDialog", False), ("dxfImportAsShapes", True), ("dxfImportAsDraft", False),
                 ("dxfUseDraftVisGroups", True))
@@ -102,18 +119,21 @@ class Reading(object):
             grp.SetInt("DxfImportMode", 2)
             import importDXF
             importDXF.insert(self.dxf, doc.Name)
-            placed = set()
+            blocks = doc.getObject("_BlockDefinitions")     # drawn where they are used, by the links to them
+            placed = {o.Name for o in blocks.OutListRecursive} if blocks is not None else set()
             for o in doc.Objects:
                 if o.TypeId == "App::FeaturePython" and "Group" in o.PropertiesList and \
                         getattr(getattr(o, "Proxy", None), "Type", "") == "Layer":
                     edges = []
                     for m in o.Group:
+                        if m.Name in placed:
+                            continue
                         edges += self._edges(m)
                         placed.add(m.Name)
                     self._add(o.Label, edges)
             loose = []
             for o in doc.Objects:
-                if o.Name not in placed and o.isDerivedFrom("Part::Feature"):
+                if o.Name not in placed and (o.isDerivedFrom("Part::Feature") or o.TypeId == "App::Link"):
                     loose += self._edges(o)
             if loose:
                 self._add("0", loose)
@@ -135,7 +155,7 @@ class Reading(object):
 
     @staticmethod
     def _edges(o):
-        s = getattr(o, "Shape", None)
+        s = Part.getShape(o) if o.TypeId == "App::Link" else getattr(o, "Shape", None)
         if s is None or s.isNull():
             return []
         return [e.copy() for e in s.Edges]
@@ -153,9 +173,12 @@ class Reading(object):
                 return i
         return 0
 
-    def edges(self, layers, unit, move=(0.0, 0.0), angle=0.0, origin=None):
-        """The edges of layers, read in UNITS[unit], origin (a point of the file, mm as read) put on the
-        origin, then moved by move (mm) and turned angle degrees about the origin."""
+    def not_brought(self, method):
+        """What does not come in, by word. A new drawing takes the notes and dimensions."""
+        return {k: n for k, n in self.left_out.items() if method != "drawing" or self.read is None or k not in ("note", "dimension")}
+
+    def matrix(self, unit, move=(0.0, 0.0), angle=0.0, origin=None):
+        """From mm as read to mm on the sheet or in the part, see edges."""
         k = UNITS[unit][1] / FILE_MM.get(self.insunits, 1.0)
         m = App.Matrix()
         if origin is not None:
@@ -168,12 +191,22 @@ class Reading(object):
             r = App.Matrix()
             r.rotateZ(math.radians(angle))
             m = r.multiply(m)
+        return m
+
+    def edges(self, layers, unit, move=(0.0, 0.0), angle=0.0, origin=None):
+        """The edges of layers, read in UNITS[unit], origin (a point of the file, mm as read) put on the
+        origin, then moved by move (mm) and turned angle degrees about the origin."""
+        return [e for e, _look in self.drawn(layers, self.matrix(unit, move, angle, origin))]
+
+    def drawn(self, layers, m):
+        """[(edge moved by m, its color, thickness and style)] of layers."""
         out = []
         for name in self.order:
             if name in layers:
-                for e in self.layers[name]:
+                looks = self.looks.get(name) or [None] * len(self.layers[name])
+                for e, look in zip(self.layers[name], looks):
                     try:
-                        out.append(_moved(e, m))
+                        out.append((_moved(e, m), look))
                     except Exception as _fw_err:
                         _fw_log("dxfimport.py:edges", _fw_err)
         return out
@@ -192,7 +225,7 @@ def picks(edges):
     for e in edges:
         for v in e.Vertexes:
             out.append((v.Point.x, v.Point.y))
-        c = getattr(e.Curve, "Center", None)
+        c = getattr(e.Curve, "Center", None) if e.ShapeType == "Edge" else None
         if c is not None:
             out.append((c.x, c.y))
     return out
@@ -208,47 +241,77 @@ def nearest(points, x, y):
 
 
 # --------------------------------------------------------------------------- making
-def _sketch_geometry(edges, merge):
-    """Sketch geometry of edges; line end points within merge of another end point (or an arc's) moved onto it."""
-    anchors = []
-    for e in edges:
-        if e.Curve.TypeId != "Part::GeomLine":
-            anchors += [v.Point for v in e.Vertexes]
-    ends = []
+class _Snap:
+    """Points within merge of an earlier one move onto it."""
 
-    def snap(p):
-        if merge > 0:
-            for a in anchors + ends:
-                if (a - p).Length <= merge:
-                    return V(a)
-        ends.append(V(p))
+    def __init__(self, merge):
+        self.merge, self.cells = merge, {}
+
+    def _cell(self, p):
+        return int(math.floor(p.x / self.merge)), int(math.floor(p.y / self.merge))
+
+    def add(self, p):
+        if self.merge > 0:
+            self.cells.setdefault(self._cell(p), []).append(V(p))
+
+    def __call__(self, p):
+        if self.merge > 0:
+            x, y = self._cell(p)
+            for near in ((x + i, y + j) for i in (0, -1, 1) for j in (0, -1, 1)):
+                for a in self.cells.get(near, ()):
+                    if (a - p).Length <= self.merge:
+                        return V(a)
+        self.add(p)
         return V(p)
 
+
+def _flat_curve(edge):
+    """The curve of an edge seen from the front, as the sketch takes it: exact, also for ellipses and splines."""
+    c, first, last = edge.Curve, edge.FirstParameter, edge.LastParameter
+    if c.TypeId in ("Part::GeomCircle", "Part::GeomEllipse") and abs(c.Axis.z) > 1 - 1e-12:
+        whole = edge.isClosed()
+        if c.TypeId == "Part::GeomCircle":
+            made = Part.Circle(V(c.Center.x, c.Center.y, 0), V(0, 0, 1), c.Radius)
+            arc = Part.ArcOfCircle
+        else:
+            major = c.XAxis * c.MajorRadius
+            centre = V(c.Center.x, c.Center.y, 0)
+            made = Part.Ellipse(centre + V(major.x, major.y, 0),
+                                centre + V(-major.y, major.x, 0) * (c.MinorRadius / c.MajorRadius), centre)
+            arc = Part.ArcOfEllipse
+        if whole:
+            return made
+        a, b = edge.valueAt(first), edge.valueAt(last)
+        if c.Axis.z < 0:
+            a, b = b, a             # counter-clockwise, as the sketcher draws arcs
+        a, b = made.parameter(V(a.x, a.y, 0)), made.parameter(V(b.x, b.y, 0))
+        return arc(made, a, b if b > a else b + 2 * math.pi)
+    spline = c.toBSpline(first, last)
+    if spline.isPeriodic():
+        spline.setNotPeriodic()
+    for i, pole in enumerate(spline.getPoles(), 1):
+        spline.setPole(i, V(pole.x, pole.y, 0))     # a flat view of a spline is the spline of its flat poles
+    return spline
+
+
+def _sketch_geometry(edges, merge):
+    """Sketch geometry of edges; line end points within merge of another end point (or an arc's) moved onto it."""
+    snap = _Snap(merge)
+    for e in edges:
+        if e.ShapeType == "Edge" and e.Curve.TypeId != "Part::GeomLine":
+            for v in e.Vertexes:
+                snap.add(V(v.Point.x, v.Point.y, 0))
     geos = []
     for e in edges:
         try:
-            t = e.Curve.TypeId
-            if t == "Part::GeomLine":
-                a, b = snap(e.Vertexes[0].Point), snap(e.Vertexes[-1].Point)
+            if e.ShapeType == "Vertex":
+                geos.append(Part.Point(V(e.Point.x, e.Point.y, 0)))
+            elif e.Curve.TypeId == "Part::GeomLine":
+                a, b = [snap(V(v.Point.x, v.Point.y, 0)) for v in (e.Vertexes[0], e.Vertexes[-1])]
                 if (a - b).Length > 1e-7:
-                    geos.append(Part.LineSegment(V(a.x, a.y, 0), V(b.x, b.y, 0)))
-            elif t == "Part::GeomCircle":
-                c = e.Curve
-                circ = Part.Circle(V(c.Center.x, c.Center.y, 0), V(0, 0, 1), c.Radius)
-                if e.isClosed():
-                    geos.append(circ)
-                else:
-                    a, b = e.Vertexes[0].Point, e.Vertexes[-1].Point
-                    pa = circ.parameter(V(a.x, a.y, 0))
-                    pb = circ.parameter(V(b.x, b.y, 0))
-                    if c.Axis.z < 0:
-                        pa, pb = pb, pa
-                    geos.append(Part.ArcOfCircle(circ, pa, pb))
+                    geos.append(Part.LineSegment(a, b))
             else:
-                pts = [V(p.x, p.y, 0) for p in e.discretize(24)]
-                bs = Part.BSplineCurve()
-                bs.interpolate(pts)
-                geos.append(bs)
+                geos.append(_flat_curve(e))
         except Exception as _fw_err:
             _fw_log("dxfimport.py:geometry", _fw_err)
     return geos
@@ -303,7 +366,25 @@ def make_sketch(stem, edges, merge=0.0, constraints=True):
         except Exception as _fw_err:
             _fw_log("dxfimport.py:constraints", _fw_err)
     doc.recompute()
+    if constraints and "Invalid" in sk.State:
+        _loosen(sk)
+        doc.recompute()
     return doc
+
+
+def _loosen(sk):
+    """Takes out constraints that the found ones make double (a rectangle drawn twice, a line on another), which leave
+    a sketch failed. The geometry is as the file has it either way."""
+    if sk.RedundantConstraints and not sk.ConflictingConstraints:
+        sk.autoRemoveRedundants(False)
+        if sk.solve() == 0:
+            return
+    for kinds in (("Horizontal", "Vertical"), None):
+        for i in range(len(sk.Constraints) - 1, -1, -1):
+            if kinds is None or sk.Constraints[i].Type in kinds:
+                sk.delConstraint(i)
+        if sk.solve() == 0:
+            return
 
 
 def make_curves(stem, edges):
@@ -315,13 +396,30 @@ def make_curves(stem, edges):
     return doc
 
 
-def make_drawing(stem, edges):
-    from . import newdoc
+def make_drawing(stem, reading, layers, m, unit):
+    """A new drawing of the layers, moved by m, in the file's unit. The layer FORMAT becomes its sheet format (dxfsheet.py)."""
+    from . import drawdxf, dxfsheet, newdoc, unitspage
+    form = [name for name in layers if name.upper() == drawdxf.FORMAT_LAYER]
+    rest = [name for name in layers if name not in form]
+    sheet = ""
+    if form and Gui is not None and any(reading.layers.get(name) for name in rest):
+        sheet = dxfsheet.sheet_format(reading.drawn(form, m), [t for name in form for t in reading.texts.get(name, ())], m)
+    layers = rest if sheet else layers
+    placed = reading.drawn(layers, m)
+    edges = [e for e, _look in placed]
     doc = App.newDocument(newdoc._next_name("Draw"))
     doc.Label = stem
     if Gui is not None:
         Gui.activateWorkbench("TechDrawWorkbench")
     page = newdoc.new_sheet(doc)
+    schema = {4: 0, 1: 3}.get(UNITS[unit][2])
+    if schema is not None and unitspage.SCHEMA_UNIT[schema] != unitspage.length_unit(doc):
+        doc.UnitSystem = doc.getEnumerationsOfProperty("UnitSystem")[schema]
+    if sheet:
+        page.Template.Template = sheet
+    if not edges:                                       # notes and dimensions only
+        dxfsheet.fill(page, None, reading, layers, m, placed)
+        return doc
     src = doc.addObject("Part::Feature", "DxfGeometry")
     src.Label = stem + " geometry"
     src.Shape = Part.Compound(edges)
@@ -341,16 +439,19 @@ def make_drawing(stem, edges):
     if Gui is not None and src.ViewObject is not None:
         src.ViewObject.Visibility = False
     doc.recompute()
+    if Gui is not None and reading.read is not None:
+        dxfsheet.fill(page, view, reading, layers, m, placed)
     return doc
 
 
 def finish(reading, method, layers, unit, move=(0.0, 0.0), angle=0.0, origin=None, merge=0.0, constraints=True):
     edges = reading.edges(layers, unit, move, angle, origin)
-    if not edges:
+    if not edges and not (method == "drawing" and Gui is not None and
+                          any(reading.texts.get(name) or reading.dims.get(name) for name in layers)):
         raise RuntimeError("Nothing 2D was found on the layers picked.")
     stem = os.path.splitext(os.path.basename(reading.path))[0]
     if method == "drawing":
-        return make_drawing(stem, edges)
+        return make_drawing(stem, reading, layers, reading.matrix(unit, move, angle, origin), unit)
     if method == "curves":
         return make_curves(stem, edges)
     return make_sketch(stem, edges, merge, constraints)
@@ -378,6 +479,11 @@ if Gui is not None:
             pen.setCosmetic(True)
             self.points = picks(edges)
             for e in edges:
+                if e.ShapeType == "Vertex":
+                    dot = sc.addEllipse(-2, -2, 4, 4, pen, QtGui.QBrush(QtGui.QColor(0, 0, 0)))
+                    dot.setFlag(QtWidgets.QGraphicsItem.ItemIgnoresTransformations)
+                    dot.setPos(e.Point.x, -e.Point.y)
+                    continue
                 try:
                     pts = e.discretize(Deflection=0.05) if e.Curve.TypeId != "Part::GeomLine" else \
                         [e.Vertexes[0].Point, e.Vertexes[-1].Point]
@@ -482,6 +588,18 @@ if Gui is not None:
                 b.setVisible(self.r_part.isChecked())       # no greyed rows: shown only where they act
             sketch = self.method() == "sketch"
             self.sketch_box.setVisible(sketch)
+            from . import dxfread
+            rest = dxfread.left_out_text(self.reading.not_brought(self.method()))
+            self.left_out.setText("Not brought in: %s." % rest)
+            self.left_out.setVisible(bool(rest))
+            for i in range(self.layer_list.count()):
+                item = self.layer_list.item(i)
+                name = item.data(QtCore.Qt.UserRole)
+                n = len(self.reading.layers[name])
+                if self.method() == "drawing":
+                    n += len(self.reading.texts.get(name, ())) + len(self.reading.dims.get(name, ()))
+                item.setText("%s (%d)" % (name, n))
+                item.setHidden(not n)
             self.layers_title.setText("Layers selected for sheet" if self.method() == "drawing" else
                                       "Layers selected for import")
 
@@ -505,6 +623,10 @@ if Gui is not None:
             self.layer_list.setMaximumHeight(140)
             self.layer_list.itemChanged.connect(self._refresh)
             left.addWidget(self.layer_list)
+            self.left_out = QtWidgets.QLabel()
+            self.left_out.setObjectName("FW_DxfLeftOut")
+            self.left_out.setWordWrap(True)
+            left.addWidget(self.left_out)
             form = QtWidgets.QFormLayout()
             self.units = QtWidgets.QComboBox()
             self.units.setObjectName("FW_DxfUnits")
@@ -641,13 +763,16 @@ def open_wizard(path):
     finally:
         QtWidgets.QApplication.restoreOverrideCursor()
     if not any(reading.layers.values()):
-        raise RuntimeError("Nothing 2D was found in the file. It may be empty or damaged.")
+        from . import dxfread
+        rest = dxfread.left_out_text(reading.left_out)
+        raise RuntimeError("Nothing 2D was found in the file. " + ("It holds only %s." % rest if rest else
+                                                                  "It may be empty or damaged."))
     box = ImportWizard(reading)
     box.exec()
     doc = box.result_doc
     if doc is not None and Gui is not None:
         try:
-            Gui.SendMsgToActiveView("ViewFit")
+            viewpixel.fit_active()
         except Exception as _fw_err:
             _fw_log("dxfimport.py:fit", _fw_err)
     return doc

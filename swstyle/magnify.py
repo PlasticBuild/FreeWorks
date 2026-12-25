@@ -33,7 +33,7 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
-from . import paths
+from . import paths, viewpixel
 from .widgets import alive
 
 Qt = QtCore.Qt
@@ -423,13 +423,14 @@ class Magnifier(QtCore.QObject):
                 p = cam.position.getValue()
                 cam.position.setValue(p[0] + shift.x, p[1] + shift.y, p[2] + shift.z)
             elif "heightAngle" in saved:
-                half = math.atan(math.tan(saved["heightAngle"] / 2.0) * (side / zoom) / view.getSize()[1])
+                half = math.atan(math.tan(saved["heightAngle"] / 2.0) * (side / zoom) / viewpixel.across(*view.getSize()))
                 cam.heightAngle.setValue(2.0 * half)
                 from pivy import coin
                 old = centre.dir
                 turn = coin.SbRotation(coin.SbVec3f(old.x, old.y, old.z), coin.SbVec3f(spot.dir.x, spot.dir.y, spot.dir.z))
                 cam.orientation.setValue(cam.orientation.getValue() * turn)
-            view.saveImage(self.tmp, side, side, "Current")
+            from . import viewpicture
+            viewpicture.save(view, self.tmp, side, side, "Current")
         except Exception as error:
             App.Console.PrintLog("FreeCAD: magnifying glass: %s\n" % error)
         finally:

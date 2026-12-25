@@ -826,7 +826,7 @@ def _leftovers(sketch, sk):
     return added
 
 
-ELLIPSE_OPTION = "FwFullyDefineEllipses"      # Sketcher/General, off by default
+ELLIPSE_OPTION = "FwFullyDefineEllipses"      # Sketcher/General, on by default
 
 
 def ellipses_on():
@@ -896,13 +896,13 @@ def _ellipse_dimensions(sketch, sk):
     return added
 
 
-SPLINE_OPTION = "FwFullyDefineSplines"      # Sketcher/General, off by default
+SPLINE_OPTION = "FwFullyDefineSplines"      # Sketcher/General, on by default
 
 
 def splines_on():
     """Fully Define Sketch also defines splines as SOLIDWORKS does (it dimensions the spline handles and
     fixes their weights): every control point's weight is fixed and the points left free get horizontal
-    and vertical dimensions from the origin. Off by default (User parameter .../Sketcher/General,
+    and vertical dimensions from the origin. On by default (User parameter .../Sketcher/General,
     FwFullyDefineSplines; Options > Sketch)."""
     try:
         return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General").GetBool(SPLINE_OPTION, False)

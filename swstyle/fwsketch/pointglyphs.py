@@ -24,6 +24,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+from .. import viewpixel
 import FreeCAD as App
 import FreeCADGui as Gui
 
@@ -185,7 +186,7 @@ class Overlay(QtWidgets.QWidget):
 
     def _screen(self, v):
         """The view's pixel of a global point, in this widget's (top-left) coordinates."""
-        x, y = self.view.getPointOnViewport(v)[:2]
+        x, y = viewpixel.on_screen(self.view, v)[:2]
         ratio = self.viewport.devicePixelRatioF() if hasattr(self.viewport, "devicePixelRatioF") else 1.0
         h = self.viewport.height() * ratio
         return QtCore.QPointF(x / ratio, (h - y) / ratio)

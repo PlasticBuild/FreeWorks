@@ -332,11 +332,12 @@ def install():
     opts = panel._options
 
     def _options(self, comp):
-        opts(self, comp)
+        comp = opts(self, comp)
         if comp is not None:
             try:
                 snap(self.asm, comp)
             except Exception as error:
                 App.Console.PrintLog("FreeCAD: magnetic mate on insert: %s\n" % error)
+        return comp
     panel._options = _options
     asmui._fw_magnet = True

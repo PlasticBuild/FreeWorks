@@ -21,6 +21,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+from . import viewpixel
 import time
 
 import FreeCAD as App
@@ -34,8 +35,16 @@ _state = {"observer": None, "swaps": 0, "press": 0.0}
 def _on_press(obj, event):
     """A left click in a 3D view: picks in the next moment come from it (a pick from the tree is left alone)."""
     try:
-        if event.button() == QtCore.Qt.LeftButton and obj.inherits("QOpenGLWidget"):
+        if event.button() != QtCore.Qt.LeftButton:
+            return False
+        if obj.inherits("QOpenGLWidget"):
             _state["press"] = time.time()
+        elif _in_view() and isinstance(obj, QtWidgets.QWidget):
+            # A click right after it in the tree or on a button: what that picks is not the view's. (The
+            # view's own click also passes through the widgets around the view.)
+            under = QtWidgets.QApplication.widgetAt(event.globalPosition().toPoint())
+            if under is None or not under.inherits("QOpenGLWidget"):
+                _state["press"] = 0.0
     except Exception as _fw_err:
         _fw_log("pickprio:press", _fw_err)
     return False
@@ -95,6 +104,9 @@ def _on_plane(obj, element, plane):
         owner = obj.getParentGeoFeatureGroup()
         frame = owner.getGlobalPlacement() if owner is not None else App.Placement()
         tol = max(1e-6, 1e-7 * face.BoundBox.DiagonalLength)
+        # A round face has one vertex, so the corners alone also pass a face that only crosses the plane
+        if frame.Rotation.multVec(face.Surface.Axis).cross(normal).Length > 1e-6:
+            return False
         return all(abs((frame.multVec(v.Point) - where.Base).dot(normal)) <= tol for v in face.Vertexes)
     except Exception as _fw_err:
         _fw_log("pickprio:on plane", _fw_err)
@@ -130,8 +142,8 @@ def _on_border(doc, plane, pnt):
     try:
         view = Gui.getDocument(doc).ActiveView
         dpr = Gui.getMainWindow().devicePixelRatioF()
-        at = view.getPointOnScreen(App.Vector(*pnt))
-        pts = [view.getPointOnScreen(c) for c in corners]
+        at = viewpixel.on_screen(view, App.Vector(*pnt))
+        pts = [viewpixel.on_screen(view, c) for c in corners]
     except Exception as _fw_err:
         _fw_log("pickprio:border", _fw_err)
         return False
@@ -165,7 +177,7 @@ def _under(doc, pnt):
         view = gdoc.ActiveView if gdoc is not None else None
         if view is None or pnt is None or not hasattr(view, "getObjectsInfo"):
             return out
-        x, y = view.getPointOnScreen(App.Vector(*pnt))
+        x, y = viewpixel.on_screen(view, App.Vector(*pnt))
         for r in (0, 2, -2, 4, -4):
             for dx, dy in ((r, 0), (0, r)) if r else ((0, 0),):
                 for info in view.getObjectsInfo((int(x + dx), int(y + dy))) or ():

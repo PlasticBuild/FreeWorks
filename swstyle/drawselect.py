@@ -192,6 +192,8 @@ class DrawingViewPanel:
         self.config.addItem((getattr(v, "SWConfiguration", "") or "Default") +
                             (" <Link to parent>" if parent is not None else ""))
         lay.addWidget(self.config)
+        from . import drawviewbodies
+        drawviewbodies.add_button(self, lay)
         if parent is not None and not derived:
             self.arrow_group(v, parent)          # SolidWorks' projected view: [ ] Arrow and its label, no Orientation
         # Orientation: a view of its own (not projected, not a section or detail) can be turned to a named view
@@ -247,7 +249,7 @@ class DrawingViewPanel:
         elif v.TypeId == "TechDraw::DrawViewDetail":
             self.detail_groups(v)
         from . import drawpmedit
-        if drawpmedit.ENABLED:          # off by default: Broken View, Crop View, Broken-out Section, Alternate Position
+        if drawpmedit.ENABLED:          # Broken View, Crop View, Broken-out Section, Alternate Position
             drawpmedit.view_more(self, v)
         own_view = parent is None and not derived and group_of(v) is None
         if own_view:
@@ -362,7 +364,7 @@ class DrawingViewPanel:
                                                                              "High quality" if on else "Draft quality")))
         self.exclude = None
         from . import drawmaint as _dm
-        if getattr(_dm, "EXCLUDE_UPDATE", False):        # shown only while drawmaint honours it (no dead control)
+        if _dm.can_exclude(v):
             box, lay = self._group("Automatic View Update", folded=parent is None and not derived)
             self.exclude = QtWidgets.QCheckBox("Exclude from automatic update", box)
             self.exclude.setObjectName("SWViewPMExcludeUpdate")
@@ -533,7 +535,7 @@ class DrawingViewPanel:
         lay.addWidget(self.depth_on)
         lay.addWidget(self.depth)
         from . import drawpmgaps
-        if drawpmgaps.ENABLED:          # off by default: Section Line font, Partial section, Auto hatching, ...
+        if drawpmgaps.ENABLED:          # Section Line font, Partial section, Auto hatching, ...
             drawpmgaps.section_more(self, v)
 
     def _flip_section(self, s):
@@ -594,7 +596,7 @@ class DrawingViewPanel:
         self.pin.toggled.connect(lambda on: self.change(lambda: setattr(dt, "LockPosition", on)))
         lay.addWidget(self.pin)
         from . import drawpmgaps
-        if drawpmgaps.ENABLED:          # off by default: Circle / Profile, label font
+        if drawpmgaps.ENABLED:          # Circle / Profile, label font
             drawpmgaps.detail_more(self, dt)
 
     def _relabel_detail(self):
@@ -760,12 +762,12 @@ class DrawingViewPanel:
 
     def accept(self):
         self._end(True)
-        Gui.Control.closeDialog()
+        D.close_page(self)
         return True
 
     def reject(self):
         self._end(False)
-        Gui.Control.closeDialog()
+        D.close_page(self)
         try:        # SolidWorks: Esc closes the picked view's PM and drops the pick with the same press
             if any(o.Name == self.view.Name for o in Gui.Selection.getSelection()):
                 Gui.Selection.clearSelection()
@@ -887,6 +889,14 @@ def modify_model_dimension(dim):
     if not sk.Constraints[ci].Driving:
         D._status("A driven dimension shows a value; it cannot be changed.")
         return False
+    from . import drawmodeldocs
+    feature = getattr(sk, "feature", None)
+    owner = drawmodeldocs.whole(dim.Document, feature or sk)        # a part open only in part is not saved
+    if owner is None:
+        D._status("The part could not be opened, so its value cannot be changed.")
+        return False
+    if owner is not (feature or sk):
+        sk = featuredimshow._Adapter(owner, prop, "Distance") if feature is not None else owner
     part = sk.Document
     part.openTransaction("Modify")
     try:
@@ -955,8 +965,7 @@ def open_for(view):
     if D.VIEW_PM:
         if D.VIEW_PM[0].view is view and Gui.Control.activeDialog():
             return D.VIEW_PM[0]
-        D.VIEW_PM[0].close_quietly()
-        D.VIEW_PM[:] = []
+        D.end_view_pm()
         if Gui.Control.activeDialog():
             Gui.Control.closeDialog()
     elif Gui.Control.activeDialog():
@@ -964,7 +973,7 @@ def open_for(view):
     panel = DrawingViewPanel(view)
     _keep_keys(panel)
     _hold_sheet()                   # sheethold-1121: the sheet stays still as the PM opens
-    Gui.Control.showDialog(panel)
+    D.show_page_dialog(panel)
     D.VIEW_PM[:] = [panel]
     return panel
 
@@ -1024,7 +1033,7 @@ def _hold_sheet():
 def close_open():
     if D.VIEW_PM:
         panel = D.VIEW_PM[0]
-        if Gui.Control.activeDialog():
+        if D.page_is_open(panel):
             panel.accept()
         else:
             D.VIEW_PM[:] = []
@@ -1038,7 +1047,18 @@ class _Watcher:
     """Opens the Drawing View PM when a view is picked on a sheet or in the tree; closes it when the pick is cleared."""
 
     def __init__(self):
-        self.pending = False
+        self.pending = self.away = False
+
+    def back(self):
+        """The sheet is in front again: the page of an item that lost its pick meanwhile closes."""
+        held = D.VIEW_PM[0] if D.VIEW_PM else D.picked_pm()
+        if held is not None and D.elsewhere(held):
+            QtCore.QTimer.singleShot(400, self.back)
+            return
+        self.away = False
+        if held is not None and (getattr(held, "view", None) is not None or D.picked_pm() is held) and \
+                not Gui.Selection.getSelection():
+            self.update()
 
     def _later(self):
         if not self.pending:
@@ -1057,12 +1077,30 @@ class _Watcher:
     def clearSelection(self, doc):
         self._later()
 
+    @staticmethod
+    def leave(sel):
+        """Another item picked while the page of the last one is open: that page closes (SolidWorks)."""
+        if len(sel) != 1 or any(n for s in Gui.Selection.getSelectionEx() for n in s.SubElementNames):
+            return                      # nothing, several items, or an edge that a tool or a page may be waiting for
+        if D.picked_pm() is not None:
+            if D.PICKED[1] is not sel[0]:
+                D.end_picked()
+        elif D.VIEW_PM and getattr(sel[0], "SWAnnotation", "") and D.VIEW_PM[0].view is not sel[0]:
+            close_open()
+
     def update(self):
         self.pending = False
         if not ENABLED[0]:
             return
         try:
+            held = D.VIEW_PM[0] if D.VIEW_PM else D.picked_pm()
+            if held is not None and D.elsewhere(held) and D.active_page() is None:
+                if not self.away:       # a pick in the part's window: the sheet keeps its picked item and its page
+                    self.away = True
+                    QtCore.QTimer.singleShot(400, self.back)
+                return
             sel = Gui.Selection.getSelection()
+            self.leave(sel)
             if sel and all(o.TypeId == "TechDraw::DrawViewDimension" for o in sel):
                 # a dimension picked on the sheet: SolidWorks' Dimension PM
                 page = D.active_page()
@@ -1130,12 +1168,19 @@ class _Watcher:
                     # a center mark's line picked: the Center Mark PM on that mark (off unless CenterMarkPickPM)
                     try:
                         from . import drawcmarkedit
-                        if drawcmarkedit.enabled() and not Gui.Control.activeDialog():
+                        row = drawcmarkedit.mark_of(v, subs[0]) if drawcmarkedit.enabled() else None
+                        if row is not None and D.picked_pm() is not None:
+                            if drawcmarkedit.shows(v, row):
+                                return
+                            D.end_picked()
                             row = drawcmarkedit.mark_of(v, subs[0])
+                        elif row is not None:
+                            close_open()
+                        if row is not None and not Gui.Control.activeDialog():
                             page = D.active_page()
                             gv = D.page_view(page) if page is not None else None
                             under = QtWidgets.QApplication.widgetAt(QtGui.QCursor.pos())
-                            if row is not None and gv is not None and (under is gv.viewport() or FROM_ANYWHERE[0]):
+                            if gv is not None and (under is gv.viewport() or FROM_ANYWHERE[0]):
                                 hook_page(page)
                                 drawcmarkedit.edit_mark(v, row, page)
                                 return
@@ -1156,6 +1201,7 @@ class _Watcher:
                     hook_page(page)
                     hook_tree()
                     return
+                D.end_picked()
                 open_for(v)
                 hook_page(page)
             elif D.VIEW_PM and not Gui.Selection.getSelection():
@@ -1196,8 +1242,8 @@ def close_note_edit():
         return
     pn = drawannot.NOTE_EDIT[0]
     drawannot.NOTE_EDIT[:] = []
-    if D.SHOWN and D.SHOWN[0] is pn and Gui.Control.activeDialog():
-        pn.accept()
+    if D.picked_pm() is pn:
+        D.end_picked()
 
 
 class _DoubleClick(QtCore.QObject):
@@ -1224,6 +1270,8 @@ class _DoubleClick(QtCore.QObject):
                         return True
         except Exception as _fw_err:
             _fw_log("drawselect.py:933", _fw_err)
+        if event.type() == QtCore.QEvent.MouseButtonRelease and _STARTED and D.PICKED:
+            _STARTED[0]._later()            # nothing was picked and nothing is now: its page closes all the same
         try:
             if event.type() == QtCore.QEvent.MouseButtonRelease and ENABLED[0] and \
                     event.modifiers() & (QtCore.Qt.ShiftModifier | QtCore.Qt.ControlModifier):

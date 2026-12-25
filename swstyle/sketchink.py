@@ -247,6 +247,7 @@ def _page_class():
             return False
 
     class InkPage(sketchtoolpm.ToolPage):
+        TAKES_PICKS = True      # a running sketch tool ends when it opens (sketchtoolpm.end_running_tool)
         TITLE = TITLE
         ICON = "SKETCH_INK"
         PIXMAP = "Sketcher_CreateBSpline"

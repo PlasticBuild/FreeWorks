@@ -52,7 +52,8 @@ def save_view(a, path):
         if not img.isNull() and img.save(path):
             return path
     w, h = _size()
-    _view(a).saveImage(path, w, h, "Current")
+    from . import viewpicture
+    viewpicture.save(_view(a), path, w, h, "Current")
     return path
 
 

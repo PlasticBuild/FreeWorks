@@ -50,10 +50,29 @@ def show_every_rebuild():
 
 def errors(doc):
     """(object, text) for every feature FreeCAD could not compute, in tree order."""
+    from . import emptybody, importloss, weattach
     found = []
+    lost = {user.Name: why for user, why in weattach.lost(doc)}
     for obj in doc.Objects:
         try:
-            if "Invalid" not in obj.State:
+            if weattach.is_stay(obj):
+                continue        # what stands on it has the row
+            if obj.Name in lost and "Invalid" not in obj.State and not _rolled_back(obj):
+                found.append((obj, lost[obj.Name]))
+                continue
+            if importloss.incomplete(obj):
+                found.append((obj, importloss.MESSAGE))
+                continue
+            if obj.TypeId == "Sketcher::SketchObject":
+                from . import capguard
+                reason = capguard.reason(obj)
+                if reason and not _rolled_back(obj):
+                    found.append((obj, reason))
+                    continue
+            if "Invalid" not in obj.State and not lost_draft(obj):
+                old = emptybody.stale(obj)
+                if old and not _rolled_back(obj):
+                    found.append((obj, old))
                 continue
             if _redundant_only(obj):
                 continue        # fh256: a Warning row (warnings()), as the Stop and Repair question says
@@ -80,7 +99,7 @@ def _rolled_back(obj):
 
 def _lost_pick(obj):
     """True when one of obj's picked faces / edges is lost (FreeCAD writes it "?Edge3")."""
-    for name in ("Base", "Profile", "Faces", "Edges"):
+    for name in ("Base", "Profile", "Faces", "Edges", "NeutralPlane"):
         try:
             value = getattr(obj, name, None)
         except Exception:
@@ -93,10 +112,32 @@ def _lost_pick(obj):
     return False
 
 
+def lost_draft(obj):
+    """A missing Draft wall can leave a valid copy of the unmodified parent solid. So can FreeCAD's own Shell."""
+    if obj.TypeId == "PartDesign::Thickness":
+        from .multishell import left_wrong
+        return bool(left_wrong(obj)) and not _rolled_back(obj)
+    return (obj.TypeId == "PartDesign::Draft" and not getattr(obj, "Suppressed", False)
+            and _lost_pick(obj) and not _rolled_back(obj))
+
+
 def row_text(obj, text=None):
     """The words of a failed feature's row (the tree's tooltip says the same)."""
+    from . import importloss
+    if importloss.incomplete(obj):
+        return importloss.MESSAGE
+    if lost_draft(obj):
+        if obj.TypeId == "PartDesign::Thickness":
+            from .multishell import left_wrong
+            return left_wrong(obj)
+        return "Draft has a missing reference. Edit Draft and reselect the faces and neutral plane."
     if text is None:
         text = obj.getStatusString() or "Error"
+    if obj.TypeId == "PartDesign::Hole":
+        from . import holeends
+        lost = holeends.problem(obj)
+        if lost:
+            return lost
     if text in ("", "Error", "Invalid", "Touched", "Valid") and _lost_pick(obj):
         text = "Invalid edge link"      # FreeCAD marks a pick it lost with "?": say so, not just "Error"
     if text in ("", "Error", "Invalid", "Touched", "Valid"):
@@ -176,9 +217,12 @@ def _failed_inside(obj):
 
 
 def _all_suppressed(obj):
-    """A body whose solid features are all suppressed (FreeCAD: 'Tip shape is empty')."""
+    """A body whose solid features are all suppressed (FreeCAD: 'Tip shape is empty'), or all above the rollback bar."""
     if obj.TypeId != "PartDesign::Body":
         return False
+    from . import emptybody
+    if emptybody.all_off(obj):
+        return True
     feats = [o for o in obj.Group if "Suppressed" in o.PropertiesList and o.isDerivedFrom("PartDesign::Feature")]
     return bool(feats) and all(o.Suppressed for o in feats)
 
@@ -218,7 +262,12 @@ def warnings(doc):
     return found
 
 
+CHANGING = [0]      # a page is handing its feature over to another page (loftsweep.convert): wait for that one
+
+
 def _page_open():
+    if CHANGING[0]:
+        return True
     try:
         if Gui.Control.activeDialog():
             return True
@@ -348,6 +397,61 @@ def after_rebuild(doc):
     return show(doc, found)
 
 
+class _Follow:
+    """Watches the documents from the first time the box is shown. Undo and Redo do not rebuild, and a rebuild that leaves no
+    error calls nobody, so the open box kept rows of errors that were gone."""
+
+    def _changed(self, doc, *_more):
+        if _shown_for(doc.Name):
+            _follow_later(doc.Name)
+
+    slotUndoDocument = slotRedoDocument = slotRecomputedDocument = _changed
+
+    def slotDeletedObject(self, obj):
+        if _shown_for(obj.Document.Name):
+            _follow_later(obj.Document.Name)
+
+    def slotDeletedDocument(self, doc):
+        if _shown_for(doc.Name):
+            QtCore.QTimer.singleShot(0, dialog().close)
+
+
+_follower = []
+_following = []
+
+
+def _shown_for(name):
+    """The box is open for this document (and follows it: switch WhatsWrongFollows, on)."""
+    box = dialog()
+    return box is not None and box.isVisible() and box.doc_name == name and paths.params().GetBool("WhatsWrongFollows", True)
+
+
+def _follow_later(name, wait=150):
+    """Fill the open box again when the document has come to rest, if its rows are no longer the ones it shows."""
+    if name in _following:
+        return
+    _following.append(name)
+
+    def look():
+        try:
+            doc = App.listDocuments().get(name)
+            if doc is None or not _shown_for(name):
+                _following.remove(name)
+            elif doc.Recomputing or _page_open() or _hands_busy():
+                QtCore.QTimer.singleShot(300, look)
+            else:
+                _following.remove(name)
+                found, box = errors(doc), dialog()
+                if box.wanted(doc, found) != box.shown:
+                    box.fill(doc, found)
+                    _known[name] = frozenset((obj.Name, text) for obj, text in found)
+        except Exception as _fw_err:
+            _fw_log("whatswrong.py:follow", _fw_err)
+            if name in _following:
+                _following.remove(name)
+    QtCore.QTimer.singleShot(wait, look)
+
+
 def _lost_link_text(text):
     t = (text or "").lower()
     return "edge link" in t or "face link" in t
@@ -363,6 +467,9 @@ def show(doc=None, found=None):
     if _dialog is None or not alive(_dialog):
         _dialog = WhatsWrongDialog(Gui.getMainWindow())
     _dialog.fill(doc, found)
+    if not _follower:
+        _follower.append(_Follow())
+        App.addDocumentObserver(_follower[0])
     _touched[doc.Name] = time.monotonic()
     _dialog.show()
     _dialog.raise_()
@@ -456,6 +563,7 @@ class WhatsWrongDialog(QtWidgets.QDialog):
         self.resize(680, 260)
         self.doc_name = ""
         self.names = []
+        self.shown = []
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(8, 8, 8, 8)
         lay.setSpacing(6)
@@ -530,6 +638,12 @@ class WhatsWrongDialog(QtWidgets.QDialog):
             if doc is not None:
                 self.fill(doc, errors(doc))
 
+    def wanted(self, doc, found):
+        """The rows for these errors, with the boxes as they are ticked: (type, feature, its label, words)."""
+        rows = [("Error", obj, text) for obj, text in found] if self.show_errors.isChecked() else []
+        rows += [("Warning", obj, text) for obj, text in warnings(doc)] if self.show_warnings.isChecked() else []
+        return [(kind, obj.Name, obj.Label, text) for kind, obj, text in rows]
+
     def fill(self, doc, found):
         self.doc_name = doc.Name
         self.names = []
@@ -566,6 +680,7 @@ class WhatsWrongDialog(QtWidgets.QDialog):
             item = QtWidgets.QTreeWidgetItem(["", "", "", "", "No errors: every feature rebuilt."])
             item.setFlags(Qt.ItemIsEnabled)
             self.table.addTopLevelItem(item)
+        self.shown = [(kind, obj.Name, obj.Label, text) for kind, _mark, obj, text in rows]
         self._fit_width([text for _k, _m, _o, text in rows])
         self._sync_xpert()
 
@@ -682,7 +797,9 @@ class WhatsWrongDialog(QtWidgets.QDialog):
         obj = App.getDocument(self.doc_name).getObject(name)
         from . import rebuilderrors
         text = item.text(self.DESCRIPTION)
-        if item.text(0) == "Warning" and obj is not None and rebuilderrors.dangling(obj):
+        if item.text(0) == "Warning" and obj is not None and rebuilderrors.not_followed(obj):
+            words = rebuilderrors.not_followed(obj)
+        elif item.text(0) == "Warning" and obj is not None and rebuilderrors.dangling(obj):
             words = ("Relations and dimensions to a model edge that is gone are dangling: they are "
                      "drawn in brown while the sketch is edited. Delete them, or drag the end of each "
                      "onto an edge of the model, in the Display/Delete Relations panel.")

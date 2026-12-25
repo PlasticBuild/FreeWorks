@@ -144,7 +144,8 @@ def zone(page, obj):
 
 def _nominal(dim):
     try:
-        return float(dim.getRawValue())
+        from . import breakkeep
+        return float(breakkeep.measured(dim))
     except Exception:
         pass
     m = re.search(r"[-+]?\d+(?:\.\d+)?", (dim.getText() or "").replace(",", "."))
@@ -157,7 +158,8 @@ def _num(value):
 
 def decimals(dim):
     """The decimal places a dimension shows (its format, else its text)."""
-    m = re.search(r"%\.(\d+)[fgw]", str(getattr(dim, "FormatSpec", "") or ""))
+    from . import breakkeep
+    m = re.search(r"%\.(\d+)[fgw]", str(breakkeep.own_text(dim)[0] or ""))
     if m:
         return int(m.group(1))
     m = re.search(r"\d+[.,](\d+)", dim.getText() or "") if hasattr(dim, "getText") else None
@@ -529,7 +531,8 @@ def write_xlsx(path, doc, data):
 
 def write_pdf(path, doc, page):
     """The ballooned sheet as a PDF (the drawing's own PDF writer)."""
-    from . import drawexport
+    from . import drawexport, drawready
+    drawready.require(doc, [page])
     return drawexport.write_pdf(doc, path, [page])
 
 
@@ -712,6 +715,9 @@ class Report(QtWidgets.QDialog):
 
     def to_pdf(self):
         def go():
+            from . import drawready
+            if drawready.blocked("Export to PDF", self.doc, [self.page]):
+                return
             path = _ask_path("Export to PDF", "pdf", self.doc)
             if path:
                 write_pdf(path, self.doc, self.page)
@@ -1137,6 +1143,9 @@ def _update():
 def _pdf():
     r = _ready()
     if r is None:
+        return
+    from . import drawready
+    if drawready.blocked("Export to PDF", r[0], [r[1]]):
         return
     path = _ask_path("Export to PDF", "pdf", r[0])
     if path:

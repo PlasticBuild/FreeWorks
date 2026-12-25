@@ -168,22 +168,73 @@ def _helper_copy(obj):
     return getattr(obj, "TypeId", "") in HELPER_TYPES
 
 
+class _Placed:
+    """A picked item with its shape where it sits (in a moved body, or inside a subassembly); the rest is the item's."""
+
+    def __init__(self, item, shape):
+        self._item, self.Shape = item, shape
+
+    def __getattr__(self, name):
+        return getattr(self._item, name)
+
+
+def _item_at(root, sub):
+    """(path, item) a pick stands for: the component of an assembly it lies on (the innermost), else the picked object.
+    Without the path FreeCAD names a component's feature in its own file: the mass came out with the center at the
+    part's origin, and with the assembly's density instead of the part's material."""
+    from . import asmmenu
+    path = [p for p in sub.split(".")[:-1] if not p.startswith(";")]
+    chain = [root.getSubObject(".".join(path[:i + 1]) + ".", retType=1) for i in range(len(path))]
+    comps = [i for i, o in enumerate(chain) if asmmenu.is_component(o) or asmmenu.inner_source(o) is not None]
+    if comps:
+        path, chain = path[:comps[-1] + 1], chain[:comps[-1] + 1]
+    elif sub.rpartition(".")[2]:        # a face or an edge stands for its body, which can have a material of its own
+        if root.TypeId == "PartDesign::Body":
+            return "", root
+        last = max((i for i, o in enumerate(chain) if getattr(o, "TypeId", "") == "PartDesign::Body"), default=len(chain))
+        path, chain = path[:last + 1], chain[:last + 1]
+    if not chain:
+        return "", root
+    path, item = ".".join(path) + ".", chain[-1]
+    own, place = getattr(item, "Shape", None), root.getSubObject(path, retType=3)
+    if own is None or own.isNull() or place is None or place.isSame(own.Placement, 1e-9):
+        return path, item
+    shape = own.copy()          # (getSubObject gives no shape for a part of several bodies)
+    shape.Placement = place
+    return path, _Placed(item, shape)
+
+
+def _picked_items():
+    """[(document name, object name, sub-element, item)] of what is picked."""
+    return [(sel.DocumentName, sel.ObjectName, sub) + (_item_at(sel.Object, sub)[1],)
+            for sel in Gui.Selection.getSelectionEx("", 0) for sub in sel.SubElementNames or [""]]
+
+
 def _targets():
     """Selected objects, else every visible top-level body or solid in the document."""
     doc = App.ActiveDocument
     if doc is None:
         return [], "No document"
-    picked = []
-    for sel in Gui.Selection.getSelectionEx():
-        obj = sel.Object
-        if obj not in picked and _solids_of(obj):
-            picked.append(obj)
+    picked = {}
+    for sel in Gui.Selection.getSelectionEx("", 0):
+        for sub in sel.SubElementNames or [""]:
+            path, obj = _item_at(sel.Object, sub)
+            if (sel.ObjectName, path) not in picked and _solids_of(obj):
+                picked[sel.ObjectName, path] = obj
     if picked:
-        return picked, "Selected items"
-    objs = []
+        return list(picked.values()), "Selected items"
+    from . import emptybody, evaluate
+    from . import wesuppress
+    objs, kept = [], wesuppress.bodies(doc)
     for obj in doc.Objects:
+        if obj.TypeId == "App::Part" or obj.Name in kept:
+            continue            # what a Part container holds is counted itself, each with its own material
         try:
-            if obj.InList and any(_solids_of(p) for p in obj.InList if p.TypeId != "App::Part" and not _helper_copy(p)):
+            inside = evaluate.part_containers(obj)
+            if inside and (evaluate.in_an_assembly(inside) or
+                           not INCLUDE_HIDDEN and not all(box.Visibility for box in inside)):
+                continue
+            if emptybody.in_one(obj) or any(not _helper_copy(p) for p in evaluate.made_of(obj)):
                 continue
             vo = getattr(obj, "ViewObject", None)
             if vo is not None and not vo.Visibility:
@@ -196,8 +247,18 @@ def _targets():
         if getattr(obj, "FwWeldBead", "") or type(getattr(obj, "Proxy", None)).__name__ == "WeldBead":
             continue        # weld beads are counted only with Show weld bead mass, as in SolidWorks
         if _solids_of(obj):
-            objs.append(obj)
+            objs.append(_in_place(obj, inside))
     return objs, doc.Label
+
+
+def _in_place(obj, containers):
+    """obj where its Part containers put it."""
+    if all(box.Placement.isIdentity(1e-12) for box in containers):
+        return obj
+    shape = obj.Shape.copy()
+    for box in containers:
+        shape.Placement = box.Placement.multiply(shape.Placement)
+    return _Placed(obj, shape)
 
 
 def _jacobi(m):
@@ -249,22 +310,36 @@ def set_body_material(obj, name, value=None):
     doc = obj.Document
     doc.openTransaction("Edit Material")
     try:
-        for prop, kind in ((BODY_MATERIAL, "App::PropertyString"), (BODY_DENSITY, "App::PropertyFloat")):
-            if prop not in obj.PropertiesList:
-                obj.addProperty(kind, prop, "Material", "The body's own material (Mass Properties)")
-        setattr(obj, BODY_MATERIAL, name or "")
-        setattr(obj, BODY_DENSITY, float(value or 0.0))
+        put_body_material(obj, name, value)
     finally:
         doc.commitTransaction()
     return body_material(obj)
 
 
+def put_body_material(obj, name, value):
+    for prop, kind in ((BODY_MATERIAL, "App::PropertyString"), (BODY_DENSITY, "App::PropertyFloat")):
+        if prop not in obj.PropertiesList:
+            obj.addProperty(kind, prop, "Material", "The body's own material (Mass Properties)")
+    setattr(obj, BODY_MATERIAL, name or "")
+    setattr(obj, BODY_DENSITY, float(value or 0.0))
+
+
+def _weighed(objs):
+    try:
+        from . import asmevaluate
+        return asmevaluate.weighed(objs)
+    except Exception as _fw_err:
+        _fw_log("massprops.py:weighed", _fw_err)
+        return objs
+
+
 def assigned(objs, density, part_name=None):
     """[(body label, material name, kg/m^3, volume mm^3)] for each measured body."""
+    from . import exactmass
     out = []
-    for obj in objs:
+    for obj in _weighed(objs):
         name, value = body_material(obj)
-        vol = sum(s.Volume for s in _solids_of(obj))
+        vol = sum(exactmass.of(s).Volume for s in _solids_of(obj))
         out.append((obj.Label, name or part_name or "(part density)", value or density, vol))
     return out
 
@@ -332,10 +407,11 @@ def faceted(solid, level=None):
 def compute(objs, density):
     """Totals in g, mm, mm^2, mm^3 and g*mm^2 for the solids of objs. A body with its own material
     (body_material) weighs with its own density; the rest use density (kg/m^3)."""
+    from . import exactmass
     pairs = []
-    for obj in objs:
+    for obj in _weighed(objs):
         own = body_material(obj)[1] if obj is not None else None
-        pairs += [(faceted(s), (own or density) * 1e-6) for s in _solids_of(obj)]
+        pairs += [(exactmass.of(faceted(s)), (own or density) * 1e-6) for s in _solids_of(obj)]
     if not pairs:
         return None
     solids = [s for s, _ in pairs]
@@ -594,6 +670,17 @@ def _fmt_raw(value, places=None, scientific=None):
 
 def weld_beads(doc):
     """The weld bead solids of a part (Weld Bead features) or an assembly (assembly Weld Beads)."""
+    return [s for o in _weld_bead_objects(doc) for s in o.Shape.Solids]
+
+
+def _weld_length(doc):
+    """The length of all weld beads in mm, along the welded edges."""
+    from . import weweld
+    return sum(float(getattr(o, "TotalLength", 0.0)) or sum(weweld._bead_length(s) for s in o.Shape.Solids)
+               for o in _weld_bead_objects(doc))
+
+
+def _weld_bead_objects(doc):
     out = []
     for o in (doc.Objects if doc is not None else []):
         shape = None
@@ -606,7 +693,7 @@ def weld_beads(doc):
         if shape is None and hasattr(o, "FwWeldBead") and getattr(o, "FwWeldBead", ""):
             shape = o.Shape
         if shape is not None and not shape.isNull():
-            out += list(shape.Solids)
+            out.append(o)
     return out
 
 
@@ -626,12 +713,11 @@ def bead_weight(doc):
 def weld_mass(doc, density):
     """Weld bead mass in grams: bead volume x density (kg/m^3), or bead length x the document's mass per
     unit length (Bead weight)."""
-    beads = weld_beads(doc)
     per = bead_weight(doc)
     if per is not None:
-        from . import weweld
-        return sum(weweld._bead_length(s) for s in beads) * per          # mm x kg/m = g
-    return sum(s.Volume for s in beads) * density * 1e-6
+        return _weld_length(doc) * per          # mm x kg/m = g
+    from . import exactmass         # (FreeCAD's own number for a bead round an oval edge is up to a quarter off)
+    return sum(exactmass.volume(s) for s in weld_beads(doc)) * density * 1e-6
 
 
 def _configuration(objs):
@@ -670,7 +756,7 @@ def _report(result, objs, label, density, system=None, frame_label=None, weld=No
     lines.append("")
     # The single-body report only uses its density. Avoid another
     # volume integration for a materials table which will not be shown.
-    if len(objs) == 1:
+    if len(objs) == 1 and len(_weighed(objs)) == 1:
         name, own = body_material(objs[0])
         mats = [(objs[0].Label, name or part_name, own or density, r["volume"])]
     else:
@@ -1532,6 +1618,8 @@ class MassPropertiesDialog(QtWidgets.QDialog):
         label = self.frame.currentText()
         frame = found.get(label)
         try:
+            from . import asmcfginst
+            asmcfginst.catch_up(App.ActiveDocument)
             objs, title = _targets()
             self.items.clear()
             if title == "Selected items":
@@ -1587,9 +1675,9 @@ class MassPropertiesDialog(QtWidgets.QDialog):
         menu.exec_(self.items.viewport().mapToGlobal(pos))
 
     def _drop(self, label):
-        for s in Gui.Selection.getSelectionEx():
-            if s.Object.Label == label:
-                Gui.Selection.removeSelection(s.Object)
+        for doc, obj, sub, item in _picked_items():
+            if item.Label == label:
+                Gui.Selection.removeSelection(doc, obj, sub)
         self.refresh()
 
     def closeEvent(self, event):

@@ -60,23 +60,81 @@ def _shown_broken(doc):
         return set()
 
 
+_BESIDE = ("EndCap", "Gusset", "ConnectionElement", "ConnectionPattern", "WeldBead")
+_COPIED = ("WeldMirrorSource", "WeldPatternSource")
+
+
+def made_of(obj):
+    """The solids of its file that a body went into. An end cap, a gusset, a connection element, a weld bead and a mirrored
+    or patterned copy link to a body too, but stand beside it: it stays a body of its own. So does a member with the
+    holes of a connection element: it is made of the member (TrimmedBody), not of the element."""
+    def beside(p):
+        kind = type(getattr(p, "Proxy", None)).__name__
+        return kind in _BESIDE or kind == "ConnectionCut" and p.TrimmedBody is not obj or \
+            any(c in p.PropertiesList for c in _COPIED)
+    return [p for p in obj.InList if p.Document is obj.Document and p.TypeId != "App::Part" and _solids_of(p) and
+            not beside(p)]
+
+
+def part_containers(obj):
+    """The Part containers obj is in, the innermost first (an imported file with several solids is one, and so is a part
+    with several bodies that goes into an assembly whole). Their shape is that of what they hold: counted beside it,
+    every solid is there twice."""
+    out, group = [], obj.getParentGeoFeatureGroup()
+    while group is not None and group.TypeId == "App::Part":
+        out.append(group)
+        group = group.getParentGeoFeatureGroup()
+    return out
+
+
+def in_place(obj):
+    """A body of a part, where its Part containers put it (its own Shape leaves their place out)."""
+    from .massprops import _in_place
+    return _in_place(obj, part_containers(obj))
+
+
+def in_an_assembly(containers):
+    """These Part containers are, or are linked as, a component of an assembly in their own document: it shows them."""
+    for box in containers:
+        for user in box.InList:
+            if user.Document is box.Document and (user.TypeId == "Assembly::AssemblyObject" or
+                                                  user.isDerivedFrom("App::Link") and user.LinkedObject is box and
+                                                  getattr(user.getParentGeoFeatureGroup(), "TypeId", "") ==
+                                                  "Assembly::AssemblyObject"):
+                return True
+    return False
+
+
+def placed(objs):
+    """These bodies where their Part containers put them. A list saved by an older version, and that of a point that follows its
+    bodies, has the containers beside what they hold: those don't count."""
+    from .massprops import _in_place
+    inside = [part_containers(obj) for obj in objs]
+    boxes = {box.Name for found in inside for box in found}
+    return [_in_place(obj, found) for obj, found in zip(objs, inside) if obj.Name not in boxes]
+
+
 def visible_bodies(doc=None):
-    """Top-level visible objects with solids: bodies, Part features not used by a body."""
+    """Top-level visible objects with solids: bodies, Part features not used by a body. What is in a Part container
+    stands for itself, the container doesn't count beside it."""
     doc = doc or App.ActiveDocument
     out = []
     if doc is None:
         return out
     broken = _shown_broken(doc)
     for obj in doc.Objects:
-        if not _solids_of(obj):
+        if obj.TypeId == "App::Part" or not _solids_of(obj):
             continue
         vo = getattr(obj, "ViewObject", None)
         if vo is not None and not vo.Visibility and obj.Name not in broken:
             continue
+        inside = part_containers(obj)
+        if inside and (not all(box.Visibility for box in inside) or in_an_assembly(inside)):
+            continue
         # a feature inside a body: the body stands for it
         if any(p.isDerivedFrom("PartDesign::Body") for p in obj.InList):
             continue
-        if any(_solids_of(p) and p.TypeId != "App::Part" for p in obj.InList):
+        if made_of(obj):
             continue
         out.append(obj)
     return out
@@ -356,34 +414,28 @@ def section_picks():
     """[(label, face, sketch placement or None)] of the picks: planar faces, and the faces a picked
     sketch's closed contours make (with the sketch, for its origin and axes)."""
     out = []
-    for sel in Gui.Selection.getSelectionEx():
-        obj = sel.Object
-        sketches = []
-        if obj.isDerivedFrom("Sketcher::SketchObject") and not sel.SubElementNames:
-            sketches.append(obj)
-        for sub in sel.SubElementNames:
-            if sub.endswith("."):
-                try:
-                    leaf = obj.getSubObject(sub, 1)
-                except Exception:
-                    leaf = None
-                if leaf is not None and leaf.isDerivedFrom("Sketcher::SketchObject"):
-                    sketches.append(leaf)
-        for sk in sketches:
+    from . import measure
+    for sel in Gui.Selection.getSelectionEx("", 0):     # with the whole path: a sketch counts where it is shown,
+        for sub in sel.SubElementNames or ("",):        # also in a moved body or in an assembly's component
+            if sub and not sub.endswith("."):
+                continue
+            held = measure._held(sel.Object, sub)
+            if held is None or not held[0].isDerivedFrom("Sketcher::SketchObject"):
+                continue
             try:
                 import Part
-                place = sk.getGlobalPlacement() if hasattr(sk, "getGlobalPlacement") else sk.Placement
-                wires = [w for w in sk.Shape.Wires if w.isClosed()]
+                shape = held[0].Shape.copy()
+                shape.Placement = place = App.Placement(held[1])
+                wires = [w for w in shape.Wires if w.isClosed()]
                 if wires:
-                    face = Part.makeFace(wires, "Part::FaceMakerBullseye")
-                    out.append((sk.Label, face, place))
+                    out.append((held[0].Label, Part.makeFace(wires, "Part::FaceMakerBullseye"), place))
             except Exception as error:
-                App.Console.PrintLog("Section Properties: %s: %s\n" % (sk.Label, error))
-        if sketches:
-            continue
+                App.Console.PrintLog("Section Properties: %s: %s\n" % (held[0].Label, error))
+    for sel in Gui.Selection.getSelectionEx("", 0):     # with the whole path: a component's face counts where it sits
         for sub, shp in zip(sel.SubElementNames, sel.SubObjects):
-            if sub.startswith("Face") and shp.Surface.__class__.__name__ == "Plane":
-                out.append(("%s of %s" % (sub, obj.Label), shp, None))
+            face = sub.split(".")[-1]
+            if face.startswith("Face") and shp.Surface.__class__.__name__ == "Plane":
+                out.append(("%s of %s" % (face, sel.Object.getSubObject(sub, 1).Label), shp, None))
     return out
 
 
@@ -401,7 +453,8 @@ def section_data(faces):
     faces = [f for f in faces if abs(abs(f.normalAt(0, 0).dot(n0)) - 1.0) < 1e-6]
     # Area and centroid each integrate the face. Use the same
     # measurements for the centroid and all nine tensor components.
-    measured = [(f, f.Area, f.CenterOfMass) for f in faces]
+    from . import exactmass
+    measured = [(f, f.Area, f.CenterOfMass) for f in map(exactmass.flat, faces)]
     area = sum(a for _, a, _ in measured)
     if area <= 0.:
         return None
@@ -546,7 +599,8 @@ class SectionPropertiesWindow(ReportWindow):
         self._sel_timer = QtCore.QTimer(self)
         self._sel_timer.setSingleShot(True)
         self._sel_timer.setInterval(150)
-        self._sel_timer.timeout.connect(lambda: self.isVisible() and self.refresh())
+        from . import safetimer
+        self._sel_timer.timeout.connect(safetimer.calm(lambda: self.isVisible() and self.refresh()))
         self._observer = massprops._SelWatch(self._sel_timer)
         Gui.Selection.addObserver(self._observer)
 
@@ -663,6 +717,7 @@ def section_properties():
 
 # ------------------------------------------------------------------ Interference Detection
 def interferences(objs, tol=1e-6):
+    from . import commonvolume
     out = []
     shapes = [(o, o.Shape) for o in objs]
     # multibody parts: each solid of one object against the others too
@@ -680,10 +735,14 @@ def interferences(objs, tol=1e-6):
             if not a.BoundBox.intersect(b.BoundBox):
                 continue
             try:
-                common = a.common(b)
-            except Exception:
+                common = commonvolume.common(a, b)
+            except commonvolume.NotFound as about:
+                out.append((items[i], items[j], commonvolume.Unplaced(about.volume)))
                 continue
-            if common.isNull() or common.Volume <= tol:
+            except Exception as error:
+                App.Console.PrintWarning("FreeCAD: Interference Detection: %s and %s: %s\n" % (items[i][0], items[j][0], error))
+                continue
+            if common is None or common.Volume <= tol:
                 continue
             out.append((items[i], items[j], common))
     return out
@@ -700,13 +759,16 @@ class InterferenceWindow(ReportWindow):
 
     def compute(self):
         self.overlay.clear()
+        from . import exactmass
         objs = picked_or_visible()
         found = interferences(objs)
         rows = []
         for k, (a, b, common) in enumerate(found):
             self.overlay.add(common)
             doc = a[1].Document.Name
-            rows.append((("Interference%d: %s, %s" % (k + 1, a[0], b[0]), _f(in_doc(common.Volume, 3), 4 if doc_unit()[1] > 1 else 2)),
+            about = getattr(common, "about", None)
+            size = _f(in_doc(exactmass.volume(common) if about is None else about, 3), 4 if doc_unit()[1] > 1 else 2)
+            rows.append((("Interference%d: %s, %s" % (k + 1, a[0], b[0]), size if about is None else "about " + size),
                          [(doc, a[1].Name, ""), (doc, b[1].Name, "")]))
         self.set_rows(rows)
         self.summary.setText("%d bodies checked. %s" % (
@@ -758,6 +820,75 @@ def _face_angles(face, pull, n=5):
     return out
 
 
+def draft_range(face, pull):
+    """(least, most) draft angle on the face, its borders and corners too: a round that runs out into an upright wall has 0 degrees
+    there, which no point inside it has."""
+    kind = face.Surface.__class__.__name__
+    if kind == "Plane":
+        only = _face_angles(face, pull, 1) if face.isPartOfDomain(*_middle(face)) else _face_angles(face, pull)
+        return min(only), max(only)
+
+    def angle(u, v):
+        try:
+            n = face.normalAt(u, v)
+        except Exception:           # the tip of a cone has none
+            return None
+        return 90.0 - math.degrees(math.acos(max(-1.0, min(1.0, n.dot(pull))))) if n.Length > 0.5 else None
+
+    def climb(sign, best, moves, step, value, there=lambda *at: True):
+        """From a point with the angle best to the end of the rise there: the steps get half as long each time none of them helps."""
+        a, at = best
+        for _k in range(60):
+            for move in moves:
+                to = tuple(x + d * step for x, d in zip(at, move))
+                b = value(*to)
+                if b is not None and sign * b > sign * a + 1e-6 and there(*to):     # (this question takes the time)
+                    a, at = b, to
+                    break
+            else:
+                step /= 2.0
+                if step < 1e-5:
+                    break
+        return a
+    much, few = (7, 2) if kind in ("Cylinder", "Cone", "Sphere", "Toroid") else (13, 4)     # those have no hidden waves
+    u0, u1, v0, v1 = face.ParameterRange
+    du, dv = u1 - u0, v1 - v0
+    inside, found = [], []
+    for i in range(much):
+        for j in range(much):
+            at = u0 + du * (i + 0.5) / much, v0 + dv * (j + 0.5) / much
+            a = angle(*at) if face.isPartOfDomain(*at) else None
+            if a is not None:
+                inside.append((a, at))
+    ways = ((du, 0), (-du, 0), (0, dv), (0, -dv), (du, dv), (-du, -dv), (du, -dv), (-du, dv))
+    for sign in (-1.0, 1.0):                # between the points it can go a little further: from the best few of them
+        inside.sort(key=lambda got: -sign * got[0])
+        for best in inside[:few]:
+            found.append(climb(sign, best, ways, 0.5 / much, angle, face.isPartOfDomain))
+    for edge in face.Edges:
+        try:
+            curve, first, last = face.curveOnSurface(edge)
+        except Exception:                   # (an edge without its curve on the face)
+            continue
+
+        def along(t):
+            if not 0.0 <= t <= 1.0:
+                return None
+            at = curve.value(first + (last - first) * t)
+            return angle(at.x, at.y)
+        row = [(a, (t,)) for a, t in ((along(k / 12.0), k / 12.0) for k in range(13)) if a is not None]
+        if row:
+            found += [climb(-1.0, min(row), ((1,), (-1,)), 1 / 24.0, along), climb(1.0, max(row), ((1,), (-1,)), 1 / 24.0, along)]
+    if not found:
+        found = _face_angles(face, pull)
+    return min(found), max(found)
+
+
+def _middle(face):
+    u0, u1, v0, v1 = face.ParameterRange
+    return (u0 + u1) / 2.0, (v0 + v1) / 2.0
+
+
 def classify_draft(face, pull, angle):
     a = _face_angles(face, pull)
     if min(a) >= angle - 1e-6:
@@ -773,20 +904,44 @@ COLOURS = {"positive": POSITIVE, "negative": NEGATIVE, "requires": REQUIRES, "st
 LABELS = {"positive": "Positive draft", "negative": "Negative draft", "requires": "Requires draft", "straddle": "Straddle faces"}
 
 
-def _pull_from_selection():
-    for sel in Gui.Selection.getSelectionEx():
-        for sub, shp in zip(sel.SubElementNames, sel.SubObjects):
-            try:
-                if sub.startswith("Face") and shp.Surface.__class__.__name__ == "Plane":
-                    return shp.normalAt(0, 0), "%s.%s" % (sel.Object.Label, sub)
-                if sub.startswith("Edge") and shp.Curve.__class__.__name__ in ("Line", "LineSegment"):
-                    d = shp.Vertexes[-1].Point - shp.Vertexes[0].Point
-                    return d.normalize(), "%s.%s" % (sel.Object.Label, sub)
-            except Exception:
+def picked_shapes():
+    """[(name, shape or None, object, placement)] of what is picked, where the view shows it: with the turn of the body, of the
+    Part containers and of the components it is in."""
+    from .measure import _above, _held
+    out = []
+    for sel in Gui.Selection.getSelectionEx("", 0):
+        for sub in sel.SubElementNames or [""]:
+            held = _held(sel.Object, sub)
+            if held is None:
                 continue
-        obj = sel.Object
-        if obj.isDerivedFrom("App::Plane") or obj.isDerivedFrom("PartDesign::Plane"):
-            return obj.Placement.Rotation.multVec(App.Vector(0, 0, 1)), obj.Label
+            element = sub.rsplit(".", 1)[-1]
+            shape = None
+            if element:
+                try:
+                    shape = sel.Object.getSubObject(sub).copy()
+                    shape.Placement = _above(sel.Object).multiply(shape.Placement)
+                except Exception:       # (nothing there any more)
+                    continue
+            out.append((held[0].Label + ("." + element if element else ""), shape, held[0], App.Placement(held[1])))
+    return out
+
+
+def _pull_from_selection():
+    """(direction in the model, name) of the picked flat face, straight edge, plane or axis, or (None, None)."""
+    for name, shape, obj, place in picked_shapes():
+        try:
+            if shape is not None and shape.ShapeType == "Face" and shape.Surface.__class__.__name__ == "Plane":
+                return shape.normalAt(0, 0), name
+            if shape is not None and shape.ShapeType == "Edge" and shape.Curve.__class__.__name__ in ("Line", "LineSegment"):
+                d = shape.Vertexes[-1].Point - shape.Vertexes[0].Point
+                return d.normalize(), name
+        except Exception:
+            continue
+        if shape is None:
+            if obj.isDerivedFrom("App::Plane") or obj.isDerivedFrom("PartDesign::Plane") or obj.isDerivedFrom("PartDesign::Line"):
+                return place.Rotation.multVec(App.Vector(0, 0, 1)), name
+            if obj.isDerivedFrom("App::Line"):          # an origin's axis lies along its own X
+                return place.Rotation.multVec(App.Vector(1, 0, 0)), name
     return None, None
 
 
@@ -824,7 +979,7 @@ class DraftAnalysisWindow(ReportWindow):
         self.colours.restore()
         counts = dict.fromkeys(COLOURS, 0)
         for obj in visible_bodies():
-            kinds = [classify_draft(f, pull, self.angle.value()) for f in obj.Shape.Faces]
+            kinds = [classify_draft(f, pull, self.angle.value()) for f in in_place(obj).Shape.Faces]
             for k in kinds:
                 counts[k] += 1
             self.colours.paint(obj, [COLOURS[k] for k in kinds])
@@ -845,6 +1000,22 @@ def draft_analysis():
 
 
 # ------------------------------------------------------------------ Geometry Analysis
+def _normals(face, edge):
+    """The face's outward direction at a point of the edge, as a function. Face.normalAt takes a millisecond on a large spline
+    face: it is asked once, for the side."""
+    surface = face.Surface
+    for share in (0.5, 0.3, 0.7):
+        middle = surface.parameter(edge.valueAt(edge.FirstParameter + (edge.LastParameter - edge.FirstParameter) * share))
+        try:
+            side = 1.0 if surface.normal(*middle).dot(face.normalAt(*middle)) > 0 else -1.0
+            break
+        except Exception:           # (no direction there: the point of a cone, a corner drawn to nothing)
+            continue
+    else:
+        raise ValueError("no direction")
+    return lambda p: surface.normal(*surface.parameter(p)) * side
+
+
 def geometry_problems(objs, edge_len=0.1, face_angle=10.0):
     """Short edges, small faces, sliver faces, knife edges (SolidWorks' Geometry Analysis options)."""
     found = []
@@ -867,13 +1038,18 @@ def geometry_problems(objs, edge_len=0.1, face_angle=10.0):
             faces = shape.ancestorsOfType(e, __import__("Part").Face)
             if len(faces) != 2:
                 continue
+            between = 180.0
             try:
-                p = e.valueAt((e.FirstParameter + e.LastParameter) / 2.0)
-                n1 = faces[0].normalAt(*faces[0].Surface.parameter(p))
-                n2 = faces[1].normalAt(*faces[1].Surface.parameter(p))
+                normals = [_normals(face, e) for face in faces]
             except Exception:
                 continue
-            between = 180.0 - math.degrees(math.acos(max(-1.0, min(1.0, n1.dot(n2)))))
+            for share in (0.02, 0.25, 0.5, 0.75, 0.98):         # (it can change along the edge)
+                try:
+                    p = e.valueAt(e.FirstParameter + (e.LastParameter - e.FirstParameter) * share)
+                    n1, n2 = [normal(p) for normal in normals]
+                except Exception:
+                    continue
+                between = min(between, 180.0 - math.degrees(math.acos(max(-1.0, min(1.0, n1.dot(n2))))))
             if between < face_angle:
                 found.append(("Knife edge", "Edge%d" % (i + 1), _f(between, 2) + " °", (doc, obj.Name, "Edge%d" % (i + 1)), obj))
     return found
@@ -1245,29 +1421,122 @@ SYMMETRIC, ASYMMETRIC = (0.1, 0.7, 0.2), (0.9, 0.15, 0.1)
 
 
 def _plane_from_selection():
-    for sel in Gui.Selection.getSelectionEx():
-        obj = sel.Object
-        for sub, shp in zip(sel.SubElementNames, sel.SubObjects):
-            if sub.startswith("Face") and shp.Surface.__class__.__name__ == "Plane":
-                return shp.CenterOfMass, shp.normalAt(0, 0), "%s.%s" % (obj.Label, sub)
-        try:
-            if obj.isDerivedFrom("App::Plane") or obj.isDerivedFrom("PartDesign::Plane"):
-                pl = obj.getGlobalPlacement() if hasattr(obj, "getGlobalPlacement") else obj.Placement
-                return pl.Base, pl.Rotation.multVec(App.Vector(0, 0, 1)), obj.Label
-        except Exception as _fw_err:
-            _fw_log("evaluate.py:1164", _fw_err)
+    """(point, normal, name) of the picked flat face or plane where the view shows it, or None."""
+    for name, shape, obj, place in picked_shapes():
+        if obj.isDerivedFrom("App::Plane") or obj.isDerivedFrom("PartDesign::Plane"):
+            return place.Base, place.Rotation.multVec(App.Vector(0, 0, 1)), obj.Label
+        if shape is not None and shape.ShapeType == "Face" and shape.Surface.__class__.__name__ == "Plane":
+            return shape.CenterOfMass, shape.normalAt(0, 0), name
     return None
 
 
-def symmetric_faces(shape, base, normal, tol=1e-3):
-    mirrored = shape.mirror(base, normal)
-    keys = [(round(f.Area, 3), f.CenterOfMass) for f in mirrored.Faces]
+def main_planes(objs):
+    """(point, [normal of the Right, the Front, the Top Plane]) for bodies: their own planes where all of them share those (a
+    body turned as a whole takes its planes along), else the model's."""
+    places = []
+    for obj in objs:
+        place = obj.Placement if obj.isDerivedFrom("PartDesign::Body") else App.Placement()
+        for box in part_containers(obj):
+            place = box.Placement.multiply(place)
+        places.append(place)
+    place = places[0] if places and all(p.isSame(places[0], 1e-9) for p in places) else App.Placement()
+    return place.Base, [place.Rotation.multVec(App.Vector(*way)) for way in ((1, 0, 0), (0, 1, 0), (0, 0, 1))]
+
+
+def _outward(face, p):
+    """The face's normal at p."""
+    try:
+        return face.normalAt(*face.Surface.parameter(p))
+    except Exception:               # the tip of a cone has none
+        return App.Vector()
+
+
+class _Outline:
+    """A face and places on it and along its edges, which tell its outline."""
+
+    def __init__(self, face, near):
+        self.face, self.near = face, near
+        self.box = face.optimalBoundingBox(False, False)
+        self.box.enlarge(2.0 * near + 0.01 * self.box.DiagonalLength)       # (it can be a little too small on a round face)
+        self.marks, self.rims = None, None
+
+    def measure(self):
+        """(places inside, places on the edges)"""
+        if self.marks is None:
+            from . import wallspread
+            face = self.face
+            inside = [face.valueAt(u, v) for u, v, _area in wallspread.points(face, 6)]
+            rim = []
+            for edge in face.Edges:
+                if not edge.Degenerated and not edge.isSeam(face):      # (a seam lies anywhere on a round face)
+                    first, last = edge.ParameterRange
+                    rim += [edge.valueAt(first + (last - first) * share) for share in (0.0, 0.21, 0.5, 0.83)]
+            self.marks = inside, rim
+        return self.marks
+
+    def _beside_edge(self, p):
+        """p is on one of the edges (asking those near it is quicker than asking the face)."""
+        import Part
+        if self.rims is None:
+            self.rims = []
+            for edge in self.face.Edges:
+                if not edge.Degenerated:
+                    box = edge.optimalBoundingBox(False, False)
+                    box.enlarge(2.0 * self.near)
+                    self.rims.append((box, edge))
+        spot = None
+        for box, edge in self.rims:
+            if box.isInside(p):
+                spot = spot or Part.Vertex(p)
+                if edge.distToShape(spot)[0] <= self.near:
+                    return True
+        return False
+
+    def _within(self, p):
+        face = self.face
+        try:
+            u, v = face.Surface.parameter(p)
+            if (face.Surface.value(u, v) - p).Length <= self.near and face.isPartOfDomain(u, v):
+                return True
+        except Exception as _fw_err:
+            _fw_log("evaluate.py:symmetry", _fw_err)
+        import Part
+        return face.distToShape(Part.Vertex(p))[0] <= self.near
+
+    def holds(self, inside, rim):
+        return all(self.box.isInside(p) for p in inside + rim) and all(self._within(p) for p in inside) \
+            and all(self._beside_edge(p) for p in rim)      # (not only on the face: a hole on one side has no partner)
+
+
+def _matched(faces, others, near, moved, turned):
+    """[True or False] for each of faces: moved, it is one of others, with the same outline and the part on the same side."""
+    others = [_Outline(face, near) for face in others]
     out = []
-    for f in shape.Faces:
-        a, c = round(f.Area, 3), f.CenterOfMass
-        out.append(any(abs(a - ka) <= max(tol, 1e-4 * a) and (c - kc).Length <= max(tol, 1e-4 * shape.BoundBox.DiagonalLength)
-                       for ka, kc in keys))
+    for face in faces:
+        me = _Outline(face, near)
+        inside, rim = me.measure()
+        there = moved(inside), moved(rim)
+        way = turned(_outward(face, inside[0]))
+        # (not by the kind of surface or the area: in an imported part one side can be a plane and the other a spline that is as
+        # flat, and FreeCAD's area of a ball's or a spline's face can be far off)
+        out.append(any(other.holds(*there)
+                       and way.dot(_outward(other.face, there[0][0])) >= 0.0        # (else the part is on the other side of it)
+                       and me.holds(*[moved(points) for points in other.measure()]) for other in others))
     return out
+
+
+def symmetric_faces(shape, base, normal, tol=1e-3, partners=None):
+    """[True or False] for each face of shape: its mirror image is a face of the part, with the same outline. partners: the
+    faces it may be the image of (those of every body that is checked); none: the shape's own."""
+    normal = App.Vector(normal).normalize()
+    return _matched(shape.Faces, shape.Faces if partners is None else partners, max(tol, 1e-5 * shape.BoundBox.DiagonalLength),
+                    lambda points: [p - normal * (2.0 * (p - base).dot(normal)) for p in points],
+                    lambda way: way - normal * (2.0 * way.dot(normal)))
+
+
+def same_faces(shape, other, tol=1e-3):
+    """[True or False] for each face of shape: other has the same face in the same place."""
+    return _matched(shape.Faces, other.Faces, max(tol, 1e-5 * shape.BoundBox.DiagonalLength), lambda points: points, lambda way: way)
 
 
 class SymmetryWindow(ReportWindow):
@@ -1295,10 +1564,13 @@ class SymmetryWindow(ReportWindow):
         if i == 3 and pick is None:
             self.summary.setText("Select a plane or a planar face, then press Check.")
             return
-        base, normal, name = pick if i == 3 else (App.Vector(), [App.Vector(1, 0, 0), App.Vector(0, 1, 0), App.Vector(0, 0, 1)][i], self.plane.currentText())
+        objs = visible_bodies()
+        point, normals = main_planes(objs)
+        base, normal, name = pick if i == 3 else (point, normals[i], self.plane.currentText())
         sym = asym = 0
-        for obj in visible_bodies():
-            flags = symmetric_faces(obj.Shape, base, normal)
+        shapes = [in_place(obj).Shape for obj in objs]
+        for obj, shape in zip(objs, shapes):
+            flags = symmetric_faces(shape, base, normal, partners=[f for one in shapes for f in one.Faces])
             sym += sum(flags)
             asym += len(flags) - sum(flags)
             self.colours.paint(obj, [SYMMETRIC if f else ASYMMETRIC for f in flags])

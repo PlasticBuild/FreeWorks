@@ -203,7 +203,8 @@ class RectangleTool(SketchTool):
                 self.readout(pos, "L = %s" % fmt_length(length(sub(pos, self.anchor))))
             self.sug[1] = self.seek(pos, sub(pos, self.anchor))
             self.corners = self.center = None
-            return self.sug[1]
+            # the pointer shows only a relation that will be made (_write): the middle of a side takes none
+            return self.sug[1] if self.method != THREE_CENTER else []
         self.snapper.set_reference(self.second if three else self.anchor)
         d = self.snap(p, px, allow_angle=self.method == PARALLELOGRAM)
         pos = d.position
@@ -233,7 +234,14 @@ class RectangleTool(SketchTool):
                 self.readout(pos, "%s x %s" % (fmt_length(w), fmt_length(h)))
         slot = 2 if three else 1
         self.sug[slot] = self.seek(pos, (0.0, 0.0))
+        if three and not self._corner_at(c, pos):
+            return []       # this click gives the width only: no relation, and no symbol that promises one
         return self.sug[slot]
+
+    @staticmethod
+    def _corner_at(c, pos):
+        """The corners of c that are at pos."""
+        return [i for i in range(4) if length(sub(c[i], pos)) < 1e-7]
 
     # --- on-screen numeric input (fix65) ---------------------------------------------------------
     def numeric_spec(self):
@@ -424,7 +432,7 @@ class RectangleTool(SketchTool):
                     self.add_relations(sug1, first, I.END)
                 # the last click's relations go on the corner it placed (3 Point Corner and
                 # Center take only the width from it: none unless the pointer is on a corner)
-                hit = [i for i in range(4) if length(sub(c[i], last)) < 1e-7]
+                hit = self._corner_at(c, last)
                 if hit:
                     self.add_relations(sug2, first + hit[0], I.START)
             else:

@@ -137,12 +137,14 @@ def strip(s):
         return 0
     sk = s.sketch
     doc = sk.Document
+    from .dragwatch import put_at, settle
     raw = getattr(s, "raw", None)
     if raw is None and getattr(s, "log", None):
         raw = s.log[-1][1]
     if raw is None:
         raw = sk.getPoint(s.geo, s.pos)
         raw = (raw.x, raw.y)
+    shape = sk.Geometry
     doc.undo()
     try:
         sk.solve()       # the solver is set up again after the Undo (as dragwatch fix260)
@@ -150,12 +152,12 @@ def strip(s):
         _fw_log("fwsketch/native263.py: solve after undo", _fw_err)
     doc.openTransaction(names[0])
     try:
-        sk.moveGeometries([(s.geo, s.pos)], App.Vector(raw[0], raw[1], 0))
+        put_at(sk, shape, s.geo, s.pos, App.Vector(raw[0], raw[1], 0))
         doc.commitTransaction()
     except Exception:
         doc.abortTransaction()
         raise
-    doc.recompute()
+    settle(sk)
     stats["stripped"] += added
     s.result = ([], "native relations removed: %d" % added)
     return added
@@ -182,8 +184,10 @@ def keep_native(s):
         return 0
     if len(keep) == len(new):
         return len(keep)
+    from .dragwatch import put_at, settle
     doc = sk.Document
     end = sk.getPoint(s.geo, s.pos)
+    shape = sk.Geometry
     doc.undo()
     try:
         sk.solve()
@@ -191,14 +195,14 @@ def keep_native(s):
         _fw_log("fwsketch/native263.py: solve after undo (keep)", _fw_err)
     doc.openTransaction(names[0])
     try:
-        sk.moveGeometries([(s.geo, s.pos)], App.Vector(end.x, end.y, 0))
+        put_at(sk, shape, s.geo, s.pos, App.Vector(end.x, end.y, 0))
         for c in keep:
             sk.addConstraint(c)
         doc.commitTransaction()
     except Exception:
         doc.abortTransaction()
         raise
-    doc.recompute()
+    settle(sk)
     stats["level_dropped"] = stats.get("level_dropped", 0) + len(new) - len(keep)
     return len(keep)
 

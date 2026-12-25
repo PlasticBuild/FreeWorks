@@ -48,7 +48,7 @@ LENGTH_UNITS = (("Millimeters", "mm", 1.0), ("Centimeters", "cm", 10.0), ("Meter
                 ("Microns", "um", 0.001), ("Inches", "in", 25.4), ("Feet", "ft", 304.8))
 TOLERANCES = ("None", "Basic", "Bilateral", "Limit", "Symmetric", "MIN", "MAX")
 FITS = ("Fit", "Fit with tolerance", "Fit (tolerance only)")      # option FwDimFitTolerances
-FIT_OPTION = "FwDimFitTolerances"         # Sketcher/General, off by default
+FIT_OPTION = "FwDimFitTolerances"         # Sketcher/General, on by default
 FIT_CLASSES = ("User Defined", "Clearance", "Transitional", "Press")
 
 
@@ -181,6 +181,17 @@ def _named(sketch, index):
     name = shown_name(sketch, index)
     sketch.renameConstraint(index, name)
     return name
+
+
+def rename(sketch, index, text):
+    """The dimension's new name; its tolerance, precision and texts, kept under the name, go with it."""
+    from . import rcmenus
+    old, data = sketch.Constraints[index].Name, styles(sketch)
+    sketch.renameConstraint(index, text)
+    rcmenus.move_dimension_keys(sketch, old or "#%d" % index, text)
+    if old and old in data:
+        data[text] = data.pop(old)
+        setattr(sketch, PROPERTY, json.dumps(data, sort_keys=True))
 
 
 def set_style(sketch, index, **values):
@@ -347,20 +358,14 @@ class Labels(QtCore.QObject):
         if not sketch.ConstraintCount:
             return
         try:
-            from pivy import coin
+            from .fwsketch import glyphrows
             gdoc = Gui.ActiveDocument
             view = gdoc.ActiveView if gdoc is not None else None
             if view is None or not hasattr(view, "getSceneGraph"):
                 return
-            kind = coin.SoType.fromName("SoDatumLabel")
-            if kind.isBad():
+            group = glyphrows.find(view)[1]
+            if group is None:
                 return
-            search = coin.SoSearchAction()
-            search.setType(kind)
-            search.setInterest(coin.SoSearchAction.ALL)
-            search.setSearchingAll(True)
-            search.apply(view.getSceneGraph())
-            paths = search.getPaths()
             # fix238: read the constraints and the styles once per pass, and keep each label's text
             # for a while: a drag in a 1000-line sketch redraws every label on every move, and
             # working each text out again took ~0.3 s per move (f75: 500 ms per drag step); kept 3 s
@@ -404,20 +409,20 @@ class Labels(QtCore.QObject):
             pixel = dimdisplay._pixel(view)
             if changed or not hasattr(self, "_arrow_offsets"):
                 self._arrow_offsets = {}
-            for n in range(paths.getLength()):
-                path = paths[n]
-                if path.getLength() < 2:
+            for k in range(min(count, group.getNumChildren())):      # a label's group sits at the constraint's index
+                if cons[k].Type not in DIMENSIONAL:
                     continue
-                k = path.getIndex(path.getLength() - 2)      # the label's group sits at the constraint's index
-                if k >= count or cons[k].Type not in DIMENSIONAL:
+                sep = group.getChild(k)
+                label = glyphrows.label_of(sep)
+                if label is None:
                     continue
-                field = path.getTail().getField("string")
+                field = label.getField("string")
                 if field is None:
                     continue
                 if cons[k].Type in ("Distance", "DistanceX", "DistanceY"):
                     try:
                         self._arrow_offsets[k] = _clear_arrows(
-                            path.getTail(), cons[k], field, pixel, self._arrow_offsets.get(k))
+                            label, cons[k], field, pixel, self._arrow_offsets.get(k))
                     except Exception as error:
                         _fw_log("dimensionpm.py:arrow-clearance", error)
                 name = cons[k].Name or ""
@@ -442,7 +447,6 @@ class Labels(QtCore.QObject):
                     # towards the text. Keep param4 on that side, including
                     # when the value lies beyond the end of the sketch arc.
                     if cons[k].Type == "Diameter" and cons[k].LabelDistance > 0:
-                        label = path.getTail()
                         far = label.getField("param6")
                         if far is not None and far.getValue() and str(label.datumtype.get()) == "DIAMETER":
                             far.setValue(0.0)
@@ -454,8 +458,7 @@ class Labels(QtCore.QObject):
                         value = text_for(k) if simple else ""
                         if not PLAIN.fullmatch(value):
                             value = ""
-                        if dimdisplay.angle_label(view, snap, cons[k], path.getNodeFromTail(1),
-                                                  path.getTail(), value):
+                        if dimdisplay.angle_label(view, snap, cons[k], sep, label, value):
                             self.angles = True
                             self.written.pop(k, None)
                             continue
@@ -690,6 +693,7 @@ def _with_edge_radii(sketch, index, apply):
 
 def _edge_terms(sketch, index, references=None, stored='', *, measure=None):
     """Use a driving radius or diameter for each far edge when available."""
+    from . import formulanames
     sign, extra, diameters, _ = measure or _edge_measure(sketch, index)
     if not extra:
         return sign, ""
@@ -700,11 +704,11 @@ def _edge_terms(sketch, index, references=None, stored='', *, measure=None):
         for j, c in enumerate(constraints):
             if c.First in group and c.Type in ("Radius", "Diameter") and c.IsActive and c.Driving:
                 if references is not None:
-                    if c.Name and not c.Name.isidentifier():
+                    if c.Name and not formulanames.fits(sketch, c.Name):
                         raise ValueError("Rename the radius or diameter before linking it. Use a name such as Rim_Size.")
                     references.add(j)
                 ref = ".Constraints[%d]" % j
-                if c.Name and c.Name.isidentifier() and ref not in stored:
+                if c.Name and formulanames.fits(sketch, c.Name) and ref not in stored:
                     ref = ".Constraints." + c.Name
                 terms.append(("2 * " if c.Type == "Radius" else "") + ref)
                 break
@@ -774,7 +778,8 @@ def _set_edge_datum(sketch, index, raw, setter=None):
 
     def apply():
         if setter is None:
-            sketch.setDatum(index, quantity)
+            from .fwsketch import modifybox
+            modifybox.set_value(sketch, index, quantity)
         else:
             setter(sketch, index, quantity)
     _with_edge_radii(sketch, index, apply)
@@ -785,13 +790,18 @@ def set_shown_value(sketch, index, value, kind=None):
     if extra or limit is not None:
         return _set_edge_datum(sketch, index, _edge_datum(value, sign, extra, limit))
     quantity = App.Units.Quantity("%.12g mm" % value)
+    if kind in (None, "DistanceX"):
+        from .fwsketch import holdstill
+        if holdstill.resize_floating_rectangle(sketch, index, quantity):
+            return
     if kind in (None, "Radius", "Diameter", "Distance"):
         from .fwsketch import holdstill
         if kind in (None, "Distance") and holdstill.resize_free_gap(sketch, index, quantity):
             return
         if kind != "Distance" and holdstill.resize_free_arc(sketch, index, quantity):
             return
-    sketch.setDatum(index, quantity)
+    from .fwsketch import modifybox
+    modifybox.set_value(sketch, index, quantity)
 
 
 def _replace_arc_distance(sketch, index, new):
@@ -851,7 +861,7 @@ def set_arc_condition(sketch, index, kind):
     return index
 
 
-SECOND_ARC = "FwDimSecondArcCondition"     # Sketcher/General, off by default
+SECOND_ARC = "FwDimSecondArcCondition"     # Sketcher/General, on by default
 
 
 def second_arc_on():
@@ -1210,7 +1220,8 @@ class DiameterPage(_PartValuePage):
         return "" if math.isfinite(mm) and mm > 0 else "Enter a diameter greater than zero."
 
     def write_mm(self, mm):
-        self.dim.obj.setDatum(self.dim.index, App.Units.Quantity(mm, App.Units.Length))
+        from .fwsketch import modifybox
+        modifybox.set_datum(self.dim.obj, self.dim.index, App.Units.Quantity(mm, App.Units.Length), "Diameter")
 
     def rebuilt(self):
         return ("Invalid" not in self.dim.obj.State and "Invalid" not in self.feature.State
@@ -1855,7 +1866,8 @@ class DimensionPage(sketchtoolpm.ToolPage):
             return
         c = self.sketch.Constraints[self.index]
         if is_angle(c):
-            work = lambda: self.sketch.setDatum(self.index, App.Units.Quantity("%.12g deg" % v))
+            from .fwsketch import modifybox
+            work = lambda: modifybox.set_value(self.sketch, self.index, App.Units.Quantity("%.12g deg" % v))
         else:
             work = lambda: set_shown_value(self.sketch, self.index, v, c.Type)
         if self.config_scope is not None:
@@ -1897,8 +1909,7 @@ class DimensionPage(sketchtoolpm.ToolPage):
     def _table_link(self, expr):
         try:
             from . import configmanager
-            t = configmanager.table(self.sketch.Document)
-            return t is not None and re.match(r"^\s*%s\.\w+\s*$" % re.escape(t.sheet.Name), expr or "") is not None
+            return configmanager.is_link(self.sketch.Document, expr)
         except Exception:
             return False
 
@@ -1985,17 +1996,12 @@ class DimensionPage(sketchtoolpm.ToolPage):
         c = self.sketch.Constraints[self.index]
         if not text or text == c.Name:
             return
-        old = c.Name
-
-        def work():
-            data = styles(self.sketch)
-            from . import rcmenus
-            self.sketch.renameConstraint(self.index, text)
-            rcmenus.move_dimension_keys(self.sketch, old or "#%d" % self.index, text)
-            if old and old in data:
-                data[text] = data.pop(old)
-                setattr(self.sketch, PROPERTY, json.dumps(data, sort_keys=True))
-        self._edit(work)
+        # as in the Modify box: with a space or a dot in its name a dimension takes no equation and no size per configuration
+        text = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in text)
+        text = "_" + text if text[:1].isdigit() else text
+        if text == c.Name:
+            return
+        self._edit(lambda: rename(self.sketch, self.index, text))
 
     def _driven(self, on):
         sk = self.sketch
@@ -2319,6 +2325,25 @@ def show(sketch, index):
     return page if sketchtoolpm.open_page(page) else None
 
 
+def show_current(sketch):
+    """The open page reads its dimension again when something else set it: a drag, Undo, an equation."""
+    page = current()
+    if not isinstance(page, DimensionPage) or page.sketch is not sketch or page._filling:
+        return
+    edit = page.value.lineEdit()
+    if edit.hasFocus() and edit.isModified():
+        return                      # a value is being typed
+    try:
+        c = sketch.Constraints[page.index]
+        if _dimension_target(sketch, c) != page._target:
+            return
+        now = math.degrees(c.Value) if is_angle(c) else shown_value(sketch, page.index)
+        if abs(page.value.value() - now) > 1e-9:
+            page.refresh()
+    except (IndexError, RuntimeError, ReferenceError, AttributeError, ValueError) as _fw_err:
+        _fw_log("dimensionpm.py:show_current", _fw_err)
+
+
 def _smart_dimension_running():
     try:
         from .fwsketch import toolbase, dimension
@@ -2348,6 +2373,8 @@ class _Opener(QtCore.QObject):
         other = sketchtoolpm.current()
         if other is not None and not isinstance(other, DimensionPage):
             return
+        if other is not None:
+            show_current(sketch)
         if tool is not None:
             # The tool owns the last completed placement. The tail of the
             # constraint list may already be a preview for the next click.

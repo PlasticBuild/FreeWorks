@@ -90,6 +90,8 @@ def install():
         sb.setProperty("fw_notif_menu", True)
         sb.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
         sb.customContextMenuRequested.connect(_context_menu)
+    from . import noticehold
+    noticehold.start()
     apply()
     for ms in (500, 2000, 6000):
         _startq().later(ms, apply)

@@ -58,7 +58,7 @@ def _resync(first=False):
             STATS["mismatch"] += 1
     _docs.clear()
     _docs.update(real)
-    _gone.clear()
+    _gone.intersection_update(real)     # one that is closing just now is still in FreeCAD's list: looked at again next time
     _last[0] = time.monotonic()
     return real
 

@@ -82,6 +82,8 @@ TIPS = {
     "SWPatternBodies": "Bodies to pattern: click a body",
     "SWPatternSkip": "Instances to skip: click the instances to leave out",
     "SWPatternInstancesToVary": "Instances to vary: the spacing or the size changes from one instance to the next",
+    "SWPatternVaryTable1": "Feature dimensions to vary: click a dimension of a feature to pattern, then type its increment",
+    "SWPatternVaryTable2": "Feature dimensions to vary: click a dimension of a feature to pattern, then type its increment",
     "SWPatternVarySketch": "Vary sketch: each instance follows the sketch of its own (needs a driving dimension)",
     "SWPatternGeometryPattern": "Geometry pattern: copy the shape as it is (off: Up To end conditions are worked out again)",
     "SWPatternPropagate": "Propagate visual properties: the copies take the color of the original",
@@ -233,6 +235,15 @@ def _flush_left(frame):
 
 
 _RED = ("c00000", "a00000", "#ff0000", "color: red")
+_PALE_RED = "#ff8a8a"           # propertymanager.error_css() on the dark look
+
+
+def _dark_red(label):
+    """An error's red as it has to be on the light message box. On the dark look a page writes it pale, which was
+    taken for no error at all: pale red on yellow, hard to read."""
+    sheet = label.styleSheet()
+    if _PALE_RED in sheet.lower():
+        label.setStyleSheet(sheet.lower().replace(_PALE_RED, "#a00000"))
 
 
 def _state(box):
@@ -243,6 +254,7 @@ def _state(box):
         try:
             if label.property("swMessageText") or not label.isVisibleTo(box) or not label.text().strip():
                 continue
+            _dark_red(label)
             sheet = label.styleSheet().lower()
             if any(r in sheet for r in _RED) or label.property("swstyle_warning"):
                 return WARN
@@ -269,7 +281,8 @@ def messages(view):
             name = label.objectName()
             if not name.endswith("Message") or name == BANNER:
                 continue
-            warn = "c00000" in label.styleSheet() or bool(label.property("swstyle_warning"))
+            _dark_red(label)
+            warn = any(r in label.styleSheet() for r in _RED[:2]) or bool(label.property("swstyle_warning"))
             _mark(label, WARN if warn else INFO)
         except RuntimeError:
             continue
@@ -378,6 +391,9 @@ def notice(window, text, msecs=4000):
         return
     if blocked(view):
         return
+    for said in view.findChildren(QtWidgets.QLabel):
+        if said.isVisible() and said.objectName() != BANNER and " ".join(said.text().split()) == " ".join(text.split()):
+            return          # the page's own error line says it already (Rib showed the reason twice)
     label = _banner(view, make=True)
     if label is None:
         return

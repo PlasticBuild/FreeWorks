@@ -64,6 +64,13 @@ def _key(event):
         return ""
 
 
+def types_text(event):
+    """The key writes a character (AltGr arrives as Ctrl+Alt: @, {, \\ on many keyboards)."""
+    both = Qt.ControlModifier | Qt.AltModifier
+    text = event.text()
+    return bool(text) and text.isprintable() and (event.modifiers() & both) in (Qt.NoModifier, both)
+
+
 def sheet_command(text):
     """The active Spreadsheet command whose key is text, or None."""
     if not text:
@@ -87,8 +94,13 @@ def handler(obj, event):
             return False
         if not isinstance(obj, QtWidgets.QWidget) or not in_sheet(obj):
             return False            # Qt sends the key to the widget it is for: the sheet's own, or nothing
+        if types_text(event):       # letters and digits type into the cell. FreeCAD shows the sheet in a zoom view, so the box
+            if t == QtCore.QEvent.ShortcutOverride:     # in the cell can't keep them itself: E, V and X went to the selection
+                event.accept()                          # filters, and "Level" became "Ll"
+                return True
+            return False
         if not (event.modifiers() & (Qt.ControlModifier | Qt.AltModifier)):
-            return False            # plain letters type into the cell
+            return False
         name = sheet_command(_key(event))
         if name is None:
             return False

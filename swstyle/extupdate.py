@@ -269,6 +269,12 @@ def install(root, repo, info, asset=None, progress=None, limit=MAX_BYTES):
             safe_extract(archive, part)
             if not asset or not any(os.path.splitext(n)[1].lower() == ".exe" for n in os.listdir(part)):
                 _flatten(part)
+            if repo == "CNCKitchen/ScanRuler":
+                for name in ("index.html", "LICENSE", "source/ScanRuler-" + tag + ".zip"):
+                    if not os.path.isfile(os.path.join(part, name)):
+                        raise UpdateError("Incomplete ScanRuler package")
+                if not os.path.isdir(os.path.join(part, "assets")):
+                    raise UpdateError("Missing ScanRuler browser assets")
             os.replace(part, final)
         finally:
             shutil.rmtree(part, ignore_errors=True)
@@ -292,3 +298,26 @@ def prune(root, repo, keep_tag):
     others.sort(key=lambda d: os.path.getmtime(os.path.join(base, d)), reverse=True)
     for d in others[max(KEEP - 1, 0):]:
         shutil.rmtree(os.path.join(base, d), ignore_errors=True)
+
+
+def scanruler_release():
+    # Upstream release archives contain Vite sources. Only install a built web app.
+    url = API + "/repos/PlasticBuild/FreeWorks/releases/tags/optional-tools"
+    release = _json(url)
+    if not release or release.get("draft"):
+        raise UpdateError("ScanRuler download is not available yet")
+    choices = []
+    for asset in _assets(release):
+        match = re.fullmatch(r"FreeWorks-ScanRuler-([0-9]+[.][0-9]+[.][0-9]+)[.]zip", asset["name"])
+        if match:
+            choices.append((match[1], asset))
+    if not choices:
+        raise UpdateError("No ScanRuler application package found")
+    version, asset = max(choices, key=lambda item: _numbers(item[0]))
+    expected = "https://github.com/PlasticBuild/FreeWorks/releases/download/optional-tools/" + asset["name"]
+    if asset["url"] != expected or not re.fullmatch("[0-9a-fA-F]{64}", asset["sha256"]):
+        raise UpdateError("ScanRuler download location or SHA-256 is missing or invalid")
+    tag = "v" + version
+    return {"repo": "CNCKitchen/ScanRuler", "kind": "release", "tag": tag,
+            "title": "ScanRuler " + version, "assets": [asset], "notes": "",
+            "page": "https://github.com/CNCKitchen/ScanRuler/releases/tag/" + tag}

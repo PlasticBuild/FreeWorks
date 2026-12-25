@@ -233,13 +233,11 @@ def expanded_component(view, index):
     """The component a tree row stands for (the FeatureManager's model or FreeCAD's tree)."""
     try:
         model = view.model()
-        node = model.node(index) if hasattr(model, "node") else None
-        obj = getattr(node, "obj", None) if node is not None else None
-        if obj is None:
-            from . import fmtree, asmui
-            doc = App.ActiveDocument
-            text = str(index.data(Qt.DisplayRole) or "")
-            obj = fmtree._object(doc, asmui.plain(text)) if doc is not None and text else None
+        if hasattr(model, "node"):
+            obj = getattr(model.node(index), "obj", None)
+        else:
+            from . import fmtree
+            obj = fmtree.row_object(index, App.ActiveDocument)
         if obj is not None and getattr(obj, "TypeId", "") in ("App::Link", "Assembly::AssemblyLink"):
             return obj
     except (RuntimeError, ReferenceError) as _fw_err:

@@ -21,7 +21,7 @@ just off the frame where the leader leaves it; Between's line goes under the fra
 when there is one); Ⓤ and its amount follow the tolerance in its cell. The controls are named SWGtol*, so a placed
 frame's pick-to-edit PM keeps and restores them (drawannotedit).
 
-Off by default until the PC check passes: Preferences parameter "GtolModifiers" (Mod/FreeWorks/Drawings) = True,
+On by default. Switch: Preferences parameter "GtolModifiers" (Mod/FreeWorks/Drawings) = True,
 read when the PM opens (off: the PM has no such controls). install() (drawannot calls it when it loads) wraps
 GeometricTolerancePanel's build, cells and place, and drawannot.gtol_svg.
 """
@@ -53,7 +53,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 

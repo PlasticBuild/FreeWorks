@@ -26,6 +26,7 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
+from . import asmcfginst
 from . import asmcore as ac
 from . import selguard
 
@@ -47,14 +48,14 @@ def _refs(joint):
         return list(data[0]) + list(data[1]) if data else []
     if ac.mate_type(joint) == "Symmetric":
         return _sym_picks(joint)
-    return [(r[0], r[1][0]) for r in (joint.Reference1, joint.Reference2)]
+    from . import asmpose
+    return asmpose.picked(joint)
 
 
 def _sym_picks(joint):
     """A Symmetric mate's three picks: [symmetry plane, first entity, second entity]."""
     first, _sign = ac.symmetric_first(joint)
-    plane = (joint.Reference1[0], joint.Reference1[1][0])
-    held = (joint.Reference2[0], joint.Reference2[1][0])
+    plane, held = ac.symmetric_sides(joint)
     return [plane, first, held] if first is not None and first[0] is not None else []
 
 
@@ -137,6 +138,28 @@ def full_value(joint):
     return None
 
 
+def note_hinge(joint, made, first, second):
+    """What the Hinge made again is on: its two round picks and, where they are on the parts the first one is on, the
+    same two flat faces. With them its frames follow the faces when a part changes (asmhold)."""
+    rounds, flats = ac.hinge_picks(joint)
+    if not rounds:
+        return False
+    picks = {}
+    for (comp, elem), ref, (_c, axis), (_c, face) in zip((first, second), (joint.Reference1, joint.Reference2), rounds, flats):
+        if comp.getLinkedObject(True) is not ref[0].getLinkedObject(True) or elem.split(".")[-1] != ref[1][0].split(".")[-1]:
+            return False
+        path = elem.rpartition(".")[0]
+        picks[comp] = [(path + "." if path else "") + e.split(".")[-1] for e in (axis, face)]
+    order = [made.Reference1[0], made.Reference2[0]]        # FreeCAD puts the fixed component first
+    if set(picks) != set(order):
+        return False
+    if ac.HINGE_PICKS_PROP not in made.PropertiesList:
+        made.addProperty("App::PropertyStringList", ac.HINGE_PICKS_PROP, "FreeCAD", "Hinge: Concentric and Coincident Selections")
+        made.setPropertyStatus(ac.HINGE_PICKS_PROP, "Hidden")
+    setattr(made, ac.HINGE_PICKS_PROP, ["%s %s" % (c.Name, picks[c][k]) for k in (0, 1) for c in order])
+    return True
+
+
 def _clone_hinge(asm, joint, first, second):
     """A Hinge on the new picks: FreeCAD's Revolute on the two round edges, each frame moved along
     the axis by the original's offsets, with its angle limits."""
@@ -151,6 +174,7 @@ def _clone_hinge(asm, joint, first, second):
         for prop in ("EnableAngleMin", "EnableAngleMax", "AngleMin", "AngleMax"):
             if hasattr(joint, prop) and hasattr(j, prop):
                 setattr(j, prop, getattr(joint, prop))
+        note_hinge(joint, j, first[0], second[0])
         ac._mark(j, bool(ac.solve(asm)))
     except Exception as error:
         App.Console.PrintLog("FreeCAD: Copy with Mates hinge: %s\n" % error)
@@ -193,7 +217,17 @@ def _make(asm, joint, first, second, value=None, lock=None):
         return ac.make_width(asm, list(first), list(second), mode, wval, flip)[0]
     if lock is None:
         lock = bool(getattr(joint, ac.LOCK_PROP, False))
-    return ac.add_mate(asm, kind, first[0], second[0], value if value is not None else value_of(joint), lock_rotation=lock)
+    from . import asmmisalign
+    return ac.add_mate(asm, kind, first[0], second[0], value if value is not None else value_of(joint), lock_rotation=lock,
+                       misalign=asmmisalign.choice(joint))
+
+
+def _on_copy(comp, copy, element):
+    """The pick on comp's copy. A part in a subassembly has another name there, and the faces of a component with a hole
+    or cut of the assembly are counted with it: the copy has none. None: a wall of that hole."""
+    from . import asmremake
+    got, shape = (copy, asmremake.along(comp, copy, element)), asmremake._on_cut(comp.Document, (comp.Name, element))
+    return got if shape is None else asmremake._found(got, shape)
 
 
 def copy_with_mates(asm, comps, plan, offset=None):
@@ -206,16 +240,26 @@ def copy_with_mates(asm, comps, plan, offset=None):
     for c in comps:
         placement = App.Placement(c.Placement)
         placement.Base = placement.Base + shift
-        copy = ac.insert(asm, c.LinkedObject, placement)
+        copy = asmcfginst.another(asm, c, placement)
         copy.Placement = placement
         copies[c.Name] = copy
-    mapped = lambda picks: [(copies.get(c.Name, c), e) for c, e in picks]
+    lost = []
+
+    def mapped(picks):
+        out = [_on_copy(c, copies[c.Name], e) if c.Name in copies else (c, e) for c, e in picks]
+        if None in out:
+            lost.append(1)
+        return out
     inner, _ = copy_mates(asm, comps)
     made, problems = [], []
     # the mates to the rest first (they place the copies), then the ones among the copies
     later = []
     for row, other, value, lock in plan:
         own = mapped(row["own"])
+        if lost:
+            problems.append(row["mate"].Label)
+            lost.clear()
+            continue
         first, second = (own, other) if row["own_first"] else (other, own)
         if row.get("slots"):        # Symmetric: the picks back in the mate's order
             got = list(own) + list(other)
@@ -230,6 +274,10 @@ def copy_with_mates(asm, comps, plan, offset=None):
     for joint in inner:
         a, b = _sides(joint)
         a, b = mapped(a), mapped(b)
+        if lost:
+            problems.append(joint.Label)
+            lost.clear()
+            continue
         if ac.mate_type(joint) in LATER:
             later.append((joint, a, b, None, None))
             continue

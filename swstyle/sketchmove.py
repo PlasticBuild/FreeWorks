@@ -25,6 +25,7 @@ def _fw_log(site, err):
         return
 
 import math
+import time
 
 import FreeCAD as App
 import FreeCADGui as Gui
@@ -34,7 +35,7 @@ from . import unitbox    # number boxes that take units and arithmetic (SolidWor
 
 from . import contextbar, dimtools, relationspm, sketchtoolpm
 from .widgets import alive
-from . import geomkeep
+from . import geomkeep, textwhole
 
 PARAMS = "User parameter:BaseApp/Preferences/Mod/FreeWorks/SketchMove"
 GENERAL = "User parameter:BaseApp/Preferences/Mod/Sketcher/General"
@@ -66,6 +67,18 @@ def _refs(c):
         except Exception as _fw_err:
             _fw_log("sketchmove.py:group refs", _fw_err)
     return [x for x in (c.First, c.Second, c.Third) if x is not None and x > -2000]
+
+
+def _spell_out(sketch, entities):
+    """A horizontal or vertical size of a whole line (a macro or an older file has it) is said between its two ends, as
+    Smart Dimension says it: with one entity alone it looked like a point's distance from the origin, and went away."""
+    constraints, found = sketch.Constraints, False
+    for c in constraints:
+        if c.Type in _POSITION_DIMENSIONS and c.First in entities and not c.FirstPos and c.Second <= _UNDEF:
+            (c.First, c.FirstPos), (c.Second, c.SecondPos) = (c.First, 1), (c.First, 2)
+            found = True
+    if found:
+        sketch.Constraints = constraints
 
 
 def break_outside_relations(sketch, entities):
@@ -191,10 +204,14 @@ _TURNING = ("Horizontal", "Vertical", "DistanceX", "DistanceY", "Angle")
 
 
 def move(sketch, entities, placement, keep_relations=False):
-    """Moves entities by placement (sketch coordinates); their own relations follow a turn."""
+    """Moves entities by placement (sketch coordinates); their own relations follow a turn. True when they got all the
+    way, False when the relations that are kept held them back; ValueError when these don't let them move at all."""
     from .fwsketch import helpers as _helpers
+    entities = _helpers.with_all(sketch, entities)
+    unmet = _unmet(sketch)
+    was = _places(sketch.Geometry, entities)
     if not keep_relations:
-        entities = _helpers.with_helpers(sketch, entities)
+        _spell_out(sketch, entities)
         break_outside_relations(sketch, entities)
     new = _turned(sketch, entities, placement, in_place=True)
     turned = []
@@ -216,7 +233,93 @@ def move(sketch, entities, placement, keep_relations=False):
     _follow_ties(sketch, new, ties)
     if keep_relations and follows():
         _settle_outside(sketch, list(new))
+    textwhole.moved(sketch, entities, placement)
+    failed = sketch.solve() != 0
+    if not keep_relations:
+        return True
+    # solved can also mean that the solver put everything back: held by its sizes to the origin, a shape stayed where
+    # it was without a word
+    wanted, now = _places(new, entities), _places(sketch.Geometry, entities)
+    asked = _apart(was, wanted) > HELD
+    broken = not unmet and (failed or _unmet(sketch))
+    if asked and not unmet and (broken or _apart(now, wanted) > HELD) and _further(sketch, new, placement):
+        return True
+    if broken or asked and _apart(was, now) < HELD:
+        raise ValueError("The relations and dimensions that are kept hold these entities where they are.")
+    return _apart(now, wanted) < HELD
+
+
+HELD = 1e-4      # mm: nearer than this is the same place
+FURTHER = 0.4    # seconds for the second and third try
+
+
+def _further(sketch, new, placement):
+    """The solver looks for the rest of the sketch from where that rest is now, and gives up when it is far away: one side of
+    a rounded rectangle, or a rectangle symmetric about a line that is not picked, stayed behind although nothing holds it.
+    So the rest that hangs on the moved entities goes along first; then the entities are put on their places again and
+    again. True when all are where they were sent and every relation is met; otherwise the sketch is as it was."""
+    before = geomkeep.read(sketch)
+    wanted = _places(new, new)
+    end = time.monotonic() + FURTHER
+
+    def there():
+        return (sketch.solve() == 0 and _apart(_places(sketch.Geometry, new), wanted) < HELD and not _unmet(sketch))
+
+    rest = _hanging_on(sketch, new)
+    geos = geomkeep.read(sketch)
+    for g in rest:
+        geos[g].transform(placement.toMatrix())
+    for k in range(60):
+        for g, geo in new.items():
+            geos[g] = geo
+        sketch.Geometry = geos
+        if there():
+            return True
+        if time.monotonic() > end:
+            break
+        geos = geomkeep.read(sketch)
+    sketch.Geometry = before
     sketch.solve()
+    return False
+
+
+_JOINING = ("Coincident", "PointOnObject", "Tangent", "Symmetric", "InternalAlignment")
+
+
+def _hanging_on(sketch, moved):
+    """The entities that are joined to the moved ones where they touch, also over others; not what is fixed. Equal,
+    Parallel or a dimension join nothing: a circle elsewhere with the same radius has no reason to go along."""
+    groups = [[r for r in _refs(c) if r >= 0] for c in sketch.Constraints
+              if c.Type in _JOINING or c.Type == "Perpendicular" and int(c.FirstPos)]
+    fixed = {c.First for c in sketch.Constraints if c.Type == "Block"}
+    seen, more = set(moved), True
+    while more:
+        more = False
+        for group in groups:
+            if any(r in seen for r in group) and not all(r in seen for r in group):
+                seen.update(group)
+                more = True
+    return seen - set(moved) - fixed
+
+
+def _places(geometry, entities):
+    """The ends and centres of entities, and three points of a curve that has none."""
+    out = []
+    for g in entities:
+        geo = geometry[g]
+        ends = [p for p in _ends(geo) if p is not None]
+        out += ends or [geo.value(geo.FirstParameter + (geo.LastParameter - geo.FirstParameter) * t) for t in (0, .3, .6)]
+    return [App.Vector(p) for p in out]
+
+
+def _apart(a, b):
+    return max(((p - q).Length for p, q in zip(a, b)), default=0.0)
+
+
+def _unmet(sketch):
+    """How many relations and dimensions are not met: FreeCAD also calls a sketch solved whose solution only stopped
+    getting better, and a spline with a relation or two to the rest was left out of shape then."""
+    return sum(1 for i, c in enumerate(sketch.Constraints) if c.Driving and abs(sketch.calculateConstraintError(i)) > 1e-5)
 
 
 def follows():
@@ -376,12 +479,14 @@ def copy(sketch, entities, placement, keep_relations=False):
     left out."""
     C = dimtools._constraint
     from .fwsketch import helpers as _helpers
-    entities = _helpers.with_helpers(sketch, entities)
+    entities = _helpers.with_all(sketch, entities)
+    _spell_out(sketch, entities)
     first_geo = sketch.GeometryCount
     new = _turned(sketch, entities, placement)
     mapping = {g: sketch.addGeometry(geo, sketch.getConstruction(g)) for g, geo in new.items()}
     cons = []
     outside = []
+    own = []
     for c in list(sketch.Constraints):
         if c.Type in ("Group", "Text"):
             try:
@@ -395,7 +500,12 @@ def copy(sketch, entities, placement, keep_relations=False):
             except Exception as _fw_err:
                 _fw_log("sketchmove.py:group carry", _fw_err)
         refs = _refs(c)
-        if not refs or not any(r in mapping for r in refs) or c.Type in ("InternalAlignment", "Block"):
+        if not refs or not any(r in mapping for r in refs) or c.Type == "Block":
+            continue
+        if c.Type == "InternalAlignment":
+            if c.First in mapping and c.Second in mapping:      # the copied spline's own points, the ellipse's axes
+                c.First, c.Second = mapping[c.First], mapping[c.Second]
+                cons.append((c, True, ""))
             continue
         if any(r not in mapping for r in refs):
             if keep_relations and c.Type in _OUTSIDE_KEEP and not (c.Name or "").startswith("SWBlock:"):
@@ -422,16 +532,22 @@ def copy(sketch, entities, placement, keep_relations=False):
             args.append(c.Value)
         try:
             cons.append((C(*_tidy(args)), c.Driving, ""))
+            own.append((c, cons[-1][0]))
         except Exception as _fw_err:
             _fw_log("sketchmove.py:115", _fw_err)
+    hidden = _helpers.carry_tool_names(sketch, own)     # a polygon's, slot's or fillet's own relations
     cons += _block_hv(sketch, mapping)
     if cons and _quarter(placement)[0] != 0:
         copies = set(mapping.values())
         turning = [x for x in cons if x[0].Type in _TURNING and all(r in copies for r in _refs(x[0]))]
         rest = [x for x in cons if x not in turning]
         cons = rest + _turned_relations(turning, placement, sketch.getPoint)
+    first_new = sketch.ConstraintCount
     _add_relations(sketch, cons)
+    if hidden:
+        sketch.setVirtualSpace([first_new + i for i, x in enumerate(cons) if any(x[0] is h for h in hidden)], True)
     _helpers.hide_new(sketch, first_geo)
+    textwhole.copied(sketch, mapping, placement)
     sketch.solve()
     if outside:
         _add_if_copy_only(sketch, outside, mapping)
@@ -467,7 +583,7 @@ def _add_if_copy_only(sketch, items, mapping):
 
     copies = set(mapping.values())
     sketch.solve()
-    base = bad()
+    base, unmet = bad(), _unmet(sketch)
     for c in items:
         # Trial solving may already have moved the source and its neighbours.
         # Removing a rejected relation does not put their coordinates back.
@@ -479,7 +595,7 @@ def _add_if_copy_only(sketch, items, mapping):
         except Exception as _fw_err:
             _fw_log("sketchmove.py:copy keep", _fw_err)
             continue
-        ok = sketch.solve() == 0 and bad() <= base
+        ok = sketch.solve() == 0 and bad() <= base and _unmet(sketch) <= unmet
         if ok:
             geos = sketch.Geometry
             ok = all(same(v, geos[g]) for g, v in before.items())
@@ -524,12 +640,16 @@ def _tidy(args):
     """Constraint() wants edge-to-edge relations without positions (Equal, Parallel...)."""
     kind = args[0]
     rest = args[1:]
+    if len(rest) >= 6:
+        via = relationspm.via_point(kind, list(zip(rest[0:6:2], rest[1:6:2])))
+        if via:
+            return via + rest[6:]
     if kind in ("Equal", "Parallel", "Perpendicular", "Horizontal", "Vertical", "Block") and all(
             p == 0 for p in rest[1::2][:2]):
         return [kind] + rest[0::2][:2] if len(rest) >= 4 else [kind, rest[0]]
     if kind == "Tangent" and len(rest) >= 4 and rest[1] == 0 and rest[3] == 0:
         return [kind, rest[0], rest[2]]
-    if kind in ("Distance", "Radius", "Diameter", "Angle") and len(rest) == 3 and rest[1] == 0:
+    if kind in ("Distance", "Radius", "Diameter", "Angle", "Weight") and len(rest) == 3 and rest[1] == 0:
         return [kind, rest[0], rest[2]]
     if kind == "Angle" and len(rest) == 5 and rest[1] == 0 and rest[3] == 0:
         return [kind, rest[0], rest[2], rest[4]]
@@ -552,6 +672,7 @@ class _DeltaBox(unitbox.UnitSpinBox):
 class _EntitiesPage(sketchtoolpm.ToolPage):
     """Shared by Move, Copy and Rotate."""
     COPY = False
+    LOOK_PICKED = "until"       # they move themselves: marked until then
 
     def build(self):
         p = _params()
@@ -560,6 +681,8 @@ class _EntitiesPage(sketchtoolpm.ToolPage):
         self._base_point = None
         self._to_point = None
         self.times = 1
+        self.active = "entities"        # the box the next click goes to: "entities" or "base"
+        self.base_box = self.base_label = None
         g = self.group("Entities to %s" % self.VERB)
         self.list = QtWidgets.QListWidget(g.body)
         self.list.setObjectName("SWSelectedEntities")
@@ -567,7 +690,8 @@ class _EntitiesPage(sketchtoolpm.ToolPage):
         # movepm-1121: a plain white selection box with the command's glyph at its left (2025 video),
         # not the Properties page's boxed rows
         self.list.setStyleSheet("QListWidget { background: %s; color: %s; border: 1px solid %s; }"
-                                " QListWidget::item { border: none; margin: 0px; }" % (
+                                " QListWidget::item { border: none; margin: 0px; }"
+                                " QListWidget[swActive=\"true\"] { background: #cce4f7; color: #000000; border: 1px solid #7eb4ea; }" % (
                                     relationspm._field("field", "#ffffff").name(),
                                     relationspm._field("field_text", "#000000").name(),
                                     relationspm._field("field_line", "#a9a9a9").name()))
@@ -588,6 +712,9 @@ class _EntitiesPage(sketchtoolpm.ToolPage):
         self.keep.setChecked(p.GetBool("KeepRelations", False))
         self.keep.setToolTip("Off: the relations and dimensions to the rest of the sketch are broken")
         g.content.addWidget(self.keep)
+        self.list.viewport().installEventFilter(self)
+        from . import pmboxes
+        pmboxes.bind(self.list, remove=self._take_out, clear=self._take_all_out)
         g = self.group("Parameters")
         self.parameters(g)
         self.repeat = QtWidgets.QPushButton("Repeat", g.body)
@@ -609,7 +736,76 @@ class _EntitiesPage(sketchtoolpm.ToolPage):
         for sub in relationspm.picked_subs(self.sketch):
             self.picked(sub)
         self._bulk_on = False
+        self.activate("base" if self.entities else "entities")      # picked before the command: the point comes next
         self.free = _FreeClick(self)
+
+    # The point the page works from (Start point, Center of rotation, Scale about) has a box of its own below the
+    # entities. While Entities is the active box, lines clicked one after the other all go into it; a click on a point
+    # or on empty space gives the point. While the point's box is active, any click does, on a line too.
+    def point_row(self, g, caption, tip):
+        self.base_label = QtWidgets.QLabel(caption + ":", g.body)
+        self.base_box = QtWidgets.QListWidget(g.body)
+        self.base_box.setObjectName("SWBasePoint")
+        self.base_box.setFixedHeight(26)
+        self.base_box.setToolTip(tip)
+        self.base_box.viewport().installEventFilter(self)
+        g.content.addWidget(self.base_label)
+        g.content.addWidget(self.base_box)
+
+    def activate(self, which):
+        self.active = which if self.base_box is not None else "entities"
+        for box, name in ((self.list, "entities"), (self.base_box, "base")):
+            if box is None:
+                continue
+            box.setProperty("swActive", "true" if name == self.active else "")
+            box.style().unpolish(box)
+            box.style().polish(box)
+
+    def point_text(self, text):
+        if self.base_box is not None:
+            self.base_box.clear()
+            if text:
+                self.base_box.addItem(text)
+
+    def drop_point(self):
+        """The box of the point clicked again: the next click gives a new one."""
+
+    def eventFilter(self, obj, event):
+        try:
+            if isinstance(event, QtCore.QEvent) and event.type() == QtCore.QEvent.MouseButtonPress \
+                    and event.button() == QtCore.Qt.LeftButton and getattr(self, "base_box", None) is not None:
+                if obj is self.list.viewport():
+                    self.activate("entities")
+                elif obj is self.base_box.viewport():
+                    self.drop_point()
+                    self.activate("base")
+        except Exception as err:
+            _fw_log("sketchmove.py:boxes", err)
+        return False
+
+    def _in_preview(self, item):
+        """True for a line of the copies the preview made: it is made anew with every change, so it is no entity."""
+        snap = getattr(self, "_snapshot", None)
+        return snap is not None and item.geo >= len(snap[0])
+
+    def adds(self, item):
+        """True when a click on this item is one more entity, not the point the page waits for."""
+        return self.active == "entities" and item is not None and item.geo >= 0 and item.pos == relationspm.NONE \
+            and item.geo not in self.entities and not self._in_preview(item) \
+            and dimtools._kind(self.sketch.Geometry[item.geo]) != "point"
+
+    def _take_out(self, row):
+        if 0 <= row < len(self.entities):
+            del self.entities[row]
+            self.list.takeItem(row)
+            self.activate("entities")
+            self.changed()
+
+    def _take_all_out(self):
+        self.entities = []
+        self.list.clear()
+        self.activate("entities")
+        self.changed()
 
     def follow(self, point):
         pass
@@ -647,7 +843,7 @@ class _EntitiesPage(sketchtoolpm.ToolPage):
             Gui.Selection.clearSelection()
         except Exception as _fw_err:
             _fw_log("sketchmove.py:211", _fw_err)
-        if item is None:
+        if item is None or getattr(self, "_point_click", None):
             return
         if bulk:
             # a box or a pick made before the command: entities only, never a From/To point
@@ -657,9 +853,9 @@ class _EntitiesPage(sketchtoolpm.ToolPage):
             if self.wants_point() and item.pos in (1, 2, 3) or (self.wants_point() and item.geo < 0):
                 self.point_picked(self.sketch.getPoint(item.geo, item.pos if item.pos else 1), item)
                 return
-            if self.wants_point() and dimtools._kind(self.sketch.Geometry[item.geo]) != "point":
+            if self.wants_point() and dimtools._kind(self.sketch.Geometry[item.geo]) != "point" and not self.adds(item):
                 return      # a click on a line gives the point under the pointer (_FreeClick)
-        if item.geo < 0 or item.geo in self.entities or item.pos not in (relationspm.NONE,) and \
+        if item.geo < 0 or item.geo in self.entities or self._in_preview(item) or item.pos not in (relationspm.NONE,) and \
                 dimtools._kind(self.sketch.Geometry[item.geo]) != "point":
             return
         self.entities.append(item.geo)
@@ -704,19 +900,23 @@ class _EntitiesPage(sketchtoolpm.ToolPage):
                 self.show_note("", False)
                 return
             self.begin()
+            arrived = True
             if self.COPY:
                 for k in range(1, self.times + 1):
                     copy(self.sketch, self.entities, _power(placement, k), self.keep.isChecked())
             else:
-                move(self.sketch, self.entities, target, self.keep.isChecked())
+                arrived = move(self.sketch, self.entities, target, self.keep.isChecked())
         except Exception as error:
             if tracking:
                 sketchtoolpm._refresh(self.sketch, update_gui=False)
+            self.undo_work()
             self.show_note("Could not %s: %s" % (self.VERB.lower(), error), True)
             return
         sketchtoolpm._refresh(self.sketch, update_gui=not tracking)
         bad = list(self.sketch.ConflictingConstraints) + list(self.sketch.RedundantConstraints)
-        self.show_note("This over-defines the sketch." if bad else "", bool(bad))
+        self.show_note("This over-defines the sketch." if bad else "" if arrived else
+                       "The relations and dimensions that are kept did not let these entities go all the way.",
+                       bool(bad) or not arrived)
 
     # snapread04 (SOLIDWORKS 2024 reads MK-1 and 04b): Move, Copy, Rotate and Stretch keep their result on the
     # check and stay open for the next one; the check with nothing done closes the page. Mod/FreeWorks
@@ -832,9 +1032,8 @@ class _FreeClick(QtCore.QObject):
         view = Gui.ActiveDocument.ActiveView
         ratio = widget.devicePixelRatioF() if hasattr(widget, "devicePixelRatioF") else 1.0
         x, y = int(round(pos.x() * ratio)), int(round((widget.height() - pos.y()) * ratio))
-        p = view.getPoint(x, y)
-        local = self.page.sketch.getGlobalPlacement().inverse().multVec(p)
-        return self._snapped(App.Vector(local.x, local.y, 0), x, y)
+        from .fwsketch.toolbase import sketch_point
+        return self._snapped(sketch_point(self.page.sketch, view, x, y), x, y)
 
     def _snapped(self, point, x, y):
         """The point snapped as sketching snaps it (ends, centres, midpoints, edges, alignments;
@@ -856,10 +1055,20 @@ class _FreeClick(QtCore.QObject):
                 skip.update(range(count, len(page.sketch.Geometry)))
                 snapper.excluded.update(skip)
                 snapper.set_reference((base.x, base.y))
-            d = snapper.snap((point.x, point.y), vm.pixel_size(x, y))
+            d = snapper.snap((point.x, point.y), vm.pixel_size(x, y), gauge=vm.gauge(x, y))
             return App.Vector(d.position[0], d.position[1], 0)
         except Exception:
             return point
+
+    @staticmethod
+    def _take(page, point, click):
+        if not alive(page):
+            return
+        # the pick of a line under the same click is handed over right after this: only then may picks count again
+        # (and only if no other click has come in meanwhile, as two do that waited while FreeCAD was busy)
+        QtCore.QTimer.singleShot(0, lambda: page._point_click is click and setattr(page, "_point_click", None))
+        if page.wants_point():
+            page.point_picked(point, None)
 
     def _on_point(self):
         """The pointer is over a sketch point: the selection hands that one over exactly."""
@@ -870,7 +1079,10 @@ class _FreeClick(QtCore.QObject):
             return False
         # fix288: a line under the pointer gives the point under the pointer on every page (Stretch
         # took the line's start for its base point)
-        return any(sub.startswith("Vertex") or sub == "RootPoint" for sub in subs)
+        if any(sub.startswith("Vertex") or sub == "RootPoint" for sub in subs):
+            return True
+        adds = getattr(self.page, "adds", None)     # one more line for the entities (Move, Copy, Rotate, Scale)
+        return adds is not None and any(adds(sketchtoolpm.item_of(self.page.sketch, sub)) for sub in subs if sub)
 
     def eventFilter(self, obj, event):
         if not isinstance(event, QtCore.QEvent):
@@ -895,8 +1107,8 @@ class _FreeClick(QtCore.QObject):
                 if press is not None and not press[1] and page.wants_point() \
                         and (event.pos() - press[0]).manhattanLength() < 5:
                     point = self._sketch_point(obj, event.pos())
-                    QtCore.QTimer.singleShot(0, lambda: alive(page) and page.wants_point()
-                                             and page.point_picked(point, None))
+                    click = page._point_click = object()    # this click is a point: a line under it is no entity (see picked)
+                    QtCore.QTimer.singleShot(0, lambda: self._take(page, point, click))
             elif t == QtCore.QEvent.MouseMove and not event.buttons():
                 # Rotation and From/To are the only pages with live
                 # pointer previews. Click-only pages still snap on release.
@@ -923,6 +1135,10 @@ class MovePage(_EntitiesPage):
     _outline = None
 
     STAYS_OPEN = True
+    POINT = "Start point"
+
+    def activate(self, which):
+        super().activate(which if self.from_to.isChecked() else "entities")
 
     def _reset_kept(self):
         self.dx.setValue(0.0)
@@ -932,6 +1148,7 @@ class MovePage(_EntitiesPage):
     def _after_kept(self):
         self._remove_outline()
         self._show_points()
+        self.activate("base" if self.from_to.isChecked() else "entities")
 
     def _remove_outline(self):
         entry, self._outline = self._outline, None
@@ -1018,6 +1235,7 @@ class MovePage(_EntitiesPage):
         self.mode_group = group
         self._hover = None
         g.content.addWidget(self.from_to)
+        self.point_row(g, self.POINT, "The point the distance is measured from: click here, then the point")
         self.points = QtWidgets.QLabel("", g.body)
         self.points.setWordWrap(True)
         g.content.addWidget(self.points)
@@ -1041,6 +1259,10 @@ class MovePage(_EntitiesPage):
             label = self._delta_form.labelForField(box)
             if label is not None:
                 label.setVisible(not ft)
+        for w in (self.base_label, self.base_box):
+            w.setVisible(ft)
+        if not ft:
+            self.activate("entities")
         self._show_points()
         self.changed()
         if not ft:
@@ -1052,12 +1274,13 @@ class MovePage(_EntitiesPage):
             self.dx.lineEdit().selectAll()
 
     def _show_points(self):
+        self.point_text("Base point defined" if self._base_point is not None else "")
         if not self.from_to.isChecked():
             self.points.setText("")
         elif self._base_point is None:
-            self.points.setText("Pick the base point.")
+            self.points.setText("")
         elif self._to_point is None:
-            self.points.setText("Base point picked; pick the point to move it to.")
+            self.points.setText("Pick the point to move it to.")
         else:
             self.points.setText("From (%s, %s) to (%s, %s)" % tuple(_num(v) for v in (
                 self._base_point.x, self._base_point.y, self._to_point.x, self._to_point.y)))
@@ -1065,14 +1288,22 @@ class MovePage(_EntitiesPage):
         self.points.setVisible(bool(self.points.text()))
 
     def wants_point(self):
-        return bool(self.entities) and self.from_to.isChecked() and self._to_point is None
+        return self.from_to.isChecked() and self._to_point is None and (
+            bool(self.entities) or self.active == "base" and self._base_point is None)
 
     def point_picked(self, point, item):
         self._hover = None
         if self._base_point is None:
             self._base_point = App.Vector(point)
+            self.activate("base" if self.entities else "entities")
         else:
             self._to_point = App.Vector(point)
+            self.activate("entities")
+        self._show_points()
+        self.changed()
+
+    def drop_point(self):
+        self._base_point = self._to_point = self._hover = None
         self._show_points()
         self.changed()
 
@@ -1118,6 +1349,7 @@ class CopyPage(MovePage):
     PIXMAP = "Sketcher_Clone"
     TRANSACTION = "Copy Entities"
     COPY = True
+    LOOK_PICKED = True
 
     def build(self):
         super().build()
@@ -1148,9 +1380,7 @@ class RotatePage(_EntitiesPage):
         self._turn_set = False
 
     def parameters(self, g):
-        self.centre_note = QtWidgets.QLabel("Center of rotation: pick a point.", g.body)
-        self.centre_note.setWordWrap(True)
-        g.content.addWidget(self.centre_note)
+        self.point_row(g, "Center of rotation", "The point to rotate about: click here, then the point")
         form = QtWidgets.QFormLayout()
         # fix277: SolidWorks' Rotate has Center of rotation (picked) and Angle only, the Angle
         # starting at 0 (16-minute guide 8:20); the centre boxes stay as hidden holders
@@ -1173,10 +1403,19 @@ class RotatePage(_EntitiesPage):
         return rotate_follows_pointer() and bool(self.entities) and self._centre_picked and not self._turn_set
 
     def wants_point(self):
-        return bool(self.entities) and (not self._centre_picked or self._follows())
+        return bool(self.entities or self.active == "base") and not self._centre_picked or self._follows()
+
+    def drop_point(self):
+        self._centre_picked = False
+        self._turn_ref = None
+        self.point_text("")
+        self.changed()
 
     def _angle_typed(self, *args):
         if not self._turning and not self._filling and self._centre_picked:
+            last = getattr(self, "_pointer_value", None)
+            if last is not None and abs(self.angle.value() - last) < 1e-3:
+                return      # the box echoing the pointer's own value later (unit box reformat): still turning
             self._turn_set = True
 
     def _pointer_angle(self, point):
@@ -1196,6 +1435,7 @@ class RotatePage(_EntitiesPage):
         if abs(turn - self.angle.value()) < 1e-9:
             return
         self._turning = True
+        self._pointer_value = turn
         try:
             self.angle.setValue(turn)
         finally:
@@ -1209,7 +1449,7 @@ class RotatePage(_EntitiesPage):
     def _typed_point(self, *args):
         if not self._filling and not self._centre_picked:
             self._centre_picked = True
-            self.centre_note.setText("Rotate Point Defined")
+            self.point_text("Rotate Point Defined")
             self.changed()
 
     def point_picked(self, point, item):
@@ -1217,6 +1457,7 @@ class RotatePage(_EntitiesPage):
             # the click that ends the turning (option on): the angle where the pointer is
             self.follow(point)
             self._turn_set = True
+            self.activate("entities")
             self.changed()
             return
         self._centre_picked = True
@@ -1224,7 +1465,8 @@ class RotatePage(_EntitiesPage):
         self.cx.setValue(point.x)
         self.cy.setValue(point.y)
         self._filling = False
-        self.centre_note.setText("Rotate Point Defined")
+        self.point_text("Rotate Point Defined")
+        self.activate("base" if self._follows() else "entities")
         self.changed()
         # fix277: the Angle takes the keys next, its value selected, as in SolidWorks
         QtCore.QTimer.singleShot(0, self._angle_focus)
@@ -1246,8 +1488,18 @@ class RotatePage(_EntitiesPage):
 _LENGTHS = ("Distance", "DistanceX", "DistanceY", "Radius", "Diameter")
 
 
-def _scaled_geo(geo, c, f):
-    """geo scaled by f about c. Not Geometry.scale(): on a line segment it scales the parameter
+def _weights(sketch):
+    """The circles on a spline's control points: their radius is the point's weight, no length. Scaled with the rest, the
+    spline came out about 0.01 mm beside its place."""
+    try:
+        return {i for i, f in enumerate(sketch.GeometryFacadeList) if f.InternalType == "BSplineControlPoint"}
+    except Exception as _fw_err:
+        _fw_log("sketchmove.py:weights", _fw_err)
+        return set()
+
+
+def _scaled_geo(geo, c, f, weight=False):
+    """geo scaled by f about c (weight: its radius stays). Not Geometry.scale(): on a line segment it scales the parameter
     range as well and returns a segment of the wrong length."""
     import Part
 
@@ -1271,7 +1523,8 @@ def _scaled_geo(geo, c, f):
             return out
         if t in ("Part::GeomCircle", "Part::GeomArcOfCircle"):
             out.Center = at(geo.Center)
-            out.Radius = geo.Radius * f
+            if not weight:
+                out.Radius = geo.Radius * f
             return out
     except Exception as _fw_err:
         _fw_log("sketchmove.py:595", _fw_err)
@@ -1310,17 +1563,41 @@ def scale_in_place(sketch, geos, centre, factor):
     inside = set(geos)
     c = App.Vector(centre[0], centre[1], 0)
     out = geomkeep.read(sketch)
+    weights = _weights(sketch)
     for g in geos:
-        out[g] = _scaled_geo(out[g], c, factor)
+        out[g] = _scaled_geo(out[g], c, factor, g in weights)
     dims = [(i, k.Value) for i, k in enumerate(sketch.Constraints)
             if k.Type in _LENGTHS and k.Driving and _refs(k) and all(r in inside for r in _refs(k))]
-    # the dimensions take their scaled values first, then the scaled geometry goes in over
-    # whatever the solver made of the old one: the two agree and nothing slides
-    for i, value in dims:
+    _write_scaled(sketch, out, [(i, value * factor) for i, value in dims])
+
+
+def _write_scaled(sketch, out, dims):
+    """The dimensions [(number, value)] take their scaled values first, then the scaled geometry goes in over whatever the
+    solver made of the old one: the two agree and nothing slides. A value that the old geometry has no way to (a rounded
+    corner whose radius did not scale yet) is refused; that dimension measures while the scaled geometry goes in."""
+    def off():
+        return [(i, value) for i, value in dims if abs(sketch.Constraints[i].Value - value) > 1e-9]
+
+    def put(i, value):
         try:
-            sketch.setDatum(i, App.Units.Quantity(value * factor, App.Units.Length))
+            sketch.setDatum(i, App.Units.Quantity(value, App.Units.Length))
         except Exception as _fw_err:
-            _fw_log("sketchmove.py:641", _fw_err)
+            _fw_log("sketchmove.py:scale dimension", _fw_err)
+
+    for i, value in dims:
+        put(i, value)
+    left = off()
+    if left:
+        tied = {path.strip(".") for path, _text in sketch.ExpressionEngine}
+        for i, _value in left:          # (an equation would be gone)
+            if not tied & {"Constraints[%d]" % i, "Constraints." + (sketch.Constraints[i].Name or "?")}:
+                sketch.setDriving(i, False)
+        sketch.Geometry = out
+        sketch.solve()
+        for i, value in left:
+            if not sketch.Constraints[i].Driving:
+                sketch.setDriving(i, True)
+            put(i, value)
     sketch.Geometry = out
     sketch.solve()
 
@@ -1329,28 +1606,30 @@ def scale(sketch, entities, centre, factor, copies=0):
     """SolidWorks' Scale Entities: the entities scale about centre; with copies, that many scaled
     copies are added instead (the n-th at factor**n) and the originals stay."""
     if copies <= 0:
+        from .fwsketch import helpers as _helpers
+        entities = _helpers.with_all(sketch, entities)
+        _spell_out(sketch, entities)
         break_outside_relations(sketch, entities)
         scale_in_place(sketch, list(entities), centre, factor)
+        textwhole.moved(sketch, entities, factor=factor, centre=centre)
         return {}
     # every copy first, then all of them scaled in one Geometry write: a Geometry write reads back
     # stale until the next recompute, so scaling copy by copy put the first copy back at full size
     # (fix282: Scale Copy x0.5, 2 copies gave R10 and R2.5)
     made = {k: copy(sketch, entities, App.Placement(), False) for k in range(1, copies + 1)}
     c = App.Vector(centre[0], centre[1], 0)
-    out = geomkeep.read(sketch)
+    out, dims, weights = geomkeep.read(sketch), [], _weights(sketch)
     for k, mapping in made.items():
         for g in mapping.values():
-            out[g] = _scaled_geo(out[g], c, factor ** k)
+            out[g] = _scaled_geo(out[g], c, factor ** k, g in weights)
         # fix310: the copy keeps its own relations; its length dimensions scale with it (as scale_in_place)
         mine = set(mapping.values())
         for i, d in enumerate(sketch.Constraints):
             if d.Type in _LENGTHS and d.Driving and _refs(d) and all(r in mine for r in _refs(d)):
-                try:
-                    sketch.setDatum(i, App.Units.Quantity(d.Value * factor ** k, App.Units.Length))
-                except Exception as _fw_err:
-                    _fw_log("sketchmove.py:scale copy dims", _fw_err)
-    sketch.Geometry = out
-    sketch.solve()
+                dims.append((i, d.Value * factor ** k))
+    _write_scaled(sketch, out, dims)
+    for k, mapping in made.items():
+        textwhole.moved(sketch, list(mapping.values()), factor=factor ** k, centre=centre)
     return made
 
 
@@ -1371,9 +1650,7 @@ class ScalePage(_EntitiesPage):
 
     def parameters(self, g):
         p = _params()
-        self.centre_note = QtWidgets.QLabel("Scale about: pick a point, or type it.", g.body)
-        self.centre_note.setWordWrap(True)
-        g.content.addWidget(self.centre_note)
+        self.point_row(g, "Scale about", "The point that stays: click here, then the point, or type it below")
         form = QtWidgets.QFormLayout()
         self.cx = self.number(g, 0.0, " mm", -1e6, 1e6, "Scale about X")
         self.cy = self.number(g, 0.0, " mm", -1e6, 1e6, "Scale about Y")
@@ -1411,12 +1688,17 @@ class ScalePage(_EntitiesPage):
             label.setVisible(bool(on))
 
     def wants_point(self):
-        return bool(self.entities) and not self._centre_picked
+        return bool(self.entities or self.active == "base") and not self._centre_picked
+
+    def drop_point(self):
+        self._centre_picked = False
+        self.point_text("")
+        self.changed()
 
     def _typed_point(self, *args):
         if not self._filling and not self._centre_picked:
             self._centre_picked = True
-            self.centre_note.setText("Scale Point Defined")
+            self.point_text("Scale Point Defined")
             self.changed()
 
     def point_picked(self, point, item):
@@ -1425,7 +1707,8 @@ class ScalePage(_EntitiesPage):
         self.cx.setValue(point.x)
         self.cy.setValue(point.y)
         self._filling = False
-        self.centre_note.setText("Scale Point Defined")
+        self.point_text("Scale Point Defined")
+        self.activate("entities")
         self.changed()
 
     def changed(self, *args):

@@ -196,7 +196,7 @@ def _is_metal(obj):
         pass
     try:
         from . import material
-        return _metal_name(material.current(obj.Document)[1])
+        return _metal_name(material.of(obj)[1])
     except Exception:
         return False
 

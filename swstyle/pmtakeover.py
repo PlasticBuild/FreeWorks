@@ -23,7 +23,6 @@ def _fw_log(site, err):
     except Exception:
         return
 
-import time
 
 import FreeCAD as App
 import FreeCADGui as Gui
@@ -35,7 +34,7 @@ MIRROR, LINEAR, POLAR = "PartDesign::Mirrored", "PartDesign::LinearPattern", "Pa
 COMMANDS = {"PartDesign_Mirrored": "SWStyle_Mirror", "PartDesign_LinearPattern": "SWStyle_LinearPattern",
             "PartDesign_PolarPattern": "SWStyle_CircularPattern"}
 _passing = [False]
-_created = {}
+_created = {}       # "doc.name" -> the undo step in which FreeCAD made a pattern or mirror (its own command)
 _observers = []
 
 
@@ -78,8 +77,9 @@ def _ref(link):
 
 
 def _load_pattern(panel, f):
+    from . import patterns
     panel.whole = getattr(f, "TransformMode", "Features") == "Whole shape"
-    panel.features = [] if panel.whole else list(f.Originals)
+    panel.features = [] if panel.whole else patterns.without_options(f.Originals)
     d1 = panel.dirs["dir1"]
     if f.TypeId == LINEAR:
         d1["ref"] = _ref(f.Direction)
@@ -99,6 +99,8 @@ def _load_pattern(panel, f):
                 d2["value"] = float(f.Offset2.Value)
             else:
                 d2["value"] = float(f.Length2.Value) / max(1, int(f.Occurrences2) - 1)
+        elif getattr(f, "Mode2", "") == "Spacing":      # not in use: OK gives it back as it was
+            panel.dirs["dir2"]["value"] = float(f.Offset2.Value)
     else:
         d1["ref"] = _ref(f.Axis)
         d1["reverse"] = bool(f.Reversed)
@@ -109,16 +111,23 @@ def _load_pattern(panel, f):
         else:
             d1["equal"] = False
             d1["value"] = float(f.Offset.Value)
+    panel.geometry = bool(getattr(f, "GeometryPattern", panel.geometry))
+    panel.propagate = bool(getattr(f, "Propagate", panel.propagate))
 
 
 def _load_mirror(panel, f):
+    from . import patterns
     panel.whole = getattr(f, "TransformMode", "Features") == "Whole shape"
-    panel.features = [] if panel.whole else list(f.Originals)
+    panel.features = [] if panel.whole else patterns.without_options(f.Originals)
     panel.plane = _ref(f.MirrorPlane)
     if "GeometryPattern" in f.PropertiesList:
         previous = panel.geometry.blockSignals(True)
         panel.geometry.setChecked(bool(f.GeometryPattern))
         panel.geometry.blockSignals(previous)
+    if "Propagate" in f.PropertiesList:
+        previous = panel.propagate.blockSignals(True)
+        panel.propagate.setChecked(bool(f.Propagate))
+        panel.propagate.blockSignals(previous)
     panel.active = "features"
 
 
@@ -147,8 +156,9 @@ def _load_own_pattern(panel, f):
     onto the page it was made from."""
     from . import patterns
     panel.whole = False
-    panel.features = [o for o, _ in _links(getattr(f, "Features", []))]
+    panel.features = patterns.without_options([o for o, _ in _links(getattr(f, "Features", []))])
     panel.faces = _links(getattr(f, "Faces", []))
+    panel.solids = _links(getattr(f, "Bodies", []))
     d1, d2 = panel.dirs["dir1"], panel.dirs["dir2"]
     if f.SWStyleKind == patterns.LINEAR.internal:
         d1["ref"] = _first(f.Direction1)
@@ -198,12 +208,15 @@ def _load_own_pattern(panel, f):
 
 
 def _load_own_mirror(panel, f):
+    from . import patterns
     panel.whole = bool(f.Whole)
-    panel.features = [] if panel.whole else [o for o, _ in _links(getattr(f, "Features", []))]
+    panel.features = [] if panel.whole else patterns.without_options([o for o, _ in _links(getattr(f, "Features", []))])
     panel.faces = _links(getattr(f, "Faces", []))
     panel.plane = _first(f.Plane)
     panel.plane2 = _first(f.Plane2)
-    for box, value in ((panel.geometry, f.GeometryPattern), (panel.propagate, f.Propagate)):
+    panel.solids = _links(getattr(f, "Bodies", []))
+    for box, value in ((panel.geometry, f.GeometryPattern), (panel.propagate, f.Propagate),
+                       (panel.seed_only, getattr(f, "SeedOnly", False)), (panel.merge, getattr(f, "MergeSolids", True))):
         box.blockSignals(True)
         box.setChecked(bool(value))
         box.blockSignals(False)
@@ -291,6 +304,7 @@ def edit_panel(feature):
         panel.pattern = feature
     panel.before = feature.BaseFeature
     panel.edited = feature
+    panel.ref_seeds = None          # its own planes, axes and points: the empty page has read none
     hold = _hold_later_features(body, feature)
     try:
         if kind == "mirror":
@@ -301,6 +315,7 @@ def edit_panel(feature):
         # never delete the feature being edited when its picks are cleared
         panel._drop = lambda: None
         first = panel.form[0]
+        first.setProperty("swstyle_pm_page", first.property("swstyle_pm_title"))    # its layout: pmlayout._page
         first.setProperty("swstyle_pm_title", feature.Label)
         panel.update()
         hook_escape(panel)
@@ -377,13 +392,30 @@ def _native_cancel():
     return found[-1][2] if found else None
 
 
-def take_over(obj, tries=0):
+def open_step():
+    """The number of the undo step that is open now, or None."""
+    step = App.getActiveTransaction()
+    return step[1] if step else None
+
+
+def note_new(created, obj):
+    """obj is being made: keep the undo step it is made in."""
+    created[obj.Document.Name + "." + obj.Name] = open_step()
+
+
+def is_new(created, obj):
+    """The command that made obj opens its page now: the undo step in which it was made is still open. The time since
+    then does not tell: a feature with its own picks and sizes (a script's, or one Redo brought back) opened a new,
+    empty page when it was edited within half a second, and on a slow computer a new one counted as an old one."""
+    step = created.pop(obj.Document.Name + "." + obj.Name, None)
+    return step is not None and step == open_step()
+
+
+def take_over(obj, fresh, tries=0):
     if obj is None:
         return
     try:
         doc, name, type_id = obj.Document, obj.Name, obj.TypeId
-        made = _created.pop(doc.Name + "." + name, None)
-        fresh = made is not None and time.time() - made < 0.5
         originals = [(o.Document.Name, o.Name) for o in getattr(obj, "Originals", [])] if fresh else []
     except Exception:
         return
@@ -392,9 +424,7 @@ def take_over(obj, tries=0):
     if cancel is None:
         # a slow machine builds FreeCAD's panel after the edit starts: look again (up to 3 s)
         if tries < 30 and _still_editing(obj):
-            if made is not None:
-                _created[doc.Name + "." + name] = made
-            QtCore.QTimer.singleShot(100, lambda: take_over(obj, tries + 1))
+            QtCore.QTimer.singleShot(100, lambda: take_over(obj, fresh, tries + 1))
         return
     cancel.click()
 
@@ -476,11 +506,18 @@ def _still_editing(obj):
         return False
 
 
+def _page_open():
+    from . import mirrorpm, patternpm
+    return patternpm.current() is not None or mirrorpm.current() is not None
+
+
 class _AppObserver:
     def slotCreatedObject(self, obj):
         try:
-            if obj.TypeId in (MIRROR, LINEAR, POLAR) and not obj.Document.Restoring:
-                _created[obj.Document.Name + "." + obj.Name] = time.time()
+            # not one that Redo or an open FreeWorks page made: Edit Feature on it right after opened a new pattern
+            if obj.TypeId in (MIRROR, LINEAR, POLAR) and not obj.Document.Restoring \
+                    and not getattr(obj.Document, "Transacting", False) and not _page_open():
+                note_new(_created, obj)
         except Exception as _fw_err:
             _fw_log("pmtakeover.py:420", _fw_err)
 
@@ -492,7 +529,8 @@ class _GuiObserver:
         except Exception:
             return
         if obj.TypeId in (MIRROR, LINEAR, POLAR) and enabled():
-            QtCore.QTimer.singleShot(0, lambda: take_over(obj))
+            fresh = is_new(_created, obj)       # asked now: FreeCAD's panel closes that step
+            QtCore.QTimer.singleShot(0, lambda: take_over(obj, fresh))
             return
         try:
             from . import holespec

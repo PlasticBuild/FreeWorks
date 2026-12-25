@@ -30,6 +30,7 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
+from . import cosmeticsafe
 from . import drawings as D
 
 NONE_STYLE = "<NONE>"
@@ -376,9 +377,9 @@ def _plain(obj):
     return obj.Symbol
 
 
-def apply_layer(obj, name=None):
+def apply_layer(obj, name=None, look_only=False):
     """Put obj on layer name (None: keep its layer) and draw it in the layer's colour, line style and thickness;
-    hidden while the layer is off."""
+    hidden while the layer is off. look_only: it stays shown or hidden as it is."""
     doc = obj.Document
     if name is not None:
         if "SWLayer" not in obj.PropertiesList:
@@ -390,6 +391,9 @@ def apply_layer(obj, name=None):
         svg = plain
         if L is not None:
             col = L.get("color", "#000000")
+            if getattr(obj, "SWAnnotation", "") in ("ChamferDimension", "ArcLength", "AngularRunning", "Ordinate"):
+                from . import drawdimtools                  # drawn in the grey of added dimensions: the layer's colour wins
+                svg = svg.replace('"%s"' % drawdimtools._driven_hex(), '"#000"')
             svg = re.sub(r'stroke="#(?:000|000000)"', 'stroke="%s"' % col, svg)
             svg = re.sub(r'fill="#(?:000|000000)"', 'fill="%s"' % col, svg)
             svg = re.sub(r"<text (?![^>]*fill=)", '<text fill="%s" ' % col, svg)
@@ -430,6 +434,8 @@ def apply_layer(obj, name=None):
                     vo.LineWidth = float(th[:-2])
         except Exception as _fw_err:
             _fw_log("drawpmparts.py:335", _fw_err)
+    if look_only:
+        return obj
     try:
         obj.Visibility = True if L is None else bool(L.get("on", True))
     except Exception:
@@ -445,13 +451,16 @@ STYLE_NUMBER = {"Solid": 1, "Dashed": 2, "Phantom": 5, "Chain": 4, "Center": 4, 
 
 def layer_cosmetic(view, tag, name):
     """A cosmetic line of view (center marks, centerlines) onto layer name: its colour, style, weight, shown."""
-    tags = [t for t in list(getattr(view, "SWLayerTags", []) or []) if not t.startswith(tag + "|")]
-    if name and name != NONE_LAYER:
-        tags.append("%s|%s" % (tag, name))
+    rows = list(getattr(view, "SWLayerTags", []) or [])
+    had = [t for t in rows if t.startswith(tag + "|") and not t.endswith("|" + NONE_LAYER)]
+    tags = [t for t in rows if not t.startswith(tag + "|")]
+    tags.append("%s|%s" % (tag, name or NONE_LAYER))        # -None- is kept too: Document Properties give it no layer
     if "SWLayerTags" not in view.PropertiesList:
         view.addProperty("App::PropertyStringList", "SWLayerTags", "FreeCAD", "cosmetic line tag|layer")
     view.SWLayerTags = tags
-    _look_cosmetic(view, tag, layer(view.Document, name))
+    if had or layer(view.Document, name) is not None:
+        with cosmeticsafe.editing(view):
+            _look_cosmetic(view, tag, layer(view.Document, name))
 
 
 def _look_cosmetic(view, tag, L):
@@ -476,6 +485,8 @@ def _look_cosmetic(view, tag, L):
             if st != "Solid":
                 fmt["style"] = STYLE_NUMBER.get(st, fmt.get("style", 1))
             fmt["visible"] = bool(L.get("on", True))
+        else:                           # off its layer
+            fmt["color"], fmt["visible"] = (0.0, 0.0, 0.0, 1.0), True
         ce.Format = fmt if isinstance(raw, dict) else tuple(fmt[k] for k in keys[:len(raw)])
         if hasattr(view, "replaceCosmeticEdge"):
             view.replaceCosmeticEdge(ce)
@@ -487,9 +498,13 @@ def refresh_layers(doc):
     for o in doc.Objects:
         if getattr(o, "SWLayer", ""):
             apply_layer(o)
-        for t in list(getattr(o, "SWLayerTags", []) or []):
-            tag, _, name = t.partition("|")
-            _look_cosmetic(o, tag, layer(doc, name))
+        rows = [t for t in getattr(o, "SWLayerTags", []) or [] if not t.endswith("|" + NONE_LAYER)]
+        if not rows:
+            continue
+        with cosmeticsafe.editing(o):
+            for t in rows:
+                tag, _, name = t.partition("|")
+                _look_cosmetic(o, tag, layer(doc, name))
     doc.recompute()
 
 
@@ -1032,7 +1047,9 @@ def sheet_image(page, width, height):
     try:
         painter.setRenderHint(QtGui.QPainter.Antialiasing)
         src = QtCore.QRectF(D.to_scene(0, h), D.to_scene(w, 0))
-        scene.render(painter, QtCore.QRectF(0, 0, image.width(), image.height()), src, QtCore.Qt.KeepAspectRatio)
+        from . import drawprint
+        with drawprint.only_drawing(scene):
+            scene.render(painter, QtCore.QRectF(0, 0, image.width(), image.height()), src, QtCore.Qt.KeepAspectRatio)
     finally:
         painter.end()
         if grid:

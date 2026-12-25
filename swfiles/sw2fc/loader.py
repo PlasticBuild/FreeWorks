@@ -7,6 +7,7 @@
 ""
 
 import os
+import struct
 
 from . import container, partition, xt
 
@@ -62,6 +63,85 @@ def load_transmit(path):
     if errors:
         raise ConversionError("could not decode geometry: " + "; ".join(errors))
     raise NoBodyGeometry("the file contains no solid or surface geometry")
+
+
+def separate_bodies(path):
+    """The other stored bodies of a part whose main partition is empty.
+
+    Imported bodies nothing was changed on are stored one section each (LocalBodies, or
+    ResolvedFeatures for a linked STEP) while Config-N-Partition holds no face at all.
+    load_transmit returns the first of them; this returns the rest, in file order, and
+    the display box to check them against. A readable main partition always wins: ([], None)."""
+    try:
+        with open(path, "rb") as source:
+            _kind, streams = container.read_streams(source.read())
+        cands = partition.candidates(streams)
+    except Exception:
+        return [], None
+    first = None
+    rest = []
+    for name, _idx, k, payload in cands:
+        if first is not None and name != first:
+            break                                   # only sections of the same stream belong together
+        try:
+            t = xt.parse(payload, binary=True)
+        except xt.XTError:
+            if first is None:
+                return [], None
+            continue
+        if not t.of_type(14):
+            continue
+        if first is None:
+            if k != "part":
+                return [], None
+            first = name
+        elif k == "part":
+            rest.append(t)
+    return (rest, display_box(streams)) if rest else ([], None)
+
+
+_VERTICES = struct.pack("<III", 12, 100, 2)         # bytes a vertex, float, two dimensions
+
+
+def _display_faces(streams):
+    """The vertices (x, y, z, x, y, z, ... in mm) of each face of the mesh SOLIDWORKS last displayed.
+
+    Contents/DisplayLists holds each face as triangle strips: 4, 8, 2, k, then k strip lengths,
+    then the vertex array 12, 100, 2, n with n = the sum of those lengths."""
+    data = container.find_stream(streams, "Contents/DisplayLists")
+    at = data.find(_VERTICES) if data else -1
+    while at >= 0:
+        n = struct.unpack_from("<I", data, at + 12)[0] if at + 16 <= len(data) else 0
+        if 3 <= n and at + 16 + 12 * n <= len(data):
+            head = data.rfind(b"\x04\0\0\0\x08\0\0\0\x02\0\0\0", max(0, at - 4 * n - 16), at)
+            if head >= 0:
+                k = struct.unpack_from("<I", data, head + 12)[0]
+                if head + 16 + 4 * k == at and sum(struct.unpack_from("<%dI" % k, data, head + 16)) == n:
+                    yield [v * 1000.0 for v in struct.unpack_from("<%df" % (3 * n), data, at + 16)]
+        at = data.find(_VERTICES, at + 4)
+
+
+def _faces_box(faces):
+    if not faces:
+        return None
+    return (tuple(min(min(f[axis::3]) for f in faces) for axis in range(3))
+            + tuple(max(max(f[axis::3]) for f in faces) for axis in range(3)))
+
+
+def display_box(streams):
+    """(xmin, ymin, zmin, xmax, ymax, zmax) in mm of the mesh SOLIDWORKS last displayed, or None."""
+    return _faces_box(list(_display_faces(streams)))
+
+
+def display_mesh(path):
+    """(faces, box) of the mesh SOLIDWORKS last displayed for a file; ([], None) without one."""
+    try:
+        with open(path, "rb") as source:
+            _kind, streams = container.read_streams(source.read())
+        faces = list(_display_faces(streams))
+        return faces, _faces_box(faces)
+    except Exception:
+        return [], None
 
 
 def check(path):

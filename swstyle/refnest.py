@@ -554,9 +554,14 @@ def _recipe(o):
     for p in o.PropertiesList:
         if o.getGroupOfProperty(p) in ("FreeCAD references", "Coordinate System axes"):
             try:
-                keep[p] = getattr(o, p)
+                value = getattr(o, p)
             except Exception:
-                pass
+                continue
+            link = o.getTypeIdOfProperty(p) == "App::PropertyLinkSubGlobal"
+            keep[p] = {"type": o.getTypeIdOfProperty(p), "group": o.getGroupOfProperty(p),
+                       "text": o.getDocumentationOfProperty(p), "hidden": "Hidden" in o.getEditorMode(p), "link": link,
+                       "value": (value[0].Name, list(value[1])) if link and value and value[0] is not None else
+                       None if link else value}
     return {"type": o.TypeId, "name": o.Name, "label": o.Label, "support": support, "mode": o.MapMode,
             "offset": App.Placement(o.AttachmentOffset), "placement": App.Placement(o.Placement), "keep": keep}
 
@@ -619,8 +624,11 @@ def _remake(doc, body_name, recipes):
             for p, v in r["keep"].items():
                 try:
                     if p not in obj.PropertiesList:
-                        continue
-                    setattr(obj, p, v)
+                        obj.addProperty(v["type"], p, v["group"], v["text"])
+                        if v["hidden"]:
+                            obj.setEditorMode(p, 2)
+                    value = v["value"]
+                    setattr(obj, p, (doc.getObject(value[0]), value[1]) if v["link"] and value else value)
                 except Exception as _fw_err:
                     _fw_log("refnest.py:keep", _fw_err)
             out.append(obj)

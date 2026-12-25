@@ -829,6 +829,16 @@ class LeftPane(QtWidgets.QWidget):
         elif before == "Tasks" and name != "Tasks":
             self._sample_width()
         focus = QtWidgets.QApplication.focusWidget()
+        # Qt hands the focus of a page that hides to the next control in the order they were made, which can be the
+        # window of another open file: that file then came to the front (the green check with a box still active).
+        # The view of the file in front gets it first.
+        leaving = self.stack.currentWidget()
+        if focus is not None and leaving is not None and leaving is not widget and leaving.isAncestorOf(focus):
+            view = self.shell.view_widget()
+            if view is not None:
+                view.setFocus(Qt.OtherFocusReason)
+            else:
+                focus.clearFocus()
         self._switching = True
         try:
             self.stack.setCurrentWidget(widget)

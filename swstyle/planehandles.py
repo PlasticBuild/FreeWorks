@@ -23,6 +23,7 @@ def _fw_log(site, err):
         return
 
 
+from . import viewpixel
 import FreeCAD as App
 import FreeCADGui as Gui
 
@@ -89,7 +90,7 @@ def handles(plane):
 
 
 def _screen(view, p):
-    x, y = view.getPointOnScreen(p)
+    x, y = viewpixel.on_screen(view, p)
     return float(x), float(y)
 
 

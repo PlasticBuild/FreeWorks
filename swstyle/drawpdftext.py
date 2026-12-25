@@ -18,6 +18,7 @@ def _fw_log(site, err):
         return
 
 import math
+import os
 import re
 import xml.etree.ElementTree as ET
 
@@ -47,6 +48,14 @@ def _get(el, name, inherited=None):
     if v is None:
         v = el.get(name)
     return inherited if v is None else v
+
+
+def format_file(page):
+    """The SVG of the sheet format page shows: the copy in the drawing (the template can be on another computer, or
+    changed since)."""
+    from . import drawsheet
+    own = str(getattr(page.Template, "PageResult", "") or "")
+    return own if os.path.isfile(own) else drawsheet.page_template_path(page)
 
 
 def split_svg(svg_path, values=None):
@@ -181,6 +190,17 @@ def _family(text):
     return first
 
 
+def _shown_family(text):
+    """The family the sheet shows a text of an SVG in. Qt's SVG renderer takes a list ("Century Gothic, osifont, Arial") for
+    one name: no family has it, and the computer's stand-in for unknown ones is what is drawn."""
+    names = str(text or "").strip().strip("'\"")
+    if names.lower() == "osifont":
+        return _osifont()
+    font = QtGui.QFont()
+    font.setFamilies([names])
+    return QtGui.QFontInfo(font).family()
+
+
 def _colour(text):
     c = QtGui.QColor(str(text or "#000000"))
     return c if c.isValid() and str(text).lower() != "none" else None
@@ -194,8 +214,8 @@ class RealText(object):
     While inside, TechDraw's drawing of the sheet format is hidden; draw() paints the format from a copy without
     its texts (Qt SVG), then the texts as real text."""
 
-    def __init__(self, page, scene, color=True):
-        self.page, self.scene, self.color = page, scene, color
+    def __init__(self, page, scene):
+        self.page, self.scene = page, scene
         self.item, self.texts, self.vb, self.renderer, self.hidden, self.modified = None, [], None, None, False, None
         self.symbols = []       # [(svg item, renderer of the copy without texts, its view box, texts)]
 
@@ -206,8 +226,7 @@ class RealText(object):
         except ImportError:
             from PySide6 import QtSvg
         try:
-            from . import drawsheet
-            path = drawsheet.page_template_path(self.page)
+            path = format_file(self.page)
             tpl = self.page.Template
             vo = getattr(tpl, "ViewObject", None) if tpl is not None else None
             if vo is None or not path or not vo.Visibility:
@@ -216,6 +235,7 @@ class RealText(object):
                 return self
             values = dict(getattr(tpl, "EditableTexts", {}) or {})
             data, texts = split_svg(path, values)
+            data = self._outlined(data)
             self.vb = _view_box(path)
             r = QtSvg.QSvgRenderer(QtCore.QByteArray(data))
             if not r.isValid() or not self.vb:
@@ -234,6 +254,11 @@ class RealText(object):
             self.texts = []
         self._symbols(QtSvg)
         return self
+
+    @staticmethod
+    def _outlined(data):
+        from . import drawsvg
+        return drawsvg.outlined(data)[0]
 
     def _modified(self):
         try:
@@ -266,7 +291,7 @@ class RealText(object):
                     continue
                 full = QtSvg.QSvgRenderer(QtCore.QByteArray(svg.encode("utf-8")))
                 data, texts = split_svg(io.BytesIO(svg.encode("utf-8")))
-                bare = QtSvg.QSvgRenderer(QtCore.QByteArray(data))
+                bare = QtSvg.QSvgRenderer(QtCore.QByteArray(self._outlined(data)))
                 vb = full.viewBoxF()
                 if not full.isValid() or not bare.isValid() or vb.width() <= 0 or vb.height() <= 0:
                     LAST.setdefault("skip", []).append((o.Name, "svg", full.isValid(), bare.isValid(), str(vb)))
@@ -331,7 +356,7 @@ class RealText(object):
                     painter.save()
                     bare.render(painter, box)
                     painter.restore()
-                    ns += draw_texts(painter, box, vb, texts, self.color)
+                    ns += draw_texts(painter, box, vb, texts)
                 except Exception as _fw_err:
                     LAST["symbols_draw_error"] = str(_fw_err)
                     _fw_log("drawpdftext.py:symbols draw", _fw_err)
@@ -340,18 +365,14 @@ class RealText(object):
         if self.renderer is None or self.item is None or not self.vb:
             return symbols()
         box = QtCore.QRectF(dev(src.topLeft()), dev(src.bottomRight())).normalized()   # the sheet: the format's box
-        if not self.color:
-            painter.save()
         self.renderer.render(painter, box)
-        if not self.color:
-            painter.restore()
-        n = draw_texts(painter, box, self.vb, self.texts, self.color)
+        n = draw_texts(painter, box, self.vb, self.texts)
         LAST["texts"] = n
         symbols()
         return n
 
 
-def draw_texts(painter, box, vb, texts, color=True):
+def draw_texts(painter, box, vb, texts):
     """split_svg's texts as real text (QPainter.drawText, which a PDF keeps as text), the SVG's view box vb drawn
     into box. Returns how many were drawn."""
     kx = box.width() / vb[2] if vb[2] else 1.0
@@ -363,7 +384,7 @@ def draw_texts(painter, box, vb, texts, color=True):
         size = t["size"] * ky
         if size <= 0:
             continue
-        font = QtGui.QFont(_family(t["family"]))
+        font = QtGui.QFont(_shown_family(t["family"]))
         LAST["fonts"] = sorted(set(LAST.get("fonts", [])) | {QtGui.QFontInfo(font).family()})   # checks: what drew
         font.setPixelSize(100)
         if str(t["weight"]).lower() in ("bold", "700", "800", "900"):
@@ -374,10 +395,6 @@ def draw_texts(painter, box, vb, texts, color=True):
         c = _colour(t["fill"])
         if c is None:
             continue
-        if not color:
-            if c.lightness() > 235:
-                continue                # white in black and white: not drawn (as on paper)
-            c = QtGui.QColor("black")
         painter.save()
         painter.translate(dx, dy)
         if abs(t.get("angle", 0.0)) > 0.01:

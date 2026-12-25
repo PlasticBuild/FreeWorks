@@ -25,7 +25,7 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
-from . import asmcore as ac
+from . import asmcore as ac, viewpixel
 
 _open = None        # {"view", "comp", "asm", "callback", ...} while a preview shows
 
@@ -59,7 +59,7 @@ def open_preview(asm, comp):
     root.addChild(comp.ViewObject.RootNode)
     view.getViewer().setSceneGraph(root)
     view.viewIsometric()
-    view.fitAll()
+    viewpixel.fit(view)
     viewport = view.graphicsView().viewport()
     callback = _Clicks(viewport)
     viewport.installEventFilter(callback)

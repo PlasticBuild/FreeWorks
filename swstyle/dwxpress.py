@@ -394,7 +394,8 @@ def create(project, values):
                     d.recompute()
                 except Exception as _fw_err:
                     _fw_log("dwxpress.py:395", _fw_err)
-            d.saveCopy(new)
+            from . import saveas
+            saveas.save_copy(d, new)
             mapping[os.path.normpath(d.FileName)] = new
             out[base] = new
         for base, new in out.items():

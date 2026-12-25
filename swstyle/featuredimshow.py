@@ -24,6 +24,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+from . import viewpixel
 import math
 import time  # pkg443
 
@@ -33,7 +34,7 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
-from . import events, paths
+from . import bossthrough, events, paths
 
 PARAM = "DoubleClickShowsDimensions"
 NODE = "FWShownFeatureDims"
@@ -43,7 +44,9 @@ DATUMS = ("Distance", "DistanceX", "DistanceY", "Radius", "Diameter", "Angle")
 OWN = (("Length", "Distance", ""), ("Length2", "Distance", ""), ("Angle", "Angle", ""),
        ("Angle2", "Angle", ""), ("Radius", "Radius", "R"), ("Size", "Distance", ""),
        ("Size2", "Distance", ""), ("Value", "Distance", ""), ("Offset", "Distance", ""),
-       ("Height", "Distance", ""), ("Pitch", "Distance", ""))
+       ("Height", "Distance", ""), ("Pitch", "Distance", ""), ("Spacing1", "Distance", ""), ("Spacing2", "Distance", ""))
+# a pattern's numbers of instances: whole numbers, shown and changed like its spacing
+COUNTS = ("Count1", "Count", "Occurrences", "Count2", "Occurrences2")
 _HIDDEN_LENGTH = ("ThroughAll", "UpToFirst", "UpToFace", "UpToShape", "UpToLast")
 
 
@@ -109,7 +112,11 @@ def sketch_dims(sk):
     pl = sk.getGlobalPlacement()
     out = []
     for i, c in enumerate(sk.Constraints):
-        if c.Type not in DATUMS or c.First < 0 and c.Type not in ("DistanceX", "DistanceY"):
+        # a size that starts on a corner of the model (outside the sketch) shows as well: which end was picked first is no matter
+        if c.Type not in DATUMS or c.First < 0 and c.Type not in ("DistanceX", "DistanceY") and \
+                not (c.Type == "Distance" and c.FirstPos and c.Second >= 0):
+            continue
+        if c.InVirtualSpace:        # hidden, or a size a tool keeps for itself: not on the model either
             continue
         try:
             if c.Type in ("Distance", "DistanceX", "DistanceY") and c.Second >= 0 and c.Second != c.First:
@@ -130,13 +137,119 @@ def sketch_dims(sk):
     return out
 
 
+def _body_frame(feature):
+    """Where the body (and the parts round it) stands: a feature's shape is in the body's coordinates."""
+    return feature.getGlobalPlacement().multiply(feature.Placement.inverse())
+
+
+def _pattern_line(link):
+    """(point, unit direction), in the body's coordinates, of a pattern's direction or axis."""
+    from . import patterns
+    obj, subs = link[0] if isinstance(link, list) else link
+    sub = subs[0] if isinstance(subs, (list, tuple)) and subs else (subs or "")
+    if obj.TypeId == SKETCH and sub in ("H_Axis", "V_Axis", "N_Axis"):
+        unit = App.Vector(*[1.0 if sub == n else 0.0 for n in ("H_Axis", "V_Axis", "N_Axis")])
+        return obj.Placement.Base, obj.Placement.Rotation.multVec(unit)
+    try:
+        return patterns.axis_of(obj, sub)
+    except RuntimeError:
+        return App.Vector(), patterns.direction_of(obj, sub)       # a flat face: its normal, from anywhere
+
+
+def _is_pattern(feature):
+    """FreeCAD's own pattern, or FreeWorks' Linear, Circular, Curve Driven or Fill Pattern."""
+    props = feature.PropertiesList
+    return "Originals" in props or "Count1" in props or "Count" in props and "Curve" in props or "LoopSpacing" in props
+
+
+def _pattern_step(feature, prop):
+    """The seed's centre and how far its first copy is, as a function of the way there (0 the seed, 1 the copy). None
+    when nothing says where the copy goes."""
+    second = prop.endswith("2")
+    if "LoopSpacing" in feature.PropertiesList:
+        from . import patterns
+        return patterns.fill_sizes(feature).get(prop)
+    if "Originals" not in feature.PropertiesList:
+        from . import patterns
+        centre, one, two = patterns.next_to_seed(feature)
+        copy = two if second else one
+        if copy is None:
+            return None
+        centre = _on_profile(feature, centre)
+        return lambda t: App.Placement().sclerp(copy, t).multVec(centre)
+    # FreeCAD's own: the overall size, or the spacing
+    count = max(int(getattr(feature, "Occurrences2" if second else "Occurrences", 1)), 1)
+    size = "Angle" if "Axis" in feature.PropertiesList else "Length2" if second else "Length"
+    if str(getattr(feature, "Mode2" if second else "Mode", "")) == "Spacing":
+        step = getattr(feature, "Offset2" if second else "Offset").Value
+    else:
+        total = getattr(feature, size).Value
+        step = total / (count if size == "Angle" and abs(abs(total) - 360.0) < 1e-6 else max(count - 1, 1))
+    return lambda t: _along(feature, second, step * t)
+
+
+def _on_profile(feature, centre):
+    """The seed's centre on its sketch plane, where that is at the part: on the face a hole starts from, not halfway
+    down the hole."""
+    seeds = getattr(feature, "Originals", None) or getattr(feature, "Features", None) or ()
+    sketches = profile_sketches(seeds[0]) if len(seeds) == 1 else ()
+    base = getattr(feature, "BaseFeature", None)
+    if len(sketches) != 1 or base is None:
+        return centre
+    at = sketches[0].Placement
+    normal = at.Rotation.multVec(App.Vector(0, 0, 1))
+    point = centre - normal * (centre - at.Base).dot(normal)
+    box = base.Shape.BoundBox
+    box.enlarge(1e-3 + box.DiagonalLength * .05)
+    return point if box.isInside(point) else centre
+
+
+def _along(feature, second, value):
+    """The seed's centre carried value (mm or degrees) along a pattern's direction or round its axis."""
+    from . import patterns
+    seeds = getattr(feature, "Originals", None) or getattr(feature, "Features", None)
+    if not seeds:
+        return None
+    seed = getattr(seeds[0], "AddSubShape", None)
+    seed = seed if seed is not None and not seed.isNull() else seeds[0].Shape
+    centre = seed.BoundBox.Center
+    base = getattr(feature, "BaseFeature", None)
+    if base is not None:
+        centre = patterns.seen_center([seed], base.Shape, centre)      # a cut through all runs far past the part
+    centre = _on_profile(feature, centre)
+    if any(getattr(feature, n, False) for n in ("Reversed" + "2" * second, "Reverse2" if second else "Reverse1")):
+        value = -value
+    if getattr(feature, "Axis", None):
+        point, unit = _pattern_line(feature.Axis)
+        return point + App.Rotation(unit, value).multVec(centre - point)
+    link = getattr(feature, "Direction2" if second else "Direction", None) or getattr(feature, "Direction1", None)
+    return centre + _pattern_line(link)[1] * value
+
+
+def _pattern_point(feature, prop):
+    """A pattern's spacing half way to the first copy, as SolidWorks places it, and the number of instances at that copy.
+    None when it is no pattern."""
+    if not _is_pattern(feature):
+        return None
+    second = prop.endswith("2")
+    count = prop in COUNTS
+    try:
+        way = _pattern_step(feature, prop)
+        if way is not None:
+            return way(1.0 if count else 0.5)
+    except Exception as _fw_err:
+        _fw_log("featuredimshow.py:pattern step", _fw_err)
+    # one instance only, or a pattern with an error: along the direction by the value itself
+    return _along(feature, second, 0.0 if count else getattr(feature, prop).Value / 2.0)
+
+
 def _own_point(feature, prop, k):
     """Where a feature's own dimension stands: out along a depth, at a fillet's first edge."""
     try:
         if prop in ("Radius", "Size", "Size2") and getattr(feature, "Base", None):
             base, subs = feature.Base
             edge = base.Shape.getElement(subs[0])
-            return edge.valueAt((edge.FirstParameter + edge.LastParameter) / 2.0)
+            return _body_frame(feature).multVec(edge.valueAt((edge.FirstParameter + edge.LastParameter) / 2.0))
         sks = profile_sketches(feature)
         if sks:
             sk = sks[0]
@@ -157,8 +270,17 @@ def _own_point(feature, prop, k):
                 return centre + n * (depth / 2.0)
             bb = sk.Shape.BoundBox
             return frame.multVec(App.Vector(bb.XMax, bb.YMax, bb.ZMax)) + n * 2.0 * (k + 1)
-        bb = feature.Shape.BoundBox
-        return App.Vector(bb.XMax, bb.YMax, bb.ZMax)
+        try:
+            at = _pattern_point(feature, prop)
+        except Exception as _fw_err:
+            _fw_log("featuredimshow.py:pattern dimension", _fw_err)
+            at = None
+        if at is None:
+            if feature.Shape.isNull():
+                return None         # rolled back: not built yet
+            bb = feature.Shape.BoundBox
+            at = App.Vector(bb.XMax, bb.YMax, bb.ZMax + 2.0 * k)
+        return _body_frame(feature).multVec(at)
     except Exception:
         return None
 
@@ -200,16 +322,26 @@ def _through_depth(hole, start, down):
     return max(hits, default=None)
 
 
+def _plain_bore(hole, spec):
+    """A drilled hole with no thread and no head: a Hole Wizard Hole, or FreeCAD's own hole with its own diameter."""
+    if hole.Threaded or str(hole.HoleCutType) != "None":
+        return False
+    if spec:
+        return spec.get("kind") == "Hole"
+    return str(hole.ThreadType) == "None" and "ReadOnly" not in hole.getEditorMode("Diameter")
+
+
 def _hole_dims(hole):
-    """A blind straight tap or a supported ANSI Inch through cut."""
+    """A blind straight tap, a plain drilled hole or a supported ANSI Inch through cut."""
     from . import holespec, featuredims
     spec = holespec.stored(hole)
-    if not spec:
+    plain = _plain_bore(hole, spec)
+    if not spec and not plain:
         return []
-    through = (holespec._custom_bore(spec) and spec.get("end") == "Through All"
+    through = not plain and (holespec._custom_bore(spec) and spec.get("end") == "Through All"
                and hole.DepthType == "ThroughAll" and hole.HoleCutType == spec["kind"]
                and not spec.get("clearance"))
-    if not through and (spec.get("kind") != "Straight Tap" or spec.get("end") != "Blind"
+    if not through and not plain and (spec.get("kind") != "Straight Tap" or spec.get("end") != "Blind"
                      or hole.DepthType != "Dimension" or not hole.Threaded or hole.ModelThread):
         return []
     sk = profile_sketches(hole)[0]
@@ -243,19 +375,26 @@ def _hole_dims(hole):
             d.tap = (start, down, across)
             d.stock_depth = depth
             result.append(d)
-    for prop in (_cut_fields(hole) if through else _TAP_FIELDS):
+    blind = hole.DepthType == "Dimension"
+    reach = _through_depth(hole, start, down) if plain and not blind else None
+    fields = ("Depth", "Diameter")[not blind:] if plain else _cut_fields(hole) if through else _TAP_FIELDS
+    for prop in fields:
         if prop == "DrillPointAngle" and str(hole.DrillPoint) != "Angled":
             continue
+        if prop == "Diameter" and holespec.thread_removed(spec or {}):
+            continue                    # the thread's own: its size is chosen on the page
         if prop == "ThreadDepth" and str(hole.ThreadDepthType) != "Dimension":
             continue
         amount = getattr(hole, prop)
         kind = "Angle" if prop.endswith("Angle") else "Distance"
         prefix = "Ø" if prop.endswith("Diameter") else ""
         text = featuredims._styled_value(hole.Document, amount.Value, kind, amount.UserString, prefix)
-        d = Dim(hole, text, start, not dict(hole.ExpressionEngine or []).get(prop), prop=prop, kind=kind)
+        d = Dim(hole, text, start, True, prop=prop, kind=kind)
         d.tap = (start, down, across)
         if through:
             d.stock_depth = depth
+        if reach:
+            d.reach = reach
         result.append(d)
     return result
 
@@ -293,8 +432,9 @@ def _hole_marks(coin, sep, d, view):
         across = look.cross(down).normalize()
         d.tap = (start, down, across)
     radius = hole.Diameter.Value * .5
-    point = holetipdepth.tip_length(hole) if str(hole.DrillPoint) == "Angled" else 0.
-    depth = hole.Depth.Value
+    reach = getattr(d, "reach", None)       # a plain hole right through: to the far side
+    point = holetipdepth.tip_length(hole) if str(hole.DrillPoint) == "Angled" and not reach else 0.
+    depth = reach or hole.Depth.Value
     sink = hasattr(d, "stock_depth")
     if sink:
         head = hole.HoleCutDiameter.Value * .5
@@ -370,6 +510,35 @@ def _hole_marks(coin, sep, d, view):
         sep.addChild(node)
 
 
+def _pattern_uses(feature, prop):
+    """The pattern is made from this value (the other one of overall length and spacing is worked out from it)."""
+    if "ReadOnly" in feature.getEditorMode(prop):
+        return False
+    if "Curve" in feature.PropertiesList or "LoopSpacing" in feature.PropertiesList or prop.startswith("Count"):
+        from . import simplefeature
+        spec = simplefeature.SPECS.get(getattr(feature, "SWStyleKind", ""))
+        field = next((f for f in getattr(spec, "fields", ()) if f.name == prop), None)
+        if field is None or field.shown is not None and not field.shown(feature):
+            return False            # as its page: only what the pattern is made from
+        return not prop.endswith("2") or bool(feature.UseDirection2)
+    if "Count1" not in feature.PropertiesList:      # FreeCAD's own pattern
+        return not prop.endswith("2") or bool(getattr(feature, "Direction2", None)) and int(getattr(feature, "Occurrences2", 1)) > 1
+    if prop.endswith("2") and (not getattr(feature, "UseDirection2", False) or getattr(feature, "Symmetric", False)):
+        return False
+    if prop.startswith("Spacing"):
+        from . import patterns
+        return patterns._spacing_shown(int(prop[-1]))(feature)
+    return True
+
+
+def _on_page(feature, prop):
+    """False for a value of a FreeWorks feature that its page doesn't show now."""
+    from . import simplefeature
+    spec = simplefeature.SPECS.get(getattr(feature, "SWStyleKind", ""))
+    field = next((f for f in getattr(spec, "fields", ()) if f.name == prop), None)
+    return field is None or field.shown is None or bool(field.shown(feature))
+
+
 def own_dims(feature):
     from . import featuredims
     out = []
@@ -381,8 +550,16 @@ def own_dims(feature):
         except Exception as error:
             _fw_log("featuredimshow.tap", error)
     k = 0
-    for prop, kind, prefix in OWN:
+    pattern = _is_pattern(feature)
+    for prop, kind, prefix in OWN + (("Spacing", "Distance", ""), ("LoopSpacing", "Distance", "")) * pattern:
         if prop not in feature.PropertiesList:
+            continue
+        if pattern:
+            if not _pattern_uses(feature, prop):
+                continue
+            if feature.getTypeIdOfProperty(prop) == "App::PropertyAngle":
+                kind = "Angle"
+        elif not _on_page(feature, prop):
             continue
         try:
             value = getattr(feature, prop)
@@ -392,14 +569,17 @@ def own_dims(feature):
             continue
         if prop == "Length" and (getattr(feature, "Type", "") in _HIDDEN_LENGTH or getattr(feature, "SWUpToNext", False)):
             continue
+        if bossthrough.owns(feature, prop) or prop == "Length2" and getattr(feature, "SWUpToNext2", False):
+            continue
         if prop == "Length2" and str(getattr(feature, "Type", "")).lstrip("?") != "TwoLengths" and not (
-                str(getattr(feature, "SideType", "")) == "Two sides" and str(getattr(feature, "Type2", "")) == "Length"):
+                str(getattr(feature, "SideType", "")) == "Two sides" and str(getattr(feature, "Type2", "")) == "Length"
+                and not getattr(feature, "FwNextBody2", "")):           # (Up To Next: the depth is worked out)
             continue
         if prop == "Angle2" and feature.TypeId in ("PartDesign::Revolution", "PartDesign::Groove"):
             from . import revside      # FreeCAD 26.3: two sides are SideType, not Type "TwoAngles"
             if not revside.angle2_used(feature):
                 continue
-        elif prop == "Angle2" and getattr(feature, "Type", "") != "TwoAngles":
+        elif prop == "Angle2" and not pattern and getattr(feature, "Type", "") != "TwoAngles":
             continue
         if feature.TypeId == "PartDesign::Chamfer":
             # FreeCAD retains inactive values when switching chamfer
@@ -412,16 +592,28 @@ def own_dims(feature):
             continue
         if prop == "Offset" and abs(value.Value) < 1e-9:
             continue
-        if feature.getEditorMode(prop) and "Hidden" in feature.getEditorMode(prop):
+        mode = feature.getEditorMode(prop) or ()
+        if "Hidden" in mode:
             continue
+        if feature.TypeId in ("PartDesign::LinearPattern", "PartDesign::PolarPattern"):
+            if "ReadOnly" in mode:
+                continue        # total size or spacing: FreeCAD keeps the one that is not in use, read-only
+            if prop == "Offset" and feature.TypeId == "PartDesign::PolarPattern":
+                kind = "Angle"
         p = _own_point(feature, prop, k)
         if p is None:
             continue
         number = value.Value
         text = featuredims._styled_value(feature.Document, number, kind, value.UserString, prefix)
-        driving = not feature.getExpression(prop) if hasattr(feature, "getExpression") else True
-        out.append(Dim(feature, text, p, driving, prop=prop, kind=kind))
+        # one an equation or a linked value drives is a driving dimension still: it opens with its equation
+        out.append(Dim(feature, text, p, True, prop=prop, kind=kind))
         k += 1
+    for prop in COUNTS if pattern else ():
+        if prop in feature.PropertiesList and _pattern_uses(feature, prop) and "Hidden" not in (feature.getEditorMode(prop) or ()):
+            p = _own_point(feature, prop, k)
+            if p is not None:
+                out.append(Dim(feature, str(getattr(feature, prop)), p, True, prop=prop, kind="Count"))
+                k += 1
     return out
 
 
@@ -486,6 +678,10 @@ def feature_of(obj, sub):
         from . import contextbar
         source = body.Tip if obj is body else obj
         if contextbar._solid_feature(source):
+            from . import patterndelete
+            copier = patterndelete.copier_of(source, sub)
+            if copier is not None and own_dims(copier):
+                return copier           # a pattern's copy shows the pattern's spacing and count
             owner = contextbar.history_owner(source, sub)
             if owner is not None:
                 return owner
@@ -508,13 +704,25 @@ def feature_of(obj, sub):
 
 
 # ------------------------------------------------------------------ drawing
+def _start(feature, normal):
+    """From the sketch to where the extrusion along normal starts (From: Offset); None where a straight line beside it
+    isn't known: it starts at a face, or goes along a picked direction."""
+    axis = getattr(feature, "ReferenceAxis", None)
+    if axis and axis[0] is not None and list(axis[1]) != ["N_Axis"]:
+        return None
+    start = str(getattr(feature, "StartType", "Profile plane"))
+    if start == "Offset":
+        return normal * float(feature.StartOffset)
+    return App.Vector() if start == "Profile plane" else None
+
+
 def _round_depth(feature, dim):
     """Dimension a straight circular boss outside the rim, in model space."""
     if feature.TypeId != "PartDesign::Pad" or dim.prop != "Length" or feature.Type != "Length":
         return None
     try:
         import Part
-        if (feature.BaseFeature is not None or str(getattr(feature, "SideType", "One side")) != "One side"
+        if (str(getattr(feature, "SideType", "One side")) != "One side"
                 or getattr(feature, "UseCustomVector", False) or abs(float(feature.TaperAngle.Value)) > 1e-7):
             return None
         sk, = profile_sketches(feature)
@@ -526,7 +734,10 @@ def _round_depth(feature, dim):
         pl = sk.getGlobalPlacement()
         radial = pl.Rotation.multVec(App.Vector(1, 0, 0))
         normal = pl.Rotation.multVec(App.Vector(0, 0, -1 if feature.Reversed else 1))
-        a = pl.multVec(g.Center) + radial * g.Radius
+        start = _start(feature, normal)
+        if start is None:
+            return None
+        a = pl.multVec(g.Center) + radial * g.Radius + start
         b = a + normal * feature.Length.Value
         offset = radial * (g.Radius * 0.30)
         return a, a + offset, b + offset, b
@@ -540,7 +751,7 @@ def _rect_depth(feature, dim, view):
     if feature.TypeId != "PartDesign::Pad" or dim.prop != "Length" or feature.Type != "Length":
         return None
     try:
-        if (feature.BaseFeature is not None or str(getattr(feature, "SideType", "One side")) != "One side"
+        if (str(getattr(feature, "SideType", "One side")) != "One side"
                 or getattr(feature, "UseCustomVector", False) or abs(float(feature.TaperAngle.Value)) > 1e-7):
             return None
         profiles = profile_sketches(feature)
@@ -564,7 +775,11 @@ def _rect_depth(feature, dim, view):
                                for i, e in enumerate(edges)):
             return None
         normal = pl.Rotation.multVec(App.Vector(0, 0, -1 if feature.Reversed else 1))
-        xy = [view.getPointOnScreen(p) for p in pts]
+        start = _start(feature, normal)
+        if start is None:
+            return None
+        pts = [p + start for p in pts]
+        xy = [viewpixel.on_screen(view, p) for p in pts]
         k = max(range(4), key=lambda i: xy[i])
         j = max(((k + 1) % 4, (k - 1) % 4), key=lambda i: xy[i][1])
         a = pts[k]
@@ -581,6 +796,69 @@ def _rect_depth(feature, dim, view):
     except Exception as exc:
         _fw_log("featuredimshow.rect_depth", exc)
         return None
+
+
+def _pattern_marks(coin, sep, feature, dim, lines, view):
+    """A pattern's spacing as a dimension from the seed to the first copy (an angle: the arc they stand on, the whole
+    way round for a total angle), its number of instances as a figure at that copy. The sizes are the screen's."""
+    ratio = view.graphicsView().viewport().devicePixelRatioF()
+    pixel = (view.getPoint(0, 0) - view.getPoint(100, 0)).Length * .01 * ratio
+    dim.point = _own_point(feature, dim.prop, 0)
+    if dim.prop not in COUNTS:
+        second = dim.prop.endswith("2")
+        way = _pattern_step(feature, dim.prop)
+        if way is None:
+            return False
+        frame = _body_frame(feature).multVec
+        if dim.kind == "Angle":
+            reach = 1.0
+            own = "Occurrences" in feature.PropertiesList and dim.prop == "Angle"      # FreeCAD's own, by its overall angle
+            if own or getattr(feature, "EqualSpacing2" if second else "EqualSpacing", False):
+                count = int(getattr(feature, "Occurrences" if own else "Count2" if second else "Count1"))
+                whole = abs(abs(getattr(feature, dim.prop).Value) - 360.0) < 1e-6
+                reach = float(count if whole else max(count - 1, 1))
+            line = [frame(way(reach * i / 48.0)) for i in range(49)]
+            runs = [line]
+        else:
+            last = 1.0
+            if dim.prop.startswith("Length"):       # FreeCAD's own pattern by its overall length
+                last = float(max(int(getattr(feature, "Occurrences2" if second else "Occurrences")) - 1, 1))
+            a, b = frame(way(0.0)), frame(way(last))
+            side = (b - a).cross(view.getViewDirection())
+            if (b - a).Length < 1e-7 or side.Length < 1e-3 * (b - a).Length:
+                return False            # seen from its end
+            side = side.normalize() * (34 * pixel)
+            if side.dot(view.getCameraOrientation().multVec(App.Vector(0, 1, 0))) > 0:
+                side = -side            # under the row, as a rule clear of what stands on the face
+            line = [a + side, b + side]
+            runs = [[a, a + side * 1.2], [b, b + side * 1.2], line]
+            dim.point = (a + b) * .5 + side * 1.5
+        for tip, back in ((line[0], line[1]), (line[-1], line[-2])):
+            along = (back - tip).normalize()
+            wing = along.cross(view.getViewDirection())
+            if wing.Length > 1e-3:
+                wing = wing.normalize() * (3 * pixel)
+                runs.append([tip + along * (10 * pixel) + wing, tip, tip + along * (10 * pixel) - wing])
+        style = coin.SoDrawStyle()
+        style.lineWidth = ratio
+        coords = coin.SoCoordinate3()
+        coords.point.setValues(0, sum(map(len, runs)), [tuple(p) for run in runs for p in run])
+        marks = coin.SoLineSet()
+        marks.setName("FWPatternDimension")
+        marks.numVertices.setValues(0, len(runs), [len(run) for run in runs])
+        for node in (style, coords, marks):
+            sep.addChild(node)
+    at = coin.SoTranslation()
+    at.translation = tuple(dim.point)
+    font = coin.SoFont()
+    font.name = "Arial"
+    font.size = 14 * ratio
+    text = coin.SoText2()
+    text.justification = coin.SoText2.CENTER
+    text.string.setValues(0, len(lines), lines)
+    for node in (at, font, text):
+        sep.addChild(node)
+    return True
 
 
 def _hole_text(coin, sep, dim, lines, view):
@@ -605,11 +883,11 @@ def _hole_text(coin, sep, dim, lines, view):
 
 def _rect_text(coin, sep, dim, lines, run, view):
     """Follow the depth line in the annotation plane, respecting flat text mode."""
-    from . import featuredims
+    from . import featuredims, previewstyle
     if featuredims.flat_to_screen() or len(lines) != 1 or not lines[0].isascii():
         return None
     across, axis = run[1] - run[0], run[2] - run[1]
-    size = across.Length * .35
+    size = previewstyle._text_size(dim.obj) or across.Length * .35
     up = across.normalize()
     right = axis.normalize()
     normal = right.cross(up)
@@ -622,8 +900,8 @@ def _rect_text(coin, sep, dim, lines, run, view):
         # dimlook r1: the depth now sits outside the corner, so read the text the way SolidWorks
         # does: left to right on screen (bottom to top when the line stands upright), never mirrored
         try:
-            p0 = view.getPointOnScreen(run[1])
-            pr = view.getPointOnScreen(run[1] + right)
+            p0 = viewpixel.on_screen(view, run[1])
+            pr = viewpixel.on_screen(view, run[1] + right)
             dx, dy = pr[0] - p0[0], pr[1] - p0[1]          # screen y grows upwards here
             if dx < -1e-6 * (abs(dx) + abs(dy)) or (abs(dx) <= 0.05 * abs(dy) and dy < 0):
                 right = -right
@@ -653,6 +931,65 @@ def _plane_text(coin, sep, dim, value, right, up, size):
     return text
 
 
+def _placed(coin, sep, dim, lines, view, memo):
+    """A sketch's dimension where it was placed: extension lines, arrowheads, and the text in the sketch's plane
+    (flat to the screen by option, or when that plane is seen from its edge). False: it can't be drawn so."""
+    from . import featuredims, previewstyle
+    sk = dim.obj
+    if sk.Name not in memo:
+        memo[sk.Name] = sk.Constraints, sk.getGlobalPlacement(), previewstyle._text_size(sk), {}
+    constraints, pl, size, own = memo[sk.Name]
+    if size is None:
+        return False
+    turn = pl.Rotation.multVec
+    facing = turn(App.Vector(0, 0, 1)).dot(view.getViewDirection())
+    flat = featuredims.flat_to_screen() or abs(facing) < .25
+    layout = previewstyle.dim_layout(sk, dim.index, constraints[dim.index], size, flat, own)
+    if layout is None:
+        return False
+    label, heading, runs = layout
+    ratio = view.graphicsView().viewport().devicePixelRatioF()
+    style = coin.SoDrawStyle()
+    style.lineWidth = ratio
+    coords = coin.SoCoordinate3()
+    coords.point.setValues(0, sum(map(len, runs)), [tuple(pl.multVec(p)) for run in runs for p in run])
+    marks = coin.SoLineSet()
+    marks.setName("FWPlacedDimension")
+    marks.numVertices.setValues(0, len(runs), [len(run) for run in runs])
+    for node in (style, coords, marks):
+        sep.addChild(node)
+    lines = [line.replace("⌀", "Ø") for line in lines]
+    dim.point = pl.multVec(label)
+    if flat:
+        at = coin.SoTranslation()
+        at.translation = tuple(dim.point)
+        font = coin.SoFont()
+        font.name = "Arial"
+        font.size = 14 * ratio
+        text = coin.SoText2()
+        text.justification = coin.SoText2.CENTER
+        text.string.setValues(0, len(lines), lines)
+        for node in (at, font, text):
+            sep.addChild(node)
+        return True
+    a = math.radians(heading)
+    right = turn(App.Vector(math.cos(a), math.sin(a), 0))
+    up = turn(App.Vector(-math.sin(a), math.cos(a), 0))
+    if facing > 0:
+        right = -right      # seen from behind: not mirrored
+    # Left to right on the screen, or bottom to top where the line stands upright.
+    p, q = viewpixel.on_screen(view, dim.point), viewpixel.on_screen(view, dim.point + right * size)
+    dx, dy = q[0] - p[0], q[1] - p[1]
+    if dy < 0 if abs(dx) <= .05 * abs(dy) else dx < 0:
+        dim.point += up * (.72 * size)      # turned round in its own place, clear of the line
+        right, up = -right, -up
+    dim.point += up * (size * (len(lines) - 1))
+    _plane_text(coin, sep, dim, lines[0], right, up, size).string.setValues(0, len(lines), lines)
+    dim.point += up * (size * (.36 - .5 * (len(lines) - 1)))
+    dim.text_end = dim.point + right * (size * .33 * max(map(len, lines)))
+    return True
+
+
 def _round_cut(feature):
     """A single circular profile on the start plane of a straight blind cut."""
     if feature.TypeId != "PartDesign::Pocket" or feature.Type != "Length":
@@ -680,7 +1017,7 @@ def _cut_depth(feature, detail):
     _, g, pl = detail
     radial = pl.Rotation.multVec(App.Vector(g.Radius, 0, 0))
     normal = pl.Rotation.multVec(App.Vector(0, 0, 1 if feature.Reversed else -1))
-    a = pl.multVec(g.Center) + radial
+    a = pl.multVec(g.Center) + radial + (_start(feature, normal) or App.Vector())
     b = a + normal * feature.Length.Value
     offset = radial * 0.26
     return a, a + offset, b + offset, b
@@ -822,7 +1159,7 @@ def _draft_run(feature, view):
         return None
     best = None
     for edge in shape.Edges:
-        if type(edge.Curve).__name__ != "Line" or len(edge.Vertexes) != 2:
+        if edge.Degenerated or type(edge.Curve).__name__ != "Line" or len(edge.Vertexes) != 2:
             continue
         a, b = (v.Point for v in edge.Vertexes)
         if abs((a - fixed).dot(normal)) > 1e-6:
@@ -834,8 +1171,8 @@ def _draft_run(feature, view):
             continue
         origin = frame.multVec(a)
         end = frame.multVec(b)
-        x, y = view.getPointOnViewport(origin)
-        u, v = view.getPointOnViewport(end)
+        x, y = viewpixel.on_screen(view, origin)
+        u, v = viewpixel.on_screen(view, end)
         if math.hypot(u - x, v - y) < 64 or (best and x <= best[0]):
             continue
         best = (x, origin, end, frame.Rotation.multVec(along))
@@ -1045,7 +1382,7 @@ def _bevel_marks(coin, sep, section, prop, view):
     if prop == "Size2":
         a, b = b, a
     ratio = view.graphicsView().viewport().devicePixelRatioF()
-    x, y = view.getPointOnScreen(corner)
+    x, y = viewpixel.on_screen(view, corner)
     mm = (view.getPoint(x + 100, y) - view.getPoint(x, y)).Length * ratio / 100.
     span = (a - corner).Length
     u = (corner - a).normalize()
@@ -1087,25 +1424,45 @@ def _bevel_marks(coin, sep, section, prop, view):
     return label
 
 
+def _with_handles(sketch):
+    """The numbers of the dimensions that Instant3D draws itself while the sketch is selected."""
+    if not _instant3d_on():
+        return set()
+    from . import instant3d
+    if instant3d.sketch_of(sketch) is not sketch or [o.Name for o in Gui.Selection.getSelection()] != [sketch.Name]:
+        return set()
+    return {h[0] for h in instant3d.dimension_handles(sketch) + instant3d.angle_handles(sketch)}
+
+
 class _Shown:
     def __init__(self):
         self.document = None
         self._turn_sensor = None
+        self._zoom_sensor = None
         self._turn_timer = None
         self.feature = None
         self.dims = []
         self.root = None
         self.view = None
+        self.window = None      # None: the window in front
+        self.among = None       # the node with the dimensions of all features (featuredims._All); it follows the view
+        self.seen = None        # what stands there already: two features can be made on one sketch
 
     def show(self, feature, own=False):
         self.hide()
         dims = own_dims(feature) if own else dims_of(feature)     # pkg443: own = the feature's own (depth) only
+        if self.among is not None:
+            dims = [d for d in dims if (d.obj.Name, d.index, d.prop) not in self.seen]
+            self.seen.update((d.obj.Name, d.index, d.prop) for d in dims)
+        if feature.TypeId == SKETCH:
+            drawn = _with_handles(feature)
+            dims = [d for d in dims if d.index not in drawn]
         if not dims:
             return []
         try:
             from pivy import coin
-            view = Gui.getDocument(feature.Document.Name).ActiveView
-            graph = view.getSceneGraph()
+            view = self.window or Gui.getDocument(feature.Document.Name).ActiveView
+            graph = view.getSceneGraph() if self.among is None else self.among
         except Exception:
             return []
         root = coin.SoAnnotation()
@@ -1118,7 +1475,10 @@ class _Shown:
         root.addChild(font)
         cut = _round_cut(feature)
         bevel = _bevel_section(feature)
+        memo = {}
+        placed = False
         for d in dims:
+            guide = None
             sep = coin.SoSeparator()
             col = coin.SoBaseColor()
             col.rgb.setValue(*(driving_color() if d.driving else driven_color()))
@@ -1140,6 +1500,23 @@ class _Shown:
             text.string.setValues(0, len(lines), lines)
             text.justification = coin.SoText2.CENTER
             sep.addChild(col)
+            if d.index is not None and not diameter and guide is None:
+                try:
+                    if _placed(coin, sep, d, lines, view, memo):
+                        placed = True
+                        root.addChild(sep)
+                        continue
+                except Exception as error:
+                    _fw_log("featuredimshow.placed", error)
+            if d.prop is not None and _is_pattern(feature):
+                try:
+                    if _pattern_marks(coin, sep, feature, d, lines, view):
+                        placed = True           # again after a turn or a zoom
+                        root.addChild(sep)
+                        continue
+                except Exception as error:
+                    _fw_log("featuredimshow.pattern_marks", error)
+                at.translation.setValue(*tuple(d.point))
             if hasattr(d, "tap"):
                 if d.driving and d.prop == "ThreadDepth" and driving_color() == (0., 0., 0.):
                     col.rgb.setValue(0., 0., 1.)
@@ -1163,8 +1540,6 @@ class _Shown:
             elif feature.TypeId == "PartDesign::Chamfer" and d.prop in ("Size", "Size2"):
                 # On a circular rim or a complex contour retain the edge
                 # anchor, but do not put two edit targets at the same point.
-                frame = feature.getGlobalPlacement().multiply(feature.Placement.inverse())
-                d.point = frame.multVec(d.point)
                 if d.prop == "Size2":
                     ratio = view.graphicsView().viewport().devicePixelRatioF()
                     d.point += view.getPoint(0, 0) - view.getPoint(0, round(32 * ratio))
@@ -1238,15 +1613,21 @@ class _Shown:
         self.document = feature.Document
         self.feature, self.dims, self.root, self.view = feature.Name, dims, root, view
         self.own = own
-        if cut or any(hasattr(d, "tap") for d in dims):
+        if self.among is None and (cut or placed or any(hasattr(d, "tap") for d in dims)):
             try:
                 if self._turn_timer is None:
                     self._turn_timer = QtCore.QTimer()
                     self._turn_timer.setSingleShot(True)
-                    self._turn_timer.timeout.connect(self._turned)
+                    from . import safetimer
+                    self._turn_timer.timeout.connect(safetimer.calm(self._turned))
                 self._turn_sensor = coin.SoFieldSensor(self._turning, None)
                 self._turn_sensor.setPriority(0)
-                self._turn_sensor.attach(view.getCameraNode().orientation)
+                camera = view.getCameraNode()
+                self._turn_sensor.attach(camera.orientation)
+                if placed:      # the text has one size on the screen, as in the preview
+                    self._zoom_sensor = coin.SoFieldSensor(self._turning, None)
+                    self._zoom_sensor.setPriority(0)
+                    self._zoom_sensor.attach(camera.height if hasattr(camera, "height") else camera.position)
             except Exception as error:
                 _fw_log("featuredimshow.turn_sensor", error)
         return dims
@@ -1272,6 +1653,9 @@ class _Shown:
         if self._turn_sensor is not None:
             self._turn_sensor.detach()
             self._turn_sensor = None
+        if self._zoom_sensor is not None:
+            self._zoom_sensor.detach()
+            self._zoom_sensor = None
         if self.root is not None:
             try:
                 graph = self.view.getSceneGraph()
@@ -1283,9 +1667,19 @@ class _Shown:
         self.feature, self.dims, self.root, self.view = None, [], None, None
 
     def again(self):
-        """After a rebuild the dimensions move with the model."""
+        """After a rebuild the dimensions move with the model; those of a feature that Undo took
+        back, or that is suppressed now, go away with it."""
         doc = App.ActiveDocument
         name = self.feature
+        if name and self.document is not None:
+            try:
+                feature = self.document.getObject(name)
+                gone = feature is None or bool(getattr(feature, "Suppressed", False))
+            except Exception:       # its document is closed
+                gone = True
+            if gone:
+                self.hide()
+                return
         if name and doc is not None and doc is self.document and doc.getObject(name) is not None:
             self.show(doc.getObject(name), getattr(self, "own", False))
 
@@ -1311,7 +1705,8 @@ class _Adapter:
 
     def __init__(self, feature, prop, kind):
         self.feature, self.prop = feature, prop
-        value = getattr(feature, prop).Value
+        value = getattr(feature, prop)
+        value = value if kind == "Count" else value.Value
         # the Modify box names the dimension "<name>@<Label>": SolidWorks' D1@Boss-Extrude1 (the box read
         # sketch.Label, which this stand-in lacked: Enter then failed and the box stayed open)
         self.Label = feature.Label
@@ -1324,17 +1719,30 @@ class _Adapter:
         self.Name = feature.Name
         self.Constraints = [self._C(short,      # "D1@Boss-Extrude1" is refused as a name here
                                     math.radians(value) if kind == "Angle" else value,
-                                    "Angle" if kind == "Angle" else "Distance", True)]
+                                    kind if kind in ("Angle", "Count") else "Distance", True)]
         self.Document = feature.Document
         self.PropertiesList = []
         self.Geometry = []      # the Modify box's no-shape check (rv30) looks at the sketch's lines: a feature has none
 
     def setDatum(self, _index, quantity):
         q = App.Units.Quantity(quantity) if not isinstance(quantity, App.Units.Quantity) else quantity
+        if self.Constraints[0].Type == "Count":
+            setattr(self.feature, self.prop, int(round(q.Value)))
+            self.Constraints[0].Value = getattr(self.feature, self.prop)
+            return
         spec = None
         if self.feature.TypeId == "PartDesign::Hole":
-            from . import holespec
+            from . import holeends, holespec
+            holeends.begin_edit(self.feature)
             spec = holespec.stored(self.feature)
+            if spec and _plain_bore(self.feature, spec):
+                # the page's own size: Show custom sizing for the diameter
+                if self.prop == "Diameter":
+                    self.feature.ThreadType = "None"        # a screw clearance with its own diameter is a plain hole
+                    spec.update(custom=True, cdia=q.Value)
+                else:
+                    spec["depth"] = q.Value
+                holespec.store(self.feature, spec)
         if spec and holespec._custom_bore(spec) and self.prop in _cut_fields(self.feature):
             # The catalog defaults may differ from the inactive custom
             # values. Preserve all three actual dimensions on first edit.
@@ -1366,6 +1774,9 @@ class _Adapter:
 
     def setExpression(self, _path, expr):
         self.feature.setExpression(self.prop, expr)
+
+    def evalExpression(self, expr):
+        return self.feature.evalExpression(expr)
 
     def renameConstraint(self, _index, _name):
         pass
@@ -1401,6 +1812,8 @@ def _depth_error(feature, prop, mm):
                 or (prop == "HoleCutDiameter" and mm <= feature.Diameter.Value)):
             return "The seat diameter must exceed the bore diameter."
         return ""
+    if feature.TypeId == "PartDesign::Hole" and prop in ("Diameter", "Depth") and not feature.Threaded:
+        return "" if math.isfinite(mm) and mm > 0 else "Enter a positive value."
     if feature.TypeId == "PartDesign::Hole" and prop in _TAP_FIELDS:
         if not math.isfinite(mm) or mm <= 0:
             return "Enter a positive value."
@@ -1452,7 +1865,7 @@ def _hole_caption(target):
     return None
 
 
-def _box_class():
+def _box_class(count=False):
     from .fwsketch import modifybox
 
     class PartModify(modifybox.ModifyBox):
@@ -1490,11 +1903,14 @@ def _box_class():
                         and self.current_value() == self.initial):
                     edit.setText(self._shown_text)
 
+        def _error(self):
+            return _depth_error(self.sketch.feature, self.sketch.prop, self.current_value())
+
         def _can_apply(self):
             target = self.sketch
             if not isinstance(target, _Adapter) or self.linked or self.expression():
                 return True
-            error = _depth_error(target.feature, target.prop, self.current_value())
+            error = self._error()
             if not error:
                 return True
             # Keep the transaction and the previous valid preview intact. This
@@ -1534,7 +1950,73 @@ def _box_class():
             unit = "deg" if self.angle else "mm"
             configs.set_value(target.feature, target.prop, App.Units.Quantity(self.quantity_text()),
                               self.config_scope, old=App.Units.Quantity("%.8g %s" % (self.initial, unit)))
-    return PartModify
+
+    class CountModify(PartModify):
+        """The Modify box on a pattern's number of instances: a whole number from 1, without a unit."""
+
+        def unit_helper(self):
+            return None                 # no Units row: a count has none
+
+        def make_value_widget(self):
+            self._exact = float(self.constraint.Value)
+            self.quantity = True
+            box = Gui.UiLoader().createWidget("Gui::QuantitySpinBox")
+            box.setParent(self)
+            box.setProperty("unit", "")
+            box.setProperty("decimals", 0)
+            box.setProperty("minimum", 1.0)
+            box.setProperty("rawValue", self._exact)
+            box.setObjectName("DatumValue")
+            box.setKeyboardTracking(False)
+            return box
+
+        def _full_value_text(self):
+            self._box_text = self.line_edit().text().strip()     # no "4 mm": the arrow keys would keep that unit
+
+        def set_increment(self, _step):
+            self._step_factor = 1.0
+            text = self.line_edit().text()
+            self.value.setProperty("singleStep", 1.0)
+            if self.line_edit().text() != text:
+                self.line_edit().setText(text)
+            self.increment_button.hide()        # it goes one by one
+
+        def set_value(self, v):
+            super().set_value(max(1.0, float(round(v))))
+
+        def typed_value(self):
+            text = self.line_edit().text().strip()
+            if not text or text.startswith(("=", '"')) or self._as_opened(text):
+                return None
+            try:
+                q = App.Units.Quantity(text)
+                return float(q.Value) if q.Unit == App.Units.Unit() else math.nan
+            except Exception:
+                return math.nan
+
+        def quantity_text(self):
+            v = self.current_value()
+            return "%d" % round(v) if math.isfinite(v) else self.line_edit().text().strip()
+
+        def value_menu(self):
+            menu = super().value_menu()
+            for action in menu.actions():       # a count shares no size with other dimensions and has no unit
+                if action.text() in ("Units", "Link Value..."):
+                    menu.removeAction(action)
+            return menu
+
+        def _error(self):
+            v = self.current_value()
+            if not math.isfinite(v) or abs(v - round(v)) > 1e-9 or not 1 <= round(v) <= 10000:
+                return "Enter a whole number from 1 to 10000."
+            return ""
+
+        def apply_to_configurations(self):
+            from . import configs
+            target = self.sketch
+            configs.set_value(target.feature, target.prop, int(round(self.current_value())), self.config_scope,
+                              old=int(round(self.initial)))
+    return CountModify if count else PartModify
 
 
 seen = []              # double-clicks the filter saw (for checks)
@@ -1556,7 +2038,7 @@ def modify(dim):
     try:
         target = dim.obj if dim.prop is None else _Adapter(dim.obj, dim.prop, dim.kind)
         index = dim.index if dim.prop is None else 0
-        box = _box_class()(target, index)
+        box = _box_class(dim.kind == "Count")(target, index)
         # the "Modify" step above holds only this box's change: Enter with the value as it was, or the
         # cross, drops it (no empty Undo step, Redo kept), as for a sketch dimension
         box.own_transaction = True
@@ -1614,14 +2096,14 @@ def dim_at(view, x, y, ratio, dims):
     best, near = None, None
     for d in dims:
         try:
-            px, py = view.getPointOnScreen(d.point)
+            px, py = viewpixel.on_screen(view, d.point)
         except Exception:
             continue
         w = max(22.0, len(d.text) * 4.5) * ratio
         dx, dy = abs(px - x), abs(py - y)
         h = 12 * ratio
         if hasattr(d, "text_end"):
-            ex, ey = view.getPointOnScreen(d.text_end)
+            ex, ey = viewpixel.on_screen(view, d.text_end)
             w = max(w, abs(ex-px) + 4 * ratio)
             h = max(h, abs(ey-py) + 4 * ratio)
         if dx <= w and dy <= h:
@@ -1642,6 +2124,15 @@ def _busy():
         return Gui.Control.activeDialog()
     except Exception:
         return True
+
+
+def on_label(event):
+    """The pointer is on the value of a dimension that is shown on the model."""
+    widget = _viewport()
+    if widget is None or SHOWN.root is None:
+        return False
+    x, y, ratio = _coin_pos(widget, event)
+    return dim_at(Gui.ActiveDocument.ActiveView, x, y, ratio, SHOWN.dims) is not None
 
 
 _label_press = None
@@ -1686,14 +2177,18 @@ def _handle(obj, event):
         # An existing text label owns the first press of a double-click.
         # Letting it reach the viewport deselects the feature and dismisses
         # its dimensions before the second click can start Modify.
-        if _PICKED["ours"] and SHOWN.root is not None and dim_at(view, x, y, ratio, SHOWN.dims) is not None:
+        # Also for the dimensions a double-click in the tree showed.
+        # An Instant3D arrow drawn over a value keeps its press.
+        from . import featuredims, instant3d
+        there = SHOWN.dims + featuredims.shown_dims(doc)
+        if (there and not instant3d.on_any_handle(event)
+                and dim_at(view, x, y, ratio, there) is not None):
             _label_press = id(widget)
             return True
         if SHOWN.root is not None and _picked_at(view, lx, ly)[0] is None \
                 and dim_at(view, x, y, ratio, SHOWN.dims) is None:
             # Instant3D handles are overlays. A press there must reach
             # the drag filter with the displayed dimensions still alive.
-            from . import instant3d
             if not instant3d.on_any_handle(event):
                 hide()         # a click in empty space takes the dimensions away
         return False
@@ -1703,7 +2198,7 @@ def _handle(obj, event):
     try:
         from . import featuredims
         if featuredims.on(doc):
-            dims += all_dims(doc)
+            dims += featuredims.shown_dims(doc)
     except Exception as _fw_err:
         _fw_log("featuredimshow.py:513", _fw_err)
     d = dim_at(view, x, y, ratio, dims)
@@ -1849,7 +2344,9 @@ def tree_double_click(obj):
         return False
     if not (obj.TypeId == SKETCH or obj.isDerivedFrom("PartDesign::Feature")) or obj.TypeId == "PartDesign::Body":
         return False
-    return bool(show(obj))
+    shown = show(obj)
+    _PICKED["ours"] = False     # they stay until an empty click or Esc
+    return bool(shown) or obj.TypeId == SKETCH and bool(_with_handles(obj))
 
 
 class _Watch:
@@ -1858,6 +2355,8 @@ class _Watch:
         # another object named Hole. They do not own the visible labels.
         if SHOWN.root is not None and doc is SHOWN.document:
             QtCore.QTimer.singleShot(0, SHOWN.again)
+
+    slotUndoDocument = slotRedoDocument = slotRecomputedDocument
 
     def slotDeletedDocument(self, doc):
         if doc is SHOWN.document:
@@ -1903,6 +2402,13 @@ def cut_row_picks(picks):
     return picks
 
 
+def tree_row(sel):
+    """The feature whose row was clicked in the tree, which selected its faces (any feature, like the cut above)."""
+    from . import fmtree
+    row = fmtree.highlighted_feature(sel)
+    return row if row is not None and row.isDerivedFrom("PartDesign::Feature") else None
+
+
 def _pick_changed():
     try:
         if not enabled() or not _instant3d_on() or App.ActiveDocument is None or _busy():
@@ -1915,7 +2421,10 @@ def _pick_changed():
                 obj = sel[0].Object
                 subs = [s for s in sel[0].SubElementNames if s]
                 leaf = subs[0].split(".")[-1] if len(subs) == 1 else ""
-                if (_cut_row is not None and len(subs) > 1 and obj.TypeId == "PartDesign::Pocket"
+                row = tree_row(sel)
+                if row is not None and row is not obj:
+                    target = (row, False)       # its faces, on a later feature's shape
+                elif (_cut_row is not None and len(subs) > 1 and obj.TypeId == "PartDesign::Pocket"
                         and _cut_row == (obj.Document.Name, obj.Name, frozenset(subs))):
                     # Instant3D doesn't supply the sketch handles for a multi-face
                     # selection. Draw the profile dimensions with the depth here.
@@ -1928,6 +2437,8 @@ def _pick_changed():
                     from . import fmtree
                     if fmtree.is_draft_outline(obj, subs):
                         target = (obj, True)
+                elif row is not None:
+                    target = (row, False)
                 elif len(subs) == 1 and leaf.startswith("Face"):
                     feature = feature_of(obj, leaf)
                     if feature is not None and feature.TypeId != SKETCH:
@@ -1983,16 +2494,19 @@ def install():
                                        QtCore.QEvent.MouseButtonRelease, QtCore.QEvent.KeyPress), _handle)
 
 
-def _equation_driven(d):
-    """The dimension's value comes from an equation (an expression on its property or constraint)."""
+def _equation_driven(d, shown=False):
+    """The dimension's value comes from an equation (an expression on its property or constraint). shown: a value of the
+    configuration table is none."""
     try:
+        from . import configmanager
         obj, path = path_of(d)
         names = {path}
         if d.prop is None:
             c = obj.Constraints[d.index]
             if c.Name:
                 names.add("Constraints." + c.Name)
-        return any(p.lstrip(".") in names for p, _e in (obj.ExpressionEngine or []))
+        return any(p.lstrip(".") in names and not (shown and configmanager.is_link(obj.Document, e))
+                   for p, e in (obj.ExpressionEngine or []))
     except Exception:
         return False
 
@@ -2032,7 +2546,7 @@ def shown_text(d):
         inch = text.rstrip().endswith('"') or text.rstrip().endswith(" in")
         if inch and not op.doc_value(App.ActiveDocument, "Dimensions", 'Include leading zero for values less than 1"', False):
             text = re.sub(r"(?<![\d.])0(\.\d)", r"\1", text)
-        if _equation_driven(d) and op.stored("Display", "Display unique equation identifier", True):
+        if _equation_driven(d, shown=True) and op.stored("Display", "Display unique equation identifier", True):
             text = "\u03a3" + text
     except Exception as _fw_err:
         _fw_log("featuredimshow.py:729", _fw_err)

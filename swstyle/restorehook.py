@@ -123,6 +123,11 @@ def _watch(doc):
     _ensure_timer()
 
 
+def opening(doc):
+    """doc is a file that has not finished opening."""
+    return doc.Name in _polling and _polling[doc.Name][0] is doc
+
+
 def _active(owner):
     return bool(_observer) and _observer[0] is owner
 
@@ -166,7 +171,7 @@ class _Observer:
             restoring = False
         if restoring:
             _watch(doc)
-        else:
+        elif App.GuiUp:         # (without a window nothing runs a delayed call: it waited until Python was gone, and FreeCAD ended with a crash)
             # FreeCAD sets Restoring right after creating the document: look again in a moment
             QtCore.QTimer.singleShot(0, lambda name=doc.Name: _late_check(self, name, doc))
 

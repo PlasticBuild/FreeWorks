@@ -34,6 +34,7 @@ from . import naming, smflatten
 from .smbaseflange import _box, _spin
 from .smedgeflange import _radio, error_label
 from .smunfold import _DeleteKey, _icon, _list
+from .facemerge import tidy
 
 COMMAND = "SWStyle_SMNormalCut"
 TITLE = "Normal Cut"
@@ -240,7 +241,15 @@ def normal_cut(shape, faces, thickness=None, extent=True, plane=None, direction=
             raise ValueError("Normal Cut: the offset plane does not cross the sheet here.")
         keep = prism(r, d, length)
     out = shape.cut(zone).fuse(zone.common(keep))
-    return out.removeSplitter() if optimize else out
+    # what else the zone reaches (a bend, the next opening) stays as it is
+    walls, mine, other = [shape.Faces[i] for i in faces], [], []
+    for piece in zone.cut(keep).Solids:
+        (mine if any(piece.distToShape(f)[0] < EPS for f in walls) else other).append(piece)
+    if any(piece.common(f).Area > EPS for piece in mine for f in shape.Faces if _bend(f, n) and f.BoundBox.intersect(piece.BoundBox)):
+        raise ValueError("Normal Cut works on the flat walls of the sheet. Square to the sheet, this cut would reach a bend.")
+    if other:
+        out = out.fuse(shape.common(Part.makeCompound(other)))
+    return tidy(out) if optimize else out
 
 
 def offset_plane(ref_point, ref_normal, offset):
@@ -280,9 +289,15 @@ class SWNormalCut:
             raise ValueError("Normal Cut: needs a sheet metal part")
         shape = baked(base.Shape)
         cut = owner(obj)
-        if not obj.FacePoints or (cut is not None and getattr(cut, "Suppressed", False)):
-            obj.Shape = shape   # the Extruded Cut it squares is suppressed: nothing to square
+        if cut is not None:                             # an Extruded Cut's Normal cut option
+            from . import smextrude
+            obj.Shape = shape if getattr(cut, "Suppressed", False) else \
+                smextrude.squared(cut, shape, _thickness(obj), obj.OptimizeGeometry)
             return
+        if not obj.FacePoints:
+            obj.Shape = shape
+            return
+        _follow(obj)
         groups = {}
         for p, g in zip(obj.FacePoints, list(obj.FaceGroups) + [0] * len(obj.FacePoints)):
             groups.setdefault(g, []).append(p)
@@ -311,12 +326,44 @@ class SWNormalCut:
         if App.GuiUp:
             name, doc = obj.Name, obj.Document.Name
             QtCore.QTimer.singleShot(0, lambda: _hide_later(doc, name))     # once the part has opened
+        from . import pointrefs
+        pointrefs.restored(obj, _follow)
 
     def dumps(self):
         return None
 
     def loads(self, state):
         return None
+
+
+def _plane_link(obj, plane):
+    """Keeps the plane picked for the offset plane (None: a face, which is kept with the other faces)."""
+    if "PlaneFrom" not in obj.PropertiesList:
+        obj.addProperty("App::PropertyLinkGlobal", "PlaneFrom", GROUP, "The plane picked for the offset plane")
+        obj.setEditorMode("PlaneFrom", 2)
+    if obj.PlaneFrom is not plane:
+        obj.PlaneFrom = plane
+
+
+def _follow(obj):
+    """The picked faces and the offset plane follow an edit before the cut."""
+    from . import pointrefs, smedgegeom
+    base = obj.BaseFeature
+    pointrefs.follow(obj, base, "FacePoints", "face", None, "Faces")
+    if obj.PlaneNormal.Length < 1e-9:
+        return
+    plane = getattr(obj, "PlaneFrom", None)
+    if plane is None and obj.PlaneRef and "PlaneFrom" not in obj.PropertiesList:        # an older cut has the label only
+        plane = next((o for o in obj.Document.getObjectsByLabel(obj.PlaneRef)
+                      if o.TypeId in ("PartDesign::Plane", "App::Plane") and obj not in o.OutListRecursive), None)
+        _plane_link(obj, plane)
+    if plane is None:
+        pointrefs.follow(obj, base, "PlanePoint", "face", "PlaneNormal", "PlaneRef")
+        return
+    at = smedgegeom.to_body(obj, plane) * plane.Placement
+    n = at.Rotation.multVec(V(0, 0, 1))
+    pointrefs.put(obj, "PlanePoint", [at.Base], True)
+    pointrefs.put(obj, "PlaneNormal", [n if n.dot(obj.PlaneNormal) >= 0 else n * -1], True)
 
 
 def _thickness(obj):
@@ -411,14 +458,18 @@ def _hide_later(doc, name, tries=0):
         hide_row(obj)
 
 
-def make(body):
+def make(body, after=None):
+    """after: the feature it follows (the body's tip)."""
     doc = body.Document
-    base = body.Tip
+    base = after or body.Tip
     obj = doc.addObject("PartDesign::FeaturePython", "NormalCut")
     SWNormalCut(obj)
     if App.GuiUp:
         ViewProviderNormalCut(obj.ViewObject)
-    body.addObject(obj)
+    if base is body.Tip:
+        body.addObject(obj)
+    else:
+        body.insertObject(obj, base, True)
     obj.Label = naming.next_label(doc, "Normal Cut")
     if base is not None:
         try:
@@ -601,6 +652,8 @@ class Panel:
             QtCore.QTimer.singleShot(0, lambda: self._picked(doc, name, sub, at))
 
     def _picked(self, doc_name, name, sub, at):
+        from . import smedgegeom
+        at = smedgegeom.click(doc_name, name, sub, at)
         try:
             Gui.Selection.clearSelection()
         except Exception as _fw_err:
@@ -658,27 +711,31 @@ class Panel:
         else:
             self.pick_error = "Select a flat face or a straight edge for the cut direction."
             return
-        self.obj.Direction = d.normalize()
+        from . import smedgegeom
+        self.obj.Direction = smedgegeom.to_body(self.obj, picked).Rotation.multVec(d).normalize()
         self.obj.DirectionRef = sub
         self.set_active(self.faces)
 
     def _pick_plane(self, picked, sub, at):
+        from . import smedgegeom
         shape = picked.Shape
         if sub.startswith("Face") and _plane(shape.getElement(sub)):
             f = shape.getElement(sub)
-            point, n = inside_point(f), f.normalAt(0, 0)
+            move = smedgegeom.to_body(self.obj, picked)
+            point, n = move.multVec(inside_point(f)), move.Rotation.multVec(f.normalAt(0, 0))
             base = self.obj.BaseFeature.Shape
             if base.isInside(point - n * EPS * 2, 1e-7, True) and not base.isInside(point + n * EPS * 2, 1e-7, True):
                 n = n * -1          # a side of the sheet: the offset goes into it
             label = sub
         elif not sub and picked.TypeId in ("PartDesign::Plane", "App::Plane"):
-            pl = picked.getGlobalPlacement() if hasattr(picked, "getGlobalPlacement") else picked.Placement
+            pl = smedgegeom.to_body(self.obj, picked) * picked.Placement
             point, n = pl.Base, pl.Rotation.multVec(V(0, 0, 1))
             label = picked.Label
         else:
             self.pick_error = "Select a flat face or a plane for the offset plane."
             return
         self.obj.PlanePoint, self.obj.PlaneNormal, self.obj.PlaneRef = point, n, label
+        _plane_link(self.obj, None if sub else picked)
         self.set_active(self.faces)
 
     # ---------------------------------------------------------------- result

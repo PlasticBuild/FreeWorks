@@ -8,7 +8,7 @@ Before this, a view was ballooned at its pick with the settings of that moment: 
 did nothing to those balloons (it only acted on the next view picked), so the settings rows looked dead once a
 view was done.
 
-Off by default until the PC check passes: Preferences parameter "AutoBalloonLive" (Mod/FreeWorks/Drawings) = True.
+On by default. Switch: Preferences parameter "AutoBalloonLive" (Mod/FreeWorks/Drawings) = True.
 
 Only what this PM made is drawn again: balloons that were on the view before it opened stay as they are
 (SolidWorks' Auto Balloon on a ballooned view adds only what has none, and so does the redo here).
@@ -34,7 +34,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 

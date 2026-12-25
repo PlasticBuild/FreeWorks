@@ -18,6 +18,7 @@ import struct
 
 from .archive import read_classes
 from .container import find_stream
+from .face_names import close_names, read_names
 from .model import NameRecord, error as diagnostic
 
 __all__ = ["read_dressup_references"]
@@ -31,6 +32,7 @@ _CLASS = {
     "moDraft_c": "draft",
 }
 _LABEL = re.compile(r"^(Fillet|Chamfer|Shell|Draft)\d+$")
+_DIMENSION = re.compile(r"D\d+")
 _GAPS = (0, 2, 4, 6, 8, 10, 12)
 _MAX_REFERENCES = 64
 _SURFACE_ID = b"\xff\xff\x01\x00\x10\x00moSurfaceIdRep_c"
@@ -314,6 +316,44 @@ def _edge_vector(payload: bytes, marker: int) -> dict | None:
     return {"offset": marker, "paths": [components], "terminal_source": source}
 
 
+def _named(payload: bytes, marker: int, reference: dict | None) -> dict | None:
+    """The reference with the full names of its faces (face_names.py) under "names" when they can be read; from them
+    alone when its framing is not one that _edge_vector knows."""
+    count = _u32(payload, marker - 12)
+    if (count is None or not 1 <= count <= _MAX_REFERENCES or payload[marker - 7:marker - 4] != b"\x02\x00\x00"
+            or payload[marker + 16:marker + 18] != b"\x00\x00"):
+        return reference
+    names = read_names(payload, marker, count)
+    if names is None:
+        return reference
+    if reference is None:
+        paths = [[{"instance": kind, "signature": "", "source": source, "identity": stamp, "local_id": None}
+                  for kind, (source, stamp) in zip(name["classes"], name["hops"])] for name in names]
+        for path, name in zip(paths, names):
+            path[-1]["local_id"] = name["numbers"][0]
+        reference = {"offset": marker, "paths": paths, "terminal_source": None}
+    return {**reference, "names": names}
+
+
+def _rounded_edges(payload: bytes, start: int, end: int, fillet: int) -> list[dict]:
+    """The edges of a Fillet from the list behind its size, for one whose picks can't be read: older files keep the faces
+    of a pick as numbers of earlier objects, and a picked face doesn't name its edges at all. The list has a
+    reference to each round face the Fillet made, and behind it one to the edge that was there. [] unless every round face
+    has its edge."""
+    found, at = {}, payload.find(_MARKER, start, end)
+    while at >= 0:
+        after = payload.find(_MARKER, at + 1, end)
+        if payload[at - 7:at - 4] == b"\x03\x00\x00":
+            face = read_names(payload, at, 1)
+            if face and len(face[0]["hops"]) == 1 and face[0]["hops"][0][0] == fillet:
+                edge = _named(payload, after, None) if after >= 0 else None
+                if edge is None or face[0]["numbers"][0] in found:
+                    return []
+                found[face[0]["numbers"][0]] = edge
+        at = after
+    return [found[number] for number in sorted(found)]
+
+
 def _resolved_features(streams: dict[str, bytes]) -> tuple[str, bytes] | None:
     manifest = find_stream(streams, "Features") or b""
     active = re.search(rb"\bswConfigurationId=[\"'](\d+)[\"']", manifest[:65536])
@@ -415,7 +455,7 @@ def _chamfer_end_cap(payload, marker, end, consumer, owners, classes):
 
 def read_dressup_references(
     streams: dict[str, bytes], names: list[NameRecord], errors: list[dict], *,
-    resolved: tuple[str, bytes] | None = None,
+    resolved: tuple[str, bytes] | None = None, kinds: dict[str, str] | None = None,
 ) -> dict[int, dict[str, object]]:
     """Decode native dress-up reference vectors by consuming feature offset.
 
@@ -424,6 +464,10 @@ def read_dressup_references(
     unique producer offsets, and its generated-result owner offset when proven.
     Geometry fields are withheld while the persistent edge/face join is unknown.
     Malformed and ambiguous candidates stay absent and append diagnostics.
+    ``kinds``: the kind of each feature in the feature history by its name. The
+    stream itself only gives the class of the first Fillet and Chamfer; the others
+    are known by their English standard names, so not one that was renamed or that
+    comes from a SOLIDWORKS in another language (Zaokr\u0105glenie3).
     """
 
     if resolved is None:
@@ -437,7 +481,7 @@ def read_dressup_references(
     ordered = sorted(names, key=lambda name: name.offset)
     result: dict[int, dict[str, object]] = {}
     for index, name in enumerate(ordered):
-        kind = _kind(name, declared)
+        kind = _kind(name, declared) or (kinds or {}).get(name.value if name.object_id is not None else None)
         if kind is None:
             continue
         end = ordered[index + 1].offset if index + 1 < len(ordered) else len(payload)
@@ -458,7 +502,7 @@ def read_dressup_references(
                     end_caps.append(end_cap)
                     cursor = marker + len(_MARKER)
                     continue
-            reference = _edge_vector(payload, marker)
+            reference = _named(payload, marker, _edge_vector(payload, marker))
             if reference is None:
                 if payload[marker - 7:marker - 4] == b"\x02\x00\x00":
                     rejected += 1
@@ -467,6 +511,14 @@ def read_dressup_references(
                 reference["producer_offsets"] = _producer_offsets(reference, owners, name)
                 references.append(reference)
             cursor = marker + 1
+        if kind == "fillet" and (rejected or not references) and name.object_id is not None:
+            behind = next((other.offset for other in ordered[index + 1:] if not _DIMENSION.fullmatch(other.value)), len(payload))
+            rounded = _rounded_edges(payload, end, behind, name.object_id)
+            if rounded:
+                references, rejected = rounded, 0
+                for reference in references:
+                    reference["owner_offset"] = _owner_offset(reference, owners, name)
+                    reference["producer_offsets"] = _producer_offsets(reference, owners, name)
         value: dict[str, object] = {"kind": kind, "references": references}
         if len(end_caps) == 1 and not references and not rejected:
             value["end_cap_owner"] = end_caps[0]
@@ -492,4 +544,6 @@ def read_dressup_references(
                 stream_name,
                 f"{name.value}: no native edge reference vectors decoded; no samples emitted",
             ))
+    close_names([reference["names"] for value in result.values() for reference in value["references"]
+                 if "names" in reference])
     return result

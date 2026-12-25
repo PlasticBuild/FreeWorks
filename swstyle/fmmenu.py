@@ -658,21 +658,16 @@ class PropertiesDialog(QtWidgets.QDialog):
                 obj.Label2 = self.description.text()
             if self.scope is not None and self.scope.currentIndex() > 0 and self.suppressed is not None:
                 # All / Specify: set every chosen configuration, even when this one already matches
-                from . import configs as _cfgs
+                from . import editextras
                 if self.scope.currentIndex() == 1:
                     where = "all"
                 else:
                     where = [self.configs.item(i).text() for i in range(self.configs.count())
                              if self.configs.item(i).checkState() == Qt.Checked]
                 if where:
-                    _cfgs.set_suppressed(obj, self.suppressed.isChecked(), where)
+                    editextras.suppress_in([obj], self.suppressed.isChecked(), where)      # children go along
             elif self.suppressed is not None and bool(obj.Suppressed) != self.suppressed.isChecked():
-                from . import suppress
-                if suppress.configured(obj):
-                    suppress.set_one(obj, self.suppressed.isChecked())     # This configuration
-                else:
-                    obj.Suppressed = self.suppressed.isChecked()
-                    doc.recompute()
+                set_suppressed(obj, self.suppressed.isChecked())     # This configuration, children too
         finally:
             doc.commitTransaction()
 
@@ -1162,9 +1157,19 @@ def set_suppressed(obj, on):
     if bool(obj.Suppressed) != bool(on) and fmtree.history_row() is obj:
         Gui.Selection.clearSelection()
     clear_row = bool(obj.Suppressed) != bool(on) and Gui.Selection.getSelection() == [obj]
+    from . import suppress
+    if suppress._suppressible(obj):
+        # SOLIDWORKS takes the children along (a pattern of this feature), and brings back the parents it needs
+        (suppress.suppress if on else suppress.unsuppress)([obj])
+        if clear_row and Gui.Selection.getSelection() == [obj]:
+            Gui.Selection.clearSelection()
+        return True
+    from . import asmfpattern
     obj.Document.openTransaction("Suppress" if on else "Unsuppress")
     try:
-        obj.Suppressed = on
+        for o in asmfpattern.family(obj, on):       # an assembly hole and its patterns
+            if bool(o.Suppressed) != bool(on):
+                o.Suppressed = on
     except BaseException:
         try:
             obj.Document.abortTransaction()
@@ -1222,7 +1227,8 @@ def top_level_transparency(doc):
 def edit_sketch(sketch):
     """Open the sketch for editing (SolidWorks' Edit Sketch)."""
     try:
-        Gui.getDocument(sketch.Document.Name).setEdit(sketch.Name)
+        from . import contextbar
+        contextbar.edit_in_place(sketch)
         return True
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Edit Sketch: %s\n" % error)
@@ -2526,12 +2532,15 @@ def edit_sketch_plane_entry(sketch):
 
 
 def sketch_owner(sketch):
-    """The solid feature that uses this sketch (the row it sits under in the tree), else None."""
+    """The solid feature that uses this sketch (the row it sits under in the tree), else None. An assembly's cut too."""
+    from . import asmfeature, contextbar
     for obj in getattr(sketch, "InList", ()):
         prof = getattr(obj, "Profile", None)
         prof = prof[0] if isinstance(prof, tuple) else prof
-        if prof is sketch and obj.isDerivedFrom("PartDesign::Feature"):
+        if prof is sketch and (obj.isDerivedFrom("PartDesign::Feature") or asmfeature.is_feature(obj)):
             return obj
+        if obj.TypeId == "PartDesign::FeaturePython" and contextbar.sketch_of(obj) is sketch:
+            return obj              # a sheet metal feature
     return None
 
 

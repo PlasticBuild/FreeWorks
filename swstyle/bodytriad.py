@@ -20,6 +20,7 @@ def _fw_log(site, err):
         return
 
 
+from . import viewpixel
 import math
 
 import FreeCAD as App
@@ -115,15 +116,9 @@ class BodyTriad(QtCore.QObject):
     def base(self):
         """The bodies' centre where they are now (their picked centres + Delta)."""
         obj = self.obj()
-        if obj is None:
+        if obj is None or self._idle(obj):
             return None
-        pts = []
-        for text in getattr(obj, "Bodies", []) or []:
-            try:
-                parts = str(text).split(":")
-                pts.append(App.Vector(float(parts[-3]), float(parts[-2]), float(parts[-1])))
-            except Exception:
-                continue
+        pts = self.panel.centres()
         if not pts:
             return None
         c = App.Vector()
@@ -136,9 +131,18 @@ class BodyTriad(QtCore.QObject):
             pass
         return c
 
+    def _idle(self, obj):
+        """Mates, a picked edge or two vertices place the bodies: the arms and rings would do nothing."""
+        from . import bodyrefs
+        try:
+            return bodyrefs.on("MoveBodyFollows") and (obj.UseConstraints or obj.TranslateMode != "Delta XYZ"
+                                                       or obj.RotateMode == "About edge")
+        except Exception:
+            return False
+
     def _mm_per_px(self, view, base):
         try:
-            s = view.getPointOnScreen(base)
+            s = viewpixel.on_screen(view, base)
             a = view.getPoint(int(s[0]), int(s[1]))
             b = view.getPoint(int(s[0]) + 100, int(s[1]))
             return max((b - a).Length / 100.0, 1e-9)
@@ -259,7 +263,7 @@ class BodyTriad(QtCore.QObject):
         for i, axis in enumerate(AXES):
             for kind, pts in (("arm", [base + axis * (ARM_PX * mm * k / 8.0) for k in range(2, 9)]),
                               ("ring", self._ring_points(base, i, RING_PX * mm))):
-                scr = [view.getPointOnScreen(p) for p in pts]
+                scr = [viewpixel.on_screen(view, p) for p in pts]
                 for a, b in zip(scr, scr[1:]):
                     d = _seg_dist(pos, a, b)
                     if d <= HIT_PX and (best is None or d < best[0]):
@@ -271,7 +275,7 @@ class BodyTriad(QtCore.QObject):
         return _ray_param(view, pos, base, direction)
 
     def _screen_angle(self, view, pos, base, axis):
-        c = view.getPointOnScreen(base)
+        c = viewpixel.on_screen(view, base)
         ang = math.degrees(math.atan2(pos[1] - c[1], pos[0] - c[0]))
         # the ring turns the other way on screen when its axis points away from the viewer
         towards = App.Vector(*view.getViewDirection()).dot(axis) < 0

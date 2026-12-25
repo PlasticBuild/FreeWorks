@@ -30,7 +30,7 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore
 
-from . import splineedit as E
+from . import overpart, splineedit as E
 
 PROPERTY = "FreeWorksSplineShow"
 COMB, INFLECTION, MINRADIUS = "comb", "inflection", "minradius"
@@ -308,7 +308,7 @@ class Overlay(QtCore.QObject):
                     root.addChild(self._text(coin, g, m[0], "R %s" % _fmt(m[1])))
                 row["minradius"] = m
             drawn[geo] = row
-        view.getSceneGraph().addChild(root)
+        overpart.add(view, root)
         self.root, self.view, self.drawn = root, view, drawn
 
     @staticmethod

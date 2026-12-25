@@ -45,6 +45,13 @@ def _closing():
         return False
 
 
+def rebuilding():
+    """True while FreeCAD rebuilds a document: see safetimer.rebuilding(). For a repeating timer that works on shapes:
+    skip this turn (single shots wait by themselves)."""
+    from . import safetimer
+    return safetimer.rebuilding()
+
+
 def busy(doc=None):
     """Why a rebuild now is unsafe, or "" when it is calm. doc: the document about to change (optional)."""
     if _closing():

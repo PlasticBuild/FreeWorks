@@ -23,6 +23,7 @@ import FreeCADGui as Gui
 import Part
 from PySide import QtCore, QtWidgets
 
+from . import ownframe
 from . import pickguard
 from . import parttools
 
@@ -30,11 +31,12 @@ ACTIVE = "QListWidget { border: 2px solid #3399ff; }"
 IDLE = ""
 
 
-def _normal(obj, sub):
+def _normal(obj, sub, surface=None):
+    """The way a direction reference faces, in the radiate surface's own coordinates (None: not flat)."""
     if obj.isDerivedFrom("App::Plane") or obj.TypeId in ("PartDesign::Plane",):
-        return obj.Placement.Rotation.multVec(App.Vector(0, 0, 1))
+        return ownframe.placement(obj, surface).Rotation.multVec(App.Vector(0, 0, 1))
     if sub.startswith("Face"):
-        f = obj.Shape.getElement(sub)
+        f = ownframe.shape(obj, surface).getElement(sub)
         if isinstance(f.Surface, Part.Plane):
             return f.normalAt(0, 0)
     return None
@@ -69,14 +71,49 @@ def tangent_chain(obj, subs):
     return ["Edge%d" % (i + 1) for i in sorted(done)]
 
 
+class View:
+    """Radiate Surface's row: Edit Feature opens its page."""
+
+    def __init__(self, vobj):
+        vobj.Proxy = self
+
+    def attach(self, vobj):
+        self.Object = vobj.Object
+
+    def getIcon(self):
+        return ":/icons/Part_Offset2D.svg"
+
+    def setEdit(self, vobj, mode=0):
+        if mode != 0:
+            return None
+        obj = vobj.Object
+        Gui.Selection.clearSelection()
+        obj.Document.openTransaction("Edit " + obj.Label)
+        try:
+            Gui.Control.showDialog(RadiatePanel(obj, False))
+        except BaseException:
+            obj.Document.abortTransaction()
+            raise
+        return True
+
+    def unsetEdit(self, vobj, mode=0):
+        return True
+
+    def doubleClicked(self, vobj):
+        Gui.ActiveDocument.setEdit(vobj.Object.Name, 0)
+        return True
+
+    def dumps(self):
+        return None
+
+    def loads(self, state):
+        return None
+
+
 class RadiatePanel:
     def __init__(self, obj, new):
         self.obj, self.new = obj, new
-        if "Reference" not in obj.PropertiesList:
-            obj.addProperty("App::PropertyLinkSubList", "Reference", "Radiate Surface",
-                            "Radiate direction reference: the plane the surface runs parallel to")
-        if "Propagate" not in obj.PropertiesList:
-            obj.addProperty("App::PropertyBool", "Propagate", "Radiate Surface", "Propagate to tangent faces")
+        obj.Proxy.setup(obj)
         self.picked = [(o, list(s)) for o, s in obj.Edges]
         w = QtWidgets.QWidget()
         w.setWindowTitle("Radiate Parameters")
@@ -87,12 +124,21 @@ class RadiatePanel:
         self.ref = QtWidgets.QListWidget()
         self.ref.setObjectName("SWRadiateReference")
         self.ref.setMaximumHeight(26)
-        lay.addWidget(self.ref)
-        self.reverse = QtWidgets.QCheckBox("Reverse direction")
+        self.reverse = QtWidgets.QToolButton()
         self.reverse.setObjectName("SWRadiateReverse")
+        self.reverse.setToolTip("Flip Radiate Direction")
+        self.reverse.setCheckable(True)
+        try:
+            from . import pmvalues
+            self.reverse.setIcon(pmvalues.reverse_icon())
+        except Exception as _fw_err:
+            _fw_log("radiatepm.py:icon", _fw_err)
         self.reverse.setChecked(bool(obj.Flip))
         self.reverse.toggled.connect(self._changed)
-        lay.addWidget(self.reverse)
+        top = QtWidgets.QHBoxLayout()
+        top.addWidget(self.reverse)
+        top.addWidget(self.ref, 1)
+        lay.addLayout(top)
         lay.addWidget(QtWidgets.QLabel("Edges to radiate:"))
         self.edges = QtWidgets.QListWidget()
         self.edges.setObjectName("SWRadiateEdges")
@@ -220,20 +266,19 @@ class RadiatePanel:
             sub = parts[-1]
         from . import safe_later as _sl; _sl.later(0, lambda: (self.pick(obj, sub), Gui.Selection.clearSelection()), self, "note")
 
+    def _values(self):
+        o = self.obj
+        return o.Flip, o.Propagate, o.Distance.Value, [(src.Name, list(subs)) for src, subs in o.Edges]
+
     def _changed(self, *args):
         o = self.obj
+        before = self._values()
         o.Flip = self.reverse.isChecked()
         o.Propagate = self.propagate.isChecked()
         o.Distance = self.distance.value()
-        if o.Reference:
-            src, subs = o.Reference[0]
-            n = _normal(src, subs[0] if subs else "")
-            if n is not None:
-                o.Normal = n
-        edges = []
-        for src, subs in self.picked:
-            edges.append((src, tangent_chain(src, subs) if o.Propagate else list(subs)))
-        o.Edges = edges
+        o.Edges = [(src, list(subs)) for src, subs in self.picked]      # Propagate is worked out at each rebuild
+        if not o.RimsOut and self._values() != before:      # from an older version: it keeps its shape until now
+            o.RimsOut = True
         o.Document.recompute()
         bad = "Invalid" in o.State
         self.note.setText(o.getStatusString() if bad else "")
@@ -249,11 +294,18 @@ class RadiatePanel:
         except Exception as _fw_err:
             _fw_log("radiatepm.py:217", _fw_err)
         Gui.Control.closeDialog()
+        try:
+            if Gui.ActiveDocument.getInEdit() is not None:
+                Gui.ActiveDocument.resetEdit()
+        except Exception as _fw_err:
+            _fw_log("radiatepm.py:edit", _fw_err)
 
     def accept(self):
         self._changed()
+        if "Invalid" in self.obj.State:
+            return False
         if self.obj.Shape.isNull():
-            self.note.setText("Pick the edges to radiate.")
+            self.note.setText("Select the edges to radiate.")
             return False
         self.obj.Document.commitTransaction()
         self._close()
@@ -261,6 +313,8 @@ class RadiatePanel:
 
     def reject(self):
         doc, name = self.obj.Document, self.obj.Name
+        if not self.new:
+            doc.abortTransaction()      # before the page closes: closing it ends the step and leaves an empty one in Undo
         self._close()
         doc.abortTransaction()
         if self.new and doc.getObject(name) is not None:
@@ -280,7 +334,7 @@ def radiate_surface(distance=10.0):
         obj = doc.addObject("Part::FeaturePython", "RadiateSurface")
         parttools.RadiateSurface(obj)
         if App.GuiUp:
-            obj.ViewObject.Proxy = 0
+            View(obj.ViewObject)
         obj.Label = "Radiate Surface"
         obj.Distance = distance
         panel = RadiatePanel(obj, True)
@@ -295,7 +349,7 @@ def radiate_surface(distance=10.0):
                     panel.active = "ref"
                     panel.pick(s.Object, sub)
         if not obj.Reference and obj.Edges:
-            obj.Normal = parttools._plane_normal([(s.Object, list(s.SubElementNames)) for s in sel])
+            obj.Normal = parttools._plane_normal([(s.Object, list(s.SubElementNames)) for s in sel], obj)
             doc.recompute()
         panel.active = "ref" if not obj.Reference and not obj.Edges else "edges"
         panel._fill()

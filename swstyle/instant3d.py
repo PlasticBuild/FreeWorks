@@ -34,7 +34,9 @@ def _fw_log(site, err):
     except Exception:
         return
 
+from . import viewpixel
 import math
+import time
 import weakref
 
 import FreeCAD as App
@@ -98,7 +100,7 @@ def _beside(face, gpl, out, base, length):
     foot = base - (u + v) * (BESIDE * length / 1.4142)
     try:
         local = gpl.inverse().multVec(foot)
-        if not face.isInside(local, 1e-5, True):
+        if not _pick_inside(face, local):
             return None
     except Exception as err:
         _fw_log("instant3d.beside", err)
@@ -210,6 +212,23 @@ def nice_step(raw):
     return float(10 ** (e + 1))
 
 
+def _say(text):
+    try:
+        Gui.getMainWindow().statusBar().showMessage(text, 6000)
+    except Exception as _fw_err:
+        _fw_log("instant3d.py:status", _fw_err)
+
+
+def unit_mm(doc=None):
+    """One of the part's length units in mm: a ruler's marks are round numbers in it."""
+    try:
+        from . import dimensionpm
+        return float(dimensionpm.unit_of({}, doc or App.ActiveDocument)[1]) or 1.0
+    except Exception as _fw_err:
+        _fw_log("instant3d.py:unit", _fw_err)
+        return 1.0
+
+
 def enabled():
     return paths.params().GetBool(PARAM, True)
 
@@ -227,6 +246,36 @@ def _plane_of(face):
         return None
 
 
+_PICK = {}          # what was measured on the face picked last
+
+
+def _on_pick(face, what, measure):
+    """measure() of the picked face, kept until another face is picked. The arrow's place is looked at seven times a second as
+    long as a face is selected, once for every feature: a big face with hundreds of holes takes 0.05 s each time."""
+    if not (_PICK and _PICK["face"].isEqual(face)):
+        _PICK.clear()
+        _PICK["face"] = face
+    if what not in _PICK:
+        if len(_PICK) > 64:             # one entry for every place on the face the arrow was tried at
+            _PICK.clear()
+            _PICK["face"] = face
+        _PICK[what] = measure()
+    return _PICK[what]
+
+
+def _pick_plane(face):
+    plane = _on_pick(face, "plane", lambda: _plane_of(face))
+    return plane and (App.Vector(plane[0]), App.Vector(plane[1]))
+
+
+def _pick_centre(face):
+    return App.Vector(_on_pick(face, "centre", lambda: _centre(face)))
+
+
+def _pick_inside(face, point):
+    return _on_pick(face, tuple(point), lambda: face.isInside(point, 1e-5, True))
+
+
 def _same_plane(face, plane, tol=1e-5):
     p = _plane_of(face)
     if p is None:
@@ -234,6 +283,13 @@ def _same_plane(face, plane, tol=1e-5):
     c, n = p
     pc, pn = plane
     return abs(abs(n.dot(pn)) - 1) < 1e-7 and abs((c - pc).dot(pn)) < tol
+
+
+def _in_tool(feature, plane):
+    """A plane of the body in the coordinates of the feature's AddSubShape, the feature's own: they are the body's only
+    while the part's first sketch is on the Top Plane."""
+    at = feature.Placement.inverse()
+    return at.multVec(plane[0]), at.Rotation.multVec(plane[1])
 
 
 def _sketch_plane(feature):
@@ -266,16 +322,17 @@ def depth_handle(feature, face):
     sub = getattr(feature, "AddSubShape", None)
     if plane is None or sub is None or sub.isNull():
         return None
+    from . import bossthrough
     origin, normal = plane
-    fp = _plane_of(face)
+    fp = _pick_plane(face)
     if fp is None or abs(abs(fp[1].dot(normal)) - 1) > 1e-7:
         return None
-    sides = _sides(feature)
+    sides, picked = _sides(feature), _in_tool(feature, fp)
     # the caps of the added/removed prism parallel to the sketch, and which one the face sits on
     for cap in sub.Faces:
-        if not _same_plane(cap, (fp[0], fp[1])):
+        if not _same_plane(cap, picked):
             continue
-        dist = (App.Vector(cap.CenterOfMass) - origin).dot(normal)
+        dist = (feature.Placement.multVec(cap.CenterOfMass) - origin).dot(normal)
         if abs(dist) < 1e-6:
             return None          # the face on the sketch plane does not move
         out = normal * (1 if dist > 0 else -1)
@@ -287,8 +344,10 @@ def depth_handle(feature, face):
             if str(feature.Type).lstrip("?") == "TwoLengths":
                 return ("Length" if first else "Length2"), out, 1.0
             kind = feature.Type if first else getattr(feature, "Type2", "Length")
+            if bossthrough.has(feature, 1 if first else 2):
+                return None         # Through All: the part says how far
             return (("Length" if first else "Length2"), out, 1.0) if kind == "Length" else None
-        return ("Length", out, 1.0) if feature.Type == "Length" else None
+        return ("Length", out, 1.0) if feature.Type == "Length" and not bossthrough.has(feature) else None
     return None
 
 
@@ -329,7 +388,8 @@ class _SketchDatum:
     def Value(self, value):
         v = float(getattr(value, "Value", value))
         if abs(float(self.sketch.Constraints[self.index].Value) - v) > 1e-12:
-            self.sketch.setDatum(self.index, App.Units.Quantity(v, App.Units.Length))
+            from .fwsketch import modifybox
+            modifybox.set_value(self.sketch, self.index, App.Units.Quantity(v, App.Units.Length))
 
 
 def side_handle(feature, face):
@@ -337,11 +397,14 @@ def side_handle(feature, face):
     it, as (_SketchDatum, direction the face moves for a bigger value, factor) or None."""
     plane = _sketch_plane(feature)
     sub = getattr(feature, "AddSubShape", None)
-    fp = _plane_of(face)
+    fp = _pick_plane(face)
     if plane is None or fp is None or sub is None or sub.isNull():
         return None
     origin, normal = plane
-    if abs(fp[1].dot(normal)) > 1e-7 or not any(_same_plane(f, fp) for f in sub.Faces):
+    if abs(fp[1].dot(normal)) > 1e-7:
+        return None
+    picked = _in_tool(feature, fp)
+    if not any(_same_plane(f, picked) for f in sub.Faces):
         return None
     sketch = feature.Profile[0] if isinstance(feature.Profile, tuple) else feature.Profile
     if sketch is None or sketch.TypeId != "Sketcher::SketchObject":
@@ -492,6 +555,8 @@ class _PlaneOffset:
         off = App.Placement(self.plane.AttachmentOffset)
         off.Base = App.Vector(off.Base.x, off.Base.y, self.sign * v)
         self.plane.AttachmentOffset = off
+        if "SWPlaneD1" in self.plane.PropertiesList:
+            self.plane.SWPlaneD1 = v        # the plane is rebuilt from its dimension
         try:
             data = json.loads(self.plane.Constraints)
             data["refs"][0]["value"] = v        # Edit Feature opens with the dragged distance
@@ -820,6 +885,12 @@ def _body_of(obj):
     return None
 
 
+def _same_body(obj, feature):
+    """obj is feature's body, or another feature of it."""
+    body = _body_of(feature)
+    return body is not None and (obj is body or _body_of(obj) is body)
+
+
 def _ray_param(view, pos, base, direction):
     """Where the view ray under the pointer passes closest to the line base + t*direction: t."""
     q = view.getPoint(int(pos[0]), int(pos[1]))
@@ -969,6 +1040,7 @@ class _Instant3D:
         self.view = None
         self.widget = None         # viewport watched for the mouse
         self.swallow = False       # Escape ended the drag with the button still down
+        self.refused = False       # the press was on the arrow of a size an equation sets
         self.filter = None
         self.target = None         # (feature, prop, world base, world dir, factor, body placement)
         self.key = None
@@ -1033,14 +1105,14 @@ class _Instant3D:
 
     def _depth_anchor(self, face, placement, axis):
         """Keep a viewport pick on the cap as its depth changes."""
-        centre = _centre(face)
+        centre = _pick_centre(face)
         point = self._pick_point
         if point is not None and point.Length > 1e-9:
             try:
                 local = placement.inverse().multVec(point)
                 local += axis * axis.dot(centre - local)
                 # A later cut can leave the old point in empty space.
-                if face.isInside(local, 1e-5, True):
+                if _pick_inside(face, local):
                     return placement.multVec(local)
             except Exception as err:
                 _fw_log("instant3d.depth_anchor", err)
@@ -1134,7 +1206,7 @@ class _Instant3D:
                         self.pick_triad = (base, moved[1], moved[2])
                         base = moved[0]
             else:
-                base = gpl.multVec(_centre(face))
+                base = gpl.multVec(_pick_centre(face))
             value = getattr(feat, prop).Value
         direction = gpl.Rotation.multVec(out)
         length = self._arrow_mm(view, base)
@@ -1161,7 +1233,7 @@ class _Instant3D:
     def _arrow_mm(self, view, base):
         """mm that make ARROW_PX on screen at the face."""
         try:
-            s = view.getPointOnScreen(base)
+            s = viewpixel.on_screen(view, base)
             a = view.getPoint(int(s[0]), int(s[1]))
             b = view.getPoint(int(s[0]) + 100, int(s[1]))
             return max((b - a).Length / 100.0 * ARROW_PX, 1e-6)
@@ -1272,7 +1344,7 @@ class _Instant3D:
         offset = self.drag["shift"] if self.drag else 0.0
         b = base + direction * offset
         t = b + direction * self.length
-        return self.view.getPointOnScreen(b), self.view.getPointOnScreen(t)
+        return viewpixel.on_screen(self.view, b), viewpixel.on_screen(self.view, t)
 
     def over_arrow(self, pos):
         if self.target is None or self.view is None:
@@ -1342,7 +1414,7 @@ class _Instant3D:
             return False
         if t == QE.MouseButtonPress and event.button() == QtCore.Qt.LeftButton:
             if self.swallow:
-                self.swallow = False
+                self.swallow = self.refused = False
                 self._show_value_clear()
             pos = self.coin_pos(event)
             if self.drag is None and self.over_arrow(pos):
@@ -1352,13 +1424,22 @@ class _Instant3D:
             if self.drag is not None:
                 self.move(pos)
                 return True
+            if self.refused:
+                if event.buttons() & QtCore.Qt.LeftButton:
+                    from . import equations
+                    _say(equations.HELD)
+                    return True
+                self.refused = self.swallow = False
             self._set_hover(self.over_arrow(pos))
         elif t == QE.MouseButtonRelease and event.button() == QtCore.Qt.LeftButton and self.drag is not None:
             self.release()
             return True
         elif t == QE.MouseButtonRelease and event.button() == QtCore.Qt.LeftButton and self.swallow:
             # the button coming up after Escape: FreeCAD never saw the press, so not this either
-            self.swallow = False
+            if self.refused:
+                from . import equations
+                _say(equations.HELD)
+            self.swallow = self.refused = False
             self._show_value_clear()
             return True
         elif t == QE.MouseButtonDblClick and self.drag is not None:
@@ -1372,11 +1453,32 @@ class _Instant3D:
         if t0 is None:
             return False
         doc = feat.Document
+        boss = (self.sketch is None and prop == "Length" and getattr(feat, "TypeId", None) == "PartDesign::Pad"
+                and feat.BaseFeature is not None and _sides(feat) == "one")
+        if boss and (doc.HasPendingTransaction or self._drag_id(doc) or App.getActiveTransaction() is not None):
+            App.Console.PrintWarning("Finish the current edit before dragging this boss.\n")
+            return False
         doc.openTransaction("Instant3D" if self.sketch is None else "Instant3D Extrude")
         try:
             v0 = getattr(feat, prop).Value if self.sketch is None else 0.0
             self.drag = {"t0": t0, "v0": v0, "doc": doc, "shift": 0.0, "value": None,
                          "snapped": False, "made": None, "mid": False}
+            if self.sketch is None:
+                self.drag["body_shape"] = self._body_shape(feat)
+            if boss:
+                self.drag["boss"] = self._drag_id(doc)
+                if not self.drag["boss"] or doc.HasPendingTransaction:
+                    return self._lost_boss_drag()
+            if self.sketch is None:
+                from . import equations
+                self.drag["linked"] = bool(equations.linked_name(feat, prop))
+                self.drag["back"] = equations.let_go(feat, prop)
+                if self.drag["back"] is None:
+                    doc.abortTransaction()
+                    self.drag = None
+                    self.swallow = self.refused = True      # the rest of this press is ours too
+                    _say(equations.HELD)
+                    return True
             if prop == "Depth" and feat.TypeId == "PartDesign::Hole":
                 # FreeCAD clips ThreadDepth immediately on a short preview.
                 # Keep the initial usable length even if the mouse doubles back.
@@ -1413,11 +1515,12 @@ class _Instant3D:
             t = _ray_param(self.view, pos, r["zero"], direction)
             if t is not None:
                 self.drag["snapped"] = True
-                return max(r["tick"], round(t * factor / r["tick"]) * r["tick"])
+                value = round(t * factor / r["tick"]) * r["tick"]
+                return value if self.drag.get("boss") else max(r["tick"], value)
         g = self._geometry_snap(pos)
         if g is not None:
             self.drag["snapped"] = "geometry"
-            if self.sketch is None:
+            if self.sketch is None and not self.drag.get("boss"):
                 g = max(MIN_DEPTH, g)
                 if prop == "Angle":
                     g = min(g, 360.0)
@@ -1427,7 +1530,7 @@ class _Instant3D:
         if t is None:
             return None
         v = self.drag["v0"] + (t - self.drag["t0"]) * factor
-        if self.sketch is not None:
+        if self.sketch is not None or self.drag.get("boss"):
             return round(v / STEP) * STEP     # either way off the sketch
         v = max(MIN_DEPTH, round(v / STEP) * STEP)
         if prop == "Angle":
@@ -1477,6 +1580,14 @@ class _Instant3D:
         elif not comp.startswith("Edge"):
             return None
         v = self.drag["v0"] + (point - base).dot(direction) * factor
+        # The boss's own support plane would trap the handle at zero on the way into the solid.
+        if (self.drag.get("boss") and abs(v) < MIN_DEPTH and obj is not None
+                and obj in (feat, feat.BaseFeature, _body_of(feat), self.drag.get("made"))):
+            return None
+        # A cut or a boss of a feature has no depth of zero: over the face it starts at, the depth follows the
+        # pointer (it jumped to 0.01).
+        if self.sketch is None and not self.drag.get("boss") and v < MIN_DEPTH:
+            return None
         now = self.drag.get("value")
         if now is None:
             now = self.drag["v0"]
@@ -1485,14 +1596,54 @@ class _Instant3D:
                     and obj is not None and feat is not None and obj is not feat and obj is not _body_of(feat)):
                 return v                     # still on the face it snapped to (a repeat move there)
             return None                      # the moving face itself
-        own = obj is not None and feat is not None and (obj is feat or obj is _body_of(feat))
-        if own and abs(v - self.drag["v0"]) < 1e-6:
-            # the moving face where the drag began (the view has not caught up, or the pointer passes back
-            # over it): no snap, or the depth jumped back to where it was (features-442: a drag up over the
-            # top face of a Pad in an isometric view stayed at its old depth)
+        # A face of the part belongs to its newest feature here, not to the one being dragged.
+        if obj is not None and feat is not None and (obj is feat or _same_body(obj, feat)) \
+                and not self._own_level(v, comp):
             return None
         self.drag["snap_to"] = (info.get("Object"), comp)
         return v
+
+    def _own_level(self, v, comp):
+        """A snap to the dragged feature's own part, at value v: only to a flat face, corner or edge that was
+        at that height when the drag began and is still there. The face being dragged is not (the depth
+        jumped back to it, and stayed: the view shows it where the last rebuild left it), nor is what moves
+        with it (each rebuild would send the depth further on)."""
+        d = self.drag
+        try:
+            built = getattr(self.target[0], self.target[1]).Value
+        except Exception:
+            return False                        # a new boss, or a page's field: no part of its own yet
+        if abs(built - d["v0"]) < 1e-9 or abs(v - d["v0"]) < 1e-6:
+            return False                        # nothing moved yet: which faces go along can't be told
+        if d.get("levels") is None:
+            d["levels"] = self._levels(d.get("body_shape"))
+        near = 1e-3 if comp.startswith("Edge") else 1e-5      # an edge gives the picked point, in single precision
+        return any(abs(v - level) < near for level in d["levels"])
+
+    def _levels(self, start):
+        """The values at which the dragged face would meet a flat face or a corner of the part."""
+        if start is None:
+            return ()
+        shape, frame = start
+        _feat, _prop, base, direction, factor = self.target
+        local, back = App.Vector(direction), frame.inverse()
+        local = back.Rotation.multVec(local)
+        base = back.multVec(base)
+        points = [q.Point for q in shape.Vertexes]
+        for face in shape.Faces:
+            plane = _plane_of(face)
+            if plane is not None and abs(abs(plane[1].dot(local)) - 1) < 1e-6:
+                points.append(plane[0])
+        return {round(self.drag["v0"] + (q - base).dot(local) * factor, 7) for q in points}
+
+    @staticmethod
+    def _body_shape(feat):
+        """(shape, its place) of the part the dragged feature belongs to, as it is when the drag begins."""
+        body = _body_of(feat)
+        tip = getattr(body, "Tip", None)
+        if tip is None or tip.Shape.isNull():
+            return None
+        return tip.Shape, tip.getGlobalPlacement().multiply(tip.Placement.inverse())
 
     # ---------------------------------------------------------------- a revolve's turn
     def _turn_point(self, v, radius=None):
@@ -1606,7 +1757,7 @@ class _Instant3D:
     def _on_rotary_ruler(self, pos):
         r = self.drag.get("ruler")
         try:
-            pts = [self.view.getPointOnScreen(self._turn_point(k, r["radius"])) for k in range(0, 361, 5)]
+            pts = [viewpixel.on_screen(self.view, self._turn_point(k, r["radius"])) for k in range(0, 361, 5)]
         except Exception:
             return False
         return any(_seg_dist(pos, a, b) <= RULER_SNAP_PX for a, b in zip(pts, pts[1:]))
@@ -1628,18 +1779,19 @@ class _Instant3D:
         side.normalize()
         # on the screen's left of the arrow, so its numbers stay clear of the depth by the arrow head
         try:
-            if self.view.getPointOnScreen(base + side)[0] > self.view.getPointOnScreen(base)[0]:
+            if viewpixel.on_screen(self.view, base + side)[0] > viewpixel.on_screen(self.view, base)[0]:
                 side = side * -1
         except Exception as _fw_err:
             _fw_log("instant3d.py:1052", _fw_err)
         mm_px = self.length / ARROW_PX
         v0 = self.drag["v0"]
         zero = base - direction * (v0 / factor) + side * (RULER_GAP_PX * mm_px)
-        tick = nice_step(TICK_MIN_PX * mm_px * factor)
+        unit = unit_mm(feat.Document if feat is not None else None)
+        tick = nice_step(TICK_MIN_PX * mm_px * factor / unit)
         # labelled marks at the next power of ten (1 -> 10, 2 -> 10, 5 -> 10)
         major = 10 ** (math.floor(math.log10(tick) + 1e-9) + 1)
-        self.drag["ruler"] = {"zero": zero, "side": side, "tick": tick, "major": float(major),
-                              "mm_px": mm_px, "end": 0.0, "node": None}
+        self.drag["ruler"] = {"zero": zero, "side": side, "tick": tick * unit, "major": float(major) * unit,
+                              "mm_px": mm_px, "end": 0.0, "node": None, "unit": unit}
         self._ruler_draw(max(v0, 0.0))
 
     def ruler_point(self, v):
@@ -1654,8 +1806,8 @@ class _Instant3D:
         if getattr(self, "rotary", None) is not None:
             return self._on_rotary_ruler(pos)
         try:
-            a = self.view.getPointOnScreen(self.ruler_point(0.0))
-            b = self.view.getPointOnScreen(self.ruler_point(r["end"]))
+            a = viewpixel.on_screen(self.view, self.ruler_point(0.0))
+            b = viewpixel.on_screen(self.view, self.ruler_point(r["end"]))
         except Exception:
             return False
         return _seg_dist(pos, a, b) <= RULER_SNAP_PX
@@ -1708,7 +1860,7 @@ class _Instant3D:
             tr.translation.setValue(q.x, q.y, q.z)
             txt = coin.SoText2()
             txt.justification.setValue(coin.SoText2.RIGHT)   # ends at the mark, away from the ruler
-            txt.string.setValue("%g" % round(v, 6))
+            txt.string.setValue("%g" % round(v / r.get("unit", 1.0), 6))
             lab.addChild(tr)
             lab.addChild(txt)
             node.addChild(lab)
@@ -1750,7 +1902,8 @@ class _Instant3D:
             self.recompute_timer = QtCore.QTimer()
             self.recompute_timer.setSingleShot(True)
             self.recompute_timer.setInterval(80)
-            self.recompute_timer.timeout.connect(self._apply)
+            from . import safetimer
+            self.recompute_timer.timeout.connect(safetimer.calm(self._apply))
         if not self.recompute_timer.isActive():
             self.recompute_timer.start()
 
@@ -1763,13 +1916,124 @@ class _Instant3D:
         except Exception as err:
             _fw_log("instant3d.triad_shift", err)
 
+    @staticmethod
+    def _drag_id(doc):
+        from .holespec import HoleSpecPanel
+        return HoleSpecPanel._transaction_id(doc)
+
+    def _owns_boss_drag(self):
+        if "boss" not in self.drag:
+            return True
+        doc = self.drag["doc"]
+        try:
+            if self.target[0].Document is doc and self.drag["boss"] and self._drag_id(doc) == self.drag["boss"]:
+                return True
+        except (ReferenceError, RuntimeError):
+            pass
+        return self._lost_boss_drag()
+
+    def _lost_boss_drag(self):
+        App.Console.PrintWarning("Instant3D: the edit changed. Check the feature before continuing.\n")
+        if self.recompute_timer is not None:
+            self.recompute_timer.stop()
+        self._ruler_clear()
+        self.drag = self.key = None
+        self._show_value_clear()
+        return False
+
+    def _boss_cut(self, pad, depth):
+        # A native Pad only adds. Keep it suppressed in history and reuse its sketch for the cut.
+        d = self.drag
+        doc = d["doc"]
+        if d["made"] is None:
+            body = _body_of(pad)
+            profile, subs = pad.Profile
+            if (body is None or body.Tip is not pad or body.Group[-1] is not pad
+                    or any(parent is not body for parent in pad.InList) or body.InList
+                    or pad.ExpressionEngine or d.get("linked") or pad.Suppressed or not pad.isValid()
+                    or subs or profile.TypeId != "Sketcher::SketchObject" or profile not in body.Group
+                    or pad.StartType != "Profile plane" or pad.UseCustomVector or pad.TaperAngle.Value
+                    or not pad.AlongSketchNormal or not doc.UndoMode):
+                raise ValueError("Use a plain, unreferenced boss at the end of the body or create a separate cut.")
+            pad.Length = d["v0"]
+            if self.drag is not d or not self._owns_boss_drag():
+                return
+            pad.Suppressed = True
+            if self.drag is not d or not self._owns_boss_drag():
+                return
+            doc.recompute()
+            # A document observer can close the preview and open an unrelated edit.
+            if self.drag is not d or not self._owns_boss_drag():
+                return
+            if not pad.isValid() or not pad.Suppressed or pad.Shape.isNull():
+                raise ValueError("Could not restore the solid under the boss.")
+            cut = body.newObject("PartDesign::Pocket", "Pocket")
+            edits = [(cut, "Profile", profile), (cut, "Reversed", pad.Reversed), (cut, "Refine", pad.Refine)]
+            if App.GuiUp:
+                edits.extend(((pad, "Visibility", False), (profile, "Visibility", False), (cut, "Visibility", True)))
+            for obj, prop, value in edits:
+                if self.drag is not d or not self._owns_boss_drag():
+                    return
+                setattr(obj, prop, value)
+            d["made"] = cut
+        if self.drag is not d or not self._owns_boss_drag():
+            return
+        cut = d["made"]
+        cut.Length = depth
+        if self.drag is not d or not self._owns_boss_drag():
+            return
+        doc.recompute()
+        if self.drag is not d or not self._owns_boss_drag():
+            return
+        if (not cut.isValid() or cut.Shape.isNull() or len(cut.Shape.Solids) != 1
+                or cut.Shape.Volume >= pad.Shape.Volume - 1e-9):
+            raise ValueError("Drag into solid material without splitting or removing the entire part.")
+
     def _apply(self):
-        if self.drag is None or self.drag["value"] is None:
+        if self.drag is None or self.drag["value"] is None or not self._owns_boss_drag():
             return
         if self.sketch is not None:
             self._apply_extrude()
             return
         feat, prop = self.target[0], self.target[1]
+        if self.drag.get("boss"):
+            d = self.drag
+            value = d["value"]
+            if value < MIN_DEPTH:
+                try:
+                    if value > -MIN_DEPTH:
+                        raise ValueError("Drag past the sketch plane or keep a positive depth.")
+                    self._boss_cut(feat, -value)
+                    d.pop("cut_error", None)
+                except Exception as error:
+                    d["cut_error"] = str(error)
+                return
+            if d["made"] is not None or "cut_error" in d:
+                # Returning through the plane discards only the owned preview and its suppression.
+                doc = d["doc"]
+                doc.abortTransaction()
+                for rebuild in (True, False):
+                    if self.drag is not d:
+                        return
+                    if (doc.HasPendingTransaction or self._drag_id(doc) or App.getActiveTransaction() is not None
+                            or feat.Document is not doc or self.target[0] is not feat):
+                        self._lost_boss_drag()
+                        return
+                    if rebuild:
+                        doc.recompute()
+                doc.openTransaction("Instant3D")
+                if self.drag is not d:
+                    return
+                d["boss"] = self._drag_id(doc)
+                if not d["boss"] or doc.HasPendingTransaction:
+                    self._lost_boss_drag()
+                    return
+                if not self._owns_boss_drag():
+                    return
+                d["made"] = None
+                d.pop("cut_error", None)
+                from . import equations
+                d["back"] = equations.let_go(feat, prop) or d["back"]
         if abs(getattr(feat, prop).Value - self.drag["value"]) > 1e-9:
             setattr(feat, prop, self.drag["value"])
             feat.Document.recompute()
@@ -1836,7 +2100,22 @@ class _Instant3D:
             return
         if self.recompute_timer is not None:
             self.recompute_timer.stop()
+        drag = self.drag
         self._apply()
+        if self.drag is not drag or not self._owns_boss_drag():
+            return
+        if self.drag.get("boss") and self.drag["made"] is not None and "cut_error" not in self.drag:
+            try:
+                if not self.drag["made"].Shape.isValid():
+                    self.drag["cut_error"] = "Invalid cut. Check the sketch and depth."
+            except Exception as error:
+                self.drag["cut_error"] = str(error)
+        if "cut_error" in self.drag:
+            App.Console.PrintWarning("Instant3D: %s\n" % self.drag["cut_error"])
+            self.cancel()
+            self.swallow = False
+            self._show_value_clear()
+            return
         doc = self.drag["doc"]
         self._ruler_clear()
         changed = self.drag["value"] is not None and abs(self.drag["value"] - self.drag["v0"]) > 1e-9
@@ -1857,6 +2136,9 @@ class _Instant3D:
                 holespec.store(hole, dict(spec, depth=hole.Depth.Value))
                 doc.recompute()
         if changed:
+            if self.drag.get("linked"):
+                self.drag["back"]()
+                doc.recompute()
             doc.commitTransaction()
         else:
             doc.abortTransaction()
@@ -1865,13 +2147,13 @@ class _Instant3D:
         self._show_value_clear()
 
     def cancel(self):
-        if self.drag is None:
+        if self.drag is None or not self._owns_boss_drag():
             return
         if self.recompute_timer is not None:
             self.recompute_timer.stop()
         feat, prop = self.target[0], self.target[1]
         self._triad_shift(App.Vector())
-        if self.sketch is None:
+        if self.sketch is None and not self.drag.get("boss"):
             setattr(feat, prop, self.drag["v0"])
         self._ruler_clear()
         doc = self.drag["doc"]
@@ -1913,7 +2195,7 @@ def dimension_handles(sketch):
         return 0 <= g < len(geos) and geos[g].__class__.__name__ == "LineSegment"
 
     for i, c in enumerate(sketch.Constraints):
-        if c.Type not in LENGTH_TYPES or not c.Driving:
+        if c.Type not in LENGTH_TYPES or not c.Driving or c.InVirtualSpace:     # hidden: no handle to drag it by
             continue
         handle = None
         if c.Type in ("Radius", "Diameter"):
@@ -2029,7 +2311,7 @@ def angle_handles(sketch):
     pivot)] in sketch coordinates."""
     out = []
     for i, c in enumerate(sketch.Constraints):
-        if c.Type != "Angle":
+        if c.Type != "Angle" or c.InVirtualSpace:
             continue
         try:
             g = _angle_geom(sketch, c)
@@ -2077,13 +2359,38 @@ class _ValueEdit(QtWidgets.QLineEdit):
 class _SketchDims(_Instant3D):
     """Blue handles on a picked sketch's dimensions; drag one or click it to type."""
 
+    def on_event(self, event):
+        """The second click of a double-click on a value. The first one opened its box; the second press takes
+        the keyboard from it, which closes it, and in the view it would deselect the sketch, so that all the
+        dimensions went. It opens the box again instead."""
+        t = event.type()
+        QE = QtCore.QEvent
+        if t == QE.MouseButtonPress:
+            self.again = None           # another window took the release of the last double-click
+        if t == QE.MouseButtonDblClick and event.button() == QtCore.Qt.LeftButton and self.typed is not None:
+            k, pos, sketch, at = self.typed
+            now = self.coin_pos(event)
+            if self.drag is None and sketch is self.sketch_obj and k < len(self.handles) \
+                    and time.monotonic() - at < QtWidgets.QApplication.doubleClickInterval() / 1000.0 + 0.15 \
+                    and math.hypot(now[0] - pos[0], now[1] - pos[1]) < 8 * self.widget.devicePixelRatioF():
+                self.again = (k, pos)
+                return True
+        elif t == QE.MouseButtonRelease and self.again is not None:
+            (k, pos), self.again = self.again, None
+            if self.editor is None and k < len(self.handles):
+                self.open_editor(k, pos)
+            return True
+        return super().on_event(event)
+
     def __init__(self):
         super().__init__()
         self.sketch_obj = None
         self.handles = []          # [(index, name, world point, world dir, factor, signed)]
-        self.nodes = []            # per handle: (transform, material, text)
+        self.nodes = []            # per handle: (transform, material, text, line points or None, text place, lines)
         self.active = None         # index into handles under the pointer / being dragged
         self.editor = None
+        self.typed = None          # (handle, place, sketch, time) of the click that opened the last box
+        self.again = None          # its double-click's second press is down: (handle, place)
         self.press_pos = None
 
     def poll(self):
@@ -2106,9 +2413,11 @@ class _SketchDims(_Instant3D):
             return
         handles = self._world_handles(sketch, view)
         cons = sketch.Constraints if handles else []      # once: each .Constraints builds the whole list (fix152)
+        from . import previewstyle
+        size = previewstyle._text_size(sketch) if handles else None     # arrowheads and gaps go with the zoom
         key = (sketch.Name, id(view), tuple((h[0], tuple(round(x, 6) for x in h[2])) for h in handles),
-               tuple((round(cons[h[0]].Value, 9), cons[h[0]].LabelDistance if h[5] != "angle" and h[4] == 2.0 else 0)
-                     for h in handles))
+               tuple((round(cons[h[0]].Value, 9), cons[h[0]].LabelDistance, cons[h[0]].LabelPosition) for h in handles),
+               round(12 * math.log(size)) if size else None)
         if key == self.key:
             return
         self.clear()
@@ -2179,6 +2488,7 @@ class _SketchDims(_Instant3D):
         root.addChild(light)
         root.addChild(spacer)
         self.nodes = []
+        places = self._places()
         for h in self.handles:
             sep = coin.SoSeparator()
             mat = coin.SoMaterial()
@@ -2194,17 +2504,14 @@ class _SketchDims(_Instant3D):
             font.size.setValue(13)
             text = coin.SoText2()
             text.string.setValue(self._label(h))
-            leader = None
-            if h[5] != "angle" and h[4] == 2.0:
-                c = self.sketch_obj.Constraints[h[0]]
-                if c.Type == "Diameter" and c.LabelDistance > 0:
-                    leader = coin.SoCoordinate3()
-                    lines = coin.SoLineSet()
-                    lines.numVertices.setValue(2)
-                    font.name = "Arial"
-                    font.size = 15 * self._viewport_ratio(view)
-                    text.justification = coin.SoText2.CENTER
-                    self._place_diameter(h, c, leader, lt)
+            leader = lines = None
+            if h[0] in places:
+                leader = coin.SoCoordinate3()
+                lines = coin.SoLineSet()
+                font.name = "Arial"
+                font.size = 15 * self._viewport_ratio(view)
+                text.justification = coin.SoText2.CENTER
+                self._lay(h, places[h[0]], leader, lt, lines)
             label.addChild(lt)
             label.addChild(font)
             label.addChild(text)
@@ -2220,7 +2527,7 @@ class _SketchDims(_Instant3D):
                 sep.addChild(lines)
             sep.addChild(label)
             root.addChild(sep)
-            self.nodes.append((xf, mat, text, leader, lt))
+            self.nodes.append((xf, mat, text, leader, lt, lines))
         view.getSceneGraph().addChild(root)
         self.sep = root
         self._hook(view)
@@ -2232,20 +2539,42 @@ class _SketchDims(_Instant3D):
         except (AttributeError, RuntimeError):
             return 1.0
 
+    def _places(self):
+        """Where the dimensions stand in the sketch: {constraint number: (text point, lines)}, in the part."""
+        from . import previewstyle
+        sketch, out, memo = self.sketch_obj, {}, {}
+        size = previewstyle._text_size(sketch)
+        if size is None:
+            return out
+        placement, constraints = sketch.getGlobalPlacement(), sketch.Constraints
+        for h in self.handles:
+            try:
+                layout = previewstyle.dim_layout(sketch, h[0], constraints[h[0]], size, True, memo)
+                if layout is not None:
+                    out[h[0]] = placement.multVec(layout[0]), [[placement.multVec(p) for p in run] for run in layout[2]]
+            except Exception as error:
+                _fw_log("instant3d.places", error)
+        return out
+
     @staticmethod
-    def _place_diameter(h, c, leader, label):
+    def _lay(h, place, leader, label, lines):
         # Positions are relative to the movable handle's transform.
-        delta = h[6] - h[2]
-        offset = delta + h[3] * c.LabelDistance
-        label.translation.setValue(*tuple(offset))
-        leader.point.setValues(0, 2, [tuple(delta - h[3] * c.Value), tuple(offset)])
+        point, runs = place
+        label.translation.setValue(*tuple(point - h[2]))
+        points = [tuple(p - h[2]) for run in runs for p in run]
+        leader.point.setNum(len(points))
+        leader.point.setValues(0, len(points), points)
+        lines.numVertices.setNum(len(runs))
+        lines.numVertices.setValues(0, len(runs), [len(run) for run in runs])
 
     def _label(self, h):
         c = self.sketch_obj.Constraints[h[0]]
-        if c.Type == "Diameter" and c.LabelDistance > 0:
+        try:
             from . import featuredims
             sk = self.sketch_obj
             return featuredims._styled(sk.Document, sk, h[0], c).replace("⌀", "Ø")
+        except Exception as error:
+            _fw_log("instant3d.label", error)
         v = c.Value
         if c.Type == "Angle":
             return App.Units.Quantity(math.degrees(v), App.Units.Angle).UserString
@@ -2262,7 +2591,7 @@ class _SketchDims(_Instant3D):
         best, best_d = None, HIT_PX + 1
         for k, h in enumerate(self.handles):
             try:
-                s = self.view.getPointOnScreen(h[2])
+                s = viewpixel.on_screen(self.view, h[2])
             except Exception:
                 continue
             d = math.hypot(s[0] - pos[0], s[1] - pos[1])
@@ -2273,7 +2602,7 @@ class _SketchDims(_Instant3D):
                 if node[3] is None:
                     continue
                 offset = App.Vector(*node[4].translation.getValue().getValue())
-                px, py = self.view.getPointOnScreen(h[2] + offset)
+                px, py = viewpixel.on_screen(self.view, h[2] + offset)
                 ratio = self._viewport_ratio(self.view)
                 if abs(px - pos[0]) <= max(14, 4.5 * len(str(node[2].string[0]))) * ratio and -3 <= pos[1] - py <= 16 * ratio:
                     return k
@@ -2315,7 +2644,7 @@ class _SketchDims(_Instant3D):
         try:
             v0 = self.sketch_obj.Constraints[h[0]].Value
             self.drag = {"t0": t0, "v0": v0, "doc": doc, "shift": 0.0, "value": None, "snapped": False,
-                         "good": v0, "moved": False, "pos": pos}
+                         "good": v0, "moved": False, "pos": pos, "back": self._let_go(h[0])}
             events.register("instant3d-%d" % id(self), DRAG_EVENTS, self.filter.eventFilter)
         except BaseException:
             try:
@@ -2326,6 +2655,10 @@ class _SketchDims(_Instant3D):
         if v0 > 0:
             self._ruler_start()
         return True
+
+    def _let_go(self, index):
+        from . import equations
+        return equations.let_go(self.sketch_obj, "Constraints[%d]" % index)
 
     def _press_angle(self, h, pos):
         """Grab an angle handle: it turns round the corner, with SolidWorks' protractor."""
@@ -2339,6 +2672,7 @@ class _SketchDims(_Instant3D):
         doc = sk.Document
         doc.openTransaction("Instant3D")
         try:
+            back = self._let_go(index)
             v0 = self._value(index)
             # which way the line turns for more angle: try one degree more and put it back
             sign = 1.0
@@ -2359,7 +2693,7 @@ class _SketchDims(_Instant3D):
             self.rotary = {"centre": centre, "axis": axis, "arm": arm, "zero": zero, "sign": sign}
             self.target = (sk, index, h[2], h[3], 1.0)
             self.drag = {"t0": 0.0, "v0": v0, "doc": doc, "shift": 0.0, "value": None, "snapped": False,
-                         "good": v0, "moved": False, "pos": pos, "angle": True}
+                         "good": v0, "moved": False, "pos": pos, "angle": True, "back": back}
             events.register("instant3d-%d" % id(self), DRAG_EVENTS, self.filter.eventFilter)
         except BaseException:
             self.rotary = None
@@ -2402,6 +2736,11 @@ class _SketchDims(_Instant3D):
         p0 = self.drag["pos"]
         if not self.drag["moved"] and math.hypot(pos[0] - p0[0], pos[1] - p0[1]) < 3:
             return
+        if self.drag["back"] is None:
+            from . import equations
+            self.cancel()
+            _say(equations.HELD)
+            return
         self.drag["moved"] = True
         v = self.value_at(pos)
         if v is None:
@@ -2413,7 +2752,8 @@ class _SketchDims(_Instant3D):
             self.recompute_timer = QtCore.QTimer()
             self.recompute_timer.setSingleShot(True)
             self.recompute_timer.setInterval(80)
-            self.recompute_timer.timeout.connect(self._apply)
+            from . import safetimer
+            self.recompute_timer.timeout.connect(safetimer.calm(self._apply))
         if not self.recompute_timer.isActive():
             self.recompute_timer.start()
 
@@ -2422,7 +2762,8 @@ class _SketchDims(_Instant3D):
         sk = self.sketch_obj
         old = self._value(index)
         try:
-            sk.setDatum(index, self._quantity(index, v))
+            from .fwsketch import modifybox
+            modifybox.set_datum(sk, index, self._quantity(index, v), sk.Constraints[index].Type)
             sk.Document.recompute()
             ok = sk.isValid() and (not hasattr(sk, "solve") or sk.solve() == 0)
         except Exception:
@@ -2441,9 +2782,12 @@ class _SketchDims(_Instant3D):
         index = self.target[1]
         if abs(self._value(index) - self.drag["value"]) < 1e-9:
             return
-        if self.set_value(index, self.drag["value"]):
-            self.drag["good"] = self.drag["value"]
-        self._follow()
+        drag = self.drag
+        value = drag["value"]
+        if self.set_value(index, value):
+            drag["good"] = value
+        if self.drag is drag:       # a rebuild lets events in: the button may be up by now
+            self._follow()
 
     def _follow(self):
         """Handles to where the solved geometry is now."""
@@ -2451,10 +2795,11 @@ class _SketchDims(_Instant3D):
         if len(handles) != len(self.handles):
             return
         self.handles = handles
+        places = self._places()
         for h, n in zip(handles, self.nodes):
             n[0].translation.setValue(h[2].x, h[2].y, h[2].z)
-            if n[3] is not None:
-                self._place_diameter(h, self.sketch_obj.Constraints[h[0]], n[3], n[4])
+            if n[3] is not None and h[0] in places:
+                self._lay(h, places[h[0]], n[3], n[4], n[5])
             if self.drag is None or h[0] != self.target[1]:
                 n[2].string.setValue(self._label(h))
 
@@ -2468,6 +2813,7 @@ class _SketchDims(_Instant3D):
             pos = self.drag["pos"]
             self.drag = None
             self._show_value_clear()
+            self.typed = (self.active, pos, self.sketch_obj, time.monotonic()) if self.active is not None else None
             self.open_editor(self.active, pos)
             return
         if self.recompute_timer is not None:
@@ -2477,6 +2823,8 @@ class _SketchDims(_Instant3D):
         doc = self.drag["doc"]
         changed = abs(self._value(self.target[1]) - self.drag["v0"]) > 1e-9
         if changed:
+            self.drag["back"]()
+            doc.recompute()
             doc.commitTransaction()
         else:
             doc.abortTransaction()
@@ -2580,7 +2928,10 @@ class _SketchDims(_Instant3D):
             return False
         doc = self.sketch_obj.Document
         doc.openTransaction("Instant3D")
-        ok = self.set_value(index, v)
+        got = []
+        from . import equations
+        equations.set_plain(self.sketch_obj, "Constraints[%d]" % index, lambda: got.append(self.set_value(index, v)))
+        ok = got[0]
         if ok:
             doc.commitTransaction()
         else:

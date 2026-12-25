@@ -267,6 +267,9 @@ def _patch_overlays():
     VP = getattr(JointObject, "ViewProviderJoint", None)
     if VP is None or getattr(VP, "_fw_gen_overlay", False):
         return
+    from . import fcupdate
+    if not fcupdate.fits("Quick marks on mate rows"):
+        return
     icons0 = VP.getOverlayIcons
 
     def getOverlayIcons(self):
@@ -310,6 +313,9 @@ def _patch_markers():
         return
     Base = getattr(SM, "SoSwitchMarker", None)
     if Base is None or getattr(JointObject, "_fw_shared_marker", False) or JointObject.SoSwitchMarker is not Base:
+        return
+    from . import fcupdate
+    if not fcupdate.fits("Quick drawing of mate markers"):
         return
 
     class SharedMarker(Base):
@@ -543,6 +549,11 @@ class _Observer:
 
     def slotFinishRestoreDocument(self, doc):
         bump(doc)
+        try:
+            from . import asmsubcut
+            asmsubcut.opened(doc)
+        except Exception as _fw_err:
+            _fw_log("asmgen.py:cuts in subassemblies", _fw_err)
 
     def slotDeletedDocument(self, doc):
         _profile_changes.pop(doc.Name, None)

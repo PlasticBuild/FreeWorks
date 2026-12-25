@@ -37,6 +37,7 @@ import shutil
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
+from swfiles import fcsheets
 from . import drawlive as DL
 
 
@@ -78,11 +79,7 @@ DEFAULT = "A (ANSI) Landscape"
 
 
 def template_root():
-    for root in (App.getResourceDir(), os.path.join(App.getResourceDir(), "share")):
-        path = os.path.join(root, "Mod", "TechDraw", "Templates")
-        if os.path.isdir(path):
-            return path
-    return ""
+    return fcsheets.root()
 
 
 def formats_root():
@@ -96,11 +93,19 @@ def folder_path(folder):
     return os.path.join(template_root(), folder)
 
 
+def _found(path):
+    """path, or where FreeCAD has the sheet of that name now (27.1 has other folders than 26.3)."""
+    root = template_root()
+    if os.path.isfile(path) or not root or not path.startswith(root):
+        return path
+    return fcsheets.stock(os.path.relpath(path, root).replace(os.sep, "/"))
+
+
 def size_path(name, with_format=True):
     """The sheet format file of a size from SIZES (the blank one when with_format is False), else ""."""
     for n, folder, fmt, blank, _ in SIZES:
         if n == name:
-            path = os.path.join(folder_path(folder), fmt if with_format or not blank else blank)
+            path = _found(os.path.join(folder_path(folder), fmt if with_format or not blank else blank))
             if not with_format and not blank:
                 w, h = svg_size(path)
                 return blank_sheet(w, h)
@@ -110,7 +115,7 @@ def size_path(name, with_format=True):
 
 def own_format(path):
     ""
-    base = os.path.basename(path or "")
+    base = fcsheets.name_of(path)
     for n, folder, fmt, blank, _ in SIZES:
         if not folder.startswith("FW:") and base in (fmt, blank) and n.endswith(" (FreeCAD)"):
             return size_path(n[:-len(" (FreeCAD)")], base == fmt or not blank)
@@ -193,7 +198,7 @@ class _Untinted(object):
 
 def describe(path):
     ""
-    base = os.path.basename(path or "")
+    base = fcsheets.name_of(path)
     for n, folder, fmt, blank, _ in SIZES:
         if base in (fmt, blank):
             return n
@@ -291,7 +296,7 @@ class SheetFormatBox(QtWidgets.QWidget):
             if self.only.isChecked() and self.family and "(%s)" % self.family not in n:
                 continue
             if std or not self.only.isChecked():
-                if os.path.isfile(os.path.join(folder_path(folder), fmt)):
+                if os.path.isfile(_found(os.path.join(folder_path(folder), fmt))):
                     self.sizes.addItem(n)
         for n in self.extra:
             self.sizes.addItem(n)
@@ -318,7 +323,7 @@ class SheetFormatBox(QtWidgets.QWidget):
         if not path:
             self.select(DEFAULT)
             return
-        base = os.path.basename(path)
+        base = fcsheets.name_of(path)
         if base.startswith("custom_"):
             w, h = svg_size(path)
             self.custom.setChecked(True)
@@ -455,13 +460,30 @@ def set_format(page, path):
 OWN_FIELDS = ("size",)       # fields that belong to the sheet format (its size letter): not carried to another
 
 
+def _drawn_dir():
+    return os.path.join(_sheets_dir(), "with drawn lines")
+
+
+def format_alone(path):
+    """The sheet format file path of one sheet for another one: without what is drawn on the first sheet itself."""
+    from swfiles.slddrw import sheetformat
+    return sheetformat.alone(path, _drawn_dir()) if path else path
+
+
 def _set_format(page, path):
     tpl = page.Template
     if tpl is None or tpl.TypeId != "TechDraw::DrawSVGTemplate":
         tpl = page.Document.addObject("TechDraw::DrawSVGTemplate", "Template")
         page.Template = tpl
     old = dict(getattr(tpl, "EditableTexts", {}) or {})
-    tpl.Template = path
+    use = path
+    try:        # what is drawn on an opened drawing's sheet is not part of the format: it stays
+        from swfiles.slddrw import sheetformat
+        now = getattr(tpl, "PageResult", "") or tpl.Template
+        use = sheetformat.carried(_file_text(now), path, _drawn_dir())
+    except Exception as _fw_err:
+        _fw_log("drawsheet.py:sheet art", _fw_err)
+    tpl.Template = use
     try:
         from . import drawings as D_, drawlayout
         texts = dict(tpl.EditableTexts)
@@ -639,12 +661,12 @@ def zone_at(page, x, y):
 # columns, margins, labels and start corner are the sheet's zones, so a zone a revision row, a view label or Go To
 # names is the one the border shows; changing the Zone Parameters draws the border again. Off: the border keeps its
 # own settings and zone references use the Zone Parameters only (rows A.. from the bottom, columns 1.. from right).
-ZONES_SHARED = False
+ZONES_SHARED = True
 
 # Sheet Properties > Select Sheets to Modify: the other sheets picked take only what was changed in the dialog (as
 # in SolidWorks), so changing the format of every sheet keeps each sheet's own scale, projection, labels, zones and
-# property source. Off (as shipped): every picked sheet takes every value shown, as before.
-SHEETS_CHANGED_ONLY = False
+# property source. Off: every picked sheet takes every value shown, as before.
+SHEETS_CHANGED_ONLY = True
 
 SHEET_FIELDS = ("scale", "projection", "view_label", "datum_label", "format", "zones", "source")
 
@@ -1238,7 +1260,7 @@ class SheetPropertiesDialog(QtWidgets.QDialog):
                 if takes("source", front, changed):
                     self.store_source(p)
                 if fmt and fmt != page_template_path(p) and takes("format", front, changed):
-                    set_format(p, fmt)
+                    set_format(p, format_alone(fmt))
                 if not takes("zones", front, changed):
                     pass                  # SHEETS_CHANGED_ONLY: this sheet keeps its own zones
                 elif ZONES_SHARED:          # the border's labels, start corner and look stay; the border follows
@@ -1373,7 +1395,7 @@ def add_sheet(doc=None, like=None):
     try:
         page = doc.addObject("TechDraw::DrawPage", "Sheet%d" % n)
         page.Label = "Sheet%d" % n
-        path = page_template_path(like) if like is not None else ""
+        path = format_alone(page_template_path(like)) if like is not None else ""
         try:
             from . import drawdocprops        # Document Properties > Drawing Sheets: a different format for new sheets
             if drawdocprops.prop(doc, "sheet_own"):
@@ -1400,6 +1422,7 @@ def add_sheet(doc=None, like=None):
         else:
             from . import drawings
             drawings.sheet_defaults(page)
+        sw_names(doc)
     except BaseException:
         try:
             doc.abortTransaction()
@@ -1407,10 +1430,11 @@ def add_sheet(doc=None, like=None):
             pass
         raise
     doc.commitTransaction()
-    sw_names(doc)
     doc.recompute()
     refresh_all_fields(doc, every=False)        # SHEET n OF m: the sheet in front now, the rest when idle
     show_page(page)
+    if page.Template is not None:
+        page.Template.purgeTouched()            # its window read the format: nothing to rebuild (Save asked for it)
     QtCore.QTimer.singleShot(300, sheet_tabs_refresh)
     if _drawing_option("Show sheet format dialog when adding new sheet", False):
         ask_sheet_format(page)              # extapps83: System Options > Drawings
@@ -1422,9 +1446,8 @@ SHEET_CLIP = {}
 # SolidWorks copies a sheet from one drawing and pastes it into another (sheet tab right-click > Copy, then Paste on a
 # tab of the other drawing), and a pasted sheet goes in after the sheet picked. On: Paste shows on the tabs of every
 # open drawing once a sheet is copied; in another drawing the sheet, its format, views and annotations are copied in
-# and the views still show the same models; the pasted sheet goes in right after the sheet right-clicked. Off (as
-# shipped): Paste only in the drawing the sheet was copied from, at the end, as before.
-SHEET_PASTE_ANY = False
+# and the views still show the same models; the pasted sheet goes in right after the sheet right-clicked. Off: Paste only in the drawing the sheet was copied from, at the end, as before.
+SHEET_PASTE_ANY = True
 
 
 def sheet_tab_menu_sw():
@@ -1447,12 +1470,13 @@ def _model_links(objs):
 def _relink_models(pairs, models):
     """A pasted view in another drawing shows the same models as its original (an external link, as SolidWorks
     keeps the model path); its 3D references (model edges) do not come along."""
+    from . import drawviewbodies
     n = 0
     for orig, c in pairs:
         if orig.Name in models:
             try:
                 c.Source = []
-                c.XSource = models[orig.Name]
+                c.XSource = drawviewbodies.sources_in(c.Document, models[orig.Name])
                 n += 1
             except Exception as _fw_err:
                 _fw_log("drawsheet.py:paste models", _fw_err)
@@ -1462,6 +1486,11 @@ def _relink_models(pairs, models):
             except Exception as _fw_err:
                 _fw_log("drawsheet.py:paste refs3d", _fw_err)
     return n
+
+
+def _own_names(objs, copies, foreign=False):
+    from . import drawattach
+    drawattach.own_names([(o.Name, c) for o, c in zip(objs, copies)], foreign)
 
 
 def copy_sheet(page):
@@ -1491,25 +1520,26 @@ def paste_sheet(doc=None, after=None):
     doc.openTransaction("Paste Sheet")
     try:
         copies = doc.copyObject(objs, False)     # links among the copies point to the copies
+        copies = copies if isinstance(copies, (list, tuple)) else [copies]
+        page = copies[0]
+        have = {o.Label for o in doc.Objects if o is not page}
+        k = 2
+        while "%s(%d)" % (src.Label, k) in have:
+            k += 1
+        page.Label = "%s(%d)" % (src.Label, k)
+        _own_names(objs, copies)
+        for c in copies[1:]:
+            if c.isDerivedFrom("TechDraw::DrawView") and c not in page.Views and not any(
+                    g.TypeId == "TechDraw::DrawProjGroup" for g in c.InList):
+                try:
+                    page.addView(c)
+                except Exception as _fw_err:
+                    _fw_log("drawsheet.py:1258", _fw_err)
+        if SHEET_PASTE_ANY and after is not None:
+            _place_after(page, after)
+        sw_names(doc)
     finally:
         doc.commitTransaction()
-    copies = copies if isinstance(copies, (list, tuple)) else [copies]
-    page = copies[0]
-    have = {o.Label for o in doc.Objects if o is not page}
-    k = 2
-    while "%s(%d)" % (src.Label, k) in have:
-        k += 1
-    page.Label = "%s(%d)" % (src.Label, k)
-    for c in copies[1:]:
-        if c.isDerivedFrom("TechDraw::DrawView") and c not in page.Views and not any(
-                g.TypeId == "TechDraw::DrawProjGroup" for g in c.InList):
-            try:
-                page.addView(c)
-            except Exception as _fw_err:
-                _fw_log("drawsheet.py:1258", _fw_err)
-    if SHEET_PASTE_ANY and after is not None:
-        _place_after(page, after)
-    sw_names(doc)
     doc.recompute()
     try:
         from . import drawviews as DV
@@ -1540,6 +1570,7 @@ def paste_sheet_into(src, doc, after=None):
         copies = doc.copyObject(objs, False)     # from the other drawing: links among the copies point to the copies
         copies = copies if isinstance(copies, (list, tuple)) else [copies]
         _relink_models(list(zip(objs, copies)), models)
+        _own_names(objs, copies, foreign=True)
         page = copies[0]
         have = {o.Label for o in doc.Objects if o is not page}
         if src.Label in have:
@@ -1556,12 +1587,12 @@ def paste_sheet_into(src, doc, after=None):
                     page.addView(c)
                 except Exception as _fw_err:
                     _fw_log("drawsheet.py:paste into", _fw_err)
+        order = [p for p in pages(doc) if p is not page]
+        at = order.index(after) + 1 if after in order else len(order)
+        move_sheet(page, at)
+        sw_names(doc)
     finally:
         doc.commitTransaction()
-    order = [p for p in pages(doc) if p is not page]
-    at = order.index(after) + 1 if after in order else len(order)
-    move_sheet(page, at)
-    sw_names(doc)
     doc.recompute()
     try:
         from . import drawviews as DV
@@ -1663,7 +1694,8 @@ def refresh_linked_notes(page):
     except Exception:
         return 0
     n = 0
-    if getattr(page, "SWShowLinkVariables", False):
+    from . import drawlayout
+    if getattr(page, "SWShowLinkVariables", False) or drawlayout.model_lost(page):
         return 0                # Hide/Show > Annotation Link Variables: the notes show their links, not values
     for o in list(page.Views):
         raw = getattr(o, "SWText", "") or ""
@@ -1977,7 +2009,7 @@ def _annotation_svg(v, h):
 # Save Sheet Format keeps the title block's property links, as SOLIDWORKS's sheet formats keep their $PRP / $PRPSHEET
 # notes: the saved .svg carries the links (an SVG <metadata> block), linked fields go back to the format's own text,
 # and a sheet given that format links its fields again. Off: the format is saved with the values shown, no links.
-FORMAT_KEEPS_LINKS = False
+FORMAT_KEEPS_LINKS = True
 LINKS_ID = "freecad-field-links"
 _EDITABLE = re.compile(r'(<text\b[^>]*\bfreecad:editable="([^"]+)"[^>]*>)(.*?)(</text>)', re.S)
 _TSPAN = re.compile(r"(<tspan\b[^>]*>)(.*?)(</tspan>)", re.S)
@@ -2453,6 +2485,12 @@ def row_nav(row, which):
         bar.clicked(target)
 
 
+def _sink_shading():
+    """A sheet that has just been opened: the pictures of its shaded views go under the views' lines."""
+    from . import drawshade
+    drawshade.sink_all()
+
+
 def sheet_tabs_refresh():
     row = _row_strip()          # drawrow-1121
     for p, win in _page_windows():
@@ -2548,13 +2586,15 @@ def install():
         App.addDocumentObserver(_Watch.me)
         timer = QtCore.QTimer(Gui.getMainWindow())
         timer.setInterval(1000)
-        timer.timeout.connect(_tabs_tick)
+        from . import safetimer
+        timer.timeout.connect(lambda: safetimer.own_work(_tabs_tick))
         timer.start()
         _Watch.timer = timer
         try:
             mdi = Gui.getMainWindow().findChild(QtWidgets.QMdiArea)
             mdi.subWindowActivated.connect(lambda *_: _startq().later(200, sheet_tabs_refresh))
             mdi.subWindowActivated.connect(lambda *_: _startq().later(250, status_scale))
+            mdi.subWindowActivated.connect(lambda *_: _startq().later(100, _sink_shading))
         except Exception as _fw_err:
             _fw_log("drawsheet.py:1995", _fw_err)
 
@@ -2650,20 +2690,37 @@ def status_scale():
 
 
 def _tabs_tick():
+    from .safetimer import rebuilding
+    if rebuilding():                # a drawing that is still opening has not found its parts yet: tables would lose rows
+        return
     status_scale()
     try:
-        from . import drawtables
+        from . import drawoldcut
+        if active_page() is not None:
+            drawoldcut.follow(active_page(), CHANGES[0])
+    except Exception as _fw_err:
+        _fw_log("drawsheet.py:old cuts", _fw_err)
+    try:
+        from . import drawcut, drawtables
         seen = set()
-        for p, _w in _page_windows():
+        for p, window in _page_windows():
             if p.Document.Name not in seen and _needs_refresh(p.Document):
                 seen.add(p.Document.Name)
                 _refresh_document(drawtables, p.Document)
+            elif p.Document.Name not in seen and drawcut.waits(p.Document):
+                drawcut.follow(p.Document)
             seen.add(p.Document.Name)
             try:
                 from . import drawmaint
                 drawmaint.paint_out_of_date(p)
+                drawmaint.draw_lost(p, window)
             except Exception as _fw_err:
                 _fw_log("drawsheet.py:2102", _fw_err)
+            try:
+                from . import drawcrop
+                drawcrop.place(p, CHANGES[0])
+            except Exception as _fw_err:
+                _fw_log("drawsheet.py:crops", _fw_err)
             try:
                 from . import drawdetail         # Detailing mode: the views' saved lines
                 drawdetail.paint(p)
@@ -2672,6 +2729,16 @@ def _tabs_tick():
     except Exception as _fw_err:
         _fw_log("drawsheet.py:2109", _fw_err)
     _tick_hooks()
+
+
+def refresh_now(doc, always=False):
+    """The tick's full refresh of doc if it is due. False when nothing was edited since the last one."""
+    last = _DONE.get(doc.Name)
+    if not always and last is not None and last[0] == CHANGES[0]:
+        return False
+    from . import drawtables
+    _refresh_document(drawtables, doc)
+    return True
 
 
 def _refresh_document(drawtables, doc):
@@ -2683,10 +2750,10 @@ def _refresh_document(drawtables, doc):
         drawtables.hide_all_data(doc)
         refresh_all_fields(doc)
         try:
-            from . import drawannot          # placed hole callouts follow their holes
-            drawannot.refresh_hole_callouts(doc)
             from . import drawmaint
             drawmaint.dangling(doc)
+            from . import drawannot          # placed hole callouts follow their holes, once each is on its own again
+            drawannot.refresh_hole_callouts(doc)
         except Exception as _fw_err:
             _fw_log("drawsheet.py:2127", _fw_err)
         try:
@@ -2694,6 +2761,11 @@ def _refresh_document(drawtables, doc):
             drawattach.follow(doc)
         except Exception as _fw_err:
             _fw_log("drawsheet.py:2132", _fw_err)
+        try:
+            from . import drawcut            # hatches, thick outlines and break lines follow the part
+            drawcut.follow(doc)
+        except Exception as _fw_err:
+            _fw_log("drawsheet.py:cut", _fw_err)
     finally:
         _IN_TICK[0] = False
         _DONE[doc.Name] = (CHANGES[0], time.time())

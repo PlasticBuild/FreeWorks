@@ -14,13 +14,13 @@ On, each attached annotation keeps the view angle it was placed for (hidden SWAt
 - its edge link turns with the view's geometry, so model changes still find the edge;
 - its leader is drawn again to the new end, text level: notes (drawannot.redraw_note), datum features (their
   frame and leader style), and surface finish, weld, GTol and datum target symbols through their own PM settings
-  (drawsymleader.draw_to). Any other kind (revision cloud, block, area hatch...) moves whole: its centre goes round
-  the view, its drawing is not turned (a cloud's outline stays square to the sheet).
+  (drawsymleader.draw_to). An area hatch turns with the view. Any other kind (revision cloud, block...) moves whole: its
+  centre goes round the view, its drawing is not turned (a cloud's outline stays square to the sheet).
 Annotations on the sheet, and TechDraw's own dimensions and balloons, are not changed.
 
 Center marks already follow Rotate View (drawrotate's "Rotate center marks with view").
 
-Off by default until the PC check passes: Preferences parameter "AnnotationViewRotation" (Mod/FreeWorks/Drawings)
+On by default. Switch: Preferences parameter "AnnotationViewRotation" (Mod/FreeWorks/Drawings)
 = True, read live (off: nothing is remembered or changed). install() (drawannot calls it when it loads) wraps
 drawattach.follow_scale, and drawedgefollow.follow so a turned view's linked annotations are turned before
 their edge is looked for again.
@@ -53,7 +53,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -132,6 +132,8 @@ def follow_one(DA, o, view):
     old = (float(o.X), float(o.Y))
     new = turn(old, c, deg)
     o.X, o.Y = new
+    if kind == "AreaHatch":
+        o.Rotation = float(o.Rotation) + deg          # it lies in the view as the view's lines do
     redraw = kind in LEADER_KINDS or kind in SYMBOL_KINDS
     tip = _tip(o)
     if tip is not None:
@@ -168,6 +170,30 @@ def follow_one(DA, o, view):
     return True
 
 
+class _DetailCircles:
+    """A detail circle goes round with its view: TechDraw counts its place as the turned view is shown, so without this the
+    circle stayed where it was on the sheet, off the part. In the undo step that turns the view."""
+
+    def __init__(self):
+        self.before = {}
+
+    def slotBeforeChangeObject(self, obj, prop):
+        if prop == "Rotation" and obj.isDerivedFrom("TechDraw::DrawViewPart"):
+            self.before[(obj.Document.Name, obj.Name)] = _angle(obj)
+
+    def slotChangedObject(self, obj, prop):
+        if prop != "Rotation":
+            return
+        before = self.before.pop((obj.Document.Name, obj.Name), None)
+        if before is None or obj.Document.Transacting or obj.Document.Restoring or not enabled():
+            return
+        deg = _angle(obj) - before
+        from . import drawdetailcircle
+        for d in obj.InList:
+            if deg and d.TypeId == "TechDraw::DrawViewDetail" and d.BaseView == obj:
+                drawdetailcircle.put(d, *turn(drawdetailcircle.place(d), (0.0, 0.0), deg))
+
+
 def pending(o):
     """True when o's view was turned since o was last fitted (its edge link still describes the old angle)."""
     try:
@@ -188,7 +214,7 @@ def follow_doc(DA, doc):
         if o.TypeId != "TechDraw::DrawViewSymbol":
             continue
         name = getattr(o, "SWAttachedTo", "") or ""
-        if not name:
+        if not name or "SWTagAt" in o.PropertiesList:
             continue
         v = doc.getObject(name)
         if v is None or not v.isDerivedFrom("TechDraw::DrawViewPart"):
@@ -205,6 +231,11 @@ def install(DA):
     from . import drawattach as AT
     if getattr(DA, "_fw_rot_follow", False):
         return
+    DA._fw_detail_circles = _DetailCircles()
+    App.addDocumentObserver(DA._fw_detail_circles)
+    from . import drawdetailcircle
+    DA._fw_detail_watch = drawdetailcircle.Watch()
+    App.addDocumentObserver(DA._fw_detail_watch)
     scale0 = AT.follow_scale
 
     def follow_scale(doc, _scale0=scale0):

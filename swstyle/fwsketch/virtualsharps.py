@@ -25,6 +25,8 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore
 
+from .. import viewpixel
+
 PAGE = "Virtual Sharps"
 STYLE = ("Virtual sharp style", "Plus")
 EXTENSION = ("Extension lines", False)
@@ -194,7 +196,7 @@ def _half_width(view):
             ratio = view.graphicsView().viewport().devicePixelRatioF()
         except Exception:
             ratio = 1.0
-        return GLYPH_PX * ratio * height / max(h, 1)
+        return GLYPH_PX * ratio * height / viewpixel.across(w, h)
     except Exception:
         return 1.0
 
@@ -256,7 +258,8 @@ class Watcher(QtCore.QObject):
             return
         self.graph = graph
         self.node = build(sketch, found, kind, extension, half)
-        graph.addChild(self.node)
+        from . import overpart
+        overpart.add(gdoc.ActiveView, self.node)
 
     def stop(self):
         self.timer.stop()

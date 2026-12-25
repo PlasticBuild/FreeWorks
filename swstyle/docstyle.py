@@ -25,6 +25,7 @@ deviation), Optimize edge length (half the deviation), Use isometric, zoom to fi
 document preview (the file's thumbnail is taken from an isometric, fitted view).
 """
 
+from . import viewpixel
 _FW_SEEN = set()
 
 
@@ -460,6 +461,7 @@ def preview_start(doc):
     if key is not None and fitted is not None and fitted[0] == key:
         try:
             _set_cam_state(view, fitted[1])
+            _safe(_note_view, doc, view)
             return True
         except Exception as _fw_err:
             _fw_log("docstyle.py:378", _fw_err)
@@ -470,7 +472,7 @@ def preview_start(doc):
         params.SetBool("UseNavigationAnimations", False)
     try:
         view.viewIsometric()
-        view.fitAll()
+        viewpixel.fit(view)
     finally:
         if animate:
             params.SetBool("UseNavigationAnimations", True)
@@ -479,7 +481,38 @@ def preview_start(doc):
             _fitted[doc.Name] = (key, _cam_state(view))
         except Exception as _fw_err:
             _fw_log("docstyle.py:394", _fw_err)
+    _safe(_note_view, doc, view)
     return True
+
+
+VIEW_KEY = "FreeWorksView"
+
+
+def _note_view(doc, view):
+    """FreeCAD writes the file's view while the preview has it isometric, so every part opened
+    isometric. The user's own view goes along in the document's Meta, with the preview's: a file
+    that stock FreeCAD saved later has another view and keeps it."""
+    import json
+    text = json.dumps([_camera[doc.Name], _cam_state(view)])
+    meta = dict(doc.Meta or {})
+    if meta.get(VIEW_KEY) != text:
+        meta[VIEW_KEY] = text
+        doc.Meta = meta
+
+
+def _saved_view(doc):
+    """An opened file comes up in the view it was saved in, as in SolidWorks."""
+    import json
+    import FreeCADGui as Gui
+    text = dict(doc.Meta or {}).get(VIEW_KEY)
+    view = getattr(Gui.getDocument(doc.Name), "ActiveView", None) if text and App.GuiUp else None
+    if view is None or not hasattr(view, "getCameraNode"):
+        return
+    own, preview = json.loads(text)
+    now = _cam_state(view)
+    flat = lambda state: [v for key in sorted(state) for v in (state[key] if key in ("position", "orientation") else [state[key]])]
+    if set(now) == set(preview) and all(abs(a - b) <= 1e-4 * (1 + abs(b)) for a, b in zip(flat(now), flat(preview))):
+        _set_cam_state(view, own)
 
 
 _fitted = {}        # document name -> (key, the isometric fitted camera of its last save)
@@ -940,6 +973,8 @@ def highlight_refs(docname):
                 if el is None:
                     continue
                 for e in el.Edges:
+                    if e.Degenerated:       # the pole of a ball-shaped corner: no length and no curve
+                        continue
                     pts = [tuple(p) for p in e.discretize(24)]
                     co = coin.SoCoordinate3()
                     co.point.setValues(0, len(pts), pts)
@@ -964,6 +999,9 @@ def _tick():
     doc = App.ActiveDocument
     if doc is None:
         return
+    from . import calmrecompute
+    if calmrecompute.rebuilding():
+        return          # the planes' crossings are a shape operation: at the next tick
     key = (doc.Name, doc.FileName)
     if key not in _opened:
         # FreeCAD 1.1 does not send slotFinishRestoreDocument: an opened part is caught here
@@ -1024,6 +1062,8 @@ def install():
             pw = _PickWatch()
             Gui.Selection.addObserver(pw)
             _installed.append(pw)
+            from . import restorehook
+            _installed.append(restorehook.on_restored(lambda doc: _safe(_saved_view, doc)))
             # shown/hidden planes and names follow the view (visibility changes need no rebuild)
             t = QtCore.QTimer()
             t.timeout.connect(_tick)

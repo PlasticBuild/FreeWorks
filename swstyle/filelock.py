@@ -172,6 +172,7 @@ def _write(path):
     m = marker(path)
     data = dict(_me(), time=time.time(), file=os.path.basename(path), session=_SESSION)
     payload = json.dumps(data).encode("utf-8")
+    begun = False
     try:
         if len(payload) > _MAX_MARKER:
             return None
@@ -188,10 +189,12 @@ def _write(path):
                     return None
                 if _plain_marker(m, stream).st_mtime_ns != info.st_mtime_ns:
                     return None
+                begun = True
                 stream.seek(0)
                 stream.write(payload)
                 stream.truncate()
             return m
+        begun = True
         with stream:
             stream.write(payload)
             stream.flush()
@@ -202,6 +205,12 @@ def _write(path):
         return m
     except Exception as error:
         _fw_log("filelock.py:write", error)
+        if begun:
+            # The disk is full: half a marker of ours is nobody's, and the file would count as in use for good.
+            try:
+                os.remove(m)
+            except OSError as fault:
+                _fw_log("filelock.py:half a marker", fault)
         return None
 
 

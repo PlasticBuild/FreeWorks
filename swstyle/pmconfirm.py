@@ -103,8 +103,11 @@ def ok():
 def cancel():
     """Press the page's Cancel (FreeCAD's reject of the page)."""
     button = _button("cancel")
+    from . import pmkeys
+    if pmkeys._PRESSING:
+        return True         # the page is already closing
     if button is not None and button.isEnabled():
-        button.click()
+        pmkeys.press(button)
         return True
     try:
         Gui.Control.closeDialog()
@@ -188,6 +191,13 @@ def _esc_in_field(widget):
     return False
 
 
+def _list_took(watched):
+    """An Enter that arrives at a drop-down list which has just closed. In FreeCAD 26.3's Qt the list takes the line
+    and closes on the shortcut check that comes before the key press; the press still goes to the list's window."""
+    return (isinstance(watched, QtGui.QWindow) and watched.type() == Qt.Popup
+            and QtWidgets.QApplication.activePopupWidget() is None)
+
+
 class Keys(QtCore.QObject):
     """Application-wide: Enter = OK, Esc = Cancel while a PropertyManager is open."""
 
@@ -207,6 +217,8 @@ class Keys(QtCore.QObject):
         key = event.key()
         if key not in (Qt.Key_Escape, Qt.Key_Return, Qt.Key_Enter) or (event.modifiers() & MODS):
             return False
+        if key != Qt.Key_Escape and _list_took(watched):
+            return True                 # this Enter picked a line of a drop-down list, it is not the page's OK
         if key == Qt.Key_Escape:
             try:
                 from . import pmhandles, extrudepm

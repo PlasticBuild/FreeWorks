@@ -135,6 +135,23 @@ class Nurbs:
         return tuple(h[i] / w for i in range(self.dim))
 
 
+def _surface_knots(count, knots, mult, degree, poles, periodic):
+    # Some XT arrays retain spare slots. Only trim proven null/zero padding.
+    if len(knots) == len(mult) == count:
+        return knots, mult
+    if (not isinstance(count, int) or count < 2 or len(knots) != len(mult)
+            or len(knots) < count or periodic
+            or any(k is not None for k in knots[count:]) or any(m != 0 for m in mult[count:])):
+        raise GeomError("invalid B-surface knot padding")
+    values, reps = knots[:count], mult[:count]
+    if (any(k is None or not math.isfinite(k) for k in values)
+            or any(a >= b for a,b in zip(values,values[1:]))
+            or any(not isinstance(m,int) or not 1 <= m <= degree+1 for m in reps)
+            or sum(reps) != poles + degree + 1):
+        raise GeomError("invalid active B-surface knots")
+    return values, reps
+
+
 class NurbsSurface:
     def __init__(self, ns, vertices_node, umult, vmult, uknots, vknots):
         self.rational = bool(ns["rational"])
@@ -152,6 +169,8 @@ class NurbsSurface:
             cps = [c + (1.0,) for c in cps]
         # Parasolid stores the vertices with v varying fastest.
         self.grid = [cps[i * self.nv:(i + 1) * self.nv] for i in range(self.nu)]
+        uknots, umult = _surface_knots(ns["n_u_knots"], uknots, umult, self.pu, self.nu, ns["u_periodic"])
+        vknots, vmult = _surface_knots(ns["n_v_knots"], vknots, vmult, self.pv, self.nv, ns["v_periodic"])
         self.ucurve = _BasisOnly(self.pu, uknots, umult, self.nu)
         self.vcurve = _BasisOnly(self.pv, vknots, vmult, self.nv)
         self.uknots, self.vknots, self.umult, self.vmult = uknots, vknots, umult, vmult

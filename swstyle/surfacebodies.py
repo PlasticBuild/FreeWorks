@@ -4,9 +4,9 @@
 SolidWorks: a part with surface bodies shows "Surface Bodies(n)" at the top of the tree, above Solid
 Bodies. It lists each surface body as it is now, named after the feature that last made or changed
 it: Surface-Extrude1 and Surface-Loft1, then after Trim Surface only Surface-Trim1, after Knit only
-Surface-Knit1. A body's row hides and shows it, and selects it. Thicken and Cut with Surface use a
-surface but keep it (it stays in the folder, usually hidden); Knit, Trim, Extend, Untrim, a surface
-Fillet or Chamfer and Delete Face take the surfaces they change.
+Surface-Knit1. A body's row hides and shows it, and selects it. Cut with Surface uses a surface but
+keeps it (it stays in the folder); Knit, Trim, Extend, Untrim, a surface Fillet or Chamfer, Delete
+Face and Thicken take the surfaces they change.
 
 FreeWorks' surface features are document objects with a shape of faces and no solid. The folder and
 its rows are plain FeaturePython rows that only hold the list: they never need a rebuild.
@@ -67,6 +67,14 @@ def _fast_scans():
         return True
 
 
+def _member_face(obj):
+    """A bare face a weldment keeps for itself: the plane its members are trimmed at (wetrim.TrimPlane), or the outline
+    of a member's own profile (wemember._custom_member). No body of the part."""
+    if type(getattr(obj, "Proxy", None)).__name__ == "TrimPlane":
+        return True
+    return obj.Name.startswith("MemberProfile") and any(getattr(u, "CustomProfile", None) is obj for u in obj.InList)
+
+
 def is_surface_body(obj):
     """A feature whose result is a surface body: faces, no solid, not a sketch, plane or body feature."""
     try:
@@ -74,6 +82,8 @@ def is_surface_body(obj):
             return False
         if getattr(obj, "FwType", "") == "FwLiveSectionPlane":
             return False      # a Live Section Plane is reference geometry (its sheet is not a surface body)
+        if _member_face(obj):
+            return False
         if obj.isDerivedFrom("PartDesign::Feature") or obj.isDerivedFrom("App::DocumentObjectGroup"):
             return False
         if "Invalid" in obj.State and (obj.Shape.isNull()):
@@ -99,6 +109,10 @@ def _consumed(obj):
     for user in getattr(obj, "InList", []) or []:
         if user is obj or _helper(user):
             continue
+        if obj.Name in getattr(user, "FwTaken", ()):
+            from . import surfacefeatures
+            if surfacefeatures.in_use(user):
+                return True     # Thicken, Replace Face: the surface goes on in the solid
         try:
             made = getattr(user, "Shape", None) is not None and not user.isDerivedFrom("Part::Part2DObject")
         except Exception:
@@ -184,13 +198,13 @@ class FolderView:
         if obj is None:
             return []
         try:
-            return [r for r in rows(obj.Document) if r.ViewObject is None or r.ViewObject.ShowInTree]
+            return listed(obj.Document)
         except Exception:
             return []
 
     def setupContextMenu(self, vobj, menu):
         from PySide import QtGui
-        bodies_now = [source(r) for r in rows(vobj.Object.Document)]
+        bodies_now = [source(r) for r in listed(vobj.Object.Document)]
         bodies_now = [b for b in bodies_now if b is not None]
         shown = any(b.ViewObject.Visibility for b in bodies_now if b.ViewObject is not None)
         act = QtGui.QAction("Hide Bodies" if shown else "Show Bodies", menu)
@@ -253,6 +267,9 @@ class RowView:
         # body the user had hidden (a hidden Live Section Plane came back cutting): until the part is open the row only
         # follows its body, then takes its eye from it
         self._ready = False
+        self._settle_soon(vobj)
+
+    def _settle_soon(self, vobj):
         try:
             from PySide import QtCore
             QtCore.QTimer.singleShot(0, lambda vobj=vobj: self._settle(vobj))
@@ -290,6 +307,11 @@ class RowView:
 
     def onChanged(self, vobj, prop):
         if prop != "Visibility" or not getattr(self, "_ready", True):
+            return
+        if getattr(vobj.Object.Document, "Transacting", False):
+            # Cancel, Undo or Redo put the eye back, and the body by itself: passing the eye on showed a surface that a
+            # Knit had used up (Cancel of a page opened before _settle had run)
+            self._settle_soon(vobj)
             return
         src = source(vobj.Object)
         try:
@@ -344,7 +366,7 @@ def select(row):
 
 
 def show_all(doc, on):
-    for r in rows(doc):
+    for r in listed(doc):
         src = source(r)
         try:
             if src is not None and src.ViewObject is not None:
@@ -384,6 +406,37 @@ def _label(obj, text):
             obj.Label = text
 
 
+def follow(doc):
+    """Each row shows or hides as its surface does (a row changed first would take its surface along)."""
+    for row in rows(doc):
+        src = source(row)
+        if src is None or src.ViewObject is None or row.ViewObject is None:
+            continue
+        if row.ViewObject.Visibility != src.ViewObject.Visibility:
+            row.ViewObject.Visibility = src.ViewObject.Visibility
+
+
+def _drop(doc, row):
+    """Takes a row out of the folder. It is hidden there and used again when its body comes back: between two undo steps
+    FreeCAD makes a step of its own ("Delete") to remove an object that an earlier step knows, and one that a page
+    removed and made anew stood in the folder twice after Undo. Only a row that no step knows goes for good."""
+    if row.ViewObject is None:
+        doc.removeObject(row.Name)
+        return True
+    if not row.ViewObject.ShowInTree:
+        return False
+    if doc.UndoCount or getattr(doc, "HasPendingTransaction", True):
+        row.ViewObject.ShowInTree = False
+    else:
+        doc.removeObject(row.Name)
+    return True
+
+
+def listed(doc):
+    """The rows that stand in the folder."""
+    return [r for r in rows(doc) if r.ViewObject is None or r.ViewObject.ShowInTree]
+
+
 def sync(doc):
     """Brings the folder and its rows up to date with the surface bodies."""
     if doc is None:
@@ -399,7 +452,12 @@ def sync(doc):
         return
     if box is None:
         box = _make(doc, "folder")
-    have = {r.SourceName: r for r in rows(doc)}
+    have, spare = {}, []
+    for r in sorted(rows(doc), key=lambda r: r.ViewObject is not None and not r.ViewObject.ShowInTree):
+        if r.SourceName in have:
+            spare.append(r)
+        else:
+            have[r.SourceName] = r
     names = [o.Name for o in found]
     moved = False
     for o in found:
@@ -418,11 +476,10 @@ def sync(doc):
                     r.ViewObject.Visibility = on
             except Exception as _fw_err:
                 _fw_log("surfacebodies.py:382", _fw_err)
-    for name, r in have.items():
+    for name, r in list(have.items()) + [(None, r) for r in spare]:
         if name not in names:
             try:
-                doc.removeObject(r.Name)
-                moved = True
+                moved = _drop(doc, r) or moved
             except Exception as _fw_err:
                 _fw_log("surfacebodies.py:388", _fw_err)
     count = len(found)

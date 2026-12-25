@@ -19,6 +19,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import functools
 import json
 import math
 import re
@@ -28,6 +29,7 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
 from . import drawings as D
+from . import symbolbox
 
 BLOCK_EXT = "FreeCAD block (*.fwblock);;SVG (*.svg)"
 
@@ -114,8 +116,7 @@ def block_svg(members):
         s = float(m.get("scale", 1.0))
         reach = max(reach, math.hypot(m["dx"], m["dy"]) + math.hypot(w, h) * s / 2.0)
     R = reach + 2.0
-    return ('<svg xmlns="http://www.w3.org/2000/svg" width="%gmm" height="%gmm" viewBox="%g %g %g %g">%s</svg>'
-            % (2 * R, 2 * R, -R, -R, 2 * R, 2 * R, "".join(_member_svg(m) for m in members)))
+    return symbolbox.square("".join(_member_svg(m) for m in members), R)
 
 
 def _sw_props(o):
@@ -343,7 +344,7 @@ def picked_block(page):
 # block's notes (a part number, a revision letter) while the block stays one definition. Kept on the instance
 # (SWBlockTexts, by member label); Edit Block / Rebuild / linked files keep them. Off: no Block Properties command,
 # and instances draw the definition only.
-BLOCK_INSTANCE_TEXT = False
+BLOCK_INSTANCE_TEXT = True
 
 
 def member_text(m):
@@ -355,6 +356,14 @@ def member_text(m):
 def _prop(m, name, default=None):
     p = (m.get("props") or {}).get(name)
     return p[1] if isinstance(p, list) and len(p) == 2 else default
+
+
+def _in_the_font_of(old, svg):
+    """A note drawn again (svg) in the font that it had (old)."""
+    was = re.search(r'font-family="[^"]*"', symbolbox.font_lists(old))
+    if was is None:
+        return svg
+    return symbolbox.one_font(symbolbox.font_lists(svg).replace('font-family="osifont, Arial"', was.group(0)))
 
 
 def with_text(m, text, note_svg=None):
@@ -372,8 +381,7 @@ def with_text(m, text, note_svg=None):
     if note_svg is not None and _prop(m, "SWAnnotation") == "Note" and len(fmt) == 4 and not leader:
         body, reach = note_svg(text, fmt[0], float(fmt[1]), float(fmt[2]), fmt[3])
         R = max(5.0, reach + 5.0)
-        out["symbol"] = ('<svg xmlns="http://www.w3.org/2000/svg" width="%gmm" height="%gmm" viewBox="%g %g %g %g">'
-                         '%s</svg>' % (2 * R, 2 * R, -R, -R, 2 * R, 2 * R, body))
+        out["symbol"] = _in_the_font_of(m["symbol"], symbolbox.square(body, R))
     else:
         out["symbol"] = m["symbol"].replace(_xml(old), _xml(text))
     props["SWText"] = [props["SWText"][0], text]
@@ -396,9 +404,9 @@ def apply_texts(members, texts, note_svg=None):
     return [with_text(m, texts[m.get("label")], note_svg) if m.get("label") in texts else m for m in members]
 
 
-def _note_svg(text, align, angle, size, border):
+def _note_svg(text, align, angle, size, border, doc=None):
     from . import drawannot as DA
-    return DA.note_svg(text, (0.0, 0.0), None, align=align, angle=angle, size=size, border=border)
+    return DA.note_svg(text, (0.0, 0.0), None, align=align, angle=angle, size=size, border=border, doc=doc)
 
 
 def instance_members(inst):
@@ -406,7 +414,7 @@ def instance_members(inst):
     members = json.loads(inst.SWBlockData)
     if not BLOCK_INSTANCE_TEXT:
         return members
-    return apply_texts(members, instance_texts(inst), _note_svg)
+    return apply_texts(members, instance_texts(inst), functools.partial(_note_svg, doc=inst.Document))
 
 
 def set_instance_texts(inst, texts):
@@ -418,7 +426,7 @@ def set_instance_texts(inst, texts):
         inst.addProperty("App::PropertyString", "SWBlockTexts", "FreeCAD", "the instance's own block texts")
         inst.setPropertyStatus("SWBlockTexts", ["Hidden"])
     inst.SWBlockTexts = json.dumps(keep, sort_keys=True)
-    inst.Symbol = block_svg(apply_texts(members, keep, _note_svg))
+    inst.Symbol = block_svg(apply_texts(members, keep, functools.partial(_note_svg, doc=inst.Document)))
     return keep
 
 
@@ -431,17 +439,10 @@ def set_note_text(o, text):
     fmt = (getattr(o, "SWNoteFormat", "") or "").split("|")
     if getattr(o, "SWAnnotation", "") == "Note" and len(fmt) == 4:
         from . import drawannot as DA
-        tip = None
-        t = getattr(o, "SWTip", None)
-        if t is not None and t.z >= 0:
-            tip = (t.x, t.y)
-        body, reach = DA.note_svg(text, (float(o.X), float(o.Y)), tip, align=fmt[0], angle=float(fmt[1]),
-                                  size=float(fmt[2]), border=fmt[3])
-        R = max(5.0, reach + 5.0)
-        o.Symbol = ('<svg xmlns="http://www.w3.org/2000/svg" width="%gmm" height="%gmm" viewBox="%g %g %g %g">%s</svg>'
-                    % (2 * R, 2 * R, -R, -R, 2 * R, 2 * R, body))
-    else:
-        o.Symbol = o.Symbol.replace(_xml(old), _xml(text))
+        o.SWText = text
+        DA.redraw_note(o)                       # with all it was set to: font, wrap, uppercase, leader
+        return True
+    o.Symbol = o.Symbol.replace(_xml(old), _xml(text))
     o.SWText = text
     return True
 

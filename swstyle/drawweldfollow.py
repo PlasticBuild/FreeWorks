@@ -13,7 +13,7 @@ bead changed is drawn again from the bead (drawannot.model_weld_svg, document fo
 sheet, its leader to the bead's middle as it is now. A symbol whose bead was deleted goes, as before
 (drawannot.drop_lost_weld_symbols); one whose bead's part is closed is left as it is.
 
-Off by default until the PC check passes: Preferences parameter "ModelWeldSymbolFollow" (Mod/FreeWorks/Drawings)
+On by default. Switch: Preferences parameter "ModelWeldSymbolFollow" (Mod/FreeWorks/Drawings)
 = True, read live. install() (drawannot calls it when it loads) wraps drawattach.follow_scale.
 """
 
@@ -40,7 +40,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -73,7 +73,7 @@ def signature(bead, tip):
 
 
 def tip_of(DA, bead, view):
-    c = bead.Shape.BoundBox.Center if not bead.Shape.isNull() else None
+    c = DA.shown_shape(bead).BoundBox.Center if not bead.Shape.isNull() else None
     return DA._sheet(view, c) if c is not None else None
 
 
@@ -98,7 +98,7 @@ def follow_one(DA, s):
     at = (float(s.X), float(s.Y))
     body, reach = DA.model_weld_svg(bead, at, tip)
     if not body:
-        body, reach = DA.note_svg(bead.SymbolText or "Weld", at, tip)
+        body, reach = DA.note_svg(bead.SymbolText or "Weld", at, tip, doc=s.Document)
     font = DA.doc_font(s.Document)
     if font:
         body = DA.with_font(body, font)

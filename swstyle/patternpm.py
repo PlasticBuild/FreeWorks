@@ -38,11 +38,12 @@ def _fw_log(site, err):
     except Exception:
         return
 
+from . import viewpixel
 import FreeCAD as App
 import FreeCADGui as Gui
-from PySide import QtCore, QtWidgets
+from PySide import QtCore, QtGui, QtWidgets
 
-from . import mirrorpm, patterns, pmboxes, pmvalues, refplane, simplefeature as sf
+from . import configedits, mirrorpm, patterns, pmboxes, pmvalues, refplane, simplefeature as sf, solidbody, varydims
 
 
 def _error_css():
@@ -155,6 +156,50 @@ def _usable(body, ref, pattern):
     return ref
 
 
+def _dim_axis(dim):
+    """The axis of the seed's sketch that a shown dimension runs along, (sketch, "H_Axis" ...): a sketch dimension along
+    one of the two, or the depth of a boss or cut. None: another way, or not a length."""
+    import Part
+    if dim.index is None:
+        f = dim.obj
+        sk = getattr(f, "Profile", None)
+        sk = sk[0] if isinstance(sk, tuple) else sk
+        if dim.prop not in ("Length", "Length2") or f.TypeId not in ("PartDesign::Pad", "PartDesign::Pocket") \
+                or not getattr(sk, "TypeId", "").startswith("Sketcher::") or f.UseCustomVector \
+                or getattr(f, "ReferenceAxis", None):
+            return None
+        return sk, "N_Axis"
+    sk = dim.obj
+    c = sk.Constraints[dim.index]
+    if c.Type in ("DistanceX", "DistanceY"):
+        return sk, "H_Axis" if c.Type == "DistanceX" else "V_Axis"
+    if c.Type != "Distance":
+        return None
+
+    def line(k):
+        g = sk.Geometry[k] if k >= 0 else sk.ExternalGeo[-k - 1]
+        return g.EndPoint - g.StartPoint if isinstance(g, Part.LineSegment) else None
+    if c.FirstPos and c.SecondPos:
+        way = sk.getPoint(c.Second, c.SecondPos) - sk.getPoint(c.First, c.FirstPos)
+    elif c.Second == -2000 and not c.FirstPos:
+        way = line(c.First)                         # the length of a line
+    else:                                           # square to the line that it leads to
+        along = [v for v in (line(k) for k, pos in ((c.First, c.FirstPos), (c.Second, c.SecondPos)) if not pos) if v]
+        way = App.Vector(-along[0].y, along[0].x, 0) if along else None
+    if way is None or way.Length < 1e-7:
+        return None
+    way.normalize()
+    return (sk, "H_Axis") if abs(way.y) < 1e-6 else (sk, "V_Axis") if abs(way.x) < 1e-6 else None
+
+
+def _dim_way(dim):
+    try:
+        return _dim_axis(dim)
+    except Exception as error:
+        _fw_log("patternpm.py:dimension way", error)
+        return None
+
+
 def _in_frame(body, obj, sub):
     """A pick on another body with its own placement as a reference in this body's coordinates
     (refplane.datum_ref: a hidden binder), so the pattern runs along the edge where it is."""
@@ -162,9 +207,41 @@ def _in_frame(body, obj, sub):
     return dr(obj, sub, body) if dr is not None and sub else (obj, sub)
 
 
-def linear_direction(body, obj, sub):
+def _round_pick(obj, sub):
+    """A circular edge, or a cylindrical or conical face: its axis is the direction."""
+    if not sub:
+        return False
+    try:
+        element = refplane.shape_of(obj, sub)
+        if element.ShapeType == "Face":
+            return type(element.Surface).__name__ in ("Cylinder", "Cone")
+        return element.ShapeType == "Edge" and type(element.Curve).__name__ == "Circle"
+    except Exception:
+        return False
+
+
+def _own_round(body, obj, sub):
+    """A cylindrical or conical face as (the feature that made it, its face there). mirrorpm.own_face looks
+    for the face's centre, which lies on the axis and not on a round face."""
+    import Part
+    feature = mirrorpm.feature_of_face(body, obj, sub)
+    if feature is None or feature is obj:
+        return obj, sub
+    face = obj.Shape.getElement(sub)
+    points = [e.valueAt((e.FirstParameter + e.LastParameter) / 2) for e in face.Edges if not e.Degenerated]
+    for i, f in enumerate(feature.Shape.Faces):
+        try:
+            if type(f.Surface) is type(face.Surface) and abs(abs(f.Surface.Axis.dot(face.Surface.Axis)) - 1) < 1e-9 \
+                    and all(f.distToShape(Part.Vertex(p))[0] < 1e-6 for p in points):
+                return feature, "Face%d" % (i + 1)
+        except Exception:
+            continue
+    return obj, sub
+
+
+def linear_direction(body, obj, sub, round_too=False):
     """A direction for a linear pattern from a pick, else None: a straight edge or axis, or a
-    flat face or plane (its normal)."""
+    flat face or plane (its normal). round_too: also a circular edge or a round face (its axis)."""
     obj, sub = _in_frame(body, obj, sub)
     kind = refplane.kind_of(obj, sub)
     if kind == "line":
@@ -173,6 +250,8 @@ def linear_direction(body, obj, sub):
         if sub:
             return mirrorpm.own_face(body, obj, sub)
         return (obj, sub)
+    if round_too and _round_pick(obj, sub):
+        return own_edge(body, obj, sub) if kind == "curve" else _own_round(body, obj, sub)
     return None
 
 
@@ -278,12 +357,12 @@ def _construction_endpoint(obj, sub, point):
         if len(ends) != 2:
             return sub
         view = Gui.activeDocument().activeView()
-        x, y = view.getPointOnScreen(App.Vector(*point))
+        x, y = viewpixel.on_screen(view, App.Vector(*point))
         frame = refplane._frame_of(obj)
         radius = 6.0 * Gui.getMainWindow().devicePixelRatioF()
         near = []
         for end in ends:
-            u, v = view.getPointOnScreen(frame.multVec(end.Point))
+            u, v = viewpixel.on_screen(view, frame.multVec(end.Point))
             distance = (u - x) ** 2 + (v - y) ** 2
             if distance <= radius ** 2:
                 near.append((distance, end))
@@ -358,7 +437,8 @@ def circular_highlight(obj, names):
         arm = (seed - center) * .35
         if arm.Length < 1.e-6:
             return overlay
-        frame = obj.getParentGeoFeatureGroup().getGlobalPlacement()
+        from . import asmincontext
+        frame = asmincontext.body_frame(obj.getParentGeoFeatureGroup())
         color = (.34, .6, 1.) if planes._dark() else (.02, .08, .62)
         paths = _turn_paths(center, arm, axis)
         overlay.guides.addChild(_guide_lines("FWCircularTurn", frame, paths, color))
@@ -373,15 +453,13 @@ def _picked_name(body, obj, sub):
     if not sub.startswith("Face"):
         return None
     try:
-        return _name(mirrorpm.own_face(body, obj, sub))
+        return _name((_own_round if _round_pick(obj, sub) else mirrorpm.own_face)(body, obj, sub))
     except Exception:
         return _name((obj, sub))
 
 
 # --------------------------------------------------------------------------- the pages
 _current = None
-PATTERN_TYPES = ("PartDesign::LinearPattern", "PartDesign::PolarPattern", "PartDesign::Mirrored",
-                 "PartDesign::MultiTransform")
 
 
 def current():
@@ -534,7 +612,7 @@ class SkipDots(QtCore.QObject):
             dpr = widget.devicePixelRatioF()
             best = None
             for key, p, _gone in self.shown:
-                vx, vy = self.view.getPointOnViewport(p)
+                vx, vy = viewpixel.on_screen(self.view, p)
                 d = math.hypot(vx / dpr - x, widget.height() - vy / dpr - y)
                 if d <= self.RADIUS and (best is None or d < best[0]):
                     best = (d, key)
@@ -892,6 +970,25 @@ class _CalloutLine(QtWidgets.QWidget):
                 pen.end()
 
 
+def _clear_pattern_controls(x, y, width, height, viewport, obstacles):
+    """Choose the closest clear position without moving a manually dragged callout."""
+    max_x, max_y = viewport[0] - width - 2, viewport[1] - height - 2
+
+    def clear(a, b):
+        return all(a + width <= left or a >= right or b + height <= top or b >= bottom
+                   for left, top, right, bottom in obstacles)
+
+    if clear(x, y):
+        return x, y
+    xs, ys = {x, 2, max_x}, {y, 2, max_y}
+    for left, top, right, bottom in obstacles:
+        xs.update((left - width, right))
+        ys.update((top - height, bottom))
+    free = ((a, b) for a in xs if 2 <= a <= max_x for b in ys
+            if 2 <= b <= max_y and clear(a, b))
+    return min(free, key=lambda p: ((x-p[0])**2 + (y-p[1])**2, p[1], p[0]), default=(x, y))
+
+
 class _DirectionCallout(QtWidgets.QFrame):
     """Viewport controls linked to a pattern direction and its page fields."""
 
@@ -955,7 +1052,8 @@ class _DirectionCallout(QtWidgets.QFrame):
             grid.addWidget(field, i, 1)
         self.setFixedSize(self.sizeHint())
         self.timer = QtCore.QTimer(self)
-        self.timer.timeout.connect(self.place)
+        from . import safetimer
+        self.timer.timeout.connect(safetimer.calm(self.place))
         panel.message.destroyed.connect(self.remove)
         self.hide()
 
@@ -1031,7 +1129,7 @@ class _DirectionCallout(QtWidgets.QFrame):
             return None
         rims = []
         for edge in shape.Edges:
-            if not edge.isClosed():
+            if edge.Degenerated or not edge.isClosed():     # the pole of a ball-shaped corner has no curve
                 continue
             c = edge.Curve
             if (isinstance(c, Part.Circle) and c.Axis.cross(axis).Length < 1.e-7
@@ -1044,7 +1142,8 @@ class _DirectionCallout(QtWidgets.QFrame):
         obj, sub = d["ref"]
         self.disc = None
         if panel.CIRCULAR:
-            frame = panel.body.getGlobalPlacement()
+            from . import asmincontext
+            frame = asmincontext.body_frame(panel.body)
             ring = d.get("rim")
             if not ring or ring[0] != d["ref"]:
                 ring = self._disc_rim(d["ref"])
@@ -1060,7 +1159,8 @@ class _DirectionCallout(QtWidgets.QFrame):
             for dim in shown.dims:
                 if fd.dim_name(dim) == d.get("shown"):
                     return dim.point
-        frame = panel.body.getGlobalPlacement()
+        from . import asmincontext
+        frame = asmincontext.body_frame(panel.body)
         if sub:
             try:
                 shape = refplane.shape_of(obj, sub)
@@ -1069,9 +1169,34 @@ class _DirectionCallout(QtWidgets.QFrame):
                 _fw_log("patternpm.py:callout anchor", error)
         return frame.multVec(panel.seed_centre())
 
+    def _clear_tools(self, x, y, parent, first):
+        # The toolbar and OK/Cancel belong to the MDI view, not the viewport.
+        # Convert logical positions once, including any tab row or wrapped HUD.
+        host = parent
+        while host is not None and not isinstance(host, QtWidgets.QMdiSubWindow):
+            host = host.parentWidget()
+        if host is None or host.widget() is None:
+            return x, y
+        from .chrome import TaskPaneTabs
+        obstacles = []
+        for child in host.widget().children():
+            if not isinstance(child, QtWidgets.QWidget) or not child.isVisible():
+                continue
+            if not (isinstance(child, TaskPaneTabs)
+                    or child.objectName() in ("SWHeadsUp", "SWConfirmationCorner")):
+                continue
+            origin = parent.mapFromGlobal(child.mapToGlobal(QtCore.QPoint(0, 0)))
+            obstacles.append((origin.x() - 4, origin.y() - 4, origin.x() + child.width() + 4,
+                              origin.y() + child.height() + 4))
+        if first and first is not self and not first.isHidden():
+            rect = first.geometry()
+            obstacles.append((rect.left() - 4, rect.top() - 4, rect.right() + 5, rect.bottom() + 5))
+        return _clear_pattern_controls(x, y, self.width(), self.height(),
+                                       (parent.width(), parent.height()), obstacles)
+
     def _clear_preview(self, x, y, first, parent, ratio):
         # Project at most four corners regardless of the instance count.
-        points = tuple(self.view.getPointOnViewport(p) for p in self.panel._span)
+        points = tuple(viewpixel.on_screen(self.view, p) for p in self.panel._span)
         other = first.geometry() if self is not first and first and not first.isHidden() else QtCore.QRect()
         key = (x, y, parent.size(), ratio, points, other)
         if self._layout_key == key:
@@ -1119,7 +1244,7 @@ class _DirectionCallout(QtWidgets.QFrame):
                 right = self.view.getCameraOrientation().multVec(App.Vector(1, 0, 0))
                 lateral = right - normal * normal.dot(right)
                 self.anchor = center - lateral.normalize() * radius if lateral.Length > 1.e-6 else center
-            x, y = self.view.getPointOnViewport(self.anchor)
+            x, y = viewpixel.on_screen(self.view, self.anchor)
             ratio = parent.devicePixelRatioF()
             self.origin = QtCore.QPoint(round(x / ratio), parent.height() - round(y / ratio))
             at = self.origin + self.offset
@@ -1132,6 +1257,8 @@ class _DirectionCallout(QtWidgets.QFrame):
                     and first.geometry().intersects(QtCore.QRect(QtCore.QPoint(x, y), self.size()))):
                 below = first.geometry().bottom() + 5
                 y = below if below + self.height() < parent.height() else max(2, first.y() - self.height() - 5)
+            if not self._manual:
+                x, y = self._clear_tools(x, y, parent, first)
             if self.x() != x or self.y() != y:
                 self.move(x, y)
                 if self is first and not self.panel.CIRCULAR:
@@ -1168,21 +1295,19 @@ class PatternPanel:
     TITLE = None
     ICON = None
 
-    def __init__(self, doc, body, picks=()):
+    def __init__(self, doc, body, picks=(), step=None):
         global _current
         _current = self
-        try:
-            from . import configedits      # spacing or count typed here goes into the shown configuration
-            configedits.install()
-        except Exception as _fw_err:
-            _fw_log("patternpm.py:configedits", _fw_err)
+        configedits.install()              # spacing or count typed here goes into the shown configuration
         self.doc, self.body = doc, body
         self.features = []
         self.ref_seeds = None           # planes / axes / points patterned (refpattern), loaded on edit
         self.whole = False
         self.pattern = None
         self.before = None
-        self.opened = False
+        self.opened = step is not None  # the part's body was made for this page, in the page's step
+        self._own_step = step
+        self.solid = body.BaseFeature if step is not None else None
         self.ok = False
         self.active = "dir1"
         self.dirs = self.make_dirs()
@@ -1196,6 +1321,11 @@ class PatternPanel:
         self.message.setWordWrap(True)
         first.layout().insertWidget(0, self.message)
         self.faces = []                 # (obj, sub) of Faces to Pattern; their features join self.features
+        try:
+            from . import facehover     # a click by the rim of a small hole stays on its wall
+            facehover.faces_only(self, lambda me: current() is me and me.active == "faces")
+        except Exception as _fw_err:
+            _fw_log("patternpm.py:faces only", _fw_err)
         self.solids = []                # (obj, sub) of Bodies to Pattern: one solid of a multibody part each
         self.skip = set()               # Instances to Skip: 1-based (i, j), circular (k, 1)
         self.vary = False
@@ -1473,7 +1603,8 @@ class PatternPanel:
             Gui.Selection.clearSelection()
         except Exception as _fw_err:
             _fw_log("patternpm.py:667", _fw_err)
-        index = self.instance_at(self.body.getGlobalPlacement().inverse().multVec(point))
+        from . import asmincontext
+        index = self.instance_at(asmincontext.body_frame(self.body).inverse().multVec(point))
         if index is None or index == (1, 1):
             return
         self._skip_toggle(index)
@@ -1494,7 +1625,8 @@ class PatternPanel:
 
     def _dot_sites(self):
         centre = self.seed_centre()
-        frame = self.body.getGlobalPlacement()
+        from . import asmincontext
+        frame = asmincontext.body_frame(self.body)
         return [(ij, frame.multVec(pl.multVec(centre)), ij in self.skip) for ij, pl in self.sites()]
 
     def set_option(self, what, on):
@@ -1508,13 +1640,13 @@ class PatternPanel:
         return shape_of.Shape if shape_of is not None else self.body.Shape
 
     def _solid_of(self, obj, sub):
-        from .loftsweep import body_holds
+        from .patternscope import body_of
         try:
             element = obj.Shape.getElement(sub)
             solids = self._part_shape().Solids
         except Exception:
             return None
-        return next((i for i, x in enumerate(solids) if body_holds(x, element)), None)
+        return body_of(solids, element)
 
     def _add_solid(self, obj, sub):
         ""
@@ -1526,27 +1658,52 @@ class PatternPanel:
         i = self._solid_of(obj, sub)
         if i is None:
             return False
-        if len(self._part_shape().Solids) < 2:
-            self.whole = not self.whole
-            self.solids = []
-            if self.whole:
-                self.features = []
+        if self.whole:                  # a pattern of an older file, "Whole shape": its one row goes
+            self.whole = False
             return True
         same = [x for x in self.solids if self._solid_of(*x) == i]
         if same:
             self.solids.remove(same[0])
         else:
             self.solids.append((obj, sub))
-            self.whole = False
         return True
 
-    def _solid_names(self):
+    def _add_body(self):
+        """The Body picked in the tree: every solid of the part, or none when the box holds some.
+
+        Copies of a body stay bodies of their own, as in SOLIDWORKS, also in a part with one body. FreeCAD's
+        "Whole shape" melts them into the part, so only a pattern saved that way still has it."""
+        if self.whole or self.solids:
+            self.whole, self.solids = False, []
+            return
+        p = self.pattern
+        source = p.BaseFeature if p is not None and getattr(p, "BaseFeature", None) is not None else self.body.Tip
+        if source is None:
+            return
+        faces = source.Shape.Faces
+        for solid in source.Shape.Solids:
+            first = solid.Faces[0]
+            n = next((k for k, face in enumerate(faces) if face.isSame(first)), None)
+            if n is not None:
+                self.solids.append((source, "Face%d" % (n + 1)))
+
+    def _source_names(self):
+        """The names of the bodies the pattern starts from, in the order of _part_shape().Solids."""
         try:
             from . import multibody
-            names = [n.replace("\u200b", "") for n, _s in multibody.solids(self.body)]
-        except Exception:
-            names = []
-        out = []
+            p = self.pattern
+            source = p.BaseFeature if p is not None and getattr(p, "BaseFeature", None) is not None else self.body.Tip
+            chain = multibody._chain(self.body)
+            chain = chain[:chain.index(source) + 1]
+            return [n.replace("\u200b", "") for n in multibody._history_names(chain, source.Shape.Solids)]
+        except Exception as error:
+            _fw_log("patternpm.py:body names", error)
+            return []
+
+    def _solid_names(self):
+        if self.whole:
+            return self._source_names() or [self.body.Label]
+        names, out = self._source_names(), []
         for o, sub in self.solids:
             i = self._solid_of(o, sub)
             out.append(names[i] if i is not None and i < len(names) else "%s@%s" % (sub, o.Label))
@@ -1564,6 +1721,13 @@ class PatternPanel:
 
     def _add(self, obj, sub):
         obj, sub = refplane.resolve(obj, sub or "")
+        if self.pattern is not None and sub:
+            found = mirrorpm.element_before(self.pattern, self.body, obj, sub)
+            if found is None and (self.active in ("faces", "bodies", "upto1", "upto2", "seedref1", "seedref2")
+                                  or not sub.startswith("Face")):
+                mirrorpm.copy_only()
+                return
+            obj, sub = found or (obj, sub)
         if sub and obj.TypeId == "Part::FeaturePython":
             from . import sketchcenterlines
             if sketchcenterlines.is_companion(obj) and (
@@ -1585,8 +1749,8 @@ class PatternPanel:
             d["seed_ref"] = None if d.get("seed_ref") == (obj, sub) else (obj, sub)
             return
         if self.active == "faces" and sub.startswith("Face"):
-            feature = mirrorpm.feature_of_face(self.body, obj, sub)
-            if feature is None or feature.TypeId in PATTERN_TYPES or feature is self.pattern:
+            # (no feature made it: a face of an imported part)
+            if self.pattern is not None and mirrorpm.feature_of_face(self.body, obj, sub) is self.pattern:
                 return
             if (obj, sub) in self.faces:
                 self.faces.remove((obj, sub))
@@ -1597,9 +1761,7 @@ class PatternPanel:
             return
         if obj.TypeId == "PartDesign::Body":
             if obj is self.body:
-                self.whole = not self.whole
-                if self.whole:
-                    self.features = []
+                self._add_body()
             return
         from . import refpattern
         if self.active == "features" and refpattern.is_datum(obj) and _body_of(obj) is self.body and \
@@ -1651,12 +1813,8 @@ class PatternPanel:
                 return
             if sub.startswith("Edge") or not sub.startswith("Face"):
                 return
-        feature = None
-        if not sub and mirrorpm.is_feature(obj, self.body):
-            feature = obj
-        elif sub.startswith("Face"):
-            feature = mirrorpm.feature_of_face(self.body, obj, sub)
-        if feature is None or feature.TypeId in PATTERN_TYPES or feature is self.pattern:
+        feature = mirrorpm.picked_feature(self.body, obj, sub, self.pattern)
+        if feature is None:
             return
         if feature in self.features:
             self.features.remove(feature)
@@ -1723,6 +1881,8 @@ class PatternPanel:
             self.active = "upto" + key[-1]
         elif what == "ref_from" and value and self.dirs[key].get("seed_ref") is None:
             self.active = "seedref" + key[-1]
+        elif what == "symmetric" and not value and not self.CIRCULAR and self.dirs[key]["ref"] is None:
+            self.dirs[key]["use"] = False       # Direction 2 is empty again: Direction 1 alone
         self.update()
 
     def set_use(self, key, on):
@@ -1732,6 +1892,11 @@ class PatternPanel:
         self.update()
 
     # --- the pattern
+    def _all_features(self):
+        """Every feature of the body, its patterns and mirrors too."""
+        solid = mirrorpm.features_of(self.body)
+        return [f for f in self.body.Group if f in solid or mirrorpm.is_pattern(f, self.body)]
+
     def seeds(self):
         """The features patterned: Features to Pattern plus the features of Faces to Pattern."""
         out = list(self.features)
@@ -1749,11 +1914,11 @@ class PatternPanel:
                 return "Select the vertex, edge or face the %s instances reach." % key.replace("dir", "Direction ")
             if d["use"] and d.get("upto") and d.get("ref_from") and d.get("seed_ref") is None:
                 return "Select the seed vertex or edge the %s reach is measured from." % key.replace("dir", "Direction ")
-        if not self.seeds() and not self.whole and not self._ref_seeds() and not self.solids:
+        if not self.seeds() and not self.whole and not self._ref_seeds() and not self.solids and not self.faces:
             return "Select the features or the body to pattern."
         if self.vary and self.geometry:
             return "A pattern with variant sketch option is not suitable for geometry pattern."
-        return None
+        return mirrorpm.open_faces(self.faces)
 
     def _ref_seeds(self):
         if self.ref_seeds is None:
@@ -1764,9 +1929,13 @@ class PatternPanel:
 
     def needs_own(self):
         ""
+        # Switching a marked feature to a stock pattern would discard its spacing convention.
+        edited = getattr(self, "edited", None)
+        if not self.CIRCULAR and edited is not None and getattr(edited, "FwVaryFirstGap", False) is True:
+            return True
         if self.vary or getattr(self, "instances_vary", {}).get("on"):
             return True
-        if self.skip and not native_skip_on():
+        if self.skip and not (native_skip_on() or getattr(self, "_skips_native", False)):
             return True             # FreeCAD 26.3 skips on its own pattern (write_native_skip)
         if getattr(self, "stock_failed", False):
             return True             # FreeCAD's pattern failed on these seeds (a lofted blade: "Null shape")
@@ -1778,12 +1947,14 @@ class PatternPanel:
             return True             # Faces to Pattern: the faces closed off into the seed (patterns._face_seeds)
         if self.solids:
             return True
-        if any(patterns.is_dressup(f) for f in self.seeds()):
+        if any(patterns.is_dressup(f) for f in patterns.with_own_ends(mirrorpm.originals(self.seeds()))):
             return True             # a fillet in the list: FreeCAD copies its whole part (the hub was lost)
-        if any(patterns.odd_profile(f) for f in self.seeds()):
-            return True             # FreeCAD's pattern copies nothing of a Selected Contours / From Offset seed
+        if any(patterns.stock_misses(f) for f in self.seeds()):
+            return True             # nor a pattern, a mirror or a Selected Contours / From Offset seed
         if self.CIRCULAR and self.dirs["dir2"]["use"]:
             return True
+        if not self.CIRCULAR and any(d["use"] and d["ref"] is not None and _round_pick(*d["ref"]) for d in self.dirs.values()):
+            return True             # FreeCAD's pattern takes only a straight edge or a flat face as its direction
         if self.dirs.get("dir2", {}).get("use") and (self.dirs["dir2"].get("seed") or self.dirs["dir2"].get("symmetric")
                                                       or self.CIRCULAR):
             return True
@@ -1791,7 +1962,88 @@ class PatternPanel:
             return True
         return False
 
+    def _linked_rims(self):
+        """Keep the native owner of imported rim references for the whole edit."""
+        p = getattr(self, "edited", None)
+        if self.CIRCULAR or p is None or p.TypeId != self.TYPE:
+            return ()
+        if not hasattr(self, "_rim_profiles"):
+            self._rim_profiles = tuple(sk for sk in self.body.Group
+                                       if sk.TypeId == "Sketcher::SketchObject"
+                                       and getattr(sk, "FwRimPattern", None) == p)
+        return self._rim_profiles
+
+    def _owns_rim_edit(self):
+        step = getattr(self, "_own_step", None)
+        # FreeCAD creates the document undo record lazily on the first write.
+        from . import asmincontext
+        return bool(step and step == App.getActiveTransaction() and asmincontext.in_front(self.doc))
+
+    def _rim_spacing(self, profiles):
+        """Through-all seeds normally switch pattern type. That breaks linked rims."""
+        from math import isfinite
+        from swfiles import rim_link
+        p = self.edited
+        if self.pattern != p or not self._owns_rim_edit():
+            raise RuntimeError("The pattern edit changed. Cancel and reopen the pattern.")
+        d = self.dirs["dir1"]
+        second = self.dirs["dir2"]
+        axis, subs = p.Direction
+        if (p.Mode != "Extent" or p.ExpressionEngine or p.Reversed or p.Direction2
+                or p.SuppressedIndices or not d["use"] or d["reverse"] or d["upto"]
+                or d["ref"] != (axis, "") or any(subs) or d["count"] != p.Occurrences
+                or second["use"] or second.get("symmetric") or self.whole
+                or self.features != patterns.without_options(p.Originals) or self.faces or self.solids
+                or self.vary or self.skip or self.geometry or not self.propagate
+                or getattr(self, "instances_vary", {}).get("on") or self._ref_seeds()
+                or (self.scope_page is not None and self.scope_some.isChecked())):
+            raise RuntimeError("This pattern has linked sketch references. Change only Direction 1 spacing.")
+        spacing = float(d["value"])
+        if not isfinite(spacing) or spacing <= 0:
+            raise RuntimeError("Enter a positive spacing.")
+        for sk in profiles:
+            if sk.FwRimPattern != p or rim_link.reason(sk):
+                raise RuntimeError("Spacing was not applied. Repair the pattern reference in %s first." % sk.Label)
+            if spacing <= 2 * sk.Geometry[0].Radius:
+                raise RuntimeError("Set the spacing larger than the hole diameter.")
+        return spacing * (p.Occurrences - 1)
+
+    def _update_rim_spacing(self, profiles):
+        self.ok = False
+        try:
+            length = self._rim_spacing(profiles)
+            p = self.edited
+            old = p.Length.Value
+            if abs(old - length) > 1e-8:
+                try:
+                    p.Length = length
+                    self.doc.recompute()
+                    if self._gone() or not self._owns_rim_edit():
+                        return
+                    self._rim_spacing(profiles)
+                    if (abs(p.Length.Value - length) > 1e-8 or not self.body.isValid()
+                            or not self.body.Tip.isValid() or self.body.Shape.isNull()):
+                        raise RuntimeError("The edited pattern could not rebuild its dependent features.")
+                except Exception:
+                    if self._owns_rim_edit():
+                        p.Length = old
+                        self.doc.recompute()
+                    raise
+            self.ok = True
+            text = ""
+        except Exception as error:
+            text = str(error) or "Cannot verify the linked pattern."
+        if not self._gone():
+            self.message.setTextFormat(QtCore.Qt.PlainText)
+            self.message.setText(text)
+            # The linked-edit warning appears on a light background in both themes.
+            self.message.setStyleSheet("" if self.ok else "color: #8c1414; background-color: #fff3bf;")
+            self._show()
+
     def wanted_type(self):
+        edited = getattr(self, "edited", None)
+        if edited is not None and edited.TypeId == self.OWN.type:
+            return self.OWN.type        # FreeCAD closes the page of a feature swapped while it is in edit
         return self.OWN.type if self.needs_own() else self.TYPE
 
     def _make(self):
@@ -1815,10 +2067,10 @@ class PatternPanel:
                 self.pattern.Label = naming.next_label(self.doc, self.NAME)
             if self.body.Tip is not self.pattern:
                 self.body.Tip = self.pattern
-            try:
-                self.pattern.ViewObject.Visibility = True
+            try:        # it has no shape before the rebuild, which draws the view meanwhile: the part stays (_preview)
+                self.pattern.ViewObject.Visibility = self.before is None
                 if self.before is not None:
-                    self.before.ViewObject.Visibility = False
+                    self.before.ViewObject.Visibility = True
             except Exception as _fw_err:
                 _fw_log("patternpm.py:906", _fw_err)
         return self.pattern
@@ -1843,8 +2095,9 @@ class PatternPanel:
         if e is None or getattr(self, "_native_skip_loaded", False):
             return
         self._native_skip_loaded = True
-        if native_skip_on() and e.TypeId == self.TYPE and not self.skip:
+        if e.TypeId == self.TYPE and not self.skip:
             self.skip = read_native_skip(e, self.CIRCULAR)
+            self._skips_native = bool(self.skip)        # it stays FreeCAD's own pattern, with its own skipped instances
 
     def update(self):
         if self._gone():
@@ -1858,18 +2111,21 @@ class PatternPanel:
             self._native_skip_load()
         except Exception as _fw_err:
             _fw_log("patternpm.py:native skip load", _fw_err)
+        profiles = self._linked_rims()
+        if profiles:
+            self._update_rim_spacing(profiles)
+            return
         missing = self.missing()
         if missing:
             self._drop()
             self.doc.recompute()
             if self._gone():            # closed while it rebuilt (features-420)
                 return
-            self.message.setText("")
+            mirrorpm.no_prompt(self.message, missing)
             try:
                 Gui.getMainWindow().statusBar().showMessage(missing, 0)
             except Exception as _fw_err:
                 _fw_log("patternpm.py:931", _fw_err)
-            self.message.setStyleSheet("")
             self.ok = False
         else:
             p = self._make()
@@ -1884,11 +2140,14 @@ class PatternPanel:
                 seeds = self.seeds()
                 if p.TypeId == self.OWN.type:
                     own = self.features if self.faces else seeds
-                    p.Features = [f for f in (mirrorpm.features_of(self.body) if self.whole else mirrorpm.originals(own)) if f is not p]
-                    p.Faces = [(o, [sub]) for o, sub in self.faces]
+                    patterns.take_features(p, [f for f in (self._all_features() if self.whole else mirrorpm.originals(own))
+                                               if f is not p])
+                    patterns.take_faces(p, self.faces)
+                    self._keep_faces()
                     if "Bodies" in p.PropertiesList:
                         p.Bodies = [(o, [sub]) for o, sub in self.solids]
                     self.set_own(p)
+                    configedits.keep(p)
                     self._read_reach(p)
                     if self._partial_grid(p):
                         self.message.clear()
@@ -1904,7 +2163,9 @@ class PatternPanel:
                     p.Originals = mirrorpm.originals(seeds)
                 if p.TypeId != self.OWN.type:
                     self.set_pattern(p)
-                    if native_skip_on():
+                    configedits.keep(p)
+                    patterns.keep_options(p, self.geometry, self.propagate)
+                    if native_skip_on() or getattr(self, "_skips_native", False):
                         write_native_skip(p, self.skip, self.CIRCULAR)
                 from . import refpattern
                 if self._ref_seeds() or refpattern.SEEDS in p.PropertiesList:
@@ -1924,7 +2185,8 @@ class PatternPanel:
                 bad, text = True, str(error)
             if self._gone():            # OK or Cancel came in while the preview rebuilt (features-420)
                 return
-            self.message.setText((text or "The pattern could not be made.") if bad else "")
+            from . import lostpicks
+            self.message.setText((text or "The pattern could not be made.") if bad else lostpicks.alone_note(p))
             self.message.setStyleSheet(_error_css() if bad else "")
             self.ok = not bad
         self._show()
@@ -1942,8 +2204,17 @@ class PatternPanel:
             self._guides_loaded = True
             from . import featuredimshow as fd, sketchcenterlines as sc
             for key in saved:
+                key, _sep, which = key.partition(":")
                 d = self.dirs.get(key)
                 if not d or not d["ref"]:
+                    continue
+                if which:           # a dimension along an axis of the seed's sketch: "Pad:Length", "Sketch:3"
+                    owner = self.doc.getObject(which.partition(":")[0])
+                    for dim in (fd.sketch_dims(owner) if hasattr(owner, "Constraints") else
+                                fd.own_dims(owner) if owner is not None else ()):
+                        if self._dim_key(dim) == which and _dim_way(dim) == d["ref"]:
+                            d["guide"], d["dim"] = d["ref"], which
+                            d["shown"] = self._dim_label(dim)
                     continue
                 binder, sub = d["ref"]
                 name = getattr(binder, "FwDatumRef", "")
@@ -1956,56 +2227,94 @@ class PatternPanel:
                         d["guide"] = d["ref"]
                         d["shown"] = fd.dim_name(dim) or "D%d@%s" % (dim.index + 1, dim.obj.Label)
                         break
-        keys = [k for k, d in self.dirs.items() if d["ref"] and d.get("guide") == d["ref"] and d.get("shown")]
+        keys = [k + (":" + d["dim"] if d.get("dim") else "") for k, d in self.dirs.items()
+                if d["ref"] and d.get("guide") == d["ref"] and d.get("shown")]
         if keys != saved:
             if prop not in pattern.PropertiesList:
                 pattern.addProperty("App::PropertyStringList", prop, "Pattern", "Directions picked by dimension")
                 pattern.setEditorMode(prop, 2)
             setattr(pattern, prop, keys)
 
+    @staticmethod
+    def _dim_key(dim):
+        return "%s:%s" % (dim.obj.Name, dim.prop if dim.index is None else dim.index)
+
+    @staticmethod
+    def _dim_label(dim):
+        from . import featuredimshow as fd
+        return fd.dim_name(dim) or ("D%d@%s" % (dim.index + 1, dim.obj.Label) if dim.index is not None else
+                                    "%s@%s" % (dim.prop, dim.obj.Label))
+
+    def _direction_key(self):
+        """The direction a clicked dimension gives: as a clicked edge does, Direction 1 while that is empty."""
+        return "dir1" if self.active == "features" and self.dirs["dir1"]["ref"] is None else self.active
+
+    def _direction_seed(self):
+        """The feature whose dimensions stand in the view while a direction is asked for (SolidWorks: a dimension of the
+        feature to pattern is a direction)."""
+        from . import featuredimshow as fd
+        d = self.dirs.get(self._direction_key())
+        if d is None or d["ref"] is not None and d.get("guide") != d["ref"] or self.whole:
+            return None
+        for f in self.features:
+            if f.isDerivedFrom("PartDesign::Feature") and any(_dim_way(dim) is not None for dim in fd.dims_of(f)):
+                return f
+        return None
+
     def _guide_overlay(self):
         """Keep the seed's dimensions in this panel after selection clears."""
         from . import featuredimshow as fd
         dims = getattr(self, "_guide_dims", None)
+        asked = self._direction_seed() if fd.enabled() and fd._instant3d_on() else None
+        if asked is not None:
+            if dims is not None:
+                if dims.feature == asked.Name:
+                    return
+                dims.hide()
+            self._guide_dims = fd._Shown()
+            self._guide_dims.own_run = False
+            self._guide_dims.show(asked)
+            return
         seed = self.features[0] if len(self.features) == 1 and not self.faces and not self.whole else None
-        if seed is not None and seed.TypeId != "PartDesign::Pocket":
+        if seed is not None and (seed.TypeId != "PartDesign::Pocket" or getattr(self, "_no_guides", None) is seed
+                                 or not fd.enabled() or not fd._instant3d_on()):
+            seed = None
+        if seed is not None and (dims is None or dims.feature != seed.Name or not dims.own_run) and (not any(
+                sk.getConstruction(i) for sk in fd.profile_sketches(seed) for i in range(sk.GeometryCount)) or not any(
+                fd.guide_line(dim) is not None for sk in fd.profile_sketches(seed) for dim in fd.sketch_dims(sk))):
+            self._no_guides = seed
             seed = None
         if dims is not None:
             if seed is not None and dims.feature == seed.Name:
+                dims.own_run = True
                 return
             dims.hide()
             self._guide_dims = None
-        if seed is None or not fd.enabled() or not fd._instant3d_on():
-            return
-        if getattr(self, "_no_guides", None) is seed:
-            return
-        if not any(sk.getConstruction(i) for sk in fd.profile_sketches(seed)
-                   for i in range(sk.GeometryCount)) or not any(
-                       fd.guide_line(dim) is not None for sk in fd.profile_sketches(seed)
-                       for dim in fd.sketch_dims(sk)):
-            self._no_guides = seed
+        if seed is None:
             return
         self._guide_dims = fd._Shown()
+        self._guide_dims.own_run = True         # a line of its own is dimensioned: these stay for the whole page
         self._guide_dims.show(seed)
 
     def _guide_press(self, widget, event):
         dims = getattr(self, "_guide_dims", None)
-        if dims is None or self.active not in self.dirs or self.doc is not App.ActiveDocument:
+        from . import asmincontext
+        if dims is None or self._direction_key() not in self.dirs or not asmincontext.in_front(self.doc):
             return False
         from . import featuredimshow as fd
         if widget is not dims.view.graphicsView().viewport():
             return False
         x, y, ratio = fd._coin_pos(widget, event)
         dim = fd.dim_at(dims.view, x, y, ratio, dims.dims)
-        if dim is None or fd.guide_line(dim) is None:
+        if dim is None or fd.guide_line(dim) is None and _dim_way(dim) is None:
             return False
-        key = self.active
+        key = self._direction_key()
         QtCore.QTimer.singleShot(0, lambda: self._pick_guide(key, dim))
         return True
 
     def _pick_guide(self, key, dim):
         """The dimension and the underlying line drive the same native edge."""
-        if current() is not self or self._gone() or self.active != key:
+        if current() is not self or self._gone() or self._direction_key() != key:
             return
         try:
             from . import featuredimshow as fd, sketchcenterlines as sc
@@ -2014,9 +2323,11 @@ class PatternPanel:
                 return
             geo = fd.guide_line(dim)
             if geo is None:
+                self._pick_way(key, dim)
                 return
             sk = dim.obj
             self._begin_pattern()
+            self.active = key
             helper = sc.companion(sk)
             if helper is None:
                 helper = sc.make(sk)
@@ -2028,10 +2339,31 @@ class PatternPanel:
             d = self.dirs[key]
             if d["ref"] is not None:
                 d["guide"] = d["ref"]
-                d["shown"] = fd.dim_name(dim) or "D%d@%s" % (dim.index + 1, sk.Label)
+                d.pop("dim", None)
+                d["shown"] = self._dim_label(dim)
             self.update()
         except Exception as error:
             _fw_log("patternpm.py:guide selection", error)
+
+    def _pick_way(self, key, dim):
+        """A dimension along an axis of the seed's sketch: the pattern follows that axis."""
+        ref = _usable(self.body, _dim_way(dim), self.pattern)
+        if ref is None:
+            return
+        self._begin_pattern()
+        d = self.dirs[key]
+        d.pop("rim", None)
+        if d["ref"] == ref and d.get("dim") == self._dim_key(dim):
+            d["ref"] = d["shown"] = None                # clicked again: out
+            d.pop("dim", None)
+        else:
+            d["ref"] = d["guide"] = ref
+            d["dim"], d["shown"], d["use"] = self._dim_key(dim), self._dim_label(dim), True
+            if key == "dir2" and d["count"] < 2:
+                d["count"] = 2
+            self._focus_value(key)
+            self.active = "features"
+        self.update()
 
     def _show(self):
         if self.CIRCULAR:
@@ -2053,7 +2385,7 @@ class PatternPanel:
         for obj, sub in self.faces:
             self.faces_list.addItem(_name((obj, sub)))
         pmboxes.mark(self.faces_list, self.active == "faces")
-        self.bodies_box.fill([self.body.Label] if self.whole else self._solid_names(), self.active == "bodies")
+        self.bodies_box.fill(self._solid_names(), self.active == "bodies")
         self.skip_list.clear()
         for ij in sorted(self.skip):
             self.skip_list.addItem(self.skip_name(ij))
@@ -2098,16 +2430,42 @@ class PatternPanel:
         return self.dirs["dir1"]["ref"] is not None and bool(seeds) and \
             all(getattr(f, "Profile", None) is not None for f in seeds)
 
+    def _face_solids(self):
+        """What the picked faces close off so far, as _keep_faces found it: the handles in the view ask for it every
+        150 ms, also while FreeCAD joins or cuts. A second join inside the first one stands FreeCAD still for good."""
+        picks, solids = getattr(self, "_faces_kept", ([], []))
+        return solids if picks == self.faces else []
+
+    def _keep_faces(self):
+        solids = []
+        try:
+            if self.faces:
+                solids = patterns.faces_solids([obj.Shape.getElement(sub) for obj, sub in self.faces],
+                                               patterns.keeps_faces(self.pattern, self.faces), self.faces[0][0].Shape)
+        except Exception:
+            pass                # not all of them are picked yet
+        self._faces_kept = (list(self.faces), solids)
+
     # --- what the own feature and the extras need
     def seed_centre(self):
+        """The middle of what is copied, in Body coordinates. The handles ask for it every 150 ms: it is worked out again
+        only when what is copied or the part has changed (seconds each time for a pattern of 27 holes)."""
         feats = mirrorpm.features_of(self.body) if self.whole else self.seeds()
-        shapes = []
+        part = self.before if self.before is not None else self.body
+        now = (self.whole, list(self.faces), len(self._face_solids()), part.Shape.hashCode(),
+               str(self.body.Placement) if self.before is None else "",
+               [(f.Name, f.Shape.hashCode()) for f in feats if f is not self.pattern])
+        kept = getattr(self, "_centre_kept", None)
+        if kept is None or kept[0] != now:
+            kept = self._centre_kept = now, self._seed_centre()
+        return App.Vector(kept[1])
+
+    def _seed_centre(self):
+        feats = mirrorpm.features_of(self.body) if self.whole else self.features if self.faces else self.seeds()
+        shapes = [(solid, False) for solid in self._face_solids()]
         for f in feats:
-            if f is self.pattern or f.AddSubShape.isNull():
-                continue
-            shape = f.AddSubShape.copy()
-            shape.Placement = f.Placement.multiply(shape.Placement)
-            shapes.append((shape, False))
+            if f is not self.pattern:
+                shapes.extend((shape, False) for shape, _cut in patterns.tools_of(f))
         # The seed and the pattern math are both in Body coordinates.
         # Body.Shape has already been moved by Body.Placement.
         stock = self.before.Shape if self.before is not None else self.body.Shape
@@ -2118,16 +2476,7 @@ class PatternPanel:
         if not shapes:
             return stock.BoundBox.Center if not stock.isNull() else App.Vector()
         c = patterns._center(shapes)
-        # a Through All cut's tool runs far past the part (its centre was 118 mm above a 10 mm plate, so the
-
-        try:
-            if not stock.isNull():
-                bb = stock.BoundBox
-                c = App.Vector(min(max(c.x, bb.XMin), bb.XMax), min(max(c.y, bb.YMin), bb.YMax),
-                               min(max(c.z, bb.ZMin), bb.ZMax))
-        except Exception as _fw_err:
-            _fw_log("patternpm.py:seed_centre", _fw_err)
-        return c
+        return patterns.seen_center([shape for shape, _cut in shapes], stock, c) if not stock.isNull() else c
 
     def _ref_point(self, ref):
         shape = refplane.shape_of(*ref)
@@ -2152,7 +2501,9 @@ class PatternPanel:
             if not (d["use"] and d.get("upto") and d.get("upto_ref") is not None and d["ref"] is not None):
                 continue
             _v, spacing, count = patterns._direction(p, k, seeds, base)
-            d["value"], d["count"] = round(spacing, 3), int(count)
+            # Keep the exact reach in the preview. The spin box rounds only for display.
+            d["value"] = spacing if self._increment_first(k) and self.instances_vary["on"] else round(spacing, 3)
+            d["count"] = int(count)
 
     def _up_to_spacing(self):
         """Up to reference: the spacing that puts the last instance at the reference."""
@@ -2187,12 +2538,11 @@ class PatternPanel:
                 vobj.ShapeAppearance = [base_app]
                 return
             boxes = []
+            tools = [shape for f in seeds for shape, _cut in patterns.tools_of(f)]
             for placement in self.placements():
-                for f in seeds:
-                    if f.AddSubShape.isNull():
-                        continue
-                    shape = f.AddSubShape.copy()
-                    shape.Placement = placement.multiply(f.Placement.multiply(shape.Placement))
+                for shape in tools:
+                    shape = shape.copy()
+                    shape.Placement = placement.multiply(shape.Placement)
                     box = shape.BoundBox
                     box.enlarge(1e-3)
                     boxes.append(box)
@@ -2357,12 +2707,76 @@ class PatternPanel:
                         b.ViewObject.Visibility = show_seed
                 return
             if self.CIRCULAR or not self._cut_preview(g, b):
-                extra = p.Shape.cut(b.Shape)
-                g.show([extra] if not extra.isNull() else [])
+                self._copies_preview(g, p, b)
             p.ViewObject.Visibility = False
             b.ViewObject.Visibility = True
         except Exception as _fw_err:
             _fw_log("patternpm.py:1110", _fw_err)
+        finally:
+            from . import patternpreview
+            patternpreview.on_page(p)
+
+    def _copies_preview(self, g, p, b):
+        """What the copies add, see-through, and the edges of what they take away. A cut adds nothing: only the
+        round ones had a preview, any other cut pattern showed the part as it was."""
+        seeds = self.seeds()
+        cuts = [cut for f in seeds for _shape, cut in patterns.tools_of(f)]
+        if self.faces:
+            cuts = [cut for f in self.features for _shape, cut in patterns.tools_of(f)]
+            cuts += [cut for _shape, cut in patterns._face_seeds(p, b.Shape)]
+        shapes, paths = [], []
+        from . import asmincontext
+        frame = asmincontext.body_frame(self.body)
+        moved = self._moved_bodies(b)
+        if moved:
+            g.show(moved, own=True)
+            return
+        if not cuts or not all(cuts) or self.solids or self.whole:
+            extra = p.Shape.cut(b.Shape)
+            if not extra.isNull():
+                extra.Placement = frame.multiply(extra.Placement)
+                shapes.append(extra)
+        if any(cuts) or self.whole:
+            for edge in b.Shape.cut(p.Shape).Edges:
+                try:
+                    straight = edge.Curve.TypeId == "Part::GeomLine"
+                    paths.append([v.Point for v in edge.Vertexes] if straight and len(edge.Vertexes) == 2 else
+                                 edge.discretize(Number=33))
+                except Exception as error:
+                    _fw_log("patternpm.py:preview edge", error)
+        g.show(shapes)
+        if paths and g.root is not None:
+            g.body.addChild(_guide_lines("FWPatternCutEdges", frame, paths, (1.0, 0.91, 0.08), 1.5))
+
+    def _moved_bodies(self, b):
+        """The copies of a pattern that copies bodies only, where the view shows them: the bodies moved, without
+        the two cuts of the whole part that find what features add (3 s each on a part of 270 faces).
+
+        The bodies are copied once and moved in compounds, which share their triangles, so a body is meshed once
+        and not again for every copy or every change of the page."""
+        import Part
+        if self.whole:
+            picked = [0]
+            solids = [b.Shape]
+        elif self.solids and not (self.seeds() or self.faces or self._ref_seeds() or self.vary):
+            solids = b.Shape.Solids
+            picked = [self._solid_of(o, sub) for o, sub in self.solids]
+            picked = [i for i in dict.fromkeys(picked) if i is not None and i < len(solids)]
+        else:
+            return []
+        shape, kept, bodies = getattr(self, "_moved_kept", (None, None, []))
+        if kept != picked or not b.Shape.isSame(shape):
+            bodies = [solids[i].copy() for i in picked]
+            self._moved_kept = (b.Shape, picked, bodies)
+        from . import asmincontext
+        frame, out = asmincontext.body_frame(self.body), []
+        for key, move in self.sites():
+            if key not in self.skip:
+                for body in bodies:
+                    copy = Part.makeCompound([body])
+                    copy.Placement = frame.multiply(move)
+                    out.append(copy)
+        return out
 
     def _page_destroyed(self, *args):
         # Gui.Control.closeDialog can remove the page without OK or Cancel.
@@ -2385,6 +2799,12 @@ class PatternPanel:
             self._close(external=True)
 
     def _close(self, external=False):
+        from . import quickpattern, teardown
+        shown = [o for o in (self.pattern, self.before) if teardown.alive(o)]
+        with quickpattern.meshing(self.doc if shown else None, *shown):     # the finished pattern is meshed when it is shown
+            self._closing(external)
+
+    def _closing(self, external):
         global _current
         self._finished = True
         if external:
@@ -2401,6 +2821,8 @@ class PatternPanel:
             self.ghost.remove()
         except Exception as _fw_err:
             _fw_log("patternpm.py:1118", _fw_err)
+        from . import patternpreview
+        patternpreview.on_page(None)
         try:
             self.dots.remove()
         except Exception as _fw_err:
@@ -2418,10 +2840,18 @@ class PatternPanel:
                     helper.ViewObject.Visibility = True
                 from swfiles.native_pattern_mirror import is_pattern_mirror
                 tip = self.body.Tip
+                if getattr(self, "_rim_profiles", ()) and tip is not None and tip != self.pattern:
+                    self.pattern.ViewObject.Visibility = False
+                    tip.ViewObject.Visibility = True
                 if (getattr(self, "edited", None) == self.pattern and is_pattern_mirror(tip)
                         and tip.BaseFeature == self.pattern):
                     # End editing at the downstream Mirror. Leaving its source displayed
                     # hides the mirrored cuts and persists the wrong feature visibility.
+                    self.pattern.ViewObject.Visibility = False
+                    tip.ViewObject.Visibility = True
+                if (getattr(self, "edited", None) == self.pattern and tip is not None
+                        and tip != self.pattern and tip.isDerivedFrom("PartDesign::Feature")):
+                    # Edit Feature on an earlier step: the page showed that step, OK goes back to the finished part.
                     self.pattern.ViewObject.Visibility = False
                     tip.ViewObject.Visibility = True
         except Exception as _fw_err:
@@ -2456,8 +2886,18 @@ class PatternPanel:
             if self._gone() or self._pending_cut:
                 return False
         if not self.ok:
+            missing = None if self._linked_rims() else self.missing()
+            if missing:             # OK does nothing: say why on the page
+                mirrorpm.say(self.message, missing)
             return False
+        profiles = self._linked_rims()
+        if profiles:
+            self._update_rim_spacing(profiles)
+            if not self.ok or not self._owns_rim_edit():
+                return False
         self.remember()
+        from . import lostpicks
+        lostpicks.settle(self.pattern)
         self.doc.commitTransaction()
         self._close()
         return True
@@ -2470,11 +2910,15 @@ class PatternPanel:
         return True
 
     def _rollback(self):
+        if getattr(self, "_rim_profiles", ()) and not self._owns_rim_edit():
+            return
         names = _names(self.pattern, getattr(self, "edited", None))
         if self.opened:
-            self.doc.abortTransaction()
+            from . import asmincontext
+            asmincontext.cancel(self.doc)
         for name in names:          # made by the Linear/Circular Pattern spec command: Cancel leaves nothing
             sf.drop_made(self.doc, name)
+        solidbody.show_again(self.solid)
         self.doc.recompute()
         try:
             self.body.Tip.ViewObject.Visibility = True
@@ -2517,16 +2961,157 @@ class _Keys(QtCore.QObject):
             return False
 
 
+class _VaryTable(QtWidgets.QTableWidget):
+    """Feature dimensions to vary along one direction: the dimension, its value on the seed, its increment.
+
+    A selection box like the others: a click makes it the active one, and then a click on a dimension in the
+    view goes into it. The list under it offers the same dimensions by name."""
+
+    def __init__(self, panel, k, parent):
+        super().__init__(0, 3, parent)
+        self.panel, self.k, self.rows, self.choices = panel, k, [], []
+        self.setObjectName("SWPatternVaryTable%d" % k)
+        self.setHorizontalHeaderLabels(["Dimension", "Value", "Increment"])
+        self.verticalHeader().hide()
+        self.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
+        self.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        head = self.horizontalHeader()
+        head.setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
+        head.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeToContents)
+        head.setSectionResizeMode(2, QtWidgets.QHeaderView.Fixed)
+        head.resizeSection(2, 84)
+        self.setToolTip("Click here, then click a dimension of a feature to pattern. Delete takes the "
+                        "highlighted one out.")
+        self.title = QtWidgets.QLabel("Choose feature dimensions to vary in Direction %d:" % k, parent)
+        self.title.setWordWrap(True)
+        self.add = QtWidgets.QComboBox(parent)
+        self.add.setObjectName("SWPatternVaryAdd%d" % k)
+        self.add.setToolTip("Dimensions of the features to pattern")
+        self.add.activated.connect(self._chosen)
+        self.setFixedHeight(self._height())
+        self.parts = [self.title, self, self.add]
+        self._focus = _Focus(panel, "vary%d" % k)
+        self._enter = _Keys(self._cell_keys)
+        self.viewport().installEventFilter(self._focus)
+        self.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._menu)
+
+    def show_all(self, on):
+        for part in self.parts:
+            part.setVisible(on)
+
+    def _height(self):
+        rows = sum(self.rowHeight(n) for n in range(self.rowCount()))
+        return min(max(self.horizontalHeader().sizeHint().height() + rows + 6, 52), 170)
+
+    def _cell_keys(self, spin, event):
+        """Enter ends the typing in a cell. The page's Enter, which is OK, works again after it."""
+        if event.type() == QtCore.QEvent.KeyPress and event.key() in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter):
+            spin.interpretText()
+            self.setFocus(QtCore.Qt.OtherFocusReason)
+            return True
+        return False
+
+    def fill(self, rows, have, doc):
+        rows = [r for r in rows if str(self.k) in r]
+        now = [varydims.describe(r, doc) for r in rows]
+        if len(rows) != len(self.rows) or any(a is not b for a, b in zip(rows, self.rows)):
+            self.rows = rows
+            for spin in self.findChildren(QtWidgets.QDoubleSpinBox):
+                spin.blockSignals(True)     # it lives on until Qt deletes it
+                spin.setObjectName("")
+            self.setRowCount(0)
+            self.setRowCount(len(rows))
+            for n, row in enumerate(rows):
+                spin = QtWidgets.QDoubleSpinBox(self)
+                spin.setObjectName("SWPatternVaryIncrement%d_%d" % (self.k, n + 1))
+                spin.setRange(-1e4, 1e4)
+                spin.setDecimals(2)
+                spin.setKeyboardTracking(False)
+                spin.setSuffix("\u00b0" if now[n] and now[n][2] == "deg" else " mm")
+                spin.setValue(float(row[str(self.k)] or 0.0))
+                spin.valueChanged.connect(lambda v, row=row: self.panel._vary_step(self.k, row, v))
+                spin.setProperty("swstyle_pmkeys", True)        # pmkeys.DONE: Enter here is not OK
+                spin.installEventFilter(self._enter)
+                self.setCellWidget(n, 2, spin)
+            self.setFixedHeight(self._height())
+        for n, info in enumerate(now):
+            name, value = (info[0], "%.2f%s" % (info[1], info[2])) if info else \
+                ("Missing dimension", "")
+            for column, text in enumerate((name, value)):
+                item = self.item(n, column)
+                if item is None:
+                    item = QtWidgets.QTableWidgetItem()
+                    self.setItem(n, column, item)
+                if item.text() != text:
+                    item.setText(text)
+                    item.setToolTip(text if info else "The dimension was deleted. Take it out of the list.")
+                if not info:
+                    item.setForeground(QtGui.QColor("#c00000"))
+        choices = [(row, name) for row, name, _v, _u in have if not any(varydims.same(row, r) for r in rows)]
+        if [n for _r, n in choices] != [n for _r, n in self.choices]:
+            self.add.clear()
+            self.add.addItems(["Select a dimension"] + [name for _r, name in choices])
+        self.choices = choices
+        self.add.setVisible(bool(choices))
+        self.title.setText("Choose feature dimensions to vary in Direction %d:" % self.k if have or rows else
+                           "The features to pattern have no dimension that can vary.")
+        self.setVisible(bool(have or rows))
+
+    def _chosen(self, index):
+        self.add.setCurrentIndex(0)
+        if 0 < index <= len(self.choices):
+            row = self.choices[index - 1][0]
+            QtCore.QTimer.singleShot(0, lambda: None if self.panel._gone() else self.panel.vary_add(self.k, row))
+
+    def type_in(self, row):
+        """The keyboard goes to the row's increment."""
+        for n, known in enumerate(self.rows):
+            if known is row:
+                self.selectRow(n)
+                spin = self.cellWidget(n, 2)
+                spin.setFocus(QtCore.Qt.OtherFocusReason)
+                spin.selectAll()
+
+    def remove_row(self):
+        n = self.currentRow()
+        if 0 <= n < len(self.rows):
+            self.panel.vary_remove(self.k, self.rows[n])
+            return True
+        return False
+
+    def keyPressEvent(self, event):
+        if event.key() in (QtCore.Qt.Key_Delete, QtCore.Qt.Key_Backspace) and self.remove_row():
+            return
+        super().keyPressEvent(event)
+
+    def _menu(self, where):
+        if not self.rows:
+            return
+        n = self.rowAt(where.y())
+        if n >= 0:
+            self.selectRow(n)
+        menu = QtWidgets.QMenu(self)
+        menu.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+        if n >= 0:
+            menu.addAction("Delete", lambda: QtCore.QTimer.singleShot(0, self.remove_row))
+        menu.addAction("Clear Selections", lambda: QtCore.QTimer.singleShot(0, lambda: self.panel.vary_clear(self.k)))
+        menu.popup(self.viewport().mapToGlobal(where))
+
+
 class _VaryMixin:
     ""
 
     VARY_SPACING_UNIT = " mm"
 
-    def _vary_setup(self, doc, body, picks):
+    def _vary_setup(self, doc, body, picks, step=None):
         self.instances_vary = {"on": False, "VarySpacing1": 0.0, "VaryDepth1": 0.0, "VaryScale1": 0.0,
                                "VarySpacing2": 0.0, "VaryDepth2": 0.0, "VaryScale2": 0.0}
         self.modified = {}      # Modify Instance: {(i, j): {"offset1", "offset2", "depth", "size"}} (linear)
-        super().__init__(doc, body, picks)
+        self.vary_rows = []     # the seed's dimensions with an increment of their own (varydims)
+        super().__init__(doc, body, picks, step)
         self.form.append(self._vary_page())
 
     def _set_vary(self, p):
@@ -2538,6 +3123,155 @@ class _VaryMixin:
             text = patterns.format_modified(self.modified)
             if p.Modified != text:
                 p.Modified = text
+        if "VaryDims" in p.PropertiesList:
+            varydims.store(p, self._vary_used())
+
+    # ------------------------------------------------- any dimension of the seed (features/pattern-vary)
+    def _vary_used(self):
+        """The rows whose feature is patterned. The rows of a feature taken out of Features to Pattern wait
+        until it is back; the row of a deleted sketch stays, so the page can say so."""
+        names = varydims.owners(self.seeds())
+        return [r for r in self.vary_rows if r["o"] in names or self.doc.getObject(r["o"]) is None]
+
+    def _vary_two(self):
+        d2 = self.dirs["dir2"]
+        return bool(d2.get("use") or d2.get("symmetric"))
+
+    def vary_add(self, k, row):
+        """Row's dimension goes into the table of Direction k, with an increment of 0 to type over."""
+        known = next((r for r in self.vary_rows if varydims.same(r, row)), None)
+        if known is None:
+            known = dict(row)
+            self.vary_rows.append(known)
+        if str(k) in known:
+            return
+        known[str(k)] = 0.0
+        self.update()
+        self.vary_tables[k].type_in(known)
+
+    def vary_remove(self, k, row):
+        for known in [r for r in self.vary_rows if varydims.same(r, row)]:
+            known.pop(str(k), None)
+            if "1" not in known and "2" not in known:
+                self.vary_rows.remove(known)
+        self.update()
+
+    def vary_clear(self, k):
+        for row in self._vary_used():
+            row.pop(str(k), None)
+        self.vary_rows = [r for r in self.vary_rows if "1" in r or "2" in r]
+        self.update()
+
+    def _vary_step(self, k, row, value):
+        row[str(k)] = float(value)
+        self.update()
+
+    def _fill_vary(self):
+        """The fields of the directions in use, and the tables with what the features to pattern have now."""
+        tables = getattr(self, "vary_tables", None)
+        if not tables:
+            return
+        on, two = bool(self.instances_vary["on"]), self._vary_two()
+        for key, (text, spin) in self.vary_fields.items():
+            text.setVisible(on and (two or key.endswith("1")))
+            spin.setVisible(on and (two or key.endswith("1")))
+        if self.active in ("vary1", "vary2") and not (on and (two or self.active == "vary1")):
+            self.active = "features"
+        have = varydims.dimensions(self.seeds()) if on else []
+        rows = self._vary_used() if on else []
+        for k, table in tables.items():
+            shown = on and (two or k == 1)
+            table.show_all(shown)
+            if shown:
+                table.fill(rows, have, self.doc)
+                pmboxes.mark(table, self.active == "vary%d" % k)
+        self._vary_overlay()
+
+    def _show(self):
+        super()._show()
+        try:
+            self._fill_vary()
+        except Exception as error:
+            _fw_log("patternpm.py:vary table", error)
+
+    def _vary_overlay(self, close=False):
+        """The seeds' dimensions in the view while a table takes the clicks."""
+        from . import featuredimshow as fd
+        shown = getattr(self, "_vary_dims", [])
+        seeds = []
+        if not close and self.active in ("vary1", "vary2"):
+            names = {row["o"] for row, _n, _v, _u in varydims.dimensions(self.seeds())}
+            seeds = [f for f in self.seeds() if varydims.owners([f]) & names]
+        if [f.Name for f in seeds] == [d.feature for d in shown]:
+            return
+        for dims in shown:
+            dims.hide()
+        self._vary_dims = []
+        for feature in seeds:
+            dims = fd._Shown()
+            dims.show(feature)
+            if dims.root is not None:
+                self._vary_dims.append(dims)
+
+    def _guide_press(self, widget, event):
+        if self.active not in ("vary1", "vary2"):
+            return super()._guide_press(widget, event)
+        from . import featuredimshow as fd
+        from . import asmincontext
+        if not asmincontext.in_front(self.doc):
+            return False
+        for dims in getattr(self, "_vary_dims", []):
+            if dims.view is None or widget is not dims.view.graphicsView().viewport():
+                continue
+            x, y, ratio = fd._coin_pos(widget, event)
+            k = int(self.active[-1])
+            rows = {}
+            for dim in dims.dims:
+                row = self._vary_row(dim)
+                if row is not None:
+                    rows[id(dim)] = row
+            free = [d for d in dims.dims if id(d) in rows and not self._vary_listed(k, rows[id(d)])]
+            # where two texts overlap, the one that is not in the table yet
+            dim = fd.dim_at(dims.view, x, y, ratio, free) or fd.dim_at(dims.view, x, y, ratio, dims.dims)
+            if dim is not None:
+                row = rows.get(id(dim))
+                QtCore.QTimer.singleShot(0, lambda: self._vary_picked(k, row))
+                return True
+        return False
+
+    def _vary_listed(self, k, row):
+        return any(varydims.same(r, row) and str(k) in r for r in self.vary_rows)
+
+    def _vary_row(self, dim):
+        for row, _name, _value, _unit in varydims.dimensions(self.seeds()):
+            if row["o"] == dim.obj.Name and (row.get("p") == dim.prop if dim.prop else row.get("i") == dim.index):
+                return row
+        return None
+
+    def _vary_picked(self, k, row):
+        """A dimension clicked in the view: into the table of Direction k, or out of it when it is there."""
+        if current() is not self or self._gone():
+            return
+        if row is None:
+            Gui.getMainWindow().statusBar().showMessage("That dimension does not change the copies. Select another "
+                                                        "one.", 5000)
+        elif self._vary_listed(k, row):
+            self.vary_remove(k, row)
+        else:
+            self.vary_add(k, row)
+
+    def _add(self, obj, sub):
+        if self.active in ("vary1", "vary2"):
+            Gui.getMainWindow().statusBar().showMessage("Select a dimension of a feature to pattern.", 5000)
+            return
+        super()._add(obj, sub)
+
+    def _close(self, external=False):
+        try:
+            self._vary_overlay(close=True)
+        except Exception as error:
+            _fw_log("patternpm.py:vary dimensions", error)
+        super()._close(external)
 
     def _mod(self, ij):
         """Instance ij's Modify Instance values while Instances to Vary is on, else None."""
@@ -2557,7 +3291,7 @@ class _VaryMixin:
         menu = QtWidgets.QMenu()
         menu.setObjectName("SWPatternInstanceMenu")
         menu.addAction("Modify Instance...", lambda: self.modify_instance(ij))
-        if ij in self.modified:
+        if self._is_modified(ij):
             menu.addAction("Reset Instance", lambda: self.set_modified(ij, None))
         menu.addAction("Restore Instance" if ij in self.skip else "Skip Instance", lambda: self._skip_toggle(ij))
         self._instance_menu = menu
@@ -2587,6 +3321,19 @@ class _VaryMixin:
             spin.setValue(float(mod.get(key, 0.0)))
             lay.addRow(label, spin)
             spins[key] = spin
+        dims = []
+        for n, row in enumerate(self._vary_used()):
+            now = varydims.describe(row, self.doc)
+            if now is None:
+                continue
+            spin = QtWidgets.QDoubleSpinBox(box)
+            spin.setObjectName("SWPatternModifyDim%d" % n)
+            spin.setRange(-1e4, 1e4)
+            spin.setDecimals(2)
+            spin.setSuffix(" \u00b0" if now[2] == "deg" else " mm")
+            spin.setValue(varydims.extra(row, ij))
+            lay.addRow("%s change" % now[0], spin)
+            dims.append((row, spin))
         buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel, box)
         buttons.accepted.connect(box.accept)
         buttons.rejected.connect(box.reject)
@@ -2595,13 +3342,38 @@ class _VaryMixin:
 
         def done(result):
             if result == QtWidgets.QDialog.Accepted:
-                self.set_modified(ij, {k: (spins[k].value() if k in spins else 0.0) for k in patterns.MOD_KEYS})
+                for row, spin in dims:
+                    self._modify_dim(row, ij, spin.value())
+                self.set_modified(ij, {k: (spins[k].value() if k in spins else 0.0) for k in patterns.MOD_KEYS}, True)
         box.finished.connect(done)
         box.open()
         return box
 
-    def set_modified(self, ij, values):
+    def _modify_dim(self, row, ij, value):
+        """What instance ij adds to a varied dimension, on top of its increments."""
+        mods = dict(row.get("m") or {})
+        mods.pop("%d,%d" % tuple(ij), None)
+        if abs(value) > 1e-12:
+            mods["%d,%d" % tuple(ij)] = float(value)
+        row.pop("m", None)
+        if mods:
+            row["m"] = mods
+
+    def _is_modified(self, ij):
+        return ij in self.modified or any(varydims.extra(r, ij) for r in self._vary_used())
+
+    def _all_modified(self):
+        """Every instance Modify Instance changed: by its offsets, or by a varied dimension."""
+        out = set(self.modified)
+        for row in self._vary_used():
+            out.update(tuple(int(n) for n in key.split(",")) for key in (row.get("m") or {}))
+        return sorted(out)
+
+    def set_modified(self, ij, values, keep_dims=False):
         """Instance ij's Modify Instance values (None or all zero: back to the increments alone)."""
+        if not keep_dims:
+            for row in self.vary_rows:
+                self._modify_dim(row, ij, 0.0)
         if values and any(abs(float(values.get(k, 0.0))) > 1e-12 for k in patterns.MOD_KEYS):
             self.modified[ij] = {k: float(values.get(k, 0.0)) for k in patterns.MOD_KEYS}
         else:
@@ -2614,8 +3386,8 @@ class _VaryMixin:
         if lst is None:
             return
         lst.clear()
-        for ij in sorted(self.modified):
-            m = self.modified[ij]
+        for ij in self._all_modified():
+            m = self.modified.get(ij) or {k: 0.0 for k in patterns.MOD_KEYS}
             bits = []
             if m["offset1"]:
                 bits.append(("angle %+g\u00b0" if self.CIRCULAR else "D1 %+g mm") % m["offset1"])
@@ -2625,10 +3397,15 @@ class _VaryMixin:
                 bits.append("depth %+g mm" % m["depth"])
             if m["size"]:
                 bits.append("size %+g %%" % m["size"])
+            for row in self._vary_used():
+                if varydims.extra(row, ij):
+                    now = varydims.describe(row, self.doc)
+                    bits.append("%s %+g%s" % (now[0] if now else "Missing dimension", varydims.extra(row, ij),
+                                              "\u00b0" if now and now[2] == "deg" else " mm"))
             item = QtWidgets.QListWidgetItem("%s  %s" % (self.skip_name(ij), ", ".join(bits)))
             item.setData(QtCore.Qt.UserRole, ij)
             lst.addItem(item)
-        show = bool(self.modified) and bool(self.instances_vary.get("on"))
+        show = bool(lst.count()) and bool(self.instances_vary.get("on"))
         lst.setVisible(show)
         self.modified_label.setVisible(show)
 
@@ -2641,11 +3418,17 @@ class _VaryMixin:
                 return True
         return False
 
+    def _increment_first(self, direction):
+        if self.CIRCULAR:
+            return False
+        edited = getattr(self, "edited", None)
+        return edited is None or getattr(edited, "FwVaryFirstGap", False) is True
+
     def _vary_spacing(self, spacing, k, direction):
         """How far instance k sits from the seed with the spacing increment (as patterns._spaced)."""
         iv = self.instances_vary
         inc = float(iv["VarySpacing%d" % direction]) if iv["on"] else 0.0
-        return spacing * k + inc * k * (k - 1) / 2.0
+        return patterns._pitch_distance(spacing, k, inc, self._increment_first(direction))
 
     def _vary_page(self):
         page = QtWidgets.QWidget()
@@ -2654,7 +3437,7 @@ class _VaryMixin:
         on = QtWidgets.QCheckBox("Instances to Vary", page)
         on.setObjectName("SWPatternInstancesToVary")
         lay.addRow(on)
-        rows = []
+        self.vary_fields, self.vary_tables = {}, {}
         unit = self.VARY_SPACING_UNIT
         for key, label, suffix in (("VarySpacing1", "Direction 1 spacing increment", unit),
                                    ("VaryDepth1", "Direction 1 depth increment", " mm"),
@@ -2671,15 +3454,14 @@ class _VaryMixin:
             spin.valueChanged.connect(lambda v, k=key: self._vary_value(k, v))
             text = QtWidgets.QLabel(label, page)
             lay.addRow(text, spin)
-            rows.append((text, spin))
-
-        def shown(flag):
-            for text, spin in rows:
-                text.setVisible(flag)
-                spin.setVisible(flag)
-        shown(False)
-        on.toggled.connect(lambda flag: (shown(flag), self._vary_value("on", flag)))
-        self.vary_on, self.vary_spins = on, {spin.objectName()[9:]: spin for _t, spin in rows}
+            self.vary_fields[key] = text, spin
+            if key.startswith("VaryScale"):
+                k = int(key[-1])
+                self.vary_tables[k] = _VaryTable(self, k, page)
+                for widget in self.vary_tables[k].parts:
+                    lay.addRow(widget)
+        on.toggled.connect(lambda flag: self._vary_value("on", flag))
+        self.vary_on, self.vary_spins = on, {key: spin for key, (_t, spin) in self.vary_fields.items()}
         self.modified_label = self.modified_list = None
         if patterns.modify_instance_on():
             # SolidWorks' Modified instances list: right-click an instance's marker > Modify Instance...
@@ -2712,11 +3494,9 @@ class _VaryMixin:
         self.vary_on.blockSignals(True)
         self.vary_on.setChecked(values["on"])
         self.vary_on.blockSignals(False)
-        for key, spin in self.vary_spins.items():
-            spin.setVisible(values["on"])
-        for text in self.vary_on.parentWidget().findChildren(QtWidgets.QLabel):
-            text.setVisible(values["on"])
         self.modified = patterns.parse_modified(getattr(f, "Modified", "") or "")
+        self.vary_rows = varydims.rows_of(f)
+        self._fill_vary()
         self._fill_modified()
 
     def _vary_value(self, key, value):
@@ -2747,7 +3527,7 @@ class LinearPanel(_VaryMixin, PatternPanel):
                 inc = self.instances_vary["VarySpacing%d" % axis]
                 if inc < 0:
                     # A decreasing gap can turn the array back on itself.
-                    peak = round(0.5 - d["value"] / inc)
+                    peak = round((-0.5 if self._increment_first(axis) else 0.5) - d["value"] / inc)
                     if 0 < peak < last:
                         distances.append(self._vary_spacing(d["value"], peak, axis))
                 for (i, j), mod in self.modified.items():
@@ -2757,7 +3537,8 @@ class LinearPanel(_VaryMixin, PatternPanel):
                     distances.append(self._vary_spacing(d["value"], k, axis) + mod["offset%d" % axis])
             direction = patterns.direction_of(*d["ref"]) * (-1 if d["reverse"] else 1)
             points = [p + direction * distance for distance in (min(distances), max(distances)) for p in points]
-        frame = self.body.getGlobalPlacement()
+        from . import asmincontext
+        frame = asmincontext.body_frame(self.body)
         return tuple(frame.multVec(p) for p in points)
 
     def dir2(self):
@@ -2785,6 +3566,12 @@ class LinearPanel(_VaryMixin, PatternPanel):
 
     def set_own(self, p):
         d1, d2 = self.dirs["dir1"], self.dir2()
+        # Persist the convention on new linear features only. Rebuilding
+        # an unmarked document must never move existing patterned holes.
+        if getattr(self, "edited", None) is None and "FwVaryFirstGap" not in p.PropertiesList:
+            p.addProperty("App::PropertyBool", "FwVaryFirstGap", "FreeWorks")
+            p.FwVaryFirstGap = True
+            p.setEditorMode("FwVaryFirstGap", 2)
         p.Direction1 = [(d1["ref"][0], [d1["ref"][1]])]
         p.Reverse1 = d1["reverse"]
         p.Spacing1 = d1["value"]
@@ -2817,8 +3604,8 @@ class LinearPanel(_VaryMixin, PatternPanel):
         setattr(p, "SeedReference%d" % k, [(seed[0], [seed[1]])] if seed is not None else [])
         setattr(p, "SetBy%d" % k, "Set number of instances" if d.get("set_by") == "count" else "Set spacing")
 
-    def __init__(self, doc, body, picks=()):
-        self._vary_setup(doc, body, picks)
+    def __init__(self, doc, body, picks=(), step=None):
+        self._vary_setup(doc, body, picks, step)
 
     def placements(self):
         return [place for _, place in self._grid_sites(self.skip)]
@@ -2912,7 +3699,8 @@ class LinearPanel(_VaryMixin, PatternPanel):
         # hidden SWPatternDir2On check stays for macros, and a picked direction or Symmetric turns it on
 
     def direction_of(self, obj, sub):
-        return linear_direction(self.body, obj, sub)
+        # A round face clicked for Features to Pattern is the seed, not a direction.
+        return linear_direction(self.body, obj, sub, self.active in self.dirs)
 
     def missing(self):
         text = super().missing()
@@ -2944,6 +3732,12 @@ class LinearPanel(_VaryMixin, PatternPanel):
         else:
             p.Direction2 = None
             p.Occurrences2 = 1
+            # In its other mode FreeCAD makes the spacing from Length2, which is 100: the page showed 10.00mm
+            # and the pattern kept 100, for the day Direction 2 is switched on.
+            if str(getattr(p, "Mode2", "Spacing")) != "Spacing":
+                p.Mode2 = "Spacing"
+            if hasattr(p, "Offset2") and float(p.Offset2) != d2["value"]:
+                p.Offset2 = d2["value"]
 
     def remember(self):
         p = _params()
@@ -3023,7 +3817,7 @@ class CircularPanel(_VaryMixin, PatternPanel):
         if (center - point).cross(normal).Length > 1.e-6:
             return
         for edge in shape.Edges:
-            if edge.isClosed():
+            if edge.isClosed() and not edge.Degenerated:
                 c = edge.Curve
                 if (isinstance(c, Part.Circle) and c.Axis.cross(normal).Length < 1.e-7
                         and (c.Location - center).Length < 1.e-6 and abs(c.Radius - saved[2]) < 1.e-6):
@@ -3046,7 +3840,8 @@ class CircularPanel(_VaryMixin, PatternPanel):
         if self.ghost.root is None:
             return
         _, center, normal, radius = ring
-        frame = self.body.getGlobalPlacement()
+        from . import asmincontext
+        frame = asmincontext.body_frame(self.body)
         key = (tuple(center), tuple(normal), radius, tuple(frame.Base), frame.Rotation.Q)
         if key == getattr(self, "_drawn_rim", None):
             return
@@ -3110,8 +3905,8 @@ class CircularPanel(_VaryMixin, PatternPanel):
         p.Propagate = self.propagate
         self._set_vary(p)
 
-    def __init__(self, doc, body, picks=()):
-        self._vary_setup(doc, body, picks)
+    def __init__(self, doc, body, picks=(), step=None):
+        self._vary_setup(doc, body, picks, step)
 
     def placements(self):
         d, d2 = self.dirs["dir1"], self.dirs["dir2"]
@@ -3247,10 +4042,14 @@ class _Command:
         return App.ActiveDocument is not None and not Gui.Control.activeDialog()
 
     def Activated(self):
-        doc = App.ActiveDocument
+        from . import asmincontext
+        doc = asmincontext.begin(App.ActiveDocument)
         body = refplane.body_of(doc)
         if body is None:
-
+            solid = solidbody.whole_part(doc)
+            if solid is not None:
+                QtCore.QTimer.singleShot(0, lambda: solidbody.open_page(doc, solid, self.PANEL, self.PANEL.TITLE))
+                return
             if any(o.TypeId != "PartDesign::Body" and hasattr(o, "Shape") and o.Shape.Solids for o in doc.Objects):
                 from . import wepattern
                 wepattern.open_panel(doc, "linear" if self.NATIVE == "PartDesign_LinearPattern" else "circular",

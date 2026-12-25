@@ -43,11 +43,14 @@ def _fw_log(site, err):
 import json
 import math
 import re
+import sys
 
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
+from . import cosmeticsafe
+from . import metastep
 from . import drawings as D
 from .i18n import tr
 from . import drawpmparts as P
@@ -55,8 +58,8 @@ from . import drawpmparts as P
 STANDARDS = ("ANSI", "ISO", "DIN", "JIS", "BSI", "GOST", "GB")
 # SolidWorks: a drafting standard whose settings differ from its base standard shows as "ANSI-MODIFIED", at the top
 # of every page under Drafting Standard and in the title; picking another base standard puts every page under it
-# back to that standard; Save to / Load From External File keep the standard's name. Off (as shipped): as before.
-STANDARD_MODIFIED = False
+# back to that standard; Save to / Load From External File keep the standard's name. Off: as before.
+STANDARD_MODIFIED = True
 MODIFIED = "-MODIFIED"
 ARROWS = ("Filled arrow", "Open arrow", "Tick", "Dot", "Open circle", "Fork", "Filled triangle", "None")
 PRECISIONS = ("None", ".1", ".12", ".123", ".1234", ".12345")
@@ -176,20 +179,19 @@ REV_MULTI = ("See Sheet 1", "Linked", "Independent")
 
 # Dimensions > Arrows > Size (as SOLIDWORKS: the arrowhead's width along the dimension line, ISO/ANSI-MM 3 mm).
 # Off: the row is not shown and the dimensions keep TechDraw's own arrow size.
-DIM_ARROW_SIZE = False
+DIM_ARROW_SIZE = True
 ARROW_SIZE_DEFAULT = 3.0
 # Dimensions > Offset distances (from model 10 mm, between dimensions 6 mm: Smart Dimension's drag snap,
 # drawdimtools.offsets) and Dimensions > Dual precision (unit and tolerance precision of the dual value). The values
 # are the document's own Dimensions rows (doc.Meta, as the part Document Properties keep them); off: not shown here,
 # and dual dimensions keep .123.
-DIM_OFFSET_ROWS = False
-DIM_DUAL_PRECISION = False
+DIM_OFFSET_ROWS = True
+DIM_DUAL_PRECISION = True
 DUAL_PRECISIONS = ("0", ".1", ".12", ".123", ".1234", ".12345")
 # Dimensions > Tolerance font > Font scale, as SOLIDWORKS (Use dimension font = 1: tolerances as tall as the value).
 # TechDraw draws tolerance texts at its Tolerance text scale (0.5 by default, half the value's height), one setting
-# for the session: the drawing whose properties were applied last sets it. Off: the row is not shown and
-# TechDraw's own scale stays.
-DIM_TOL_FONT = False
+# for the session: the drawing in front sets it. Off: the row is not shown and TechDraw's own scale stays.
+DIM_TOL_FONT = True
 TOL_FONT_SCALE_DEFAULT = 1.0
 TD_DIMENSIONS = "User parameter:BaseApp/Preferences/Mod/TechDraw/Dimensions"
 DUAL_TOL_PRECISIONS = ("Same as nominal", "0", ".1", ".12", ".123")
@@ -485,9 +487,9 @@ def pages():
 
 # SolidWorks' Document Properties > Annotations (Balloons, Datums, Geometric Tolerances, Notes, Revision Clouds,
 # Surface Finishes, Weld Symbols), Dimensions, Centerlines/Center Marks and Tables each have a Layer: a new item of
-# that type goes on it (else on the current layer, as before). Off (as shipped): no Layer rows; new dimensions and
+# that type goes on it (else on the current layer, as before). Off: no Layer rows; new dimensions and
 # balloons go on the current layer, as before.
-LAYER_PER_TYPE = False
+LAYER_PER_TYPE = True
 LAYER_PAGES = {"Balloons": "layer_balloon", "Datums": "layer_datum", "Geometric Tolerances": "layer_gtol",
                "Notes": "layer_note", "Revision Clouds": "layer_cloud", "Surface Finishes": "layer_finish",
                "Weld Symbols": "layer_weld", "Dimensions": "layer_dim", "Centerlines/Center Marks": "layer_center",
@@ -567,6 +569,17 @@ def layer_lines(view):
                 done.add(tag)
                 n += 1
     return n
+
+
+def keep_without_layer(doc):
+    """The center marks and centerlines there are stay where they are: the layer being set is for new ones."""
+    for view in doc.findObjects("TechDraw::DrawViewPart"):
+        rows = list(getattr(view, "SWLayerTags", []) or [])
+        done = {t.partition("|")[0] for t in rows}
+        for prop in LAYER_LINES:
+            for tag in getattr(view, prop, []) or []:
+                if tag and tag not in done:
+                    P.layer_cosmetic(view, tag, P.NONE_LAYER)
 
 
 def _layer_lines_later(dname, name):
@@ -813,9 +826,9 @@ def draft_new_views(doc):
 
 # --------------------------------------------------------------------------- applying
 # SolidWorks' Line Font > Tangent Edges With Font: the style and thickness of the tangent edges of views set to
-# Tangent Edges With Font. Changing them redraws those views' tangent lines. Off (as shipped): no such row; the lines
+# Tangent Edges With Font. Changing them redraws those views' tangent lines. Off: no such row; the lines
 # are phantom, 0.18 mm, as before.
-LINE_FONT_TANGENT = False
+LINE_FONT_TANGENT = True
 
 # a Line Font style -> TechDraw cosmetic line style (0 none, 1 solid, 2 dashed, 3 dotted, 4 dash-dot, 5 dash-dot-dot)
 CE_STYLES = {"Visible": 1, "Hidden": 2, "Center": 4, "Phantom": 5, "Section": 1, "CuttingPlane": 4, "Chain": 4,
@@ -829,9 +842,9 @@ def tangent_font(doc):
 
 
 # SolidWorks' Line Font > Crosshatch and Cosmetic Thread: the thickness of section and area hatch lines, and of
-# cosmetic thread lines (their visible / hidden style stays). New ones take it too. Off (as shipped): no such rows;
+# cosmetic thread lines (their visible / hidden style stays). New ones take it too. Off: no such rows;
 # hatches keep TechDraw's weight and thread lines are drawn thin, as before.
-LINE_FONT_MORE = False
+LINE_FONT_MORE = True
 
 HATCH_TIDS = ("TechDraw::DrawViewSection", "TechDraw::DrawComplexSection", "TechDraw::DrawGeomHatch")
 THREAD_LINES = "SWThreadLines"          # a view's cosmetic thread lines (drawannot.cosmetic_threads)
@@ -850,6 +863,13 @@ def hatch_weight(obj, v):
 
 def thread_weight(view, v):
     """Line Font > Cosmetic Thread on the view's cosmetic thread lines (their style kept). The lines changed."""
+    if not getattr(view, THREAD_LINES, None):
+        return 0
+    with cosmeticsafe.editing(view):
+        return _thread_weight(view, v)
+
+
+def _thread_weight(view, v):
     w = _thick(str(v.get("lf_thread_thick") or "0.18mm"))
     n = 0
     for tag in list(getattr(view, THREAD_LINES, []) or []):
@@ -1039,6 +1059,15 @@ def _balloon_size_on():
         return True
 
 
+def letter_size(font, height):
+    """The font-size (mm) for letters as high as TechDraw's at a font size of height: TechDraw makes the capitals that
+    high (QGIView::exactFontSize), a font-size counts the whole letter with the room above and below it."""
+    f = QtGui.QFont(font or "osifont")
+    f.setPixelSize(200)
+    cap = QtGui.QFontMetricsF(f).capHeight() / 200.0
+    return float(height) / cap if 0.4 < cap < 1.0 else float(height) / 0.7
+
+
 def balloon_text_radius(text, font, size_mm):
     """The radius (mm) TechDraw 26.3 gives a circular balloon at ShapeScale 1: half the diagonal of its label's box.
     The label font is sized so its capital height is the font size (QGIView::exactFontSize), and the label box has
@@ -1143,7 +1172,10 @@ def apply_dimension(dim, v):
         except Exception as _fw_err:
             _fw_log("drawdocprops.py:follow precision", _fw_err)
         return
-    plain = PLAIN.match(dim.FormatSpec or "")
+    from . import breakkeep, drawmaint
+    if drawmaint._shown_lost(dim) or DP.typed_over(dim):
+        return              # its last size, or a text of the user's own
+    plain = PLAIN.match(breakkeep.own_text(dim)[0] or "")
     if plain and getattr(dim, "SWDocDefaults", "") != "1" and _own_tolerance(dim):
         plain = None        # drwwait r2: its tolerance is its own (read from the file, or set in TechDraw): kept
     if plain:
@@ -1218,6 +1250,14 @@ def set_tolerance_scale(k, params=None):
         return False
 
 
+def follow_tolerance_scale(doc, v):
+    """TechDraw has one Tolerance text scale for the session: it is doc's while doc's drawing is in front."""
+    if set_tolerance_scale(tolerance_scale(v)):
+        for dim in doc.findObjects("TechDraw::DrawViewDimension"):
+            if float(dim.OverTolerance) or float(dim.UnderTolerance) or dim.ArbitraryTolerances:
+                dim.recompute()         # drawn again: no Undo step, and the drawing is not marked as changed
+
+
 def arrow_size(v):
     """The Arrows > Size the dimensions take (mm), None while the switch is off or the value is not a number."""
     if not DIM_ARROW_SIZE:
@@ -1252,8 +1292,11 @@ def text_default(page, standard):
 def text_position(dim, vo, standard):
     """Document Properties > Dimensions > <type> > Text position (and Diameter's Display second outside arrow)
     as TechDraw's dimension style. Linear and Angle keep the standard's style unless their row was changed."""
-    if getattr(dim, "SWTextPosition", ""):
-        return                                   # the dimension's own Custom Text Position
+    own = getattr(dim, "SWTextPosition", "")
+    if own:                                      # the dimension's own Custom Text Position (as DimensionPM.retextpos)
+        vo.StandardAndStyle = {"Solid leader, aligned text": "ISO Oriented", "Broken leader, aligned text": "ISO Referencing"}.get(
+            own, "ASME Referencing" if standard == "ANSI" else "ISO Referencing")
+        return
     page = TEXT_PAGES.get(dim.Type, "Linear")
     default = text_default(page, standard)
     want = row(dim.Document, page, "Text position", default)
@@ -1318,7 +1361,7 @@ def apply_annotation(sym, v):
 def apply_all(doc):
     """OK in Document Properties: the drawing takes the values."""
     v = dict(defaults(), **stored(doc))
-    flats = []
+    flats, tables = [], []
     for o in doc.Objects:
         try:
             if o.TypeId == "TechDraw::DrawPage":
@@ -1331,12 +1374,23 @@ def apply_all(doc):
                 apply_dimension(o, v)
             elif o.TypeId == "TechDraw::DrawViewSpreadsheet":
                 apply_table(o, v)
+                tables.append(o)
             elif o.TypeId == "TechDraw::DrawViewSymbol" and getattr(o, "SWAnnotation", ""):
                 apply_annotation(o, v)
+                from . import symbolbox
+                whole = symbolbox.whole(o.Symbol)       # (one of an older FreeWorks: as large as the new ones beside it)
+                if whole != o.Symbol:
+                    o.Symbol = whole
             elif o.TypeId in NOTE_TYPES:
                 apply_note_look(o, v)
             elif LINE_FONT_MORE and o.TypeId == "TechDraw::DrawGeomHatch":
                 hatch_weight(o, v)
+        except Exception as error:
+            App.Console.PrintWarning("FreeCAD: Document Properties %s: %s\n" % (o.Name, error))
+    for o in tables:
+        try:
+            from . import drawtables
+            drawtables.follow_zeroes(o)
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: Document Properties %s: %s\n" % (o.Name, error))
     if LABELS_FOLLOW:
@@ -1347,6 +1401,11 @@ def apply_all(doc):
             drawtables.flat_pattern_extras(o, v)
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: flat pattern display %s: %s\n" % (o.Name, error))
+    try:
+        from . import drawdimtools
+        drawdimtools.restyle(doc)
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: Document Properties, dimensions: %s\n" % error)
     sync(doc)
     doc.recompute()
 
@@ -1362,6 +1421,8 @@ def sync(doc):
     DA.CENTERLINE_OVER[0] = float(v["cl_over"]) if doc is not None and stored(doc) else 2.0
     try:
         apply_line_styles(doc)
+        if doc is not None and stored(doc):
+            follow_tolerance_scale(doc, v)
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: line styles: %s\n" % error)
     _SYNCED[0] = (doc.Name if doc is not None else None, json.dumps(stored(doc), sort_keys=True))
@@ -1606,7 +1667,7 @@ def _label_plain(view, v):
 
 def label_view(view, v):
     """Views: the label under a new section or detail view (SECTION A-A, SCALE 1:2)."""
-    keys = LABEL_OF.get(view.TypeId)
+    keys = LABEL_OF.get("TechDraw::DrawViewSection" if _is_section(view) else view.TypeId)
     if getattr(view, "SWAuxiliary", ""):
         if v["lbl_on"]:
             _caption(view, "%s %s" % (v["lbl_aux"], view.SWAuxiliary), v)
@@ -1624,7 +1685,7 @@ def label_view(view, v):
         return
     name = v[keys[0]]
     letter = getattr(view, "SectionSymbol", "") or getattr(view, "Reference", "") or ""
-    text = "%s %s" % (name, ("%s-%s" % (letter, letter)) if "Section" in view.TypeId and letter else letter)
+    text = "%s %s" % (name, ("%s-%s" % (letter, letter)) if _is_section(view) and letter else letter)
     if v[keys[1]] and not _section_at_parent_scale(view):
         text += "\nSCALE %s" % _scale_text(view)
     _caption(view, text.strip(), v)
@@ -1632,25 +1693,30 @@ def label_view(view, v):
 
 # SolidWorks' view labels stay tied to the view: SCALE follows a new view scale (and a section's scale shows or
 # hides as it parts from or meets its parent's), and new Document Properties > Views names and Scale settings
-# reach the labels already on the sheet. A label typed over by hand is left alone. Off (as shipped): a label is
+# reach the labels already on the sheet. A label typed over by hand is left alone. Off: a label is
 # written once, when the view is made.
-LABELS_FOLLOW = False
+LABELS_FOLLOW = True
 
 
 # SolidWorks 2021+ Document Properties > Views label layout: the scale's delimiter (1:2, 1 : 2, 1/2, 1=2), the
 # name and scale stacked or on one line, and the label above the view instead of under it (a label note of its own
-# that keeps its place above the view as the view moves or changes size). Off (as shipped): no Label layout rows,
+# that keeps its place above the view as the view moves or changes size). Off: no Label layout rows,
 # labels as before.
-LABEL_LAYOUT = False
+LABEL_LAYOUT = True
 LABEL_DELIMITERS = ("X : X", "X:X", "X/X", "X=X")
 LABEL_STACKING = ("Stacked", "Single line")
 LABEL_GAP = 4.0          # mm between the view and a label above it
 
 
+def _is_section(view):
+    """A section view, a half or a removed section too (those are drawn from a shape that the drawing makes)."""
+    return "Section" in getattr(view, "TypeId", "") or hasattr(view, "SWCutOn")
+
+
 def layout_kind(view):
     """The Views page whose Label layout a view's label takes: section, detail, aux, ortho or other."""
     tid = getattr(view, "TypeId", "")
-    if "Section" in tid:
+    if _is_section(view):
         return "section"
     if "Detail" in tid:
         return "detail"
@@ -1709,7 +1775,7 @@ def shown_label(view):
 
 def _above_at(view, text):
     from . import drawviews as DV, drawannot as DA
-    x0, y0, x1, y1 = DV.view_box(view)
+    x0, y0, x1, y1 = DV.view_box(view, fresh=True)
     n = len(text.split("\n"))
     return (x0 + x1) / 2.0, y1 + LABEL_GAP + n * DA.TEXT_SIZE * 0.75
 
@@ -1721,7 +1787,7 @@ def place_above(view, text):
     if page is None:
         return None
     at = _above_at(view, text)
-    body, reach = DA.note_svg(text, at, align="Center")
+    body, reach = DA.note_svg(text, at, align="Center", doc=page.Document)
     note = above_note(view)
     if note is None:
         note = DA.svg_symbol(page, "Note", body, reach, at, "%s label" % view.Label, "Note")
@@ -1783,12 +1849,54 @@ def _caption(view, text, v=None):
 
 
 def _follow_later(dname, name):
-    try:
-        view = App.getDocument(dname).getObject(name)
-        if view is not None:
-            follow_above(view)
-    except Exception as _fw_err:
-        _fw_log("drawdocprops.py:follow above", _fw_err)
+    """Once the view is drawn in its new place, turn or scale."""
+    def follow():
+        try:
+            view = App.getDocument(dname).getObject(name)
+            if view is not None:
+                follow_above(view)
+        except Exception as _fw_err:
+            _fw_log("drawdocprops.py:follow above", _fw_err)
+    from . import drawready
+    drawready.when_drawn(follow)
+
+
+def _follow_step(doc, changed):
+    """What follows a change of a view, in the Undo step that changes it (userstep): its label's scale and letter, the
+    label above it, and the layers and line fonts of new annotations, center marks and thread lines."""
+    from . import userstep
+    for what in ("label", "reference", "current", "layer", "font", "above", "gone"):
+        for name in [n for w, n in changed if w == what]:
+            view = doc.getObject(name)
+            if what == "gone":
+                _drop_above_later(doc.Name, name)
+            elif view is None:
+                continue
+            elif what == "label":
+                relabel_views([view])
+            elif what == "reference":
+                detail_reference_changed(view)
+            elif what == "current":
+                _on_current_layer(doc.Name, name)
+                if view.TypeId == "TechDraw::DrawViewSpreadsheet" and "Touched" in view.State:
+                    view.recompute()            # a table is drawn with its layer's color then
+            elif what == "layer":
+                layer_lines(view)
+            elif what == "font":
+                _line_font_later(doc.Name, name)
+            elif above_note(view) is not None:
+                follow_above(view)          # and again when its lines are drawn (_follow_later): kept for Undo
+                userstep.keep_together(above_note(view), ("X", "Y"))
+
+
+_FOLLOW = []
+
+
+def _in_step(what, view):
+    if not _FOLLOW:
+        from . import userstep
+        _FOLLOW.append(userstep.Follow(_follow_step))
+    _FOLLOW[0].add(view.Document, (what, view.Name))
 
 
 def _drop_above_later(dname, name):
@@ -1826,7 +1934,10 @@ def native_caption(text):
 
 
 def caption_blank(view):
-    """No caption, or only 26.3's own one: a default label still goes on."""
+    """No caption, or only 26.3's own one: a default label still goes on. (A view of an opened SOLIDWORKS drawing has a
+    note of the drawing as its label.)"""
+    if getattr(view, "SWLabelNote", ""):
+        return False
     text = str(getattr(view, "Caption", "") or "")
     if not text.strip():
         return True
@@ -1923,15 +2034,37 @@ def _relabel_later(dname, name):
 
 def _section_at_parent_scale(view):
     """SolidWorks labels a section at its parent's scale "SECTION A-A" alone; the scale shows when it differs."""
-    if "Section" not in view.TypeId:
+    if not _is_section(view):
         return False
-    base = getattr(view, "BaseView", None)
+    base = getattr(view, "BaseView", None) or view.Document.getObject(getattr(view, "SWCutOn", "") or "")
     try:
         from . import drawviews as DV
         return base is not None and abs(DV.view_scale(view) - DV.view_scale(base)) < 1e-9
     except Exception as _fw_err:
         _fw_log("drawdocprops.py:section scale", _fw_err)
         return False
+
+
+SAVING_MS = 200
+
+
+def _later(doc, ms, call, name, *args):
+    """call(doc's name, name, *args) in ms, on this document only: another one can be open under its name by then.
+    While its file is being written the call waits: the save would report what it adds as an edit."""
+    dname = doc.Name
+
+    def run():
+        if App.listDocuments().get(dname) is not doc:
+            for rows in (_RESTORED, _NOT_YET_SOURCE):
+                rows.discard((dname, name, id(doc)))
+            return
+        saveas = sys.modules.get(__package__ + ".saveas")
+        if saveas is not None and saveas.writing(doc):
+            QtCore.QTimer.singleShot(SAVING_MS, run)
+            return
+        call(dname, name, *args)
+
+    QtCore.QTimer.singleShot(ms, run)
 
 
 def _plain_label_later(dname, name):
@@ -1960,6 +2093,7 @@ class _Observer:
         if tid in ("TechDraw::DrawViewDimension", "TechDraw::DrawViewBalloon") or \
                 (LAYER_PER_TYPE and tid in ("TechDraw::DrawViewSymbol", "TechDraw::DrawViewSpreadsheet")):
             QtCore.QTimer.singleShot(0, lambda n=obj.Name, dn=doc.Name: _on_current_layer(dn, n))
+            _in_step("current", obj)
         if tid in NOTE_TYPES and stored(doc):          # notelook r1: a new note, balloon or leader
             QtCore.QTimer.singleShot(0, lambda n=obj.Name, dn=doc.Name: _note_look_later(dn, n))
         if LINE_FONT_MORE and tid == "TechDraw::DrawGeomHatch" and stored(doc):     # a new area hatch
@@ -1970,21 +2104,23 @@ class _Observer:
             return
         name, dname = obj.Name, doc.Name
         if getattr(doc, "Restoring", False) and tid in ("TechDraw::DrawViewPart", "TechDraw::DrawProjGroupItem"):
-            _RESTORED.add((dname, name))     # a view read from a file: nothing is auto inserted into it again
+            _RESTORED.add((dname, name, id(doc)))     # a view read from a file: nothing is auto inserted into it again
+        elif tid in ("TechDraw::DrawViewPart", "TechDraw::DrawProjGroupItem") and doc.Transacting:
+            return                                    # Undo or Redo gives a view back with its lines
         elif tid in ("TechDraw::DrawViewPart", "TechDraw::DrawProjGroupItem") and not _from_solidworks(doc):
-            _NOT_YET_SOURCE.add((dname, name))  # if the document turns out to be a SOLIDWORKS drawing being opened
+            _NOT_YET_SOURCE.add((dname, name, id(doc)))  # if the document turns out to be a SOLIDWORKS drawing being opened
         if not stored(doc):
             if tid == "TechDraw::DrawViewDimension":
-                QtCore.QTimer.singleShot(0, lambda: _broken_later(dname, name, 0))
+                _later(doc, 0, _broken_later, name, 0)
             elif tid in LABEL_OF:
                 # a drawing whose Document Properties were never set still labels a new section or detail
                 # view (SECTION A-A) as SolidWorks' default Display labels under new views does
-                QtCore.QTimer.singleShot(0, lambda: _default_label(dname, name, 0))
+                _later(doc, 0, _default_label, name, 0)
             elif tid in ("TechDraw::DrawViewPart", "TechDraw::DrawProjGroupItem"):
                 # SolidWorks' default Detailing > Auto insert on view creation (Center marks-holes -part)
-                QtCore.QTimer.singleShot(300, lambda: _auto_insert(dname, name, 0))
+                _later(doc, 300, _auto_insert, name, 0)
             return
-        QtCore.QTimer.singleShot(0, lambda: _created(dname, name, 0))
+        _later(doc, 0, _created, name, 0)
 
 
     def slotChangedObject(self, obj, prop):
@@ -1993,6 +2129,7 @@ class _Observer:
                 if not getattr(obj.Document, "Restoring", False) and stored(obj.Document):
                     dname, name = obj.Document.Name, obj.Name
                     QtCore.QTimer.singleShot(0, lambda: _line_font_later(dname, name))
+                    _in_step("font", obj)
             except Exception as _fw_err:
                 _fw_log("drawdocprops.py:thread lines hook", _fw_err)
         if LAYER_PER_TYPE and prop in LAYER_LINES:
@@ -2000,6 +2137,7 @@ class _Observer:
                 if not getattr(obj.Document, "Restoring", False):
                     dname, name = obj.Document.Name, obj.Name
                     QtCore.QTimer.singleShot(0, lambda: _layer_lines_later(dname, name))
+                    _in_step("layer", obj)
             except Exception as _fw_err:
                 _fw_log("drawdocprops.py:layer lines hook", _fw_err)
         if prop == "Reference" and getattr(obj, "TypeId", "") == "TechDraw::DrawViewDetail":
@@ -2007,6 +2145,7 @@ class _Observer:
                 if not getattr(obj.Document, "Restoring", False) and detail_guard_on():
                     dname, name = obj.Document.Name, obj.Name
                     QtCore.QTimer.singleShot(0, lambda: _detail_reference_later(dname, name))
+                    _in_step("reference", obj)
             except Exception as _fw_err:
                 _fw_log("drawdocprops.py:detail reference hook", _fw_err)
         if not (LABELS_FOLLOW or LABEL_LAYOUT) or prop not in ("Scale", "X", "Y", "Rotation"):
@@ -2020,8 +2159,10 @@ class _Observer:
             return
         if LABELS_FOLLOW and prop == "Scale":
             QtCore.QTimer.singleShot(0, lambda: _relabel_later(dname, name))
+            _in_step("label", obj)
         if LABEL_LAYOUT:
-            QtCore.QTimer.singleShot(50, lambda: _follow_later(dname, name))     # once the view is drawn there
+            QtCore.QTimer.singleShot(50, lambda: _follow_later(dname, name))
+            _in_step("above", obj)
 
     def slotDeletedObject(self, obj):
         if LABEL_LAYOUT:
@@ -2029,6 +2170,7 @@ class _Observer:
                 if obj.isDerivedFrom("TechDraw::DrawViewPart"):
                     dname, name = obj.Document.Name, obj.Name
                     QtCore.QTimer.singleShot(0, lambda: _drop_above_later(dname, name))
+                    _in_step("gone", obj)
             except Exception as _fw_err:
                 _fw_log("drawdocprops.py:deleted view", _fw_err)
         try:
@@ -2071,24 +2213,6 @@ def _hatch_files(name):
         _fw_log("drawdocprops.py:hatch files", _fw_err)
 
 
-def _saved_links(path):
-    """{view name: [model file, ...]} as the drawing file stores its views' links (kept even when a file is gone)."""
-    import re as _re
-    import zipfile
-    out = {}
-    try:
-        with zipfile.ZipFile(path) as z:
-            xml = z.read("Document.xml").decode("utf-8", "replace")
-    except Exception as _fw_err:
-        _fw_log("drawdocprops.py:saved links", _fw_err)
-        return out
-    for m in _re.finditer(r'<Object name="([^"]+)"[^>]*>(.*?)</Object>', xml, _re.S):
-        files = _re.findall(r'<Property name="XSource"[^>]*>.*?</Property>', m.group(2), _re.S)
-        if files:
-            out[m.group(1)] = sorted(set(_re.findall(r'file="([^"]+)"', files[0])))
-    return out
-
-
 def missing_models(doc):
     """[(view, model file)] for the drawing's views whose model file cannot be found."""
     import os
@@ -2098,13 +2222,16 @@ def missing_models(doc):
              o.TypeId not in ("TechDraw::DrawViewSection", "TechDraw::DrawViewDetail", "TechDraw::DrawComplexSection")]
     if not views:
         return []
-    links = _saved_links(doc.FileName)
+    from . import saveas
+    links = saveas.drawing_models(doc.FileName)
     here = os.path.dirname(doc.FileName)
     out = []
     for v in views:
-        if list(getattr(v, "Source", []) or []) or list(getattr(v, "XSource", []) or []):
-            continue
-        for f in links.get(v.Name, []):
+        shown = list(getattr(v, "Source", []) or []) + list(getattr(v, "XSource", []) or [])
+        files = set()
+        for o in [o for o in shown if o.Document is doc] if shown else [v]:     # shapes for the view, or its own links
+            files.update(f for prop, f, _name in links.get(o.Name, []) if not getattr(o, prop, None))
+        for f in sorted(files):
             full = f if os.path.isabs(f) else os.path.normpath(os.path.join(here, f))
             if not os.path.isfile(full):
                 out.append((v, full))
@@ -2126,9 +2253,20 @@ def _store_picture(view, text):
     previous = _picture_write
     _picture_write = (view, text)
     try:
-        view.SWLastPicture = text
+        from . import savenote
+        savenote.note(view, "SWLastPicture", text)
     finally:
         _picture_write = previous
+
+
+def _own_lines(view, edges, k):
+    """SVG of the view's center marks and other added lines: they come last among its edges, and TechDraw's SVG has none."""
+    n = len(view.CosmeticEdges or []) + len(view.CenterLines or [])
+    out = []
+    for e in edges[-n:] if n else ():
+        points = [p.Point for p in e.Vertexes] if type(e.Curve).__name__.startswith("Line") else e.discretize(36)
+        out.append("M %s" % " L ".join("%.6g %.6g" % (p.x * k, p.y * k) for p in points))
+    return '<path d="%s" />' % " ".join(out) if out else ""
 
 
 def store_pictures(doc):
@@ -2154,6 +2292,7 @@ def store_pictures(doc):
             if "<path" not in svg:
                 continue
             k = float(v.Scale)
+            svg += _own_lines(v, es, k)
             xa, xb = min(e.BoundBox.XMin for e in es), max(e.BoundBox.XMax for e in es)
             ya, yb = min(e.BoundBox.YMin for e in es), max(e.BoundBox.YMax for e in es)
             m = 5.0
@@ -2170,11 +2309,45 @@ def store_pictures(doc):
     return n
 
 
+def _arc_points(p0, rx, ry, turned, large, sweep, p1):
+    """Points along an SVG arc from p0 to p1 (its A command), p1 included."""
+    import math
+    a = math.radians(turned)
+    c, s = math.cos(a), math.sin(a)
+    dx, dy = (p0[0] - p1[0]) / 2.0, (p0[1] - p1[1]) / 2.0
+    x, y = c * dx + s * dy, c * dy - s * dx                 # half the way, along the axes of the ellipse
+    if rx < 1e-9 or ry < 1e-9 or math.hypot(dx, dy) < 1e-12:
+        return [p1]
+    small = math.hypot(x / rx, y / ry)
+    if small > 1:                                           # too small to reach both ends: as large as it has to be
+        rx, ry = rx * small, ry * small
+    k = math.sqrt(max((rx * ry) ** 2 / ((rx * y) ** 2 + (ry * x) ** 2) - 1.0, 0.0)) * (1 if large != sweep else -1)
+    mx, my = k * rx * y / ry, -k * ry * x / rx
+    t0 = math.atan2((y - my) / ry, (x - mx) / rx)
+    turn = (math.atan2((-y - my) / ry, (-x - mx) / rx) - t0) % (2 * math.pi)
+    if not sweep and turn > 0:
+        turn -= 2 * math.pi
+    n = max(8, int(abs(turn) * 24))
+    ox, oy = c * mx - s * my + (p0[0] + p1[0]) / 2.0, s * mx + c * my + (p0[1] + p1[1]) / 2.0
+    out = []
+    for i in range(1, n):
+        u, v = rx * math.cos(t0 + turn * i / n), ry * math.sin(t0 + turn * i / n)
+        out.append((ox + c * u - s * v, oy + s * u + c * v))
+    return out + [p1]
+
+
 def _svg_path(svg):
-    """A QPainterPath of a view's SVG lines (TechDraw's M, L, C, Q and circular A commands)."""
-    import math as _m
+    """A QPainterPath of a view's SVG lines (TechDraw's M, L, C, Q and A commands, its whole circles and ellipses)."""
     import re as _re
     path = QtGui.QPainterPath()
+    for kind, rest in _re.findall(r"<(circle|ellipse)\b([^>]*)", svg):
+        at = {k: float(v) for k, v in _re.findall(r'\b(cx|cy|rx|ry|r)\s*=\s*"([-+0-9.eE]+)"', rest)}
+        r = at.get("r", 0.0)
+        turned = _re.search(r"rotate\(\s*([-+0-9.eE]+)", rest)
+        whole = QtGui.QPainterPath()
+        whole.addEllipse(QtCore.QPointF(0, 0), at.get("rx", r), at.get("ry", r))
+        path.addPath(QtGui.QTransform().translate(at.get("cx", 0.0), at.get("cy", 0.0)).rotate(
+            float(turned.group(1)) if turned else 0.0).map(whole))
     for d in _re.findall(r'd="([^"]*)"', svg):
         toks = _re.findall(r"[MLCQAZmlcqaz]|-?\d*\.?\d+(?:[eE][-+]?\d+)?", d)
         i, cmd, cur = 0, None, QtCore.QPointF(0, 0)
@@ -2206,31 +2379,10 @@ def _svg_path(svg):
                     a, cur = QtCore.QPointF(num(), num()), QtCore.QPointF(num(), num())
                     path.quadTo(a, cur)
                 elif cmd == "A":
-                    rx, ry, _rot, large, sweep, x, y = num(), num(), num(), num(), num(), num(), num()
-                    p0, p1 = cur, QtCore.QPointF(x, y)
-                    r = max(rx, ry)
-                    dx, dy = (p1.x() - p0.x()) / 2.0, (p1.y() - p0.y()) / 2.0
-                    dd = _m.hypot(dx, dy)
-                    if r <= 0 or dd < 1e-12:
-                        path.lineTo(p1)
-                    else:
-                        r = max(r, dd)
-                        h = _m.sqrt(max(r * r - dd * dd, 0.0))
-                        mx, my = (p0.x() + p1.x()) / 2.0, (p0.y() + p1.y()) / 2.0
-                        ux, uy = -dy / dd, dx / dd
-                        sgn = 1.0 if bool(large) != bool(sweep) else -1.0
-                        cx, cy = mx + sgn * h * ux, my + sgn * h * uy
-                        a0 = _m.atan2(p0.y() - cy, p0.x() - cx)
-                        a1 = _m.atan2(p1.y() - cy, p1.x() - cx)
-                        da = a1 - a0
-                        if sweep and da < 0:
-                            da += 2 * _m.pi
-                        elif not sweep and da > 0:
-                            da -= 2 * _m.pi
-                        steps = max(8, int(abs(da) * 24))
-                        for k in range(1, steps + 1):
-                            t = a0 + da * k / steps
-                            path.lineTo(cx + r * _m.cos(t), cy + r * _m.sin(t))
+                    rx, ry, turned, large, sweep, x, y = num(), num(), num(), num(), num(), num(), num()
+                    p1 = QtCore.QPointF(x, y)
+                    for q in _arc_points((cur.x(), cur.y()), abs(rx), abs(ry), turned, bool(large), bool(sweep), (x, y)):
+                        path.lineTo(*q)
                     cur = p1
                 else:
                     i += 1
@@ -2282,15 +2434,42 @@ def show_last_pictures(doc):
     return n
 
 
+def models_found(doc):
+    """The views whose model is there again lose the mark of the missing one, and the picture shown in its place."""
+    if doc is None:
+        return
+    from . import drawmodeldocs
+    for v in doc.Objects:
+        if not getattr(v, "SWLastPicture", "") or drawmodeldocs.lost(v):
+            continue
+        if getattr(v, "SWModelMissing", ""):
+            v.SWModelMissing = ""
+        if v.Label2.startswith("Model not found"):
+            v.Label2 = ""
+        page = next((o for o in v.InList if o.TypeId == "TechDraw::DrawPage"), None)
+        scene = _tdscene().scene_for_page(page) if page is not None and App.GuiUp else None
+        for item in [it for it in (scene.items() if scene is not None else ())
+                     if str(it.data(1) or "") == "SWLastPicture:" + v.Name]:
+            scene.removeItem(item)
+
+
 def warn_missing_models(dname):
     """SolidWorks tells you when a drawing's model cannot be found (the views keep their place): the views are
     marked and a box names the file. Put the file back and open the drawing again to see them."""
     try:
         doc = App.getDocument(dname) if dname in App.listDocuments() else None
         gone = missing_models(doc)
+        if gone:
+            from . import saveas
+            saveas._models_near(doc, doc.FileName)       # beside the drawing, before anything is said
+            gone = missing_models(doc)
     except Exception as _fw_err:
         _fw_log("drawdocprops.py:missing models", _fw_err)
         return
+    try:
+        models_found(doc)
+    except Exception as _fw_err:
+        _fw_log("drawdocprops.py:models found", _fw_err)
     if not gone:
         return
     for v, f in gone:
@@ -2386,13 +2565,15 @@ def hold_on_open(dname):
         return
     if auto_update_on_open():
         return
-    for o in doc.Objects:
-        if o.TypeId != "TechDraw::DrawPage" or getattr(o, "SWDetailing", False):
-            continue
-        if "SWHeldOnOpen" not in o.PropertiesList:
-            o.addProperty("App::PropertyBool", "SWHeldOnOpen", "FreeCAD", "views wait for a rebuild")
-        o.SWHeldOnOpen = True
-        o.KeepUpdated = False
+    from . import cleanopen
+    with cleanopen.unchanged(doc):
+        for o in doc.Objects:
+            if o.TypeId != "TechDraw::DrawPage" or getattr(o, "SWDetailing", False):
+                continue
+            if "SWHeldOnOpen" not in o.PropertiesList:
+                o.addProperty("App::PropertyBool", "SWHeldOnOpen", "FreeCAD", "views wait for a rebuild")
+            o.SWHeldOnOpen = True
+            o.KeepUpdated = False
 
 
 def held(doc):
@@ -2401,8 +2582,10 @@ def held(doc):
 
 def release(doc):
     """The rebuild that brings held sheets up to date."""
+    from . import drawviews
     pages = held(doc)
     for p in pages:
+        drawviews.end_hold(p)
         p.SWHeldOnOpen = False
         p.KeepUpdated = True
     if pages:
@@ -2464,7 +2647,7 @@ def _broken_later(dname, name, tries):
         return
     if not obj.References2D:
         if tries < 20:
-            QtCore.QTimer.singleShot(100, lambda: _broken_later(dname, name, tries + 1))
+            _later(doc, 100, _broken_later, name, tries + 1)
         return
     paint_driven(obj)
     if any(r[0].TypeId == "TechDraw::DrawBrokenView" for r in obj.References2D):
@@ -2541,7 +2724,7 @@ def _default_label(dname, name, tries):
         return                          # set meanwhile: _created labels it from the stored values
     if not (getattr(obj, "SectionSymbol", "") or getattr(obj, "Reference", "")):
         if tries < 20:
-            QtCore.QTimer.singleShot(150, lambda: _default_label(dname, name, tries + 1))
+            _later(doc, 150, _default_label, name, tries + 1)
         return
     try:
         try:
@@ -2566,7 +2749,7 @@ def _created(dname, name, tries):
     try:
         if obj.TypeId == "TechDraw::DrawViewDimension":
             if not obj.References2D and tries < 20:
-                QtCore.QTimer.singleShot(100, lambda: _created(dname, name, tries + 1))
+                _later(doc, 100, _created, name, tries + 1)
                 return
             apply_dimension(obj, v)
             paint_driven(obj)
@@ -2581,13 +2764,13 @@ def _created(dname, name, tries):
                 obj.CoarseView = True          # else System Options > Display Style decides (drawings.new_view)
             if obj.TypeId in LABEL_OF:
                 if not (getattr(obj, "SectionSymbol", "") or getattr(obj, "Reference", "")) and tries < 20:
-                    QtCore.QTimer.singleShot(150, lambda: _created(dname, name, tries + 1))
+                    _later(doc, 150, _created, name, tries + 1)
                     return
                 label_view(obj, v)
             elif obj.TypeId in ("TechDraw::DrawViewPart", "TechDraw::DrawProjGroupItem"):
                 if v.get("lbl_ortho_on") or v.get("lbl_other_on"):
-                    QtCore.QTimer.singleShot(400, lambda: _plain_label_later(dname, name))
-                QtCore.QTimer.singleShot(300, lambda: _auto_insert(dname, name, 0))
+                    _later(doc, 400, _plain_label_later, name)
+                _later(doc, 300, _auto_insert, name, 0)
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Document Properties (new %s): %s\n" % (name, error))
 
@@ -2608,8 +2791,9 @@ def _assembly_view(view):
 
 def _marked(view):
     """The model points of the view's center marks (SWCenterMarkAnchors)."""
+    from .drawannot import mark_rows
     out = []
-    for row in list(getattr(view, "SWCenterMarkAnchors", []) or []):
+    for row in mark_rows(view):
         try:
             out.append(App.Vector(*[float(t) for t in row.split("|")[1].split(",")]))
         except Exception:
@@ -2618,8 +2802,8 @@ def _marked(view):
 
 
 # Auto insert's Center marks-slots, as SolidWorks: a slot's two end marks joined by the slot's center line (the
-# Center Mark PM's slot marks already join them). Off (as shipped): the end marks only, as before.
-SLOT_CONNECT = False
+# Center Mark PM's slot marks already join them). Off: the end marks only, as before.
+SLOT_CONNECT = True
 
 
 def _has_line(view, a, b):
@@ -2629,9 +2813,10 @@ def _has_line(view, a, b):
             ce = view.getCosmeticEdge(t)
             if ce is None:
                 continue
+            s, e = cosmeticsafe.shown(view, ce.Start), cosmeticsafe.shown(view, ce.End)
             for p, q in ((a, b), (b, a)):
-                if abs(ce.Start.x - p.x) < 1e-3 and abs(ce.Start.y - p.y) < 1e-3 and \
-                        abs(ce.End.x - q.x) < 1e-3 and abs(ce.End.y - q.y) < 1e-3:
+                if abs(s.x - p.x) < 1e-3 and abs(s.y - p.y) < 1e-3 and \
+                        abs(e.x - q.x) < 1e-3 and abs(e.y - q.y) < 1e-3:
                     return True
     except Exception as _fw_err:
         _fw_log("drawdocprops.py:has_line", _fw_err)
@@ -2645,16 +2830,19 @@ def _has_mark(view, have, c):
         # changed before this delayed auto insert ran (drawings-land282: e2e242 got two marks per hole)
         for t in list(getattr(view, "SWCenterMarks", []) or []):
             ce = view.getCosmeticEdge(t)
-            if ce is not None and abs((ce.Start.x + ce.End.x) / 2 - c.x) < 1e-3 and \
-                    abs((ce.Start.y + ce.End.y) / 2 - c.y) < 1e-3:
+            if ce is None:
+                continue
+            m = cosmeticsafe.shown(view, (ce.Start + ce.End) * 0.5)
+            if abs(m.x - c.x) < 1e-3 and abs(m.y - c.y) < 1e-3:
                 return True
     except Exception as _fw_err:
         _fw_log("drawdocprops.py:has_mark", _fw_err)
     if not have:
         return False
     try:
-        from . import drawings as D, drawviews as DV
+        from . import drawannot as DA, drawings as D, drawviews as DV
         _d, x, y = D.view_frame(view)
+        c = DA._as_parent(view, cosmeticsafe.flat(view, c), -1)
         p = DV.model_centre(view) + x * c.x + y * c.y
         return any((p - q).Length < 1e-3 for q in have)
     except Exception as _fw_err:
@@ -2736,32 +2924,32 @@ def _from_solidworks(doc):
 
 
 def _auto_insert(dname, name, tries):
-    if (dname, name) in _RESTORED:
-        _RESTORED.discard((dname, name))
-        return
     try:
         doc = App.getDocument(dname)
         view = doc.getObject(name)
     except Exception:
-        _NOT_YET_SOURCE.discard((dname, name))
+        return
+    key = (dname, name, id(doc))
+    if key in _RESTORED:
+        _RESTORED.discard(key)
         return
     if view is None:
-        _NOT_YET_SOURCE.discard((dname, name))
+        _NOT_YET_SOURCE.discard(key)
         return
-    if (dname, name) in _NOT_YET_SOURCE and _from_solidworks(doc):
+    if key in _NOT_YET_SOURCE and _from_solidworks(doc):
         # a view the SOLIDWORKS drawing reader made while opening the file: SolidWorks inserts nothing into the
         # views of a drawing it opens (and Save As would see the marks as added cosmetic lines)
-        _NOT_YET_SOURCE.discard((dname, name))
+        _NOT_YET_SOURCE.discard(key)
         return
     v = dict(defaults(), **stored(doc))
     if not any(v[k] for k in AUTO_KEYS):
-        _NOT_YET_SOURCE.discard((dname, name))
+        _NOT_YET_SOURCE.discard(key)
         return
     from . import drawannot as DA
     if not DA.edges(view) and tries < 30:
-        QtCore.QTimer.singleShot(200, lambda: _auto_insert(dname, name, tries + 1))
+        _later(doc, 200, _auto_insert, name, tries + 1)
         return
-    _NOT_YET_SOURCE.discard((dname, name))
+    _NOT_YET_SOURCE.discard(key)
     try:
         with DA.quiet_view(view):           # one redraw of the view at the end, not one per line
             auto_insert(view, v)
@@ -3122,7 +3310,7 @@ class DocumentPropertiesDialog(QtWidgets.QDialog):
             lo, hi, unit = s["more"]
             w = QtWidgets.QDoubleSpinBox(parent)
             w.setRange(lo, hi)
-            w.setDecimals(2)
+            w.setDecimals(max(2, len(("%g" % s["default"]).partition(".")[2])))       # the default as it is (7.874)
             if unit:
                 w.setSuffix(unit)
             w.setValue(float(val))
@@ -3194,7 +3382,8 @@ class DocumentPropertiesDialog(QtWidgets.QDialog):
             return None
         if not path.lower().endswith(".fwstd"):
             path += ".fwstd"
-        return save_standard(self.read(), path)
+        name = self.std_name if getattr(self, "std_name", None) is not None else self.values.get("std_name")
+        return save_standard(dict(self.read(), std_name=name), path)
 
     def load_standard(self):
         path = ASK.pop("std_load_path", None)
@@ -3245,12 +3434,15 @@ class DocumentPropertiesDialog(QtWidgets.QDialog):
                     page, text = _row_key(k)
                     meta[OP.DOC_META + OP._store_key(page, text)] = ("1" if v else "0") if isinstance(v, bool) else \
                         ("%g" % v if isinstance(v, float) else str(v))
-                self.doc.Meta = meta
+                with metastep.keeps(self.doc):
+                    self.doc.Meta = meta
             name = getattr(self, "std_name", None)
             if name is not None:
                 values["std_name"] = name
             elif self.values.get("std_name"):
                 values["std_name"] = self.values["std_name"]
+            if LAYER_PER_TYPE and values.get("layer_center") != stored(self.doc).get("layer_center"):
+                keep_without_layer(self.doc)
             set_props(self.doc, values)
             apply_all(self.doc)
         finally:
@@ -3363,7 +3555,7 @@ def virtual_sharp(view, a1, b1, a2, b2, style="Witness lines"):
     p = _intersect(a1, b1, a2, b2)
     if p is None:
         raise ValueError("the lines are parallel")
-    tags = [view.makeCosmeticVertex(p)]
+    tags = [cosmeticsafe.point(view, p)]
     s = 1.5
     if style == "Witness lines":
         for a, b in ((a1, b1), (a2, b2)):
@@ -3371,23 +3563,23 @@ def virtual_sharp(view, a1, b1, a2, b2, style="Witness lines"):
             u = p - near
             if u.Length > 1e-9:
                 u = u * (1.0 / u.Length)
-                tags.append(view.makeCosmeticLine(near, p + u * s))
+                tags.append(cosmeticsafe.line(view, near, p + u * s))
     if style in ("Plus", "Plus with lines", "Cross", "Star"):
         angles = {"Cross": (45, 135), "Star": (0, 60, 120)}.get(style, (0, 90))
         for ang in angles:
             r = math.radians(ang)
             d = App.Vector(math.cos(r) * s, math.sin(r) * s, 0)
-            tags.append(view.makeCosmeticLine(p - d, p + d))
+            tags.append(cosmeticsafe.line(view, p - d, p + d))
     if style == "Plus with lines":
         for a, b in ((a1, b1), (a2, b2)):
             near = a if (a - p).Length < (b - p).Length else b
             if (p - near).Length > 1e-9:
-                tags.append(view.makeCosmeticLine(near, p))
+                tags.append(cosmeticsafe.line(view, near, p))
     if style == "Dot":
         for rr in (0.35, 0.22, 0.1):                 # TechDraw circles are not filled: rings close enough to read as one
-            tags.append(view.makeCosmeticCircle(p, rr))
+            tags.append(cosmeticsafe.circle(view, p, rr))
     elif style == "Hollow dot":
-        tags.append(view.makeCosmeticCircle(p, 0.5))
+        tags.append(cosmeticsafe.circle(view, p, 0.5))
     DA._keep(view, "SWVirtualSharps", tags)
     return p, tags
 
@@ -3402,7 +3594,7 @@ class VirtualSharpPanel(D._Panel):
 
     def sheet_click(self, p):
         from . import drawannot as DA, drawviews as DV
-        view = DV.view_at(self.page, p)
+        view = DV.any_view_at(self.page, p)
         if view is None:
             self.say("Click a line inside a drawing view.")
             return True
@@ -3460,7 +3652,7 @@ def resolve_drawing(doc):
     try:
         from . import drawmaint
         for page in [o for o in doc.Objects if o.TypeId == "TechDraw::DrawPage"]:
-            for v in page.Views:
+            for v in drawmaint.views_on(page):
                 drawmaint.OUT_OF_DATE.pop((doc.Name, v.Name), None)
             drawmaint.detailing_notice(page)
     except Exception as error:

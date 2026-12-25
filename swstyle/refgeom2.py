@@ -36,12 +36,16 @@ def _fw_log(site, err):
     except Exception:
         return
 
+from . import viewpixel
 import math
 
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
+from . import datumkeep
+from . import helixcurve
+from . import ownframe
 from . import pickguard
 from . import refplane, pmboxes
 
@@ -61,12 +65,19 @@ def _dpr():
         return 1.0
 
 
+def sketch3d_of(obj):
+    from .sketch3d import is_sketch3d
+    return is_sketch3d(obj)
+
+
 def element_kind(obj, sub):
-    """'point', 'line', 'circle', 'curve', 'plane', 'face', 'sketch' or None."""
+    """'point', 'line', 'circle', 'curve', 'plane', 'face', 'sketch', 'sketch3d' or None."""
     try:
         if not sub:
             if obj.isDerivedFrom("Sketcher::SketchObject"):
                 return "sketch"
+            if sketch3d_of(obj):
+                return "sketch3d"
             if obj.TypeId in ("PartDesign::Point", "Part::DatumPoint") or obj.isDerivedFrom("App::Point"):
                 return "point"
             if obj.TypeId in ("PartDesign::Line", "Part::DatumLine") or obj.isDerivedFrom("App::Line"):
@@ -116,6 +127,9 @@ def drop(doc, body, obj):
     if obj is None:
         return
     name = obj.Name
+    for joint in obj.InList:            # FreeCAD 26.3 grounds every datum in an assembly by a joint of its own
+        if getattr(joint, "ObjectToGround", None) == obj:
+            doc.removeObject(joint.Name)
     if body is not None:
         try:
             body.removeObject(obj)
@@ -137,6 +151,26 @@ def attach(obj, support, mode, offset=None):
         raise RuntimeError(obj.getStatusString())
 
 
+def begin(obj, sources=()):
+    """A curve that will take in its sketches (surfacefeatures.take). sources: what one of an older version took in."""
+    from . import surfacefeatures
+    surfacefeatures.begin(obj, [source for source in sources if source is not None])
+
+
+def older(obj):
+    """A curve made before begin() and not edited since: it keeps the shape it has, so that nothing built on it moves."""
+    return "FwTaken" not in obj.PropertiesList
+
+
+def absorb(obj, sources):
+    """SolidWorks takes the sketches of a curve into it: they hide, and show again once they are no longer picked."""
+    from . import surfacefeatures
+    waits = "Touched" in obj.State
+    surfacefeatures.take(obj, sources)
+    if not waits:
+        obj.purgeTouched()          # the list of what it hides changes no shape: a new curve asked for a rebuild after OK
+
+
 def _is_sketch(obj):
     try:
         return obj.isDerivedFrom("Sketcher::SketchObject")
@@ -152,9 +186,18 @@ def _curve_feature(obj):
         shape = obj.Shape
         if shape.isNull() or shape.Faces or len(shape.Edges) < 2:
             return False
+        if not shape.Wires and getattr(obj, "SWCurve", False):
+            import Part
+            return len(Part.sortEdges(shape.Edges)) == 1        # a projected curve is its edges, side by side
         return len(shape.Wires) == 1 and len(shape.Wires[0].Edges) == len(shape.Edges)
     except Exception:
         return False
+
+
+def one_curve(obj):
+    """True for a helix, a projected curve or another curve object: one entity in SolidWorks, so a click on any of
+    its edges takes the whole curve."""
+    return bool(getattr(obj, "SWCurve", False)) and (_curve_feature(obj) or len(obj.Shape.Edges) == 1)
 
 
 # promptink-fix01: what the Message box says before anything is picked or typed: black, as SolidWorks' prompts
@@ -167,6 +210,7 @@ class PickBox(QtWidgets.QListWidget):
     def __init__(self, panel, name, kinds, many=False, height=26):
         super().__init__()
         self.panel, self.kinds, self.many = panel, kinds, many
+        self.fits = None        # a test of its own for a pick, fits(obj, sub)
         self.setObjectName(name)
         self.setFixedHeight(height)
         self.items = []         # [(obj, sub)]
@@ -190,7 +234,9 @@ class PickBox(QtWidgets.QListWidget):
             # SolidWorks: a helix, projected or composite curve is one entity: a click on any of its
             # edges takes the whole curve (fix155: Composite Curve took one turn of a helix)
             kind, sub = "curve", ""
-        if kind not in self.kinds:
+        elif sub and "sketch3d" in self.kinds and kind not in self.kinds and sketch3d_of(obj):
+            kind, sub = "sketch3d", ""
+        if kind not in self.kinds or self.fits is not None and not self.fits(obj, sub):
             return False
         for i, (o, s) in enumerate(self.items):
             if o == obj and s == sub:
@@ -248,6 +294,7 @@ class PM:
 
     TITLE = ""
     ICON = ""
+    body = None         # where a datum goes
 
     def __init__(self, doc):
         _OPEN[:] = [self]
@@ -258,6 +305,7 @@ class PM:
         self.ok = False
         self.opened = False
         self.busy = False
+        self.filling = True     # until start(): a page half filled in wrote its empty rows to the feature
         doc.openTransaction(self.TITLE)
         try:
             self.opened = True
@@ -318,9 +366,16 @@ class PM:
             self.activate(self.boxes[0])
         for obj, sub in picks:
             self._take(obj, sub)
+        self.filling = False
         self.update()
         Gui.Selection.clearSelection()
-        Gui.Selection.addObserver(self)
+        if isinstance(self, (CoordinateSystemPM, PointPM)):
+            refplane.listen(self)
+        else:
+            Gui.Selection.addObserver(self, 0)      # 0: the pick as the assembly sees it, not as the part's own file does
+
+    def begin(self):
+        """The page's undo step is open from the start."""
 
     # --- picks
     def _gone(self):
@@ -352,12 +407,15 @@ class PM:
     def addSelection(self, doc, name, sub, pnt):
         if self._gone() or pickguard.stale(self, self.doc):
             return
-        if doc != self.doc.Name:
+        from . import asmincontext
+        found = asmincontext.own_pick(self.doc, doc, name, sub)
+        if found is None:
             return
-        obj = self.doc.getObject(name)
+        obj, sub = found
         if obj is None or obj in self.made:
             return
-        obj, sub = refplane.resolve(obj, sub)
+        obj, sub = refplane.resolve(obj, sub, self.body) if isinstance(self, (CoordinateSystemPM, PointPM)) \
+            else refplane.resolve_placed(obj, sub)
         sub = self._vertex_near(obj, sub, pnt)
         QtCore.QTimer.singleShot(0, lambda: self._picked(obj, sub))
 
@@ -366,18 +424,21 @@ class PM:
         point boxes filter to points, so a click at a corner picks the corner; FreeCAD gives the edge there
         (features-424: Curve Through Reference Points dropped two of three corner clicks)."""
         try:
-            if not (sub and sub.startswith("Edge") and pnt is not None):
+            if not (sub and sub.split(".")[-1].startswith("Edge") and pnt is not None):
                 return sub
             shown = [b for b in self.boxes if not b.isHidden()]
             if not shown or any(set(b.kinds) - {"point"} for b in shown):
                 return sub
-            shape = obj.Shape
-            edge = shape.getElement(sub)
+            shape, name, before = refplane.counted_in(obj, sub)
+            edge = shape.getElement(name)
             view = Gui.ActiveDocument.ActiveView
-            at = view.getPointOnScreen(App.Vector(*pnt))
+            at = viewpixel.on_screen(view, App.Vector(*pnt))
+            from . import asmincontext
+            body = obj.getParentGeoFeatureGroup() if hasattr(obj, "getParentGeoFeatureGroup") else None
+            moved = asmincontext.body_frame(body) if body is not None and body.Document is not App.ActiveDocument else None
             best = None
             for v in edge.Vertexes:
-                sx, sy = view.getPointOnScreen(v.Point)
+                sx, sy = viewpixel.on_screen(view, v.Point if moved is None else moved.multVec(v.Point))
                 d = ((sx - at[0]) ** 2 + (sy - at[1]) ** 2) ** 0.5
                 if d <= pixels * _dpr() and (best is None or d < best[0]):
                     best = (d, v)
@@ -385,7 +446,7 @@ class PM:
                 return sub
             for i, v in enumerate(shape.Vertexes, 1):
                 if v.isSame(best[1]):
-                    return "Vertex%d" % i
+                    return "%sVertex%d" % (before, i)
         except Exception as _fw_err:
             _fw_log("refgeom2.py:_vertex_near", _fw_err)
         return sub
@@ -404,7 +465,9 @@ class PM:
         """The active box takes the pick, else the first shown box that takes it; a box that takes
         one pick hands on to the next empty box, as SolidWorks moves down the PropertyManager."""
         if isinstance(self, (CoordinateSystemPM, PointPM)):
-            obj, sub = refplane.datum_ref(obj, sub, getattr(self, "body", None))     # datums: picks in another frame
+            obj, sub = refplane.datum_ref(obj, sub, self.body, self)    # datums: picks in another frame
+            if obj is None:
+                return False
         shown = [b for b in self.boxes if not b.isHidden()]
         order = ([self.active] if self.active in shown else []) + [b for b in shown if b is not self.active]
         for b in order:
@@ -430,6 +493,8 @@ class PM:
         self.busy = True
         try:
             self.layout_rows()
+            if self.filling:
+                return
             self.build()
             self.message.setText(self.done_text())
             self.message.setStyleSheet("QLabel { color: #2e7d32; border: none; background: transparent; }")
@@ -450,7 +515,20 @@ class PM:
             refplanelook.paint_later(self.message, lambda: self.ok and self.message.text() == "Fully defined")
         except Exception as _fw_err:
             _fw_log("refgeom2.py:message", _fw_err)
+        self._message_box()
         self._mark()
+
+    def _message_box(self):
+        """With nothing to say there is no Message box."""
+        box = self.message.parentWidget()
+        if box.parentWidget() is not None:
+            from . import asmpm
+            asmpm.group_visible(box, bool(self.message.text()))
+
+    def shown(self):
+        """The page is on the screen: its groups' title bars are there to be hidden."""
+        self.layout_rows()
+        self._message_box()
 
     def layout_rows(self):
         """Show or hide rows as the options change."""
@@ -489,29 +567,11 @@ class PM:
 
     def reject(self):
         if self.opened:
-            self.doc.abortTransaction()
+            from . import asmincontext
+            asmincontext.cancel(self.doc)
         self.doc.recompute()
         self._close()
         return True
-
-
-def _region_text(column, v):
-    """A Variable pitch table cell: Pitch and Diameter (columns 0 and 2) in the part's units, Rev as it is."""
-    if column == 1:
-        return "%g" % v
-    from . import curves
-    return curves.cell_text(v)
-
-
-def _region_value(column, text):
-    """A Variable pitch table cell back in mm (a unit typed after the number is taken, as in SolidWorks)."""
-    if column == 1:
-        return float(text)
-    from . import curves
-    v = curves._length(text)
-    if v is None:
-        raise ValueError(text)
-    return v
 
 
 def _spin(value, low, high, suffix="", decimals=3, name=None):
@@ -548,6 +608,19 @@ def _unit_len(spin, lo, hi, doc=None, unit=True):
     finally:
         spin.blockSignals(False)
     return spin
+
+
+def give(spin, value):
+    """Shows a value kept on a feature (mm, degrees or a percentage). The box rounds it; read(spin) gives it back
+    whole until another one is typed."""
+    spin.setValue(value / float(spin.property("swmm") or 1.0))
+    spin.setProperty("swGiven", [spin.value(), spin.suffix(), value])
+
+
+def read(spin):
+    from . import evaluate
+    given = spin.property("swGiven")
+    return given[2] if given and given[:2] == [spin.value(), spin.suffix()] else evaluate.mm_of(spin)
 
 
 class _WrapLabel(QtWidgets.QLabel):
@@ -628,13 +701,15 @@ def default_origin(doc, body=None):
 
 def _axis_dir(origin, pick):
     """rgdeep: the direction an axis pick gives: an edge or axis its direction, a point the way from the origin
-    to it, a plane or flat face its normal (SolidWorks takes all three)."""
+    (a pick or a place) to it, a plane or flat face its normal (SolidWorks takes all three)."""
     kind = element_kind(*pick)
     if kind == "plane":
         return refplane._plane_of(*pick)[1] if pick[1] else \
             pick[0].Placement.Rotation.multVec(V(0, 0, 1))
     if kind == "point":
         at = refplane._point_of(*pick) if pick[1] else V(pick[0].Placement.Base)
+        if isinstance(origin, App.Vector):
+            return at - origin
         o = refplane._point_of(*origin) if origin is not None and origin[1] else \
             (V(origin[0].Placement.Base) if origin is not None else V())
         return at - o
@@ -703,14 +778,36 @@ def cs_recipe(origin, axes, reverse=(), position=None, rotation=None):
     return support, mode, offset
 
 
+def cs_place(origin, axes, reverse=(), position=None, rotation=None):
+    """(support, mode, offset) with the numeric values as SolidWorks takes them: a position from the part's origin
+    in the place of the origin pick, a rotation from the part's axes in the place of the axis picks."""
+    if rotation is not None:
+        axes, reverse = {}, ()
+    if position is None:
+        return cs_recipe(origin, axes, reverse, None, rotation)
+    rot = cs_rotation(V(*position), axes) if any(axes.values()) else App.Rotation()
+    for a in reverse:
+        rot = rot.multiply(App.Rotation(REVERSE_ABOUT[a], 180))
+    if rotation is not None:
+        rot = App.Rotation(*rotation[::-1])
+    return [], "Deactivated", App.Placement(V(*position), rot)
+
+
+def _angles(rotation):
+    """A rotation as the page's three numbers, about X, then Y, then Z."""
+    return tuple(rotation.toEuler()[::-1])
+
+
 class CoordinateSystemPM(PM):
     TITLE = "Coordinate System"
     ICON = "REFGEO_CSYS"
 
-    def __init__(self, doc, picks=()):
+    def __init__(self, doc, picks=(), editing=None):
         super().__init__(doc)
-        self.body = holder(doc)
+        self.body = holder(doc) if editing is None else refplane.home_of(editing)
         self.cs = None
+        self.editing = editing      # the coordinate system this page edits, None for a new one
+        self.added = False          # an older version added the numbers to the picks: one made so keeps both
         box, lay = self.group("Selections", "SWCSysSelections")
         lay.addWidget(QtWidgets.QLabel("Position"))
         self.origin = self.pick_box("SWCSysOrigin", ("point",))
@@ -719,13 +816,14 @@ class CoordinateSystemPM(PM):
         self.pos = [_unit_len(_spin(0.0, -1e7, 1e7, " mm", name="SWCSysPos" + a), -1e7, 1e7, doc) for a in AXES]
         self.pos_labels = [_row(lay, a, s) for a, s in zip(AXES, self.pos)]
         lay.addWidget(QtWidgets.QLabel("Orientation"))
-        self.axis_box, self.reverse = {}, {}
+        self.axis_box, self.axis_label, self.reverse = {}, {}, {}
         for a in AXES:
             row = QtWidgets.QHBoxLayout()
             rev = QtWidgets.QCheckBox("Reverse %s Axis Direction" % a)
             rev.setObjectName("SWCSysReverse" + a)
             b = self.pick_box("SWCSysAxis" + a, ("line", "point", "plane"))
-            row.addWidget(QtWidgets.QLabel("%s axis" % a))
+            self.axis_label[a] = QtWidgets.QLabel("%s axis" % a)
+            row.addWidget(self.axis_label[a])
             row.addWidget(b, 1)
             lay.addLayout(row)
             lay.addWidget(rev)
@@ -734,13 +832,55 @@ class CoordinateSystemPM(PM):
         self.numeric_rot = _wrap_check(lay, "Define rotation with numeric values", "SWCSysNumericRotation")
         self.rot = [_spin(0.0, -360, 360, "°", 2, name="SWCSysRot" + a) for a in AXES]
         self.rot_labels = [_row(lay, "Rotate about %s" % a, s) for a, s in zip(AXES, self.rot)]
+        if editing is not None:
+            self._load(editing)
         for w in self.pos + self.rot:
             w.valueChanged.connect(self.changed)
-        self.numeric_pos.toggled.connect(self.changed)
-        self.numeric_rot.toggled.connect(self.changed)
+        self.numeric_pos.toggled.connect(self._position)
+        self.numeric_rot.toggled.connect(self._rotation)
         self.start(picks)
 
+    def _load(self, cs):
+        origin, axes, reverse, position, rotation, self.added = cs_values(cs)
+        if origin is not None and origin != default_origin(self.doc, self.body):
+            self.origin.items = [origin]
+            self.origin.show_items()
+        for a, pick in axes.items():
+            self.axis_box[a].items = [pick]
+            self.axis_box[a].show_items()
+        for a in reverse:
+            self.reverse[a].setChecked(True)
+        for box, spins, values in ((self.numeric_pos, self.pos, position), (self.numeric_rot, self.rot, rotation)):
+            box.setChecked(values is not None)
+            for spin, value in zip(spins, values or ()):
+                give(spin, value)
+
+    def _fill(self, spins, values):
+        """Numbers that take over from picks start where the picks had put it."""
+        self.busy = True
+        try:
+            for spin, value in zip(spins, values):
+                give(spin, value)
+        finally:
+            self.busy = False
+        self.update()
+
+    def _position(self, on):
+        if not self.numeric_pos.isChecked() and not self.numeric_rot.isChecked():
+            self.added = False
+        self._fill(self.pos, self.cs.Placement.Base if on and self.cs is not None and not self.added else ())
+
+    def _rotation(self, on):
+        if not self.numeric_pos.isChecked() and not self.numeric_rot.isChecked():
+            self.added = False
+        self._fill(self.rot, _angles(self.cs.Placement.Rotation) if on and self.cs is not None and not self.added else ())
+
     def layout_rows(self):
+        # numeric values take the place of the picks, which go out of the way (no greyed control: our rule)
+        self.origin.setVisible(self.added or not self.numeric_pos.isChecked())
+        for a in AXES:
+            for w in (self.axis_box[a], self.axis_label[a], self.reverse[a]):
+                w.setVisible(self.added or not self.numeric_rot.isChecked())
         for w, l in zip(self.pos, self.pos_labels):
             w.setVisible(self.numeric_pos.isChecked())
             l.setVisible(self.numeric_pos.isChecked())
@@ -748,16 +888,31 @@ class CoordinateSystemPM(PM):
             w.setVisible(self.numeric_rot.isChecked())
             l.setVisible(self.numeric_rot.isChecked())
 
+    def values(self):
+        """(axis picks, reversed axes, position, rotation) as the page has them."""
+        pos = tuple(read(s) for s in self.pos) if self.numeric_pos.isChecked() else None
+        rot = tuple(read(s) for s in self.rot) if self.numeric_rot.isChecked() else None
+        if rot is not None and not self.added:
+            return {}, [], pos, rot
+        return {a: self.axis_box[a].first() for a in AXES}, [a for a in AXES if self.reverse[a].isChecked()], pos, rot
+
+    def state(self):
+        """What the user can change on the page."""
+        return [box.items[:] for box in self.boxes], self.values()[1:], self.added
+
+    def result(self):
+        return self.cs
+
+    def adopt(self, cs):
+        """The page's result is this coordinate system (the edited one)."""
+        self.cs, self.made = cs, [cs]
+
     def recipe(self):
-        axes = {a: self.axis_box[a].first() for a in AXES}
-        rev = [a for a in AXES if self.reverse[a].isChecked()]
-        from . import evaluate
-        pos = tuple(evaluate.mm_of(s) for s in self.pos) if self.numeric_pos.isChecked() else None
-        rot = tuple(s.value() for s in self.rot) if self.numeric_rot.isChecked() else None
+        axes, rev, pos, rot = self.values()
         origin = self.origin.first()
         if origin is None and any(axes.values()):
             origin = default_origin(self.doc, self.body)       # SolidWorks: axes picked, no origin: the model's origin
-        return cs_recipe(origin, axes, rev, pos, rot)
+        return (cs_recipe if self.added else cs_place)(origin, axes, rev, pos, rot)
 
     def build(self):
         support, mode, offset = self.recipe()
@@ -771,12 +926,16 @@ class CoordinateSystemPM(PM):
             self.doc.recompute()
         else:
             _attach_cs(self.cs, support, mode, offset)
-        keep_cs_axes(self.cs, {a: self.axis_box[a].first() for a in AXES},
-                     [a for a in AXES if self.reverse[a].isChecked()],
-                     tuple(s.value() for s in self.rot) if self.numeric_rot.isChecked() else None)
+
+    def finish(self):
+        axes, rev, pos, rot = self.values()
+        keep_cs_axes(self.cs, axes, rev, rot, pos, self.added)
+        refplane.tidy(self.doc, self.body)
+        self.doc.recompute()
 
     def done_text(self):
-        return "Fully defined" if self.origin.items else "The coordinate system is at the part's origin."
+        return "Fully defined" if self.origin.items or self.numeric_pos.isChecked() else \
+            "The coordinate system is at the part's origin."
 
 
 def make_coordinate_system(doc, origin=None, axes=None, reverse=(), position=None, rotation=None):
@@ -793,7 +952,7 @@ def make_coordinate_system(doc, origin=None, axes=None, reverse=(), position=Non
             doc.recompute()
         else:
             _attach_cs(cs, support, mode, offset)
-        keep_cs_axes(cs, axes or {}, reverse, rotation)
+        keep_cs_axes(cs, axes or {}, reverse, rotation, position, True)
     except BaseException:
         try:
             doc.abortTransaction()
@@ -804,13 +963,14 @@ def make_coordinate_system(doc, origin=None, axes=None, reverse=(), position=Non
     return cs
 
 
-CS_KEEP = "FreeCAD references"
+CS_KEEP = datumkeep.GROUP
 
 
-def keep_cs_axes(cs, axes, reverse=(), rotation=None):
+def keep_cs_axes(cs, axes, reverse=(), rotation=None, position=None, added=False):
     """rgdeep: the axis picks kept on the coordinate system (plain properties): Edit Feature puts each back in its
     own box (an edited Z-only system came back with its Z edge in the X box and was turned), and a system turned by
-    a plane follows the plane after each rebuild (follow_cs)."""
+    a plane follows the plane at each rebuild (settle_cs). added: the numbers go on top of the picks (cs_recipe),
+    not in their place (cs_place)."""
     import json
     try:
         for a in AXES:
@@ -823,8 +983,11 @@ def keep_cs_axes(cs, axes, reverse=(), rotation=None):
         if "FwAxes" not in cs.PropertiesList:
             cs.addProperty("App::PropertyString", "FwAxes", CS_KEEP, "Reverse and rotation of the axis picks")
             cs.setEditorMode("FwAxes", 2)
-        cs.FwAxes = json.dumps({"reverse": list(reverse or ()), "rotation": list(rotation) if rotation else None,
-                                "planes": bool(plane_axes(axes))})
+        cs.FwAxes = json.dumps({"v": datumkeep.VERSION, "reverse": list(reverse or ()),
+                                "rotation": list(rotation) if rotation else None,
+                                "position": list(position) if position is not None else None, "added": added,
+                                "axes": [a for a in AXES if axes.get(a)], "planes": bool(plane_axes(axes))})
+        datumkeep.say(cs, "")
     except Exception as _fw_err:
         _fw_log("refgeom2.py:keep_cs_axes", _fw_err)
 
@@ -841,26 +1004,52 @@ def kept_cs_axes(cs):
     return out
 
 
-def _follow_cs(cs):
-    import json
-    try:
-        data = json.loads(getattr(cs, "FwAxes", "") or "{}")
-    except Exception:
+def cs_values(cs):
+    """(origin pick, axis picks, reversed axes, position, rotation, added) a coordinate system was made from."""
+    kept = datumkeep.data(cs)
+    picks = [(obj, sub) for obj, subs in cs.AttachmentSupport or [] for sub in subs or ("",)]
+    origin, mode, offset = picks[0] if picks else None, cs.MapMode, cs.AttachmentOffset
+    if datumkeep.version(cs) >= datumkeep.VERSION:
+        return origin, kept_cs_axes(cs), kept["reverse"], kept["position"], kept["rotation"], kept["added"]
+    # an older one: the numbers are in its offset, on top of what the picks give
+    axes = kept_cs_axes(cs)
+    if axes is None:            # FreeCAD's mode names them (OZX: the second pick is the Z axis, the third the X axis)
+        axes = dict(zip(mode[1:], picks[1:3])) if mode in O_MODES.values() else {}
+    free = mode in ("Deactivated", "Translate")
+    if "FwAxes" in cs.PropertiesList:
+        rotation = kept.get("rotation")
+    else:
+        turn = cs.Placement.Rotation if free else offset.Rotation
+        rotation = None if turn.isSame(App.Rotation(), 1e-9) else _angles(turn)
+    at = cs.Placement.Base if mode == "Deactivated" else offset.Base
+    position = tuple(at) if at.Length > 1e-9 else None
+    reverse = kept.get("reverse") or []
+    return origin, axes, reverse, position, rotation, \
+        bool(position and origin or rotation and (reverse or any(axes.values())))
+
+
+def settle_cs(cs):
+    """A coordinate system FreeCAD does not turn itself (a plane or flat face gives an axis, or it has a typed
+    position) follows its picks; True when it moved."""
+    kept = datumkeep.data(cs)
+    if not kept or cs.MapMode not in ("Translate", "Deactivated"):
         return False
-    if not data.get("planes") or cs.MapMode != "Translate" or not cs.AttachmentSupport:
+    older = datumkeep.version(cs) < datumkeep.VERSION
+    if older and not (kept.get("planes") and cs.MapMode == "Translate" and cs.AttachmentSupport):
         return False
-    axes = kept_cs_axes(cs) or {}
-    origin = cs.AttachmentSupport[0]
-    origin = (origin[0], origin[1][0] if origin[1] else "")
-    _s, _m, offset = cs_recipe(origin, axes, data.get("reverse") or (), None, data.get("rotation"))
-    if cs.Placement.Rotation.isSame(offset.Rotation, 1e-9):
+    origin, axes, reverse, position, rotation, added = cs_values(cs)
+    _s, mode, offset = (cs_recipe if older or added else cs_place)(origin, axes, reverse, position, rotation)
+    if mode != cs.MapMode:
         return False
-    cs.Placement = App.Placement(cs.Placement.Base, offset.Rotation)
+    place = offset if mode == "Deactivated" else App.Placement(cs.Placement.Base, offset.Rotation)
+    if place.isSame(cs.Placement, 1e-9):
+        return False
+    cs.Placement = place
     return True
 
 
 def _follow_along(pt):
-    """A point placed a distance along a curve stays that distance along it when the curve's length changes
+    """A point an older version placed a distance along a curve stays that distance along it when the curve's length changes
     (FreeCAD keeps the point at its fraction of the curve; SolidWorks keeps the distance)."""
     d = float(getattr(pt, "FwAlongDistance", -1.0))
     if d < 0 or pt.MapMode != "OnEdge" or not pt.AttachmentSupport:
@@ -882,7 +1071,7 @@ VERTEX_KEEP = "FwVertexEdges"
 def keep_vertex_edges(datum):
     """rgvertex-01: the edges that meet at each model vertex a point or coordinate system sits on, kept by their
     FreeCAD element-map names. FreeCAD 1.1 can lose a pad's corner vertex when the pad's length changes
-    ("?Vertex4": the coordinate system went Invalid and stayed behind); SolidWorks' follows the corner. follow()
+    ("?Vertex4": the coordinate system went Invalid and stayed behind); SolidWorks' follows the corner. follow_corners()
     finds the corner again where the kept edges that still exist meet."""
     import json
     try:
@@ -942,7 +1131,7 @@ def _follow_vertex(datum):
         kept = json.loads(getattr(datum, VERTEX_KEEP, "") or "[]")
     except Exception:
         return False
-    k, out, changed = 0, [], False
+    k, out, changed = 0, [], {}
     for obj, subs in support:
         new = []
         for s in subs:
@@ -952,7 +1141,8 @@ def _follow_vertex(datum):
                 if s.startswith("?") and entry is not None and entry[0] == obj.Name:
                     hit = _corner(obj, entry[1])
                     if hit:
-                        s, changed = hit, True
+                        changed[obj.Name, s] = hit
+                        s = hit
             new.append(s)
         out.append((obj, new))
     if not changed:
@@ -961,50 +1151,23 @@ def _follow_vertex(datum):
     datum.AttachmentSupport = [(o, ss) for o, ss in out]
     datum.MapMode = mode
     keep_vertex_edges(datum)
+    for prop in datumkeep.lost(datum):          # the pick kept beside the attachment is the same corner
+        pick = datumkeep.pick_of(datum, prop)
+        if pick is not None and (pick[0].Name, pick[1]) in changed:
+            datumkeep.put_pick(datum, prop, (pick[0], changed[pick[0].Name, pick[1]]), "")
     return True
 
 
-_following = set()
-
-
-def follow(doc):
-    """After a rebuild: coordinate systems turned by a plane, and points a distance along a curve, follow."""
-    if doc.Name in _following or current() is not None:
-        return
-    changed = corners = False
+def follow_corners(doc):
+    """After a rebuild: the datums whose corner FreeCAD lost go back on it; True when one did."""
+    changed = False
     for o in doc.Objects:
         try:
-            if o.TypeId in ("PartDesign::CoordinateSystem", "Part::LocalCoordinateSystem") and "FwAxes" in o.PropertiesList:
-                changed = _follow_cs(o) or changed
-            elif "FwAlongDistance" in o.PropertiesList:
-                changed = _follow_along(o) or changed
             if VERTEX_KEEP in o.PropertiesList and _follow_vertex(o):
-                corners = True
+                changed = True
         except Exception as error:
             App.Console.PrintLog("FreeCAD: %s not worked out again: %s\n" % (o.Label, error))
-    if corners:
-        # a datum put back on its corner is rebuilt once this rebuild is over (rebuilt from inside it, it kept
-        # FreeCAD's Invalid mark)
-        QtCore.QTimer.singleShot(0, lambda d=doc: _rebuild(d))
-    if changed:
-        _following.add(doc.Name)
-        try:
-            doc.recompute()
-        finally:
-            _following.discard(doc.Name)
-
-
-def _rebuild(doc):
-    try:
-        if doc.Name not in App.listDocuments() or doc.Name in _following:
-            return
-        _following.add(doc.Name)
-        try:
-            doc.recompute()
-        finally:
-            _following.discard(doc.Name)
-    except Exception as _fw_err:
-        _fw_log("refgeom2.py:_rebuild", _fw_err)
+    return changed
 
 
 def _attach_cs(cs, support, mode, offset):
@@ -1079,7 +1242,8 @@ def _intersection(a, b):
 
 
 def point_recipes(way, picks, how="Distance", value=10.0, count=1):
-    """[(support, mode, extra)] one per point; extra: {"MapPathParameter": t} or {"Placement": p}."""
+    """[(support, mode, extra)] one per point. extra: {"MapPathParameter": t, "along": fraction of the length}, or
+    {"at": place} where the point goes whatever FreeCAD's mode makes of the picks."""
     kinds = [element_kind(*p) for p in picks]
     if way == "ArcCenter":
         if kinds != ["circle"]:
@@ -1090,27 +1254,32 @@ def point_recipes(way, picks, how="Distance", value=10.0, count=1):
             raise RuntimeError("Select a face.")
         return [([picks[0]], "CenterOfMass", {})]
     if way == "Intersection":
-        if len(picks) != 2:
+        if len(picks) != 2 or not any(k in ("line", "circle", "curve") for k in kinds):
             raise RuntimeError("Select two edges, or an edge and a face or plane.")
         p = _intersection(picks[0], picks[1])
         # where the picks meet at a vertex of the model the point sits on that vertex (it follows
         # the model); elsewhere it is kept where they meet
-        for obj, _sub in picks:
+        for obj, sub in picks:
             try:
-                for i, v in enumerate(obj.Shape.Vertexes):
+                whole, _name, before = refplane.counted_in(obj, sub)
+                for i, v in enumerate(whole.Vertexes):
                     if v.Point.distanceToPoint(p) < 1e-6:
-                        return [([(obj, "Vertex%d" % (i + 1))], "Vertex", {})]
+                        return [([(obj, "%sVertex%d" % (before, i + 1))], "Vertex", {"at": p})]
             except Exception as _fw_err:
                 _fw_log("refgeom2.py:705", _fw_err)
         # rgdeep: elsewhere FreeCAD's nearest-point mode on the edge (or curve) towards the other pick puts it
         # where they meet and follows the model (kept fixed before, so it stayed behind when the model changed)
         order = sorted(picks, key=lambda q: 0 if element_kind(*q) in ("line", "circle", "curve") else 1)
-        return [(order, "ProximityPoint1", {"fallback": p})]
+        return [(order, "ProximityPoint1", {"at": p})]
     if way == "Projection":
         if len(picks) != 2 or "point" not in kinds:
             raise RuntimeError("Select a point and a face, plane or edge to project it onto.")
         point = picks[kinds.index("point")]
         onto = picks[1 - kinds.index("point")]
+        if element_kind(*onto) == "plane":      # past the edge of a flat face too, as in SolidWorks
+            base, normal = refplane._plane_of(*onto)[:2]
+            p = refplane._point_of(*point)
+            return [([point], "Vertex", {"at": p - normal * (p - base).dot(normal)})]
         return [([onto, point], "ProximityPoint1", {})]
     if way == "OnPoint":
         if kinds != ["point"] or len(picks) != 1:
@@ -1122,59 +1291,111 @@ def point_recipes(way, picks, how="Distance", value=10.0, count=1):
         edge = refplane.shape_of(*picks[0]).Edges[0]
         fr = along_fractions(edge.Length, how, value, count)
         if not fr:
-            raise RuntimeError("The distance is longer than the curve.")
-        return [([picks[0]], "OnEdge", dict({"MapPathParameter": _edge_parameter(edge, f)},
-                                            **({"FwAlongDistance": f * edge.Length} if how == "Distance" else {})))
-                for f in fr]
+            raise RuntimeError("The percentage is over 100." if how == "Percentage" else
+                               "The distance is longer than the curve.")
+        return [([picks[0]], "OnEdge", {"MapPathParameter": _edge_parameter(edge, f), "along": f}) for f in fr]
     raise RuntimeError("Select references to define the point.")
 
 
+def _put(pt, at):
+    """Moves a point to a place, whatever it is attached to; True when it was elsewhere."""
+    if pt.Placement.Base.distanceToPoint(at) < 1e-7:
+        return False
+    if pt.MapMode == "Deactivated":
+        pt.Placement = App.Placement(at, App.Rotation())
+    else:
+        attached = pt.Placement.multiply(pt.AttachmentOffset.inverse())
+        pt.AttachmentOffset = App.Placement(attached.inverse().multVec(at), App.Rotation())
+    return True
+
+
 def place_point(pt, support, mode, extra):
-    if mode == "Deactivated" and "fallback" in extra:
-        pt.MapMode = "Deactivated"
-        pt.AttachmentSupport = None
-        pt.Placement = App.Placement(V(extra["fallback"]), App.Rotation())
-        pt.Document.recompute()
-        return
+    at = extra.get("at")
     try:
         pt.MapMode = "Deactivated"
-        pt.AttachmentSupport = support
+        pt.AttachmentSupport = support or None
+        pt.AttachmentOffset = App.Placement()
         pt.MapMode = mode
-        if "MapPathParameter" in extra:
-            pt.MapPathParameter = extra["MapPathParameter"]
-        if "FwAlongDistance" in extra or "FwAlongDistance" in pt.PropertiesList:
-            if "FwAlongDistance" not in pt.PropertiesList:
-                pt.addProperty("App::PropertyFloat", "FwAlongDistance", "FreeCAD references",
-                               "Distance along the curve (mm) the point keeps; -1 for a percentage")
-                pt.setEditorMode("FwAlongDistance", 2)
-            pt.FwAlongDistance = float(extra.get("FwAlongDistance", -1.0))
+        pt.MapPathParameter = extra.get("MapPathParameter", 0.0)
         keep_vertex_edges(pt)
         pt.Document.recompute()
         bad = "Invalid" in pt.State
-        if not bad and "fallback" in extra and pt.Placement.Base.distanceToPoint(V(extra["fallback"])) > 1e-6:
-            bad = True          # the nearest point is not where the picks meet: kept where they meet
     except Exception:
         bad = True
-    if bad and "fallback" in extra:
-        # FreeCAD's intersection mode takes only some pairs; the point is kept where they meet
+    if bad and at is not None:
+        # FreeCAD's modes take only some pairs: the point is put in its place here and at each rebuild
         pt.MapMode = "Deactivated"
         pt.AttachmentSupport = None
-        pt.Placement = App.Placement(V(extra["fallback"]), App.Rotation())
-        pt.Document.recompute()
         bad = False
     if bad:
         raise RuntimeError(pt.getStatusString() if hasattr(pt, "getStatusString") else "The point cannot be made.")
+    if at is not None:
+        _put(pt, V(at))
+        pt.Document.recompute()
+
+
+def keep_point(pt, way, picks, how, value, extra):
+    """The picks and values a point was made from. One of a set along a curve is a point of its own, with its own
+    distance or percentage."""
+    if "along" in extra:
+        length = refplane.shape_of(*picks[0]).Edges[0].Length
+        how, value = ("Distance", extra["along"] * length) if how == "Distance" else ("Percentage", extra["along"] * 100)
+    datumkeep.remember(pt, picks, way=way, how=how, value=value,
+                       position=list(extra["at"]) if way == "Numeric" else None)
+    if "FwAlongDistance" in pt.PropertiesList:      # what an older version kept instead
+        pt.FwAlongDistance = -1.0
+
+
+POINT_MODES = {"CenterOfCurvature": "ArcCenter", "CenterOfMass": "FaceCenter", "Vertex": "OnPoint",
+               "OnEdge": "AlongCurve"}
+
+
+def point_values(pt):
+    """(way, picks, how, value, position) a point was made from; a pick that is gone is None."""
+    kept = datumkeep.data(pt)
+    if kept:
+        return kept["way"], datumkeep.picks(pt), kept["how"], kept["value"], kept["position"]
+    picks = [(obj, sub) for obj, subs in pt.AttachmentSupport or [] for sub in subs or ("",)]
+    if not picks:
+        return "Numeric", [], "Distance", 10.0, tuple(pt.Placement.Base)
+    way = POINT_MODES.get(pt.MapMode) or point_guess([element_kind(*p) for p in picks])
+    how, value = "Distance", float(getattr(pt, "FwAlongDistance", -1.0))
+    if way == "AlongCurve" and value < 0:
+        edge = refplane.shape_of(*picks[0]).Edges[0]
+        a, b = edge.FirstParameter, edge.LastParameter
+        how, value = "Percentage", 100 * edge.Curve.length(a, a + (b - a) * pt.MapPathParameter) / edge.Length
+    return way, picks, how, value if value >= 0 else 10.0, None
+
+
+def settle_point(pt):
+    """A point follows its picks where FreeCAD's attachment alone does not; True when it moved."""
+    if datumkeep.version(pt) < datumkeep.VERSION:
+        return _follow_along(pt)
+    way, picks, how, value, _position = point_values(pt)
+    if way == "Numeric":
+        return False
+    _support, _mode, extra = point_recipes(way, picks, how, value)[0]
+    if "at" in extra:
+        return _put(pt, V(extra["at"]))
+    t = extra.get("MapPathParameter")
+    if t is None or abs(t - pt.MapPathParameter) < 1e-9:
+        return False
+    pt.MapPathParameter = t
+    return True
 
 
 class PointPM(PM):
     TITLE = "Point"
     ICON = "REFGEO_POINT"
 
-    def __init__(self, doc, picks=()):
+    def __init__(self, doc, picks=(), editing=None):
         super().__init__(doc)
-        self.body = holder(doc)
+        self.body = holder(doc) if editing is None else refplane.home_of(editing)
         self.points = []
+        self.recipes = []           # what each point is made from
+        self.editing = editing      # the point this page edits, None for a new one
         self.way = None
+        self.lost = None            # (type of point, number of picks) while the edited one misses a pick
         box, lay = self.group("Selections", "SWPointSelections")
         self.refs = self.pick_box("SWPointReferences", ("point", "line", "circle", "curve", "plane", "face"),
                                   many=True, height=56)
@@ -1219,15 +1440,61 @@ class PointPM(PM):
         self.numeric_pos = _wrap_check(lay, "Define position with numeric values", "SWPointNumericPosition")
         self.pos = [_unit_len(_spin(0.0, -1e7, 1e7, " mm", name="SWPointPos" + a), -1e7, 1e7, doc) for a in AXES]
         self.pos_labels = [_row(lay, a, w) for a, w in zip(AXES, self.pos)]
+        if editing is not None:
+            self._load(editing)
         for w in self.pos:
             w.valueChanged.connect(self.changed)
-        self.numeric_pos.toggled.connect(self.changed)
+        self.numeric_pos.toggled.connect(self._position)
         self.start(picks)
+
+    def _load(self, pt):
+        way, picks, how, value, position = point_values(pt)
+        self.refs.items = [p for p in picks if p is not None]
+        self.refs.show_items()
+        if way == "Numeric":
+            self.numeric_pos.setChecked(True)
+            for w, x in zip(self.pos, position):
+                give(w, x)
+            return
+        self.way = way
+        if None in picks:
+            self.lost = way, len(picks)
+        self.how[how].setChecked(True)
+        self.layout_rows()          # the number box in the unit of the distance or percentage
+        give(self.value, value)
+
+    def _position(self, on):
+        """Numbers that take over from the picks start where the picks had put it."""
+        if on and self.points:
+            self.busy = True
+            try:
+                for w, x in zip(self.pos, self.points[0].Placement.Base):
+                    give(w, x)
+            finally:
+                self.busy = False
+        self.update()
 
     def _take(self, obj, sub):
         ok = super()._take(obj, sub)
-        self.way = None             # SolidWorks picks the way again from the selections
+        # SolidWorks picks the way again from the selections; a pick for one that was lost leaves it as it was
+        self.way = self.lost[0] if self.lost and len(self.refs.items) == self.lost[1] else None
         return ok
+
+    def state(self):
+        """What the user can change on the page."""
+        if self.numeric_pos.isChecked():
+            return [read(w) for w in self.pos]
+        return self.refs.items[:], self.kind(), self.current_how(), read(self.value)
+
+    def result(self):
+        return self.points[0]
+
+    def adopt(self, pt):
+        """The page's result is this point (the edited one)."""
+        self.points, self.made = [pt], [pt]
+
+    def kind(self):
+        return self.way or point_guess([element_kind(*p) for p in self.refs.items])
 
     def set_way(self, key):
         self.way = key
@@ -1237,20 +1504,21 @@ class PointPM(PM):
         return next(t for t, r in self.how.items() if r.isChecked())
 
     def layout_rows(self):
-        way = self.way or point_guess([element_kind(*p) for p in self.refs.items])
+        way = self.kind()
         for key, b in self.buttons.items():
             b.setChecked(key == way)
-        along = way == "AlongCurve"
+        numeric = self.numeric_pos.isChecked()
+        along = way == "AlongCurve" and not numeric
         how = self.current_how()
+        several = self.editing is None      # a set is made by a new point; each is a point of its own afterwards
         for r in self.how.values():
-            r.setVisible(along)
+            r.setVisible(along and (several or r is not self.how["Evenly Distribute"]))
         self.value.setVisible(along and how != "Evenly Distribute")
         self.value_label.setVisible(along and how != "Evenly Distribute")
         self.value_label.setText("Percentage" if how == "Percentage" else "Distance")
         _unit_len(self.value, 0.0, 1e6, self.doc, unit=how != "Percentage")    # Distance in the part's unit
-        self.count.setVisible(along)
-        self.count_label.setVisible(along)
-        numeric = self.numeric_pos.isChecked()
+        self.count.setVisible(along and several)
+        self.count_label.setVisible(along and several)
         for w, label in zip(self.pos, self.pos_labels):
             w.setVisible(numeric)
             label.setVisible(numeric)
@@ -1262,20 +1530,24 @@ class PointPM(PM):
 
     def build(self):
         if self.numeric_pos.isChecked():
-            self._points(1)
-            from . import evaluate
-            at = V(*(evaluate.mm_of(w) for w in self.pos))
-            place_point(self.points[0], None, "Deactivated", {"fallback": at})
-            return
-        way = self.way or point_guess([element_kind(*p) for p in self.refs.items])
-        if not self.refs.items:
+            self.recipes = [(None, "Deactivated", {"at": V(*(read(w) for w in self.pos))})]
+        elif self.refs.items:
+            self.recipes = point_recipes(self.kind(), self.refs.items, self.current_how(), read(self.value),
+                                         self.count.value() if self.editing is None else 1)
+        else:
             self._points(0)
             raise RuntimeError("Select references and a type of point.")
-        from . import evaluate
-        rec = point_recipes(way, self.refs.items, self.current_how(), evaluate.mm_of(self.value), self.count.value())
-        self._points(len(rec))
-        for pt, (support, mode, extra) in zip(self.points, rec):
+        self._points(len(self.recipes))
+        for pt, (support, mode, extra) in zip(self.points, self.recipes):
             place_point(pt, support, mode, extra)
+
+    def finish(self):
+        numeric = self.numeric_pos.isChecked()
+        for pt, (_support, _mode, extra) in zip(self.points, self.recipes):
+            keep_point(pt, "Numeric" if numeric else self.kind(), [] if numeric else self.refs.items,
+                       self.current_how(), read(self.value), extra)
+        refplane.tidy(self.doc, self.body)
+        self.doc.recompute()
 
     def _points(self, n):
         while len(self.points) < n:
@@ -1297,6 +1569,7 @@ def make_points(doc, way, picks, how="Distance", value=10.0, count=1):
         for support, mode, extra in point_recipes(way, picks, how, value, count):
             pt = new_datum(doc, body, "PartDesign::Point", "Point")
             place_point(pt, support, mode, extra)
+            keep_point(pt, way, picks, how, value, extra)
             out.append(pt)
     except BaseException:
         try:
@@ -1312,11 +1585,16 @@ def make_points(doc, way, picks, how="Distance", value=10.0, count=1):
 DEFINED_BY = ["Pitch and Revolution", "Height and Revolution", "Height and Pitch", "Spiral"]
 
 
-def _circle_of(sketch):
-    """(centre, radius) of the sketch's circle (its first circle or arc), in the sketch's own plane."""
-    for g in sketch.Geometry:
-        if hasattr(g, "Radius") and hasattr(g, "Center"):
-            return V(g.Center), g.Radius
+def _circle_of(sketch, only=False, first=False):
+    """(centre, radius) of the sketch's circle (else its first arc), in the sketch's own plane. only: a sketch
+    with several circles is refused. first: the first circle or arc, whatever it is (an older helix)."""
+    round_ = [(i, g) for i, g in enumerate(sketch.Geometry) if hasattr(g, "Radius") and hasattr(g, "Center")]
+    drawn = [g for i, g in round_ if not first and not sketch.getConstruction(i)]
+    circles = [g for g in drawn if type(g).__name__ == "Circle"]
+    if only and len(circles) > 1:
+        raise RuntimeError("The sketch must hold one circle.")
+    for g in circles + drawn + [g for _i, g in round_]:
+        return V(g.Center), g.Radius
     raise RuntimeError("The sketch must hold one circle.")
 
 
@@ -1332,40 +1610,10 @@ def helix_size(obj):
     return obj.Revolutions, 0.0, obj.Pitch.Value
 
 
-def helix_points(radius, revs, pitch, start=0.0, clockwise=False, reverse=False, taper=0.0, outward=False,
-                 spiral=False, regions=None, per_rev=48):
-    """Points of the helix (or spiral) in its own frame: the circle's centre at the origin, its
-    axis along Z. regions: [(revolution, pitch, diameter)] for a variable pitch."""
-    n = max(2, int(math.ceil(revs * per_rev)))
-    sign = -1.0 if clockwise else 1.0
-    up = -1.0 if reverse else 1.0
-    tan = math.tan(math.radians(taper)) * (1.0 if outward else -1.0)
-    pts = []
-    z = 0.0
-    last_t = 0.0
-    for i in range(n + 1):
-        t = revs * i / float(n)                 # revolutions so far
-        p, r = pitch, radius
-        if regions and len(regions) >= 2:
-            p, d = _region_at(regions, t)
-            r = d / 2.0
-        if spiral:
-            rr = radius + up * pitch * t        # a spiral grows by the pitch each turn, in its plane
-            zz = 0.0
-        else:
-            z += p * (t - last_t)
-            zz = up * z
-            rr = r + abs(zz) * tan
-        last_t = t
-        a = math.radians(start) + sign * 2 * math.pi * t
-        pts.append(V(rr * math.cos(a), rr * math.sin(a), zz))
-    return pts
-
-
 def exact_helix(radius, revs, pitch, start=0.0, clockwise=False, reverse=False, taper=0.0, outward=False,
                 frame=None):
     """A constant-pitch helix as OpenCascade makes it (a line on the cylinder or cone, exact, as
-    SolidWorks' helix is), in the same frame and turning the same way as helix_points; None when it
+    SolidWorks' helix is), in the same frame and turning the same way as helixcurve.Path; None when it
     cannot be made."""
     import Part
     if revs <= 0 or pitch <= 0 or radius <= 0:
@@ -1395,20 +1643,10 @@ def exact_helix(radius, revs, pitch, start=0.0, clockwise=False, reverse=False, 
     return wire.transformGeometry(m)
 
 
-def _region_at(regions, t):
-    """Pitch and diameter at revolution t, straight between the table's rows."""
-    rows = sorted(regions)
-    if t <= rows[0][0]:
-        return rows[0][1], rows[0][2]
-    for (t0, p0, d0), (t1, p1, d1) in zip(rows, rows[1:]):
-        if t <= t1:
-            f = (t - t0) / (t1 - t0) if t1 != t0 else 0.0
-            return p0 + (p1 - p0) * f, d0 + (d1 - d0) * f
-    return rows[-1][1], rows[-1][2]
-
-
 class Helix:
     """Insert > Curve > Helix/Spiral: a helix or spiral on a sketch circle, following the sketch."""
+
+    FRAME_FROM = ("Sketch",)
 
     def __init__(self, obj):
         obj.Proxy = self
@@ -1416,7 +1654,7 @@ class Helix:
         add("App::PropertyBool", "SWCurve", "Base", "A FreeCAD curve")
         obj.setEditorMode("SWCurve", 2)
         obj.SWCurve = True
-        add("App::PropertyLink", "Sketch", "Helix/Spiral", "The sketch with the circle")
+        add("App::PropertyLinkGlobal", "Sketch", "Helix/Spiral", "The sketch with the circle")
         add("App::PropertyEnumeration", "DefinedBy", "Helix/Spiral", "Defined By")
         obj.DefinedBy = DEFINED_BY
         add("App::PropertyBool", "VariablePitch", "Helix/Spiral", "Variable pitch (the region table)")
@@ -1432,7 +1670,17 @@ class Helix:
         add("App::PropertyFloatList", "RegionRevolutions", "Region parameters", "Rev of each row")
         add("App::PropertyFloatList", "RegionPitch", "Region parameters", "P of each row")
         add("App::PropertyFloatList", "RegionDiameter", "Region parameters", "Dia of each row")
+        self.ensure(obj)
         obj.Pitch, obj.Revolutions, obj.Height = 5.0, 4.0, 20.0
+
+    @staticmethod
+    def ensure(obj):
+        """What a helix of an older version does not have yet."""
+        if "RegionHeight" not in obj.PropertiesList:
+            obj.addProperty("App::PropertyFloatList", "RegionHeight", "Region parameters", "H of each row")
+        if "RegionOwnDiameter" not in obj.PropertiesList:
+            obj.addProperty("App::PropertyIntegerList", "RegionOwnDiameter", "Region parameters",
+                            "1 for each row with a diameter of its own, 0 for one that keeps to the circle", 4)
 
     def dumps(self):
         return None
@@ -1440,41 +1688,48 @@ class Helix:
     def loads(self, state):
         return None
 
-    def regions(self, obj):
-        rows = list(zip(obj.RegionRevolutions, obj.RegionPitch, obj.RegionDiameter))
-        return rows if obj.VariablePitch and len(rows) >= 2 else None
+    @staticmethod
+    def stretches(obj):
+        """The curve's stretches (helixcurve.runs) from the feature's values."""
+        _centre, radius = _circle_of(obj.Sketch, first=older(obj))
+        revs, _height, pitch = helix_size(obj)
+        spiral = (-pitch if obj.Reverse else pitch) if obj.DefinedBy == "Spiral" else 0.0
+        return helixcurve.runs(radius, revs, pitch, obj.TaperAngle.Value if obj.TaperHelix else 0.0,
+                               obj.TaperOutward, spiral, None if older(obj) else helixcurve.table_of(obj, 2.0 * radius))
 
+    @staticmethod
+    def even(obj):
+        """True when the pitch and the radius stay the same all the way."""
+        return obj.DefinedBy != "Spiral" and not (obj.TaperHelix and obj.TaperAngle.Value) and \
+            not helixcurve.varies(obj)
+
+    def mustExecute(self, obj):
+        return ownframe.left_behind(obj)
+
+    @ownframe.worked
     def execute(self, obj):
         import Part
         sk = obj.Sketch
         if sk is None:
             obj.Shape = Part.Shape()
             return
-        centre, radius = _circle_of(sk)
+        centre, radius = _circle_of(sk, first=older(obj))
         revs, height, pitch = helix_size(obj)
-        regions = self.regions(obj)
-        if regions:
-            revs = max(r[0] for r in regions)
-        pts = helix_points(radius, revs, pitch, obj.StartAngle.Value, obj.Clockwise, obj.Reverse,
-                           obj.TaperAngle.Value if obj.TaperHelix else 0.0, obj.TaperOutward,
-                           obj.DefinedBy == "Spiral", regions)
-        frame = sk.getGlobalPlacement().multiply(App.Placement(centre, App.Rotation()))
-        if not regions and obj.DefinedBy != "Spiral" and not (obj.TaperHelix and obj.TaperAngle.Value):
+        frame = ownframe.placement(sk).multiply(App.Placement(centre, App.Rotation()))
+        path = helixcurve.Path(self.stretches(obj), obj.StartAngle.Value, obj.Clockwise, obj.Reverse, frame)
+        if self.even(obj):
             # (OpenCascade's tapered helix measures its height along the cone and only widens:
             # a tapered one stays on the drawn points)
             wire = exact_helix(radius, revs, pitch, obj.StartAngle.Value, obj.Clockwise, obj.Reverse,
                                0.0, False, frame)
-            ends = [frame.multVec(pts[0]), frame.multVec(pts[-1])]
+            ends = path.ends()
             # the exact one, when it starts and ends where the drawn points do
             if wire is not None and wire.Vertexes and \
                     min(v.Point.distanceToPoint(ends[0]) for v in wire.Vertexes) < 1e-6 * max(radius, 1.0) and \
                     min(v.Point.distanceToPoint(ends[1]) for v in wire.Vertexes) < 1e-4 * max(radius, 1.0):
-                obj.Shape = wire
+                ownframe.put(obj, wire)
                 return
-        pts = [frame.multVec(p) for p in pts]
-        curve = Part.BSplineCurve()
-        curve.interpolate(pts)
-        obj.Shape = curve.toShape()
+        ownframe.put(obj, path.old_edge(obj) if older(obj) else path.edge())
 
 
 def make_helix(sketch, **values):
@@ -1486,6 +1741,7 @@ def make_helix(sketch, **values):
         _CurveView(obj.ViewObject)
     from . import naming
     obj.Label = naming.next_label(doc, "Helix/Spiral")      # SolidWorks: Helix/Spiral1, Helix/Spiral2
+    begin(obj)
     obj.Sketch = sketch
     for k, v in values.items():
         setattr(obj, k, v)
@@ -1501,7 +1757,7 @@ class HelixPM(PM):
         super().__init__(doc)
         self.obj = obj
         box, lay = self.group("Defined By", "SWHelixDefinedBy")
-        self.sketch = self.pick_box("SWHelixSketch", ("sketch", "circle"))
+        self.sketch = self.pick_box("SWHelixSketch", ("sketch",))
         lay.addWidget(self.sketch)
         self.by = QtWidgets.QComboBox()
         self.by.setObjectName("SWHelixDefinedByCombo")
@@ -1520,10 +1776,9 @@ class HelixPM(PM):
         pl.addWidget(self.constant)
         pl.addWidget(self.variable)
         lay.addLayout(pl)
-        self.table = QtWidgets.QTableWidget(2, 3)
-        self.table.setObjectName("SWHelixRegions")
-        self.table.setHorizontalHeaderLabels(["P", "Rev", "Dia"])
-        self.table.setFixedHeight(110)
+        self.table = helixcurve.RegionTable("SWHelixRegions")
+        self.table_label = QtWidgets.QLabel("Region parameters:")
+        lay.addWidget(self.table_label)
         lay.addWidget(self.table)
         self.height = _spin(20.0, 0.001, 1e6, " mm", name="SWHelixHeight")
         self.height_label = _row(lay, "Height", self.height)
@@ -1552,6 +1807,8 @@ class HelixPM(PM):
         rl.addWidget(self.ccw)
         lay.addLayout(rl)
         tbox, tlay = self.group("Taper Helix", "SWHelixTaper")
+        self.taper_box, self.tapers = tbox, True
+        self.both = False           # an older version's helix with a variable pitch and a taper keeps the two
         self.taper = QtWidgets.QCheckBox("Taper Helix")
         self.taper.setObjectName("SWHelixTaperOn")
         tlay.addWidget(self.taper)
@@ -1567,15 +1824,20 @@ class HelixPM(PM):
         for w in (self.reverse, self.cw, self.variable, self.taper, self.outward):
             w.toggled.connect(self.changed)
         self.by.currentIndexChanged.connect(self.changed)
-        self.table.itemChanged.connect(self.changed)
+        self.table.edited.connect(self.changed)
         self.start(picks)
 
     def _load(self, obj):
         self.made = [obj]
+        Helix.ensure(obj)
+        begin(obj, [obj.Sketch])
+        self.both = obj.VariablePitch and obj.TaperHelix
         if obj.Sketch is not None:
             self.sketch.items = [(obj.Sketch, "")]
             self.sketch.show_items()
         self.by.setCurrentText(obj.DefinedBy)
+        if obj.VariablePitch and obj.DefinedBy == "Height and Revolution":
+            self.by.setCurrentText("Pitch and Revolution")      # an older version's: its table held the same values
         from . import evaluate
         self.height.setValue(evaluate.in_doc(obj.Height.Value))
         self.pitch.setValue(evaluate.in_doc(obj.Pitch.Value))
@@ -1587,12 +1849,19 @@ class HelixPM(PM):
         self.taper.setChecked(obj.TaperHelix)
         self.taper_angle.setValue(obj.TaperAngle.Value)
         self.outward.setChecked(obj.TaperOutward)
-        rows = list(zip(obj.RegionPitch, obj.RegionRevolutions, obj.RegionDiameter))
-        if rows:
-            self.table.setRowCount(len(rows))
-            for i, row in enumerate(rows):
-                for j, v in enumerate(row):
-                    self.table.setItem(i, j, QtWidgets.QTableWidgetItem(_region_text(j, v)))
+        try:
+            circle = 2.0 * _circle_of(obj.Sketch)[1]
+            try:
+                rows = helixcurve.table_of(obj, circle)
+            except helixcurve.TableError:       # shown as it was typed; OK says what is wrong with it
+                rows = helixcurve.typed_table(obj, circle)
+            if rows:
+                own = list(obj.RegionOwnDiameter)
+                if len(own) != len(rows):
+                    own = [abs(row[3] - circle) > 1e-7 for row in rows]
+                self.table.give(rows, [bool(x) for x in own])
+        except Exception as _fw_err:
+            _fw_log("refgeom2.py:regions", _fw_err)
 
     def _sketch(self):
         item = self.sketch.first()
@@ -1601,58 +1870,52 @@ class HelixPM(PM):
         obj, sub = item
         return obj if obj.isDerivedFrom("Sketcher::SketchObject") else None
 
-    def _regions(self):
-        rows = []
-        for i in range(self.table.rowCount()):
-            vals = []
-            for j in range(3):
-                it = self.table.item(i, j)
-                try:
-                    vals.append(_region_value(j, it.text()))
-                except Exception:
-                    vals.append(None)
-            if None not in vals:
-                rows.append(vals)
-        return rows
+    def _variable(self):
+        """Variable pitch goes with Pitch and Revolution and with Height and Pitch (SolidWorks)."""
+        return self.variable.isChecked() and self.by.currentText() in ("Pitch and Revolution", "Height and Pitch")
 
     def layout_rows(self):
         by = self.by.currentText()
         spiral = by == "Spiral"
-        variable = self.variable.isChecked() and not spiral
+        variable = self._variable()
         self.table.setVisible(variable)
+        self.table_label.setVisible(variable)
         # SolidWorks shows the two values the Defined By takes
         show = {"Pitch and Revolution": ("pitch", "revs"), "Height and Revolution": ("height", "revs"),
                 "Height and Pitch": ("height", "pitch"), "Spiral": ("pitch", "revs")}[by]
         for key, w, l in (("height", self.height, self.height_label), ("pitch", self.pitch, self.pitch_label),
                           ("revs", self.revs, self.revs_label)):
-            on = key in show and not (variable and key != "height" and by != "Height and Pitch")
+            on = key in show and not variable           # the table holds them, row by row
             w.setVisible(on)
             l.setVisible(on)
-        self.constant.setVisible(not spiral)
-        self.variable.setVisible(not spiral)
-        self.taper.setVisible(not spiral)
-        self.taper_angle.setVisible(self.taper.isChecked() and not spiral)
-        self.taper_label.setVisible(self.taper.isChecked() and not spiral)
-        self.outward.setVisible(self.taper.isChecked() and not spiral)
+        for w in (self.constant, self.variable):
+            w.setVisible(by in ("Pitch and Revolution", "Height and Pitch"))
+        # a taper goes with a constant pitch; with a variable one the table's diameters give the shape
+        self.tapers = not spiral and (not variable or self.both)
+        if self.taper_box.parentWidget() is not None:
+            from . import asmpm
+            asmpm.group_visible(self.taper_box, self.tapers)
+        for w in (self.taper_angle, self.taper_label, self.outward):
+            w.setVisible(self.taper.isChecked())
         if variable and self._sketch() is not None:
-            # a new table starts from the circle's size, as SolidWorks fills its first rows
-            try:
-                from . import evaluate
-                _c, r = _circle_of(self._sketch())
-                if all(self.table.item(i, 0) is None for i in range(self.table.rowCount())):
-                    self.table.blockSignals(True)
-                    for i, rev in enumerate((0.0, max(1.0, self.revs.value()))):
-                        for j, v in enumerate((evaluate.mm_of(self.pitch), rev, 2 * r)):
-                            self.table.setItem(i, j, QtWidgets.QTableWidgetItem(_region_text(j, v)))
-                    self.table.blockSignals(False)
-            except Exception as _fw_err:
-                _fw_log("refgeom2.py:1219", _fw_err)
+            from . import evaluate
+            circle = 2.0 * _circle_of(self._sketch())[1]
+            if not self.table.rows:
+                # a new table starts from the page's values and the circle's size
+                pitch, height = evaluate.mm_of(self.pitch), evaluate.mm_of(self.height)
+                revs = height / pitch if by == "Height and Pitch" else self.revs.value()
+                self.table.give([[pitch, 0.0, 0.0, circle], [pitch, revs, height, circle]], [False, False])
+            self.table.show_rows(by == "Height and Pitch", circle)
 
     def build(self):
         sk = self._sketch()
         if sk is None:
             raise RuntimeError("Select a sketch with one circle.")
-        _circle_of(sk)
+        if self.obj is None or sk is not self.obj.Sketch:
+            _circle_of(sk, only=True)
+        variable = self._variable()
+        if variable and self.table.error:
+            raise RuntimeError(self.table.error)
         if self.obj is None:
             self.obj = make_helix(sk)
             self.made = [self.obj]
@@ -1664,25 +1927,24 @@ class HelixPM(PM):
         o.Reverse = self.reverse.isChecked()
         o.StartAngle = self.start_angle.value()
         o.Clockwise = self.cw.isChecked()
-        o.VariablePitch = self.variable.isChecked()
-        rows = self._regions()
-        o.RegionPitch = [r[0] for r in rows]
-        o.RegionRevolutions = [r[1] for r in rows]
-        o.RegionDiameter = [r[2] for r in rows]
-        o.TaperHelix = self.taper.isChecked()
+        o.VariablePitch = variable
+        if variable:
+            rows = self.table.rows
+            o.RegionPitch, o.RegionRevolutions = [r[0] for r in rows], [r[1] for r in rows]
+            o.RegionHeight, o.RegionDiameter = [r[2] for r in rows], [r[3] for r in rows]
+            o.RegionOwnDiameter = [int(own) for own in self.table.own]
+        o.TaperHelix = self.taper.isChecked() and (self.tapers or not variable)
         o.TaperAngle = self.taper_angle.value()
         o.TaperOutward = self.outward.isChecked()
+        if helixcurve.narrowest(Helix.stretches(o)) <= 1e-7:
+            raise RuntimeError("The curve reaches its axis before its end. Use a smaller %s, or fewer revolutions."
+                               % ("pitch" if o.DefinedBy == "Spiral" else "taper angle"))
         self.doc.recompute()
         if "Invalid" in o.State:
             raise RuntimeError("The helix cannot be made with these values.")
 
     def finish(self):
-        sk = self._sketch()
-        if sk is not None and App.GuiUp:
-            try:
-                sk.ViewObject.Visibility = False      # SolidWorks absorbs the sketch into the curve
-            except Exception as _fw_err:
-                _fw_log("refgeom2.py:1254", _fw_err)
+        absorb(self.obj, [self._sketch()])
 
 
 # =========================================================================== Projected Curve
@@ -1690,27 +1952,29 @@ PROJECT_TYPES = ["Sketch on faces", "Sketch on sketch"]
 
 
 def _sketch_dir(sk):
-    return sk.getGlobalPlacement().Rotation.multVec(V(0, 0, 1))
+    return ownframe.placement(sk).Rotation.multVec(V(0, 0, 1))
 
 
 PROJECTION_DIRECTION_OPTION = "FwProjectedCurveDirection"
+NO_DIRECTION = "Pick a straight line or edge, a plane or a flat face for the projection direction."
 
 
 def projection_direction_on():
     """Projected Curve > Sketch on faces > Projection direction (SolidWorks 2019 and later: a line, edge,
-    plane or planar face sets the direction instead of the sketch normal). Off by default: FreeWorks
-    parameter FwProjectedCurveDirection."""
+    plane or planar face sets the direction instead of the sketch normal). FreeWorks parameter
+    FwProjectedCurveDirection."""
     try:
         from . import paths
-        return paths.params().GetBool(PROJECTION_DIRECTION_OPTION, False)
+        return paths.params().GetBool(PROJECTION_DIRECTION_OPTION, True)
     except Exception:
-        return False
+        return True
 
 
 def direction_of(obj, sub):
     """The unit direction a pick gives: along a straight edge or axis, or normal to a plane or flat face."""
     try:
-        s = refplane.shape_of(obj, sub)
+        s = ownframe.shape(obj)
+        s = s.getElement(sub) if sub else s
     except Exception:
         s = None
     if s is None or s.isNull():
@@ -1730,37 +1994,66 @@ def direction_of(obj, sub):
     return d.normalize()
 
 
-def project_on_faces(sketch, faces, reverse=False, both=False, direction=None):
+def project_on_faces(sketch, faces, reverse=False, both=False, direction=None, old=False):
     """The sketch's curves projected onto the faces along the sketch's normal, or along direction
-    (Projection direction) when one is given."""
-    pl = sketch.getGlobalPlacement()
+    (Projection direction) when one is given. old: what is ahead was told by the sketch's plane, which is not right
+    for a slanted direction."""
     d = V(direction) if direction is not None else _sketch_dir(sketch)
     if direction is not None and d.Length > 1e-12:
         d.normalize()
     if reverse:
         d = d * -1
+    source = ownframe.shape(sketch)
     out = []
     for face in faces:
-        for edge in sketch.Shape.Edges:
+        reach = d * (source.BoundBox.united(face.BoundBox).DiagonalLength * 2 + 1)
+        for edge in source.Edges:
             try:
                 found = face.makeParallelProjection(edge, d).Edges
             except Exception:
                 continue
-            if not both:
-                found = [e for e in found
-                         if (e.valueAt((e.FirstParameter + e.LastParameter) / 2) - pl.Base).dot(d) >= -1e-6]
-            out += found
+            for e in found:
+                if both or (_past(e, ownframe.placement(sketch).Base, d) if old else False):
+                    out.append(e)
+                elif not old:
+                    parts = _parted(edge, e, face)
+                    ahead = [part for part in parts if _ahead(edge, part, reach)]
+                    out += [e] if len(ahead) == len(parts) else ahead
     return out
+
+
+def _parted(edge, landed, face):
+    """landed in its pieces before and after the points where the face runs through edge itself: one lies ahead, the
+    next behind."""
+    if face.distToShape(edge)[0] > 1e-6:
+        return [landed]
+    first, last = landed.FirstParameter, landed.LastParameter
+    slack = (last - first) * 1e-6
+    at = sorted(landed.Curve.parameter(v.Point) for v in face.section(edge).Vertexes)
+    ends = [first] + [u for u in at if first + slack < u < last - slack] + [last]
+    return [landed.Curve.toShape(u, v) for u, v in zip(ends, ends[1:]) if v - u > slack]
+
+
+def _past(landed, at, d):
+    return (landed.valueAt((landed.FirstParameter + landed.LastParameter) / 2) - at).dot(d) >= -1e-6
+
+
+def _ahead(edge, landed, reach):
+    """Whether what edge gave on a face lies along reach from it, not behind it."""
+    import Part
+    at = landed.valueAt((landed.FirstParameter + landed.LastParameter) / 2)
+    ahead, behind = (Part.makeLine(at, at + way).distToShape(edge)[0] for way in (reach * -1, reach))
+    return ahead <= behind + 1e-6
 
 
 def project_sketch_on_sketch(a, b):
     """Where the two sketches' curves, each drawn out along its own normal, cross: the 3D curve."""
-    size = max(a.Shape.BoundBox.DiagonalLength, b.Shape.BoundBox.DiagonalLength, 1.0) * 4
+    size = max(ownframe.shape(a).BoundBox.DiagonalLength, ownframe.shape(b).BoundBox.DiagonalLength, 1.0) * 4
     sheets = []
     for sk in (a, b):
         d = _sketch_dir(sk)
         faces = []
-        for e in sk.Shape.Edges:
+        for e in ownframe.shape(sk).Edges:
             moved = e.copy()
             moved.translate(d * -size)
             faces.append(moved.extrude(d * (2 * size)))
@@ -1769,7 +2062,13 @@ def project_sketch_on_sketch(a, b):
     return sheets[0].section(sheets[1]).Edges
 
 
+NOT_ON_FACES = "The sketch does not fall on the faces. Try Reverse projection or Bi-directional."
+NO_CROSSING = "The two sketches do not cross."
+
+
 class ProjectedCurve:
+    FRAME_FROM = ("Sketch",)
+
     def __init__(self, obj):
         obj.Proxy = self
         add = obj.addProperty
@@ -1778,8 +2077,8 @@ class ProjectedCurve:
         obj.SWCurve = True
         add("App::PropertyEnumeration", "ProjectionType", "Projected Curve", "Sketch on faces or Sketch on sketch")
         obj.ProjectionType = PROJECT_TYPES
-        add("App::PropertyLink", "Sketch", "Projected Curve", "Sketch to project")
-        add("App::PropertyLink", "Sketch2", "Projected Curve", "The second sketch (Sketch on sketch)")
+        add("App::PropertyLinkGlobal", "Sketch", "Projected Curve", "Sketch to project")
+        add("App::PropertyLinkGlobal", "Sketch2", "Projected Curve", "The second sketch (Sketch on sketch)")
         add("App::PropertyLinkSubListGlobal", "Faces", "Projected Curve", "Projection faces")
         add("App::PropertyBool", "Reverse", "Projected Curve", "Reverse projection")
         add("App::PropertyBool", "BiDirectional", "Projected Curve", "Bi-directional")
@@ -1790,6 +2089,8 @@ class ProjectedCurve:
         if "Direction" not in obj.PropertiesList:
             obj.addProperty("App::PropertyLinkSubListGlobal", "Direction", "Projected Curve",
                             "Projection direction: a line, edge, plane or planar face (empty: the sketch normal)")
+        if "FwDirected" not in obj.PropertiesList:      # FreeCAD empties Direction when what it names is deleted
+            obj.addProperty("App::PropertyBool", "FwDirected", "Projected Curve", "A direction was picked", 4)
 
     def onDocumentRestored(self, obj):
         self.ensure(obj)
@@ -1800,26 +2101,35 @@ class ProjectedCurve:
     def loads(self, state):
         return None
 
+    def mustExecute(self, obj):
+        return ownframe.left_behind(obj)
+
+    @ownframe.worked
     def execute(self, obj):
         import Part
-        edges = []
+        from .curves import _element
+        edges, missed = [], None
         if obj.ProjectionType == "Sketch on sketch":
             if obj.Sketch is not None and obj.Sketch2 is not None:
-                edges = project_sketch_on_sketch(obj.Sketch, obj.Sketch2)
+                edges, missed = project_sketch_on_sketch(obj.Sketch, obj.Sketch2), NO_CROSSING
         elif obj.Sketch is not None:
-            faces = []
-            for src, subs in obj.Faces:
-                for s in subs:
-                    try:
-                        faces.append(src.Shape.getElement(s))
-                    except Exception as _fw_err:
-                        _fw_log("refgeom2.py:1335", _fw_err)
+            faces = [_element(ownframe.shape(src), s, (obj, "Faces", src)) for src, subs in obj.Faces for s in subs if s]
+            missed = NOT_ON_FACES if faces else None
             direction = None
             for src, subs in (getattr(obj, "Direction", None) or []):
                 for s in (subs or [""]):
                     direction = direction or direction_of(src, s)
-            edges = project_on_faces(obj.Sketch, faces, obj.Reverse, obj.BiDirectional, direction)
-        obj.Shape = Part.Compound(edges) if edges else Part.Shape()
+            directed = obj.Direction or getattr(obj, "FwDirected", False)
+            if direction is None and (directed and not older(obj) or sketch3d_of(obj.Sketch)):
+                raise RuntimeError(NO_DIRECTION)
+            edges = project_on_faces(obj.Sketch, faces, obj.Reverse, obj.BiDirectional, direction, older(obj))
+        ownframe.put(obj, Part.Compound(edges) if edges else None)
+        if missed and not edges:
+            raise RuntimeError(missed)
+
+    @staticmethod
+    def sketches(obj):
+        return [obj.Sketch, obj.Sketch2] if obj.ProjectionType == "Sketch on sketch" else [obj.Sketch]
 
 
 def make_projected_curve(doc, kind, sketch, faces=(), sketch2=None, reverse=False, both=False):
@@ -1830,6 +2140,7 @@ def make_projected_curve(doc, kind, sketch, faces=(), sketch2=None, reverse=Fals
         _CurveView(obj.ViewObject)
     from . import naming
     obj.Label = naming.next_label(doc, "Curve")             # SolidWorks: Curve1, Curve2
+    begin(obj)
     obj.ProjectionType = kind
     obj.Sketch, obj.Sketch2 = sketch, sketch2
     obj.Faces = [(o, [s]) for o, s in faces]
@@ -1847,6 +2158,7 @@ class ProjectedCurvePM(PM):
         self.obj = obj
         if obj is not None:
             self.made = [obj]
+            begin(obj, ProjectedCurve.sketches(obj))
         box, lay = self.group("Selections", "SWProjectedSelections")
         tl = QtWidgets.QVBoxLayout()
         self.types = {}
@@ -1859,13 +2171,15 @@ class ProjectedCurvePM(PM):
             self.types[t] = r
             r.toggled.connect(self.changed)
         lay.addLayout(tl)
-        self.sketch = self.pick_box("SWProjectedSketch", ("sketch",))
+        self.sketch = self.pick_box("SWProjectedSketch", ("sketch", "sketch3d"))
+        self.sketch.fits = lambda o, sub: self.kind() == "Sketch on faces" or not sketch3d_of(o)
         self.sketch_label = QtWidgets.QLabel("Sketch to Project")
         lay.addWidget(self.sketch_label)
         lay.addWidget(self.sketch)
         self.faces_label = QtWidgets.QLabel("Projection Faces")
         lay.addWidget(self.faces_label)
         self.faces = self.pick_box("SWProjectedFaces", ("plane", "face"), many=True, height=56)
+        self.faces.fits = lambda o, sub: bool(sub)          # a face of the model, not a reference plane
         lay.addWidget(self.faces)
         self.sketch2_label = QtWidgets.QLabel("Sketches to project")
         lay.addWidget(self.sketch2_label)
@@ -1885,7 +2199,7 @@ class ProjectedCurvePM(PM):
         lay.addWidget(self.direction)
         self.reverse.toggled.connect(self.changed)
         self.both.toggled.connect(self.changed)
-        sketches = [p for p in picks if element_kind(*p) == "sketch"]
+        sketches = {o.Name for o, _sub in picks if _is_sketch(o)}     # a sketch clicked in the view gives its edge
         if obj is not None:
             # Edit Feature: the page as the curve was made
             self.types[obj.ProjectionType].setChecked(True)
@@ -1924,6 +2238,8 @@ class ProjectedCurvePM(PM):
             self.sketch.items = self.sketch.items[:1] + self.sketch2.items[:1]
             self.sketch2.items = []
         self.sketch.many = not on_faces
+        if not on_faces:
+            self.sketch.items = [item for item in self.sketch.items if not sketch3d_of(item[0])]
         if on_faces and len(self.sketch.items) > 1:
             self.sketch.items = self.sketch.items[:1]
         elif len(self.sketch.items) > 2:
@@ -1940,6 +2256,9 @@ class ProjectedCurvePM(PM):
         sk = self.sketch.first()
         if sk is None:
             raise RuntimeError("Select a sketch to project.")
+        if kind == "Sketch on faces" and sketch3d_of(sk[0]) and self.direction.first() is None:
+            raise RuntimeError("Select a line, an edge, a plane or a flat face for the projection direction: "
+                               "a 3D sketch has none of its own.")
         if kind == "Sketch on faces" and not self.faces.items:
             raise RuntimeError("Select the faces to project the sketch onto.")
         if kind == "Sketch on sketch" and self._second() is None:
@@ -1956,21 +2275,17 @@ class ProjectedCurvePM(PM):
         ProjectedCurve.ensure(o)
         dir_pick = self.direction.first() if kind == "Sketch on faces" and not self.direction.isHidden() else None
         if dir_pick is not None and direction_of(*dir_pick) is None:
-            raise RuntimeError("Pick a straight line or edge, a plane or a flat face for the projection direction.")
+            raise RuntimeError(NO_DIRECTION)
         o.Direction = [(dir_pick[0], [dir_pick[1]])] if dir_pick is not None else []
+        o.FwDirected = dir_pick is not None
         self.doc.recompute()
+        if "Invalid" in o.State:
+            raise RuntimeError(o.getStatusString())
         if o.Shape.isNull() or not o.Shape.Edges:
-            raise RuntimeError("The sketch does not fall on the faces. Try Reverse projection or Bi-directional."
-                               if kind == "Sketch on faces" else "The two sketches do not cross.")
+            raise RuntimeError(NOT_ON_FACES if kind == "Sketch on faces" else NO_CROSSING)
 
     def finish(self):
-        if App.GuiUp:
-            for b in (self.sketch, self.sketch2):
-                for item in b.items:
-                    try:
-                        item[0].ViewObject.Visibility = False
-                    except Exception as _fw_err:
-                        _fw_log("refgeom2.py:1454", _fw_err)
+        absorb(self.obj, ProjectedCurve.sketches(self.obj))
 
 
 # =========================================================================== Bounding Box
@@ -2104,32 +2419,63 @@ def add_box_properties(doc):
 
 
 # =========================================================================== commands
-def _picks(doc):
+def _picks(doc, body=None, datum=False):
     try:
-        return refplane._picks_before(doc)
+        if not datum:       # a curve takes all that was picked before its page opened, a datum up to three
+            from . import asmincontext
+            return [refplane.resolve_placed(entry.Object, sub) for entry in asmincontext.own_selection(doc)
+                    for sub in entry.SubElementNames or ("",)]
+        return refplane._picks_before(doc, body)
     except Exception:
         return []
 
 
-def _show(make):
-    doc = App.ActiveDocument
-    if doc is None or Gui.Control.activeDialog():
+def _show(make, datum=False):
+    if App.ActiveDocument is None or Gui.Control.activeDialog():
         return None
-    picks = _picks(doc)
-    panel = make(doc, picks)
+    from . import asmincontext
+    doc = asmincontext.begin(App.ActiveDocument)
+    picks = _picks(doc, holder(doc) if datum else None, datum)
+    return _open(make(doc, picks))
+
+
+def _open(panel):
     Gui.Control.showDialog(panel)
+    if hasattr(panel, "shown"):
+        panel.shown()
     return panel
 
 
 def coordinate_system():
-    return _show(lambda d, p: CoordinateSystemPM(d, p))
+    return _show(lambda d, p: CoordinateSystemPM(d, p), datum=True)
 
 
 def point():
-    return _show(lambda d, p: PointPM(d, p))
+    return _show(lambda d, p: PointPM(d, p), datum=True)
+
+
+HELIX_COMMAND = "SWStyle_HelixSpiral"
+HELIX_MESSAGE = ("Select:\n"
+                 "1) A plane or a planar face to sketch a circle on.\n"
+                 "2) An existing sketch with one circle.")
 
 
 def helix():
+    """With nothing picked, or a plane or flat face, SolidWorks starts with the circle's sketch and goes on when it
+    is closed."""
+    doc = App.ActiveDocument
+    if doc is None or Gui.Control.activeDialog():
+        return None
+    from . import sketchstart
+    picks = _picks(doc)
+    if not picks and sketchstart._body() is not None:
+        Gui.Control.showDialog(sketchstart.PlanePicker(sketchstart._body(), title=HelixPM.TITLE, icon=HelixPM.ICON,
+                                                       message=HELIX_MESSAGE, feature=HELIX_COMMAND))
+        return None
+    if len(picks) == 1 and element_kind(*picks[0]) == "plane":
+        Gui.Selection.clearSelection()
+        sketchstart._sketch_on(picks[0][0], picks[0][1], feature=HELIX_COMMAND)
+        return None
     return _show(lambda d, p: HelixPM(d, p))
 
 
@@ -2151,9 +2497,7 @@ def bounding_box():
 def edit(obj):
     """Edit Feature on a helix: its PropertyManager again."""
     if type(getattr(obj, "Proxy", None)).__name__ == "Helix" and not Gui.Control.activeDialog():
-        panel = HelixPM(obj.Document, (), obj)
-        Gui.Control.showDialog(panel)
-        return panel
+        return _open(HelixPM(obj.Document, (), obj))
     return None
 
 
@@ -2161,7 +2505,7 @@ COMMANDS = {
     "SWStyle_RefCoordinateSystem": ("Coordinate System", "Adds a reference coordinate system.",
                                     "PartDesign_CoordinateSystem", coordinate_system),
     "SWStyle_RefPoint": ("Point", "Adds a reference point.", "PartDesign_Point", point),
-    "SWStyle_HelixSpiral": ("Helix/Spiral", "Makes a helix or spiral on a sketch circle.", "Part_Helix_Parametric", helix),
+    HELIX_COMMAND: ("Helix/Spiral", "Makes a helix or spiral on a sketch circle.", "Part_Helix_Parametric", helix),
     "SWStyle_ProjectedCurve": ("Projected Curve", "Projects a sketch onto faces, or two sketches into one 3D curve.",
                                "Part_ProjectionOnSurface", projected_curve),
 }

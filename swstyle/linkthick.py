@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 """Link to thickness (sheet metal parts): an Extruded Boss/Cut whose Blind depth is the sheet
-thickness, as in SOLIDWORKS. Off by default: Mod/FreeWorks bool PMLinkThickness."""
+thickness, as in SOLIDWORKS. On by default; Mod/FreeWorks bool PMLinkThickness = false hides it."""
 
 _FW_SEEN = set()
 
@@ -23,7 +23,7 @@ TYPES = ("PartDesign::Pad", "PartDesign::Pocket")
 def enabled():
     try:
         import FreeCAD as App
-        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(PARAM, False)
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -74,21 +74,17 @@ def blind(feature):
     """Link to thickness applies to Blind (one side, no Mid Plane)."""
     t = str(getattr(feature, "Type", ""))
     side = str(getattr(feature, "SideType", "One side"))
-    return t in ("Length", "Dimension") and side in ("One side", "") and not getattr(feature, "Midplane", False)
+    from . import bossthrough
+    return t in ("Length", "Dimension") and side in ("One side", "") and not getattr(feature, "Midplane", False) \
+        and not bossthrough.has(feature)
 
 
 def _holder_of(lay, widget):
     """The layout (lay or one inside it) that holds widget."""
     if lay is None:
         return None
-    if lay.indexOf(widget) >= 0:
-        return lay
-    for i in range(lay.count()):
-        sub = lay.itemAt(i).layout() if lay.itemAt(i) is not None else None
-        found = _holder_of(sub, widget) if sub is not None else None
-        if found is not None:
-            return found
-    return None
+    # (the layouts' own Qt children: itemAt() wraps the items, and PySide may delete those a second time)
+    return next((sub for sub in [lay] + lay.findChildren(QtWidgets.QLayout) if sub.indexOf(widget) >= 0), None)
 
 
 def _place_under(anchor, new):
@@ -115,15 +111,16 @@ try:
         the sheet thickness)."""
 
         def __init__(self, view, feature, length):
-            super().__init__(length)
-            self.doc, self.name = feature.Document.Name, feature.Name
-            self.length = length
             self.box = QtWidgets.QCheckBox("Link to thickness", length.parentWidget())
+            super().__init__(self.box)
+            self.doc, self.name = feature.Document.Name, feature.Name
+            self.hid = False
             self.box.setObjectName(BOX)
             self.box.setToolTip("The depth is the sheet metal thickness, and follows it")
             _place_under(length, self.box)
             self.box.setChecked(linked(feature))
             self.box.toggled.connect(self.toggled)
+            length.installEventFilter(self)
             self.timer = QtCore.QTimer(self)
             self.timer.timeout.connect(self.sync)
             self.timer.start(300)
@@ -150,22 +147,43 @@ try:
         def sync(self):
             try:
                 self.box.objectName()
-                self.length.objectName()
             except RuntimeError:
                 self.timer.stop()
                 return
             f = self.feature()
             shown = f is not None and blind(f)
             self.box.setVisible(shown)
-            on = shown and self.box.isChecked()
-            self.length.setVisible(not on)
-            try:
-                view = self.length.window()
-                label = view.findChild(QtWidgets.QLabel, "labelLength")
-                if label is not None:
-                    label.setVisible(not on)
-            except Exception as _fw_err:
-                _fw_log("linkthick.py:label", _fw_err)
+            if shown and self.box.isChecked():
+                self.hid = True
+                self._depth(False)
+            elif self.hid:
+                # only a depth box hidden here comes back here: the page hides it itself for Through All, Up To ...
+                self.hid = False
+                if shown:
+                    self._depth(True)
+
+        def _depth(self, on):
+            """Shows or hides the depth box and its label. They are searched each time, from a widget that stays
+            referenced here (near): PySide ties what findChild() returns to the Python side of the widget searched, so a
+            depth box kept from the page's start was "already deleted" soon after, and the tick did nothing."""
+            for kind, name in ((QtWidgets.QAbstractSpinBox, "lengthEdit"), (QtWidgets.QLabel, "labelLength")):
+                near = self.box.parentWidget()
+                while near is not None:
+                    w = near.findChild(kind, name)
+                    if w is not None:
+                        if on and not w.isEnabled():
+                            # greyed by FreeCAD's page, which opened with the expression; pmnogrey hides a grey box
+                            w.setEnabled(True)
+                        if w.isHidden() == on:
+                            w.setVisible(on)
+                        break
+                    near = near.parentWidget()
+
+        def eventFilter(self, watched, event):
+            # the page shows its depth box again when it refreshes: hidden at once, not at the next tick
+            if isinstance(event, QtCore.QEvent) and event.type() == QtCore.QEvent.ShowToParent and self.hid:
+                QtCore.QTimer.singleShot(0, self.sync)
+            return False
 except ImportError:
     QtCore = QtWidgets = None
 
@@ -174,7 +192,7 @@ _boxes = []
 
 
 def install(view, feature):
-    """Adds Link to thickness to an Extrude/Cut PM in a sheet metal part (PMLinkThickness on)."""
+    """Adds Link to thickness to an Extrude/Cut PM in a sheet metal part (PMLinkThickness)."""
     if not enabled() or feature is None or feature.TypeId not in TYPES or sheet_base(feature) is None:
         return
     if view.findChild(QtWidgets.QCheckBox, BOX) is not None:

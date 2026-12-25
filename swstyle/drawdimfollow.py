@@ -33,7 +33,7 @@ refresh_angular_running) reads the turned view:
   horizontal / vertical dimension again on its own references. Every dimension's text turns round the view's
   centre with it.
 
-Off by default until the PC check passes: Preferences parameter "DimensionViewFollow" (Mod/FreeWorks/Drawings) =
+On by default. Switch: Preferences parameter "DimensionViewFollow" (Mod/FreeWorks/Drawings) =
 True, read live (off: nothing is remembered or changed). install() (drawannot calls it when it loads) wraps
 drawattach.follow_scale; on the first sheet tick it wraps drawdimtools' refresh_ordinates,
 refresh_angular_running, redraw_ordinate, ordinate_layout, realign_ordinate and RemoveFromOrdinatePanel's
@@ -45,6 +45,8 @@ import math
 import re
 
 import FreeCAD as App
+
+from . import cosmeticsafe, symbolbox, userstep
 
 PARAM_GROUP = "User parameter:BaseApp/Preferences/Mod/FreeWorks/Drawings"
 PARAM = "DimensionViewFollow"
@@ -68,7 +70,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -230,7 +232,7 @@ def turned_symbol(symbol, t):
                  symbol or "", re.S)
     if m is None:
         return symbol
-    R = abs(float(m.group(2))) * math.sqrt(2.0)          # its corners turned stay inside
+    R = math.ceil(abs(float(m.group(2))) * math.sqrt(2.0))      # its corners turned stay inside (whole mm: symbolbox)
     head = re.sub(r'width="[^"]*"', 'width="%gmm"' % (2 * R), m.group(1), count=1)
     head = re.sub(r'height="[^"]*"', 'height="%gmm"' % (2 * R), head, count=1)
     return '%s%g %g %g %g%s<g transform="rotate(%g)">%s</g></svg>' % (head, -R, -R, 2 * R, 2 * R, m.group(6), -t,
@@ -266,8 +268,8 @@ def redraw_angular(DT, DA, s, view, pts):
     if font:
         body = DA.with_font(body, font)
     R = max(5.0, reach + 5.0)
-    s.Symbol = ('<svg xmlns="http://www.w3.org/2000/svg" width="%gmm" height="%gmm" viewBox="%g %g %g %g">'
-                '%s</svg>' % (2 * R, 2 * R, -R, -R, 2 * R, 2 * R, body))
+    s.Symbol = symbolbox.square(body, R)
+    DT.layer_look(s)
     s.SWAngularValues = vals
     s.SWAngularPoints = ";".join("%.6g,%.6g" % q for q in pts)
 
@@ -292,7 +294,7 @@ def follow_angular(DT, DA, s):
 
 # --------------------------------------------------------------------------- TechDraw dimensions
 def _subs(dim):
-    return [str(sub) for _v, sub in (dim.References2D or [])]
+    return [sub for _v, sub in cosmeticsafe.references(dim)]
 
 
 def points_of(view, subs):
@@ -330,17 +332,126 @@ def set_axis_data(dim, data):
         setattr(dim, AXIS, text)
 
 
-def _drop_cv(view, data):
+def _spot(view, sub):
+    try:
+        p = view.getVertexBySelection(sub).Point
+        return p.x, p.y
+    except Exception as error:
+        _fw_log("drawdimfollow spot", error)
+        return None
+
+
+def _drop_cv(DT, view, data):
+    """Our point off the view; the view's cosmetic points after it move up a number, so data's own references get the
+    names their points have then."""
     tag = data.pop("cv", "")
-    if tag:
-        try:
-            view.removeCosmeticVertex(tag)
-        except Exception as error:
-            _fw_log("drawdimfollow cv drop", error)
+    data.pop("at", None)
+    if not tag:
+        return
+    spots = [_spot(view, sub) if sub.startswith("Vertex") else None for sub in data["refs"]]
+    try:
+        cosmeticsafe.drop_vertices(view, tag)
+    except Exception as error:
+        _fw_log("drawdimfollow cv drop", error)
+        return
+    data["refs"] = [_vertex_named(DT, view, p) or sub if p else sub for sub, p in zip(data["refs"], spots)]
+
+
+def _carried(view, dim, tag, c):
+    """Our point tag is moved to c, and dim measures to it there. (Taken away and made anew, the points of other dimensions after
+    it would have other numbers.) False when the view has no such point."""
+    own = next((p for p in view.CosmeticVertexes or [] if tag and p.Tag == tag), None)
+    if own is None:
+        return False
+    from . import drawmaint, drawstay
+    with cosmeticsafe.editing(view):
+        own.Point = cosmeticsafe.flat(view, App.Vector(c[0], c[1], 0))
+    view.CosmeticVertexes = list(view.CosmeticVertexes)
+    cosmeticsafe.redrawn(view)
+    drawstay.put_anew(view, tag)
+    drawmaint.measured_anew(dim)
+    dim.touch()
+    dim.Document.recompute([dim])
+    return True
 
 
 def _vertex_named(DT, view, q):
     return DT._vertex_at(view, App.Vector(q[0], q[1], 0))
+
+
+def _measure(view, dim, refs, kind):
+    """dim on the view's lines or points refs, when it is not on them yet."""
+    if _subs(dim) != list(refs):
+        from . import drawmaint
+        dim.References2D = [(view, r) for r in refs]
+        drawmaint.measured_anew(dim)
+    if dim.Type != kind:
+        text = dim.FormatSpec
+        dim.Type = kind
+        dim.FormatSpec = text                   # (FreeCAD puts the plain one)
+
+
+def _travel_end(view, dim):
+    """The name that the far end of a travel dimension has now. That is a point of ours, put on the alternate position by
+    drawpalette, which knows it by its tag: its number and its place on the part both change. None for other dimensions."""
+    tag = getattr(dim, "SWTravelTag", "")
+    from . import drawdimtools as DT
+    return next((_vertex_named(DT, view, cosmeticsafe.shown(view, p.Point)) for p in view.CosmeticVertexes or [] if tag and p.Tag == tag), None)
+
+
+def _names_now(view, dim, data):
+    """data's own references under the names they have now: a model change can renumber the view's points. False when
+    one of them is gone."""
+    from . import drawmaint
+    if not data.get("cv") and not data.get("lost"):             # it measures them itself: drawmaint keeps them
+        data["refs"] = _subs(dim)
+        return True
+    was = data.get("on") or [""] * len(data["refs"])
+    now = [drawmaint.follow_name(view, sub, pr, bool(data.get("lost"))) for sub, pr in zip(data["refs"], was)]
+    if getattr(dim, "SWTravelTag", ""):
+        now[-1] = _travel_end(view, dim)
+    if None in now:
+        return False
+    data["refs"] = now
+    return True
+
+
+def _look(view, data):
+    from . import drawmaint
+    data["on"] = [drawmaint._print(view, sub) or "" for sub in data["refs"]]
+
+
+def _lost(DT, view, dim, data):
+    """One of its points is gone from the model: it dangles on its own references, as any dimension does."""
+    from . import drawmaint
+    drawmaint.show_dangling(dim, True, drawmaint.hide_dangling(dim.Document))
+    _drop_cv(DT, view, data)
+    data["lost"] = 1
+    dim.References2D = [(view, r) for r in data["refs"]]
+    if "SWRefPrints" in dim.PropertiesList:
+        dim.SWRefPrints = drawmaint._encoded(data["on"], [(view, r) for r in data["refs"]])
+    set_axis_data(dim, data)
+
+
+def awaits_point(dim):
+    """Undo or Redo took away the point of ours it is measured to, and the next follow makes it again: until then
+    there is nothing to judge."""
+    data = axis_data(dim)
+    if not data.get("cv") or data.get("lost"):
+        return False
+    from . import drawdimtools as DT
+    view = DT.view_of(dim)
+    return view is not None and data["cv"] not in [p.Tag for p in view.CosmeticVertexes or []]
+
+
+def reattached(dim):
+    """The user put it on other lines or points (Reattach): those are its own references now."""
+    data = axis_data(dim)
+    if data:
+        data["refs"] = _subs(dim)
+        data.pop("lost", None)
+        data.pop("on", None)
+        set_axis_data(dim, data)
 
 
 def aligned(DT, view, dim, data, t):
@@ -354,65 +465,136 @@ def aligned(DT, view, dim, data, t):
     u = turn((1.0, 0.0) if data["type"] == "DistanceX" else (0.0, 1.0), t)
     along = (b[0] - a[0]) * u[0] + (b[1] - a[1]) * u[1]
     c = (a[0] + u[0] * along, a[1] + u[1] * along)
+    data.pop("lost", None)
     if math.hypot(c[0] - b[0], c[1] - b[1]) < 1e-6:            # already on the line: the two points themselves
-        _drop_cv(view, data)
+        _drop_cv(DT, view, data)
         refs = data["refs"]
     else:
-        if data.get("cv") and data.get("at") and math.hypot(data["at"][0] - c[0], data["at"][1] - c[1]) < 1e-6 \
-                and _vertex_named(DT, view, c):
-            return True                                         # its point is where it should be
-        _drop_cv(view, data)
-        data["cv"] = str(view.makeCosmeticVertex(App.Vector(c[0], c[1], 0)))
-        data["at"] = [c[0], c[1]]
-        view.Document.recompute([view])
+        if not (data.get("cv") and data.get("at") and math.hypot(data["at"][0] - c[0], data["at"][1] - c[1]) < 1e-6
+                and _vertex_named(DT, view, c)):                # else its point is where it should be
+            if not _carried(view, dim, data.get("cv"), c):
+                _drop_cv(DT, view, data)
+                data["cv"] = str(cosmeticsafe.point(view, App.Vector(c[0], c[1], 0)))
+                cosmeticsafe.redrawn(view)
+            data["at"] = [c[0], c[1]]
         na, nc = _vertex_named(DT, view, a), _vertex_named(DT, view, c)
         if na is None or nc is None:
-            _drop_cv(view, data)
+            _drop_cv(DT, view, data)
             return False
         refs = [na, nc]
-    dim.References2D = [(view, r) for r in refs]
-    if dim.Type != "Distance":
-        dim.Type = "Distance"
+    _measure(view, dim, refs, "Distance")
+    _look(view, data)
     set_axis_data(dim, data)
     return True
 
 
-def restore(view, dim, data, q):
+def restore(DT, view, dim, data, q):
     """dim back to a horizontal / vertical dimension on its own references, after q quarter turns in all."""
-    _drop_cv(view, data)
-    dim.References2D = [(view, r) for r in data["refs"]]
-    dim.Type = SWAP[data["type"]] if q in (1, 3) else data["type"]
+    _drop_cv(DT, view, data)
+    _measure(view, dim, data["refs"], SWAP[data["type"]] if q in (1, 3) else data["type"])
     set_axis_data(dim, {})
 
 
+# What the follow writes on a dimension after its view was turned
+FOLLOWED = ("Type", "References2D", "X", "Y", FIT, AXIS, "SWRefPrints", "SWRefSource", "SWRefCopies")
+SHOWN = ("FormatSpec", "Arbitrary", "SWFrozenSpec", "SWFrozenArbitrary", "SWFrozen", "SWLastValue", "SWBreakValue",
+         "SWBreakText")                          # its text
+
+
+class _TurnStep:
+    """The follow works on the sheet tick, after the user's Undo step is closed. FreeCAD's own rebuild puts only some of
+    a dimension's properties in that step: Undo then gave those back and left the rest, and Redo the other way round.
+    Written here as they are, all of them (and the view's points) belong to the step that turns the view."""
+
+    def slotChangedObject(self, obj, prop):
+        if prop != "Rotation" or not enabled() or not obj.isDerivedFrom("TechDraw::DrawViewPart"):
+            return
+        if obj.Document.Transacting or obj.Document.Restoring or not obj.Document.HasPendingTransaction:
+            return
+        dims = {o.Name: o for o in obj.InList if o.TypeId == "TechDraw::DrawViewDimension"}
+        for d in dims.values():
+            text = d.FormatSpec
+            userstep.keep_together(d, FOLLOWED)
+            if d.FormatSpec != text:            # FreeCAD gives a dimension whose Type is written its plain text
+                d.FormatSpec = text
+            userstep.keep_together(d, SHOWN)
+        if dims:
+            obj.CosmeticVertexes = obj.CosmeticVertexes
+
+
+class _TextsStay:
+    """FreeCAD gives a dimension its plain text whenever its Type is written, also when Undo or Redo writes it: afterwards
+    each has the text again that it had before that."""
+
+    def __init__(self):
+        self.before, self.wrote, self.want = {}, None, {}
+
+    def slotBeforeChangeObject(self, obj, prop):
+        if prop == "FormatSpec" and obj.Document.Transacting:
+            self.before[obj] = obj.FormatSpec
+
+    def slotChangedObject(self, obj, prop):
+        if prop not in ("FormatSpec", "Type") or not obj.Document.Transacting or \
+                obj.TypeId != "TechDraw::DrawViewDimension":
+            return
+        if prop == "FormatSpec":
+            self.wrote = obj
+            self.want.pop(obj, None)                # (Undo itself, after the Type)
+        elif self.wrote is obj:
+            self.want[obj], self.wrote = self.before[obj], None
+
+    def _done(self, doc):
+        want, self.before, self.wrote, self.want = self.want, {}, None, {}
+        for dim, text in want.items():
+            if dim.Name and dim.FormatSpec != text:
+                dim.FormatSpec = text
+
+    slotUndoDocument = slotRedoDocument = _done
+
+
 def follow_dimension(DT, dim):
+    from . import breakkeep
     view = DT.view_of(dim)
     if view is None or not view.isDerivedFrom("TechDraw::DrawViewPart"):
         return False
     d = _delta(dim, view)
     data = axis_data(dim)
+    if AXIS not in dim.PropertiesList:
+        set_axis_data(dim, data)                                # there before the view is turned (_TurnStep)
     if d is None:
         return False
     k0, k, deg = d
     if abs(deg) < 1e-9:
         if abs(k - k0) > 1e-9:
             set_fit(dim, k, fit(dim)[1])
-        if data.get("cv"):                                      # the model changed: its point follows
-            aligned(DT, view, dim, data, _norm(_angle(view) - data["a0"]))
+        if data:                                                # the model changed: its point follows
+            if _names_now(view, dim, data):
+                aligned(DT, view, dim, data, _norm(_angle(view) - data["a0"]))
+                breakkeep.look(dim)
+            elif not data.get("lost"):
+                _lost(DT, view, dim, data)
         return False
+    from . import drawmaint
+    if not drawmaint.view_drawn(view):
+        return False                                            # its lines are still those from before the turn
+    if not getattr(dim, "SWLinearOf", ""):
+        drawmaint.keep_references(dim)
+    if data and not data.get("cv") and not data.get("lost"):
+        data["refs"] = _subs(dim)
     if dim.Type in SWAP and not data:
         data = {"type": dim.Type, "refs": _subs(dim), "a0": fit(dim)[1]}
     if data:
         t = _norm(_angle(view) - data["a0"])
         q = quarter(t)
         if q is not None:
-            restore(view, dim, data, q)
+            restore(DT, view, dim, data, q)
         elif not aligned(DT, view, dim, data, t):
             _say(dim, "its points could not be found in the turned view, so it was left as it was")
             return False
     x, y = turn(DT.at(dim), deg)
     DT.put(dim, x=x, y=y)
     set_fit(dim, k, _angle(view))
+    breakkeep.look(dim)
     return True
 
 
@@ -462,9 +644,10 @@ def _wrap_tools(DA):
         t = frame(s)
         if abs(t) < 1e-9:
             return _draw0(s)
-        out = _with_frame(s, t, lambda: _draw0(s))
+        out = _with_frame(s, t, lambda: _draw0(s, False))
         if out:
             s.Symbol = turned_symbol(s.Symbol, t)
+            DT.layer_look(s)
         return out
 
     def ordinate_layout(s, _layout0=layout0):
@@ -500,6 +683,10 @@ def install(DA):
     if getattr(DA, "_fw_dim_follow", False):
         return
     scale0 = AT.follow_scale
+    DA._fw_turn_step = _TurnStep()
+    App.addDocumentObserver(DA._fw_turn_step)
+    DA._fw_texts_stay = _TextsStay()
+    App.addDocumentObserver(DA._fw_texts_stay)
 
     def follow_scale(doc, _scale0=scale0):
         changed = _scale0(doc)

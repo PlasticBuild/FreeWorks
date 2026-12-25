@@ -12,6 +12,8 @@ Move Feature In Tree does), so BaseFeature is not a dependency here. Everything 
 links to (its sketch, a face it is attached to, an expression) is.
 """
 
+import re
+
 _FW_SEEN = set()
 
 
@@ -152,6 +154,9 @@ def problem(order):
             if d.Name in place and place[d.Name] > i and not _picks_found(o, d, order[:i]) \
                     and _support_face(o, d, order[:i]) is None:
                 return "%s cannot come before %s: it is built on it." % (shown(o), shown(d))
+        for d in o.OutList:
+            if place.get(d.Name, -1) > i and not _comes_along(o, d, order[:i]):
+                return "%s cannot come before %s: it is built on it." % (shown(o), shown(d))
         for d in _made_by(o):
             if d.Name in place and place[d.Name] > i:
                 return "%s cannot come before %s: it is built on it." % (shown(o), shown(d))
@@ -227,6 +232,259 @@ def _reattach(order):
             o.AttachmentSupport = [(got[0], got[1])]
 
 
+LINKS = ("App::PropertyLinkSub", "App::PropertyLinkSubList", "App::PropertyLinkSubGlobal", "App::PropertyLinkSubListGlobal")
+
+
+# what some features keep of their picks as plain text, by number: of the solid their Base is on, or with its name ("Pad:Face3")
+TEXTS = ("MultiFaces", "OtherFaces", "SetbackVertices", "SetbackEdges", "CornerFirst", "SetbackRefNames", "FwInnerRimEdges", "HoleEndTarget")
+NAME = re.compile(r"(?:\b(\w+):)?((?:Face|Edge|Vertex)[0-9]+)\b")
+
+
+def _links(obj):
+    """[(property, its type, [(feature, [names])])] of obj's links to faces, edges and corners. Not the picks of a fillet,
+    chamfer or draft and the Faces of FreeWorks' own features: those are found again after the rebuild."""
+    out = []
+    for prop in obj.PropertiesList:
+        kind = obj.getTypeIdOfProperty(prop)
+        if kind not in LINKS or prop == "Faces" or (prop == "Base" and obj.isDerivedFrom("PartDesign::DressUp")):
+            continue
+        value = getattr(obj, prop)
+        rows = [value] if isinstance(value, tuple) else list(value or [])
+        out.append((prop, kind, [(f, [names] if isinstance(names, str) else list(names)) for f, names in rows if f is not None]))
+    return out
+
+
+def _solid_above(before):
+    return next((o for o in reversed(before) if o.isDerivedFrom("PartDesign::Feature") and o.TypeId != BODY), None)
+
+
+def _same_on(feature, name, above):
+    """The name on above, a feature further up, of the face or edge name of feature, else None. It can have another size
+    there (a later cut takes a piece of it), it lies on the same surface or curve."""
+    from . import picksgeo
+    kind = name.rstrip("0123456789")
+    if above is None or kind not in ("Face", "Edge", "Vertex"):
+        return None
+    if kind == "Vertex":
+        return _corner(above.Shape, feature.Shape, name)
+    sig = picksgeo.signature(feature.Shape, name)
+    got = sig and picksgeo.match(above.Shape, sig)
+    if not got:
+        return None
+    a, b = feature.Shape.getElement(name), above.Shape.getElement(got)
+    a, b = (a.Surface, b.Surface) if sig[0] == "Face" else (a.Curve, b.Curve)
+    return got if a.TypeId == b.TypeId and abs(getattr(a, "Radius", 0) - getattr(b, "Radius", 0)) < 1e-6 else None
+
+
+def _corner(shape, own, name):
+    """The corner of shape at the place of own's corner name, or None."""
+    at = own.getElement(name).Point
+    got = [i for i, v in enumerate(shape.Vertexes, 1) if (v.Point - at).Length < 1e-6]
+    return "Vertex%d" % got[0] if len(got) == 1 else None
+
+
+def _comes_along(obj, feature, before):
+    """obj goes above feature: every face and edge it has from there is on the solid it comes after then, and no equation
+    of it reads feature. Otherwise each would need the other one first, and the rebuild leaves both as they were."""
+    if any(re.search(r"(?<![\w.])%s\.|<<%s>>\." % (feature.Name, re.escape(feature.Label)), text) for _p, text in obj.ExpressionEngine):
+        return False
+    above = _solid_above(before)
+    return all(_same_on(feature, name, above) for _p, _kind, rows in _links(obj) for f, names in rows if f is feature
+               for name in names if name)
+
+
+def _in_a_ring(objs):
+    """One of objs needs itself, by way of the others."""
+    names = {o.Name for o in objs}
+    needs = {o.Name: {d.Name for d in o.OutList} & names for o in objs}
+    while True:
+        free = {n for n, on in needs.items() if not on}
+        if not free:
+            return bool(needs)
+        needs = {n: on - free for n, on in needs.items() if n not in free}
+
+
+def _twin(shape, sig):
+    """The one face or edge of shape that has the place, direction and size of sig (picksgeo.signature), else None. Both
+    shapes are of the same rebuild, so that is the same face or edge; its names say nothing, each feature gives its own."""
+    from . import picksgeo
+    import Part
+    kind, point, _direction, size = sig
+    at, got = Part.Vertex(point), []
+    for i, el in enumerate(shape.Faces if kind == "Face" else shape.Edges, 1):
+        if abs((el.Area if kind == "Face" else el.Length) - size) > 1e-6 * max(1.0, size):
+            continue
+        if el.distToShape(at)[0] < 1e-6 and picksgeo.match(el, sig):
+            got.append("%s%d" % (kind, i))
+    return got[0] if len(got) == 1 else None
+
+
+def _hold(old, order):
+    """The picks go with the faces and edges, as in SolidWorks, not with the feature they were picked on. A feature that
+    moves up takes its shape with it, and what the features it passes have made is no longer in it: what picked that there
+    has it on the last of those features now. What moves above the feature it picked on has it on the solid it comes after
+    now. Before the rebuild, which would lose them. A pick that isn't certain stays as it is."""
+    from . import picksgeo
+    solids = [o for o in old if o.isDerivedFrom("PartDesign::Feature") and o.TypeId != BODY]
+    now = [o for o in order if o in solids]
+    before = {}         # feature -> (the one that has all it had, the one it comes after now)
+    for i, m in enumerate(solids):
+        last = max(solids[:i + 1], key=now.index)
+        if last is not m and "Invalid" not in m.State + last.State:
+            at = now.index(m)
+            before[m] = last, now[at - 1] if at else None
+
+    def there(o, m, name, beside=False):
+        """(feature, name there) of the pick of o, else None: it stays. beside: another pick of the same link goes there."""
+        if m not in solids or not name:
+            return None
+        at = order.index(o)
+        if order.index(m) > at:
+            above = _solid_above(order[:at])
+            got = _same_on(m, name, above)
+            return got and (above, got)
+        if m not in before or name.rstrip("0123456789") not in ("Face", "Edge", "Vertex"):
+            return None
+        last, above = before[m]
+        if order.index(last) >= at:
+            return None
+        if name.startswith("Vertex"):
+            got = None if not beside and above is not None and _corner(above.Shape, m.Shape, name) else _corner(last.Shape, m.Shape, name)
+            return got and (last, got)
+        sig = picksgeo.signature(m.Shape, name)
+        if sig is None or _twin(m.Shape, sig) != name or not beside and above is not None and _twin(above.Shape, sig):
+            return None
+        got = _twin(last.Shape, sig)
+        return got and (last, got)
+
+    for o in order:
+        try:
+            done = _hold_named(o, there, solids, order, before)
+        except Exception as error:
+            _fw_log("reorder.py:hold named", error)
+            continue
+        for prop, kind, rows in _links(o):
+            if prop in done:
+                continue
+            try:
+                picks = [(f, x) for f, names in rows for x in names]
+                to = [there(o, f, x) for f, x in picks]
+                if not any(to):
+                    continue
+                if "List" not in kind and not all(to):      # one link, one feature: the rest goes along
+                    to = [there(o, f, x, True) for f, x in picks]
+                if prop == "ExternalGeometry":          # read-only, and each has its curve
+                    from . import persistrefs
+                    for i, got in enumerate(to):
+                        if got:
+                            persistrefs._ext_rewrite(o, i, got[1], got[0])
+                elif "List" in kind:
+                    setattr(o, prop, [got or pick for got, pick in zip(to, picks)])
+                elif all(to):
+                    setattr(o, prop, (to[0][0], [x for _f, x in to]))
+            except Exception as error:
+                _fw_log("reorder.py:hold", error)
+
+
+def _text_picks(objs):
+    """[(feature, its links and texts, the solid of its Base, {name: signature})] for the features with picks as text."""
+    from . import picksgeo
+    out = []
+    for o in objs:
+        links = {p: (kind, rows) for p, kind, rows in _links(o)}
+        have = {p: getattr(o, p) for p in TEXTS if p in o.PropertiesList and getattr(o, p) and p != "HoleEndTarget"}
+        if not have or len(links.get("Base", (0, ()))[1]) != 1 or "Invalid" in o.State:
+            continue
+        source, names = links["Base"][1][0]
+        lines = [t for value in have.values() for t in value]
+        used = {x for x in names if x} | {m.group(2) for t in lines for m in NAME.finditer(t)}
+        out.append((o, links, have, source, {x: ("Vertex", source.Shape.getElement(x).Point) if x.startswith("Vertex")
+                                             else picksgeo.signature(source.Shape, x) for x in used}))
+    return out
+
+
+def _give_back(saved):
+    """The body takes a moved feature's links along by itself (to the solid above it now), without the texts: as they were."""
+    for o, links, _have, _source, _sigs in saved:
+        for prop, (kind, rows) in links.items():
+            if prop != "ExternalGeometry" and rows and next((x for p, _k, x in _links(o) if p == prop), None) != rows:
+                setattr(o, prop, [(f, x) for f, names in rows for x in names] if "List" in kind else rows[0])
+
+
+def _follow_texts(saved):
+    """After the rebuild: a feature that lost its picks gets them on the solid it comes after now. Returns the changed."""
+    from . import elementrefs, picksgeo
+    changed = []
+    for o, links, have, _source, sigs in saved:
+        base = o.BaseFeature
+        if base is None or "Invalid" not in o.State or "Invalid" in base.State or None in sigs.values():
+            continue
+        new = {x: next(iter(["Vertex%d" % i for i, v in enumerate(base.Shape.Vertexes, 1) if (v.Point - sig[1]).Length < 1e-6]), None)
+               if sig[0] == "Vertex" else picksgeo.match(base.Shape, sig) for x, sig in sigs.items()}
+        if None in new.values() or len(set(new.values())) < len(new):
+            continue
+        for prop in (elementrefs.LINK, elementrefs.NAMES):
+            if prop in o.PropertiesList:
+                setattr(o, prop, [])
+        o.Base = base, [new.get(x, x) for x in links["Base"][1][0][1]]
+        for prop, value in have.items():
+            setattr(o, prop, [NAME.sub(lambda m: (m.group(1) + ":" if m.group(1) else "") + new[m.group(2)], t) for t in value])
+        changed.append(o)
+    return changed
+
+
+def _hold_named(o, there, solids, order, before):
+    """The picks of a feature that has some of them as text (TEXTS), by the number they have on the solid its Base is on: that
+    link and the texts go together or not at all, else a number means another face. Returns the properties that are done."""
+    have = {p: getattr(o, p) for p in TEXTS if p in o.PropertiesList and getattr(o, p)}
+    base = next((rows[0] for p, _kind, rows in _links(o) if p == "Base" and len(rows) == 1), None)
+    if base is None and not have:
+        return ()
+    lines = [t for value in have.values() for t in ([value] if isinstance(value, str) else value)]
+    known = {m.Name: m for m in solids}
+    source, names = base if base is not None else (None, [])
+    whole = base is not None and not any(names)             # the solid itself: a Shell that stays closed
+    if not whole and not have:
+        return ()
+    new = {}                                                # (feature, name) -> (feature, name) after the move
+    picks = [(source, x) for x in names if x]
+    picks += [(known.get(m.group(1), source), m.group(2)) for t in lines for m in NAME.finditer(t)]
+    if whole and source in solids:
+        if order.index(source) > order.index(o):
+            new[(source, "")] = _solid_above(order[:order.index(o)]), ""
+        elif source in before and order.index(before[source][0]) < order.index(o):
+            new[(source, "")] = before[source][0], ""
+    for f in {f for f, _x in picks if f is not None}:
+        mine = {x for g, x in picks if g is f}
+        if (f, "") in new or any(there(o, f, x) for x in mine):
+            got = {x: there(o, f, x, True) for x in mine}
+            if not all(got.values()):
+                return [p for p, _kind, _rows in _links(o)]     # it stays as it was, and says that its picks are gone
+            new.update({(f, x): y for x, y in got.items()})
+    if not new:
+        return ()
+
+    def text(m):
+        f = known.get(m.group(1), source)
+        got = new.get((f, m.group(2)))
+        if got is None:
+            return m.group(0)
+        return ("%s:" % (got[0].Name if m.group(1) in known else m.group(1)) if m.group(1) else "") + got[1]
+    done = []
+    for prop, kind, rows in _links(o):
+        if prop == "ExternalGeometry":
+            continue
+        to = [new.get((f, x)) for f, some in rows for x in some]
+        if to and all(to):
+            setattr(o, prop, to if "List" in kind else (to[0][0], [x for _f, x in to]))
+            done.append(prop)
+    for prop, value in have.items():
+        now = NAME.sub(text, value) if isinstance(value, str) else [NAME.sub(text, t) for t in value]
+        if now != value:
+            setattr(o, prop, now)
+    return done
+
+
 def can_move(objs, target, after=False):
     order = new_order(objs, target, after)
     return order is not None and order != list(body_of(target).Group) and not problem(order)
@@ -260,6 +518,8 @@ def move(objs, target, after=False):
     from . import picksgeo
     saved = picksgeo.dressups(old)          # SolidWorks keeps a fillet's edges when it moves
     faces = _face_picks(old)
+    texts = _text_picks(old)
+    ring = _in_a_ring(old)
     doc.openTransaction("Reorder")
     try:
         for e in moving:
@@ -279,6 +539,12 @@ def move(objs, target, after=False):
                 else:
                     body.addObject(e)
         _reattach(order)
+        _give_back(texts)
+        _hold(old, order)
+        if not ring and _in_a_ring(order):
+            doc.abortTransaction()
+            App.Console.PrintWarning("%s stays where it is: the features need each other.\n" % objs[0].Label)
+            return False
         # the rollback bar stays where it was: at the end, or under the same feature
         solids = _solids(body)
         if tip_at_end and solids:
@@ -287,7 +553,7 @@ def move(objs, target, after=False):
             body.Tip = tip
         doc.recompute()
         for _round in range(4):       # a repaired fillet renames the edges of the features after it
-            if not picksgeo.repick(saved) and not _follow_faces(faces, body):
+            if not picksgeo.repick(saved) and not _follow_faces(faces, body) and not _follow_texts(texts):
                 break
             doc.recompute()
         _leave_folders(body, moving)
@@ -308,7 +574,7 @@ def _face_picks(objs):
         if base is None or "Faces" not in obj.PropertiesList or obj.isDerivedFrom("PartDesign::DressUp"):
             continue
         picks = [sub for f, sub in _picks(obj, base) if f == "Faces"]
-        if not picks:
+        if not picks or any("?" in sub for sub in picks):       # a lost face's old number may be any face now
             continue
         try:
             shape = base.Shape

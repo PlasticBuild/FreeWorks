@@ -854,6 +854,9 @@ class CloseDocumentCommand(_Command):
                 break
             if mdi is not None and len(mdi.subWindowList()) >= count:
                 break       # the user cancelled the save prompt
+            from . import closeprompt
+            if closeprompt.going(doc):
+                break       # a drawing goes with the window of its sheet, right after this
 
     def IsActive(self):
         return App.ActiveDocument is not None
@@ -942,6 +945,9 @@ def feature_sketch(obj, depth=0):
             prof = prof[0] if prof else None
         if prof is not None and getattr(prof, "TypeId", "") == "Sketcher::SketchObject":
             return prof
+        if getattr(obj, "TypeId", "") == "PartDesign::FeaturePython":       # a sheet metal feature
+            from . import contextbar
+            return contextbar.sketch_of(obj)
         if "Groups" in getattr(obj, "PropertiesList", ()):          # a weldment Structural Member
             from . import wemember
             if wemember.is_structural_member(obj):
@@ -1199,6 +1205,28 @@ class PreviousViewCommand(_Command):
         return shell is not None and shell.special_enabled("previous_view")
 
 
+def _rebuild_shown(doc):
+    """SolidWorks rebuilds the models with their drawing. FreeCAD rebuilds the drawing's own document only, and
+    an assembly's mates and cuts follow a changed part at the assembly's rebuild: without it the sheet kept the
+    old size, without a word. The assemblies that wait for a rebuild, or have a cut (nothing in them is marked when
+    only the part under it changed), go first, each after the ones inside it."""
+    try:
+        if not doc.findObjects("TechDraw::DrawPage"):
+            return
+        from . import asmcfginst, asmcore, asmfeature, asmrebuild, keptshapes, rebuildsave, whatswrong
+        for model in keptshapes.files(doc):         # the used ones before their users
+            asm = asmcore.assembly_of(model) if model is not doc else None
+            # (a size of a configuration that the part itself doesn't show marks nothing either)
+            if asm is None or not (asmcfginst._follow_tables(model) or rebuildsave.needs_rebuild(model)
+                                   or asmfeature.features(asm)):
+                continue
+            model.recompute(None, True)
+            asmrebuild.rebuilt(model)
+            whatswrong.after_rebuild(model)     # a mate that fails now is named here as well
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: the drawing's assembly was not rebuilt: %s\n" % error)
+
+
 def rebuild(force=False):
     """SolidWorks' Rebuild: recomputes the features that changed (every feature with force), then
     opens What's Wrong when a feature failed, as SolidWorks does after a rebuild with errors.
@@ -1232,13 +1260,26 @@ def rebuild(force=False):
     except Exception:
         fcache = None
     try:
-        count = doc.recompute()
+        from . import multishell
+        multishell.ask_again(doc)
+    except Exception as _fw_err:
+        _fw_log("keys.py:shell", _fw_err)
+    _rebuild_shown(doc)
+    try:
+        count = doc.recompute(None, True)       # also with Skip Recomputes on
     except Exception as error:
         App.Console.PrintError("FreeCAD: rebuild failed: %s\n" % error)
         count = 0
     finally:
         if fcache is not None:
             fcache.BYPASS[0] = False
+    try:
+        from . import asmrebuild
+        asmrebuild.rebuilt(doc)         # an assembly's mates hold after it, or show their error
+    except Exception as _fw_err:
+        _fw_log("keys.py:mates", _fw_err)
+    from . import rebuildsave
+    rebuildsave.settled(doc)            # what is marked now waits for a fault to be cured: Save need not ask
     try:
         from . import whatswrong
         whatswrong.after_rebuild(doc)

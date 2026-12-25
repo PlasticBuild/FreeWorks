@@ -18,7 +18,7 @@ property):
 A driven model dimension, or one the drawing measured itself (not from the model), keeps its value read-only,
 with a tooltip saying why (no dead control: the box only shows the value, as it did).
 
-Off by default until the PC check passes: Preferences parameter "DimensionPrimaryValueEdit"
+On by default. Switch: Preferences parameter "DimensionPrimaryValueEdit"
 (Mod/FreeWorks/Drawings) = True, read when the PM opens. install() (drawdimpm calls it when it loads) wraps
 DimensionPanel's __init__ and _end.
 """
@@ -44,7 +44,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -62,6 +62,18 @@ class Source:
 
     def owner(self):
         return self.sketch if self.sketch is not None else self.feature
+
+    def load(self, drawing_doc):
+        """The part loaded whole, so that it can be saved with the new value. False when it could not be."""
+        from . import drawmodeldocs
+        now = drawmodeldocs.whole(drawing_doc, self.owner())
+        if now is None:
+            return False
+        if self.sketch is not None:
+            self.sketch = now
+        else:
+            self.feature = now
+        return True
 
     def driving(self):
         if self.sketch is not None:
@@ -89,7 +101,8 @@ class Source:
 
     def set(self, q):
         if self.sketch is not None:
-            self.sketch.setDatum(self.ci, q)
+            from .fwsketch import modifybox
+            modifybox.set_datum(self.sketch, self.ci, q, self.sketch.Constraints[self.ci].Type)
         else:
             setattr(self.feature, self.prop, q)
 
@@ -163,6 +176,11 @@ def apply_value(panel, text=None):
             return True
     except Exception as error:
         _fw_log("drawdimprimary compare", error)
+    if not src.load(panel.doc):
+        _say(panel, "The part could not be opened, so its value was not changed.")
+        panel._fw_primary = None                # its part is closed now
+        panel.value.setReadOnly(True)
+        return False
     part = src.owner().Document
     if getattr(panel, "_fw_primary_old", None) is None:
         panel._fw_primary_old = old             # what Cancel puts back

@@ -11,7 +11,7 @@ import re
 import FreeCAD as App
 import Part
 
-from . import simplefeature as sf
+from . import outline2d, simplefeature as sf
 from .simplefeature import Field
 
 V = App.Vector
@@ -186,6 +186,10 @@ def _boss_shapes(obj):
         for i in range(count):
             copy = fin.copy()
             copy.rotate(V(0, 0, 0), V(0, 0, 1), 360.0 * i / count)
+            if getattr(obj, "FinNames", False):
+                # fins that are all named alike get new names from FreeCAD at each rebuild, and what stands on them is lost
+                copy.ElementMap = {"Fin%d%s%d" % (i + 1, kind, k + 1): "%s%d" % (kind, k + 1) for kind, those in (
+                    ("Face", copy.Faces), ("Edge", copy.Edges), ("Vertex", copy.Vertexes)) for k in range(len(those))}
             add = add.fuse(copy)
     cut = None
     hole_d, hole_depth = float(obj.HoleDiameter), float(obj.HoleDepth)
@@ -231,7 +235,9 @@ MOUNTING_BOSS = sf.Spec(
      Field("Fins", "int", "Number of fins", 4, low=0, high=12, box="Fins"),
      Field("FinHeight", "length", "Fin height", 6.0, shown=lambda obj: obj.Fins > 0, box="Fins"),
      Field("FinLength", "length", "Fin length", 4.0, shown=lambda obj: obj.Fins > 0, box="Fins"),
-     Field("FinThickness", "length", "Fin thickness", 1.0, shown=lambda obj: obj.Fins > 0, box="Fins")],
+     Field("FinThickness", "length", "Fin thickness", 1.0, shown=lambda obj: obj.Fins > 0, box="Fins"),
+     # off in bosses from before: what stands on their round side and rims goes by the names they have
+     Field("FinNames", "bool", "Each fin has names of its own", True, shown=lambda obj: False, legacy=False, box="Fins")],
     _mounting_boss, panel=PointPanel)
 
 
@@ -337,10 +343,11 @@ class GroovePanel(sf.Panel):
                 self.obj.Document.recompute()
 
 
-def _hook_groove(obj, base):
+def groove_tool(obj):
+    """The solid that a Snap Hook Groove cuts with, None without a hook."""
     hook = _hook_in(obj.Hook) or obj.Hook
     if hook is None:
-        return None, None
+        return None
     if getattr(hook, "SWStyleKind", "") != SNAP_HOOK.internal:
         raise RuntimeError("Pick a Snap Hook feature")
     beam, lip, place = _hook_shapes(hook)
@@ -356,6 +363,13 @@ def _hook_groove(obj, base):
     tool = Part.makeBox(bb.XLength + 2 * gap, bb.YLength + 2 * gap, bb.ZLength + 2 * gap,
                         V(bb.XMin - gap, bb.YMin - gap, bb.ZMin - gap))
     tool.Placement = place
+    return tool
+
+
+def _hook_groove(obj, base):
+    tool = groove_tool(obj)
+    if tool is None:
+        return None, None
     if base is None or base.isNull():
         raise RuntimeError("Snap Hook Groove needs a part to cut")
     common = base.common(tool)
@@ -382,11 +396,13 @@ def _band(face, width, inside):
     if inside and holes:
         band = None
         for wire in holes:
-            hole = Part.Face(wire)
-            ring = hole.makeOffset2D(width, 0, False, False, False).cut(hole)
+            ring = Part.Face(outline2d.moved(wire, width, 0)).cut(Part.Face(wire))
             band = ring if band is None else band.fuse(ring)
     else:
-        band = outer.cut(outer.makeOffset2D(-width, 0, False, False, False))
+        try:
+            band = outer.cut(Part.Face(outline2d.moved(face.OuterWire, -width, 0)))
+        except ValueError as error:
+            raise RuntimeError("The lip or groove width does not fit the face") from error
     band = band.common(face)
     if band.isNull() or band.Area < 1e-9:
         raise RuntimeError("The lip or groove width does not fit the face")

@@ -19,7 +19,7 @@ On:
 Limit: an Insert / Delete Row or Column does not move the equations' references; an equation whose cell no longer
 shows its result (moved, typed over) is dropped, its last result left as text.
 
-Off by default until the PC check passes: Preferences parameter "TableEquations" (Mod/FreeWorks/Drawings) = True,
+On by default. Switch: Preferences parameter "TableEquations" (Mod/FreeWorks/Drawings) = True,
 read live (off: typed "=" text stays text; equations already in a table keep their last results and are not worked
 out again). install() (drawannot calls it when it loads) wraps drawtableedit.edit_cell and the in-place cell
 editor's load (at once when they are loaded, else on the first sheet tick), and drawattach.follow_scale.
@@ -52,7 +52,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 

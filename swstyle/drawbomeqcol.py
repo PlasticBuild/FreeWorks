@@ -19,7 +19,7 @@ On:
 - the column follows Update Table and the model as the other columns do, and is kept in a saved BOM template.
 A BOM with no Equation column is made exactly as before.
 
-Off by default until the PC check passes: Preferences parameter "BomEquationColumns" (Mod/FreeWorks/Drawings) =
+On by default. Switch: Preferences parameter "BomEquationColumns" (Mod/FreeWorks/Drawings) =
 True, read live (off: no Equation in the list; an Equation column keeps its equation, its cells are left empty).
 install() (drawannot calls it when it loads) wraps drawtables._column_rows, and drawtablecells' ColumnPopup when
 it is loaded (else on the first sheet tick, drawattach.follow_scale).
@@ -50,7 +50,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 

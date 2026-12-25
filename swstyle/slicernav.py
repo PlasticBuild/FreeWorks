@@ -28,7 +28,7 @@ import math
 import FreeCAD as App
 from PySide import QtCore, QtGui, QtWidgets
 
-from . import events
+from . import events, viewpixel
 
 Qt = QtCore.Qt
 _TYPES = (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonRelease, QtCore.QEvent.MouseMove,
@@ -106,7 +106,7 @@ class Camera:
         self.cam.focalDistance.setValue(dist)
 
     def per_pixel(self, height_px):
-        """World length of one pixel at the turning point."""
+        """World length of one pixel at the turning point; height_px = the pixels the camera's height spans (viewpixel.across)."""
         if self.perspective():
             angle = float(self.cam.heightAngle.getValue())
             return 2.0 * float(self.cam.focalDistance.getValue()) * math.tan(angle / 2.0) / max(1, height_px)
@@ -137,7 +137,7 @@ class Camera:
         """Scale by factor (< 1 is closer) keeping the point under the pointer (sx, sy from the
         middle, pixels, y down) where it is."""
         r, u, f = self.axes()
-        k = self.per_pixel(height_px)
+        k = self.per_pixel(viewpixel.across(width_px, height_px))
         t = self.target()
         w = t + r * (sx * k) + u * (-sy * k)      # under the pointer, on the plane through the turning point
         t2 = w + (t - w) * factor
@@ -329,7 +329,7 @@ class SlicerNavigation(QtCore.QObject):
                 cam.turn(dx, dy, obj.width())
                 self.moves.append(("turn", dx, dy))
             else:
-                cam.pan(dx, dy, obj.height())
+                cam.pan(dx, dy, viewpixel.across(obj.width(), obj.height()))
                 self.moves.append(("pan", dx, dy))
             return True
         if t == QtCore.QEvent.MouseButtonRelease:

@@ -17,6 +17,7 @@ The cut model is drawn with the plot's own Settings (Continuous, Discrete, Line 
 boundary) and colours (simplots.node_colours, so the yield and factor-of-safety colours hold).
 """
 
+from . import viewpixel
 import math
 
 import FreeCAD as App
@@ -761,7 +762,8 @@ def grab_view():
     import tempfile
     import os
     path = os.path.join(tempfile.gettempdir(), "fw_anim_frame_%d.png" % os.getpid())     # pkg321: per session
-    view.saveImage(path, 0, 0, "Current")
+    from . import viewpicture
+    viewpicture.save(view, path, 0, 0, "Current")
     img = QtGui.QImage(path)
     return None if img.isNull() else img
 
@@ -1640,7 +1642,7 @@ class Comparison:
                 return
             v = self.views[0]
             v.viewIsometric()
-            v.fitAll()
+            viewpixel.fit(v)
             self._sync(force=v)
         except Exception as _fw_err:
             _fw_log("simplotview.py:fit", _fw_err)

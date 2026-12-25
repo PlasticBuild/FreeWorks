@@ -5,8 +5,12 @@
   faces at each edge, moved inward by D1 and D2 (Symmetric: D for both), meet, brought back
   onto the faces at right angles. On faces at 90 degrees that is the Distance Distance chamfer;
   on other angles the distances along the faces follow from the offsets, edge by edge.
-- Face Face: two faces (Face Set 1 and Face Set 2, picked in that order). The chamfer goes on the
-  edges the two faces share, D1 from the first face and D2 from the second (Symmetric: D).
+  Multi Distance gives every item its own distances, Partial Edge Parameters (setbackfillet) stop
+  the chamfer short of the edge's ends.
+- Face Face: Face Set 1 and Face Set 2. The chamfer goes on the edges the two sets share, D1 from
+  the first set and D2 from the second (Symmetric: D). Chord Width gives the width of the flat
+  instead, Hold Line runs it out on a picked line. Two flat faces that do not touch are joined by
+  a flat across what lies between them.
 
 FreeCAD's Chamfer has one pair of distances along the faces for all edges, so this is a
 PartDesign::FeaturePython of its own (Chamfer1 in the tree, same page): every edge gets its own
@@ -28,9 +32,12 @@ def _fw_log(site, err):
 import math
 
 import FreeCAD as App
+from . import keepover
+from .facemerge import tidy
 
 TYPE = "PartDesign::FeaturePython"
 MODES = ("Offset Face", "Face Face")
+METHODS = ("Distances", "Chord Width", "Hold Line")
 ICONS = {"Offset Face": "FEATURES_CHAMFER_OFFSET_FACE", "Face Face": "FEATURES_CHAMFER_FACE_FACE"}
 
 
@@ -80,31 +87,80 @@ def _resolve(solid, item, kind, same):
     return match
 
 
-def chamfer(solid, mode, edges, faces_set, d1, d2):
-    """solid chamfered: Offset Face over edges, or Face Face between faces_set (two faces)."""
+def _shared(solid, set1, set2):
+    """[(edge, True where set 1 has its first face)] of the edges the two face sets share."""
     import Part
-    from . import multiradius
+    sets = [[_resolve(solid, f, "Face", _same_face) for f in faces] for faces in (set1, set2)]
+    if None in sets[0] + sets[1] or any(f.isSame(g) for f in sets[0] for g in sets[1]):
+        raise RuntimeError("Select two different faces on the current body.")
+    out, seen = [], set()
+    for f1 in sets[0]:
+        for f2 in sets[1]:
+            for e in f1.Edges:
+                index = solid.findSubShape(e)[1]
+                if index in seen or f2.findSubShape(e)[0] != "Edge":
+                    continue
+                seen.add(index)
+                anc = solid.ancestorsOfType(e, Part.Face)
+                if len(anc) != 2:
+                    raise RuntimeError("A chamfer edge must be between two faces.")
+                out.append((e, anc[0].isSame(f1)))
+    return out
+
+
+def _followed(solid, set1, set2, shared):
+    """shared and the edges that run on tangent from them, between faces tangent to the two sets."""
+    from . import conicfillet, filletkinds
+    wide = [[g for f in faces for g in filletkinds.tangent_faces(solid, _resolve(solid, f, "Face", _same_face))]
+            for faces in (set1, set2)]
+    if any(f.isSame(g) for f in wide[0] for g in wide[1]):
+        return shared
+    left = [(e, first) for e, first in _shared(solid, *wide) if not any(e.isSame(x) for x, _f in shared)]
+    out = list(shared)
+    for e, _first in out:           # grows as it goes
+        for v in e.Vertexes:
+            away = conicfillet._direction_at(e, v) * -1
+            on = [row for row in left if any(v.isSame(w) for w in row[0].Vertexes)
+                  and conicfillet._direction_at(row[0], v).getAngle(away) < 1e-3]
+            out += on
+            left = [row for row in left if row not in on]
+    return out
+
+
+def runs_on(obj):
+    """Tangent propagation of a Face Face chamfer. One made before the choice was kept ran on along round
+    edges (OpenCascade's chamfer) and stopped at the ends of straight ones."""
+    if obj.FollowTangent or obj.StopAtTangent:
+        return obj.FollowTangent
+    from . import conicfillet
+    try:
+        faces = [obj.Base[0].Shape.getElement(s.split(".")[-1]) for s in obj.Base[1]]
+        return not conicfillet.supported(obj.Base[0].Shape, [e for e, _f in _shared(obj.Base[0].Shape, faces[:1], faces[1:])])
+    except Exception:
+        return False
+
+
+def chamfer_rows(solid, mode, edges, faces_set, d1, d2, sizes=None, width=0.0, split=1, follow=False):
+    """[(edge index, distance along its first face, distance along its second)]. sizes: (d1, d2) of each
+    of edges where they have their own. width: Face Face by the width of the flat. split: how many of
+    faces_set are Face Set 1. follow: Face Face with Tangent propagation."""
+    import Part
     work = []           # (edge, offset from its first face, offset from its second face)
     if mode == "Face Face":
-        if len(faces_set) != 2:
+        if not 0 < split < len(faces_set):
             raise RuntimeError("Select two faces.")
-        f1, f2 = (_resolve(solid, f, "Face", _same_face) for f in faces_set)
-        if f1 is None or f2 is None or f1.isSame(f2):
-            raise RuntimeError("Select two different faces on the current body.")
-        shared = [e for e in f1.Edges if f2.findSubShape(e)[0] == "Edge"]
+        shared = _shared(solid, faces_set[:split], faces_set[split:])
         if not shared:
             raise RuntimeError("The two faces must meet at an edge.")
-        for be in shared:
-            anc = solid.ancestorsOfType(be, Part.Face)
-            if len(anc) != 2:
-                raise RuntimeError("A chamfer edge must be between two faces.")
-            first_is_1 = anc[0].isSame(f1)
+        if follow:
+            shared = _followed(solid, faces_set[:split], faces_set[split:], shared)
+        for be, first_is_1 in shared:
             work.append((be, d1, d2) if first_is_1 else (be, d2, d1))
     else:
-        for e in edges:
-            work.append((e, d1, d2))
+        for k, e in enumerate(edges):
+            work.append((e,) + tuple(sizes[k] if sizes else (d1, d2)))
     swaps = set()
-    if mode == "Offset Face" and abs(d1 - d2) > 1.e-9:
+    if mode == "Offset Face" and any(abs(a - b) > 1.e-9 for _, a, b in work):
         from . import conicfillet
         swaps = conicfillet.rim_swaps(solid, [e for e, _, _ in work])
     rows = []
@@ -117,13 +173,22 @@ def chamfer(solid, mode, edges, faces_set, d1, d2):
             raise RuntimeError("A chamfer edge must be between two faces.")
         if i in swaps:
             off_first, off_second = off_second, off_first
-        # the offset of one face sets the distance along the other
-        s_a, s_b = along_faces(solid, e, anc, off_first, off_second)
+        if width:
+            m = e.valueAt((e.FirstParameter + e.LastParameter) / 2.0)
+            s_a = s_b = width / (2.0 * math.cos(_normal(anc[0], m).getAngle(_normal(anc[1], m)) / 2.0))
+        else:
+            # the offset of one face sets the distance along the other
+            s_a, s_b = along_faces(solid, e, anc, off_first, off_second)
         rows.append((i, s_a, s_b))
     if not rows:
         raise RuntimeError("Select items to chamfer.")
     if min(min(a, b) for i, a, b in rows) <= 0:
         raise RuntimeError("Distances must be more than zero.")
+    return rows
+
+
+def cut_rows(solid, mode, rows):
+    from . import multiradius
     if mode == "Face Face":
         # only where the two faces meet: OpenCascade's chamfer runs on along every edge tangent to
         # the picked one (round a filleted corner it chamfered the whole outline of the face,
@@ -142,11 +207,156 @@ def chamfer(solid, mode, edges, faces_set, d1, d2):
         return out
 
 
+def chamfer(solid, mode, edges, faces_set, d1, d2):
+    """solid chamfered: Offset Face over edges, or Face Face between faces_set (two faces)."""
+    return cut_rows(solid, mode, chamfer_rows(solid, mode, edges, faces_set, d1, d2))
+
+
+def _over_features(solid, mode, rows, keep):
+    """rows cut with the bosses and cuts inside the chamfer taken out first, then put back (Keep features)
+    or left out; None when there are none."""
+    import Part
+    from . import conicfillet
+    available = solid.Edges
+    sizes = {}
+    for i, a, b in rows:
+        e = available[i - 1]
+        m = e.valueAt((e.FirstParameter + e.LastParameter) / 2.0)
+        sizes[i] = (a, b, _normal(solid.ancestorsOfType(e, Part.Face)[0], m))
+    order = sorted(sizes)
+    clean, edges = conicfillet._without_features(solid, [available[i - 1] for i in order],
+                                                 max(max(a, b) for _i, a, b in rows))
+    if clean is solid or len(edges) != len(order):
+        return None
+    moved = []
+    for i, e in zip(order, edges):
+        a, b, first = sizes[i]
+        m = e.valueAt((e.FirstParameter + e.LastParameter) / 2.0)
+        same = _normal(clean.ancestorsOfType(e, Part.Face)[0], m).dot(first) > 0.999
+        moved.append((clean.findSubShape(e)[1],) + ((a, b) if same else (b, a)))
+    return conicfillet._put_back(solid, clean, cut_rows(clean, mode, moved), keep=keep)
+
+
+def hold_chamfer(solid, faces_set, split, lines, keep=True):
+    """Face Face up to a hold line: the flat runs out on the picked line of one face, and as far from the
+    edge on the other (or on the line picked there). A line that is not parallel to the edge makes the
+    chamfer grow along it."""
+    import Part
+    from . import conicfillet
+    shared = _shared(solid, faces_set[:split], faces_set[split:])
+    if not shared:
+        raise RuntimeError("The two faces must meet at an edge.")
+    if any(h.Curve.TypeId not in ("Part::GeomLine", "Part::GeomLineSegment") for h in lines):
+        raise RuntimeError("The hold line must be straight.")
+    cuts, adds = [], []
+    for e, _first in shared:
+        faces = solid.ancestorsOfType(e, Part.Face)
+        if e.Curve.TypeId not in ("Part::GeomLine", "Part::GeomLineSegment") or \
+                any(f.Surface.TypeId != "Part::GeomPlane" for f in faces):
+            raise RuntimeError("Hold Line works on straight edges between flat faces.")
+        ends = [v.Point for v in e.Vertexes]
+        t = ends[1] - ends[0]
+        t.normalize()
+        sides = [conicfillet._side(f, (ends[0] + ends[1]) * 0.5, t, f.normalAt(0, 0)) for f in faces]
+        reach = []              # per face: how far the line is from the edge at its two ends
+        for f, side in zip(faces, sides):
+            n = f.normalAt(0, 0)
+            line = next((h for h in lines if not h.isSame(e) and all(
+                abs((v.Point - ends[0]).dot(n)) < 1e-6 for v in h.Vertexes)), None)
+            if line is None:
+                reach.append(None)
+                continue
+            p, d = line.Vertexes[0].Point, line.Vertexes[-1].Point - line.Vertexes[0].Point
+            if abs(d.dot(t)) < 1e-9 * d.Length:
+                raise RuntimeError("The hold line runs square to the edge. Pick one that runs along it.")
+            reach.append([(p + d * ((q - p).dot(t) / d.dot(t)) - q).dot(side) for q in ends])
+        if reach[0] is None and reach[1] is None:
+            raise RuntimeError("Pick the hold line on one of the two faces.")
+        reach = [reach[0] or reach[1], reach[1] or reach[0]]
+        if min(reach[0] + reach[1]) < 1e-6:
+            raise RuntimeError("The hold line touches the edge. Pick a line away from it.")
+        ring = [Part.makePolygon([q, q + sides[0] * reach[0][k], q + sides[1] * reach[1][k], q])
+                for k, q in enumerate(ends)]
+        wedge = Part.makeLoft(ring, True, True)
+        inside = sides[0] + sides[1]
+        inside.normalize()
+        probe = (ends[0] + ends[1]) * 0.5 + inside * (0.05 * min(reach[0] + reach[1]))
+        (cuts if solid.isInside(probe, 1e-7, True) else adds).append(wedge)
+
+    def make(out):
+        if cuts:
+            out = out.cut(cuts)
+        if adds:
+            out = out.fuse(adds)
+        return _one(solid, out)
+    near = [f for e, _first in shared for f in solid.ancestorsOfType(e, Part.Face)]
+    return keepover.over(solid, near, Part.makeCompound(cuts + adds), make, keep, lines)
+
+
+def _one(solid, out):
+    out = tidy(out)
+    if len(out.Solids) != len(solid.Solids) or not out.isValid():
+        raise RuntimeError("The chamfer could not be made at this size.")
+    return out.Solids[0] if len(out.Solids) == 1 else out
+
+
+def gap_chamfer(solid, face1, face2, d1, d2, width=0.0, keep=True):
+    """Face Face between two flat faces that do not touch: a flat from one to the other, measured from
+    where their planes would meet. What stands out past it is cut away, a gap under it is filled."""
+    import Part
+    if any(f.Surface.TypeId != "Part::GeomPlane" for f in (face1, face2)):
+        raise RuntimeError("Faces that do not touch must both be flat.")
+    (p1, n1), (p2, n2) = ((f.CenterOfMass, f.normalAt(0, 0)) for f in (face1, face2))
+    phi = n1.getAngle(n2)
+    if phi < math.radians(1) or phi > math.radians(179):
+        raise RuntimeError("The two faces are parallel.")
+    if width:
+        s1 = s2 = width / (2.0 * math.cos(phi / 2.0))
+    else:
+        theta = math.pi - phi
+        s1 = (d2 + d1 * math.cos(theta)) / math.sin(theta)
+        s2 = s1 * math.cos(theta) + d1 * math.sin(theta)
+    axis = n1.cross(n2)
+    axis.normalize()
+    k = n1.dot(n2)
+    det = 1.0 - k * k
+    a, b = p1.dot(n1), p2.dot(n2)
+    corner = n1 * ((a - b * k) / det) + n2 * ((b - a * k) / det)
+    into = [axis.cross(n1), axis.cross(n2)]
+    into = [d if (p - corner).dot(d) > 0 else d * -1.0 for d, p in zip(into, (p1, p2))]
+    spans = [sorted(v.Point.dot(axis) for v in f.Vertexes) for f in (face1, face2)]
+    lo, hi = max(s[0] for s in spans), min(s[-1] for s in spans)
+    if hi - lo < 1e-6:
+        raise RuntimeError("The two faces do not run alongside each other.")
+    corner = corner + axis * (lo - corner.dot(axis))
+    ends = [corner + into[0] * s1, corner + into[1] * s2]
+    middle = axis * (0.5 * (hi - lo))
+    for q, f in zip(ends, (face1, face2)):
+        if keepover.outline(f).distToShape(Part.Vertex(q + middle))[0] > 1e-6:
+            raise RuntimeError("The chamfer does not reach both faces at this size.")
+    run = axis * (hi - lo)
+    outer = Part.Face(Part.makePolygon([corner, ends[0], ends[1], corner])).extrude(run)
+    convex = (p2 - p1).dot(n1) < 0
+
+    def make(part):
+        if not convex:
+            return _one(solid, part.fuse(outer))
+        out = part.cut(outer)
+        # under the flat: only what is open right below it (a groove between the faces)
+        flat = Part.Face(Part.makePolygon([ends[0], ends[1], ends[1] + run, ends[0] + run, ends[0]]))
+        under = Part.Face(Part.makePolygon([ends[0], ends[0] + ends[1] - corner, ends[1], ends[0]])).extrude(run).cut(out)
+        fill = [x for x in under.Solids if any(x.common(flat).Faces)]
+        if fill:
+            out = out.fuse(fill)
+        return _one(solid, out)
+    return keepover.over(solid, keepover.across(solid, face1, face2), outer, make, keep)
+
+
 def _prism_chamfer(solid, rows):
     """The chamfers of rows (edge index, size on its first face, size on its second) cut one by one
     as flat-profile prisms (conicfillet's "Line"), for straight edges between flat faces."""
     import Part
-    from . import conicfillet
+    from . import bodynames, conicfillet
     solids = solid.Solids
     if len(solids) > 1:
         # Cutting a touching compound can merge its solids or trim a neighbour.
@@ -171,7 +381,7 @@ def _prism_chamfer(solid, rows):
             if result is None or len(result.Solids) != 1:
                 return None
             solids[k] = result.Solids[0]
-        combined = Part.makeCompound(solids)
+        combined = bodynames.compound(solids)
         return combined if combined.isValid() else None
     work = []
     for i, a, b in rows:
@@ -243,32 +453,68 @@ class OffsetChamferFeature:
             obj.Symmetric = True
         if "FlipDirection" not in props:
             obj.addProperty("App::PropertyBool", "FlipDirection", "Chamfer", "Swap Distance 1 and 2")
+        if "KeepFeatures" not in props:
+            obj.addProperty("App::PropertyBool", "KeepFeatures", "Chamfer",
+                            "Off takes out the bosses and cuts the chamfer runs into")
+            obj.KeepFeatures = True
+        for name in ("ItemDistances", "ItemDistances2"):
+            if name not in props:
+                obj.addProperty("App::PropertyFloatList", name, "Chamfer",
+                                "Multi Distance: each item's distance, in mm, in the order of Base")
+        if "Method" not in props:
+            obj.addProperty("App::PropertyEnumeration", "Method", "Chamfer", "What sets the size of a Face Face chamfer")
+            obj.Method = list(METHODS)
+            obj.addProperty("App::PropertyLength", "ChordWidth", "Chamfer", "Width of the flat (Chord Width)")
+            obj.ChordWidth = 1.0
+            obj.addProperty("App::PropertyLinkSub", "HoldLines", "Chamfer", "Lines the chamfer runs out on (Hold Line)")
+            obj.addProperty("App::PropertyInteger", "FaceSet1Count", "Chamfer", "How many of the items are Face Set 1")
+            obj.FaceSet1Count = 1
+            obj.setEditorMode("FaceSet1Count", 2)
+        if "FollowTangent" not in props:
+            obj.addProperty("App::PropertyBool", "FollowTangent", "Chamfer",
+                            "Face Face: the chamfer runs on along the faces tangent to the picked ones")
+            obj.setEditorMode("FollowTangent", 2)
+        from . import setbackfillet
+        setbackfillet.setup_partial(obj)
+        keepover.setup(obj, "Chamfer")
 
+    @keepover.on
     def execute(self, obj):
         base = obj.BaseFeature.Shape if obj.BaseFeature is not None else None
         if base is None or base.isNull():
             raise RuntimeError("Chamfer needs a part")
-        from . import multiradius
+        if "StopAtTangent" not in obj.PropertiesList:
+            self.setup(obj)
+        from . import multiradius, setbackfillet
         source = obj.Base[0].Shape if obj.Base else base
         subs = multiradius.feature_subs(obj)
         d1 = obj.Distance1.Value
         d2 = d1 if obj.Symmetric else obj.Distance2.Value
         if obj.FlipDirection:
             d1, d2 = d2, d1
-        edges, faces = [], []
-        seen = set()
+        edges, faces, sizes = [], [], []
+        seen = {}
+        own = list(obj.ItemDistances)
+        own2 = list(obj.ItemDistances if obj.Symmetric else obj.ItemDistances2)
+        if obj.FlipDirection:
+            own, own2 = own2, own
 
-        def include(edge):
+        def include(edge, size):
             kind, index = base.findSubShape(edge)
             if kind != "Edge" or index <= 0:
                 raise RuntimeError("Select the chamfer edge on the current body.")
             if index not in seen:
-                seen.add(index)
+                seen[index] = len(edges)
                 edges.append(edge)
+                sizes.append(size)
+            elif own:
+                sizes[seen[index]] = size       # a later pick wins, as in a Multi Radius Fillet
 
         if obj.Base and not subs and obj.Mode == "Offset Face" and getattr(obj, "UseAllEdges", False):
             edges = list(base.Edges)
-        for sub in subs:
+            sizes = [(d1, d2)] * len(edges)
+        for k, sub in enumerate(subs):
+            size = (own[k], own2[k]) if k < min(len(own), len(own2)) else (d1, d2)
             name = sub.split(".")[-1].lstrip("?")
             try:
                 g = source.getElement(name)
@@ -281,18 +527,52 @@ class OffsetChamferFeature:
                 faces.append(f)
                 if obj.Mode == "Offset Face":
                     for e in f.Edges:
-                        include(e)
+                        include(e, size)
             elif name.startswith("Edge") and obj.Mode == "Offset Face":
                 b = _resolve(base, g, "Edge", multiradius._same_edge)
                 if b is None:
                     raise RuntimeError("Select %s again on the current body." % sub)
-                include(b)
+                include(b, size)
             else:
                 raise RuntimeError("Select the items for this chamfer again.")
-        shape = chamfer(base, obj.Mode, edges, faces, d1, d2)
+        width = obj.ChordWidth.Value if obj.Mode == "Face Face" and obj.Method == "Chord Width" else 0.0
+        split = obj.FaceSet1Count
+        if obj.Mode == "Face Face" and obj.Method == "Hold Line":
+            shape = hold_chamfer(base, faces, split, self._hold_lines(obj), obj.KeepFeatures)
+        elif obj.Mode == "Face Face" and len(faces) == 2 and split == 1 and not _shared(base, faces[:1], faces[1:]):
+            shape = gap_chamfer(base, faces[0], faces[1], d1, d2, width, obj.KeepFeatures)
+        else:
+            rows = chamfer_rows(base, obj.Mode, edges, faces, d1, d2, sizes, width, split, obj.FollowTangent)
+
+            def make(some):
+                wanted = rows if some is None else [r for r in rows if r[0] in some]
+                try:
+                    out = _over_features(base, obj.Mode, wanted, obj.KeepFeatures)
+                except keepover.Refused:
+                    raise
+                except RuntimeError as err:
+                    _fw_log("offsetchamfer.py:keep features", err)
+                    out = None
+                return out if out is not None else cut_rows(base, obj.Mode, wanted)
+            # Face Face has no partial edges: its items are faces
+            shape = setbackfillet.with_partial(obj, base, source, subs, {i: max(a, b) for i, a, b in rows}, make,
+                                               stop=obj.StopAtTangent)
         if hasattr(shape, "Placement"):    # a failed rebuild may have left the base's placement here
             obj.Placement = shape.Placement
         obj.Shape = shape
+
+    @staticmethod
+    def _hold_lines(obj):
+        link = obj.HoldLines
+        out = []
+        for sub in (link[1] if link else ()):
+            try:
+                out.append(link[0].Shape.getElement(sub.split(".")[-1]))
+            except Exception as err:
+                raise RuntimeError("Select the hold line again. Its reference has changed.") from err
+        if not out:
+            raise RuntimeError("Select the hold line: an edge on one of the two faces.")
+        return out
 
     def onDocumentRestored(self, obj):
         self.setup(obj)
@@ -358,6 +638,7 @@ class OffsetChamferView:
 
 def setup_new(obj):
     OffsetChamferFeature(obj)
+    obj.BossesReachDown = True
     if App.GuiUp:
         OffsetChamferView(obj.ViewObject)
     return obj

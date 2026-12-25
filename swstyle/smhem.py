@@ -19,15 +19,17 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import math
+
 import FreeCAD as App
 import FreeCADGui as Gui
 import Part
 from PySide import QtCore, QtGui, QtWidgets
 
-from . import naming, paths, smallowance, smedgegeom, smflatten, smtear
-from . import smlive
+from . import naming, paths, smallowance, smbuild, smedgegeom, smflatten, smtear
+from . import smlive, smrelief
 from .smbaseflange import ALLOWANCES, RELIEFS, _active_body, _box, _spin
-from .smedgeflange import RELIEF_TYPES, EdgePicks, _radio, _root, edge_list, error_label, start as _start
+from .smedgeflange import EdgePicks, _radio, _root, edge_list, error_label, start as _start
 
 COMMAND = "SWStyle_SMHem"
 TITLE = "Hem"
@@ -42,6 +44,11 @@ CLOSED_OUTSIDE = "Material Outside"
 # The engine's "Flat" hem has a zero bend radius, which no flat pattern can unfold. SolidWorks' Closed hem
 # flattens, so a Closed hem is built as the engine's Open hem with this tiny gap (SWClosedHem marks it).
 CLOSED_GAP = 0.01
+# The page's Angle drives the hem. The engine rolls a Rolled hem to RollAngle only when it is "opened" (else as far as the
+# sheet lets it), and makes a Tear Drop from its overall length. Hems of older files have neither mark and keep their shape
+# until they are edited.
+BY_ANGLE = "SWHemByAngle"
+TEARDROP_LIMITS = "The angle of a tear drop hem must be more than 180 and at most 270 degrees."
 
 
 def _type_icon(kind):
@@ -87,11 +94,46 @@ def set_kind(obj, kind, gap=None):
     closed = kind == "Flat"
     obj.SWClosedHem = closed
     obj.HemType = "Open" if closed else kind
-    obj.opened = closed or kind == "Open"
+    obj.opened = closed or kind in ("Open", "Rolled")
+    if BY_ANGLE not in obj.PropertiesList:
+        obj.addProperty("App::PropertyBool", BY_ANGLE, "Sheet Metal", "The hem follows its angle")
+        obj.setEditorMode(BY_ANGLE, 2)
+    setattr(obj, BY_ANGLE, kind in ("Teardrop", "Rolled"))
     if closed:
         obj.opening = CLOSED_GAP
     elif gap is not None:
         obj.opening = gap
+
+
+def teardrop_length(thickness, radius, angle):
+    """The engine's overall length of the Tear Drop that turns by angle and then runs straight down onto the sheet."""
+    if not 180.0 < angle <= 270.0 or radius <= 0:
+        raise ValueError(TEARDROP_LIMITS if radius > 0 else "The radius of a tear drop hem must be more than 0.")
+    half = math.radians(angle - 180.0) / 2
+    return max(radius / math.tan(half) + radius + thickness + thickness * math.sin(2 * half), 2 * (radius + thickness))
+
+
+def angle_of(obj):
+    """The angle the hem turns by. A Rolled or Tear Drop hem of an older file did not follow its Angle: the one it has."""
+    if obj.HemType not in ("Teardrop", "Rolled") or getattr(obj, BY_ANGLE, False) or \
+            obj.HemType == "Rolled" and obj.opened:
+        return obj.RollAngle.Value
+    try:
+        engine, t, r = _engine(), smedgegeom.thickness(obj) or 1.0, obj.radius.Value
+        if obj.HemType == "Rolled":
+            return math.floor(engine.generateRolledHem(t, r)[1] * 1e6) / 1e6        # (not more than the sheet lets it)
+        return engine.generateTeardropHem(t, r, obj.width.Value, obj.IncludeBend,
+                                          obj.opening.Value if obj.opened else 0.0)[1]
+    except Exception as _fw_err:
+        _fw_log("smhem.py:angle", _fw_err)
+        return obj.RollAngle.Value
+
+
+def bend_of(obj):
+    """(inside radius, angle) of the hem's bend."""
+    if obj.HemType in ("Flat", "Open"):
+        return obj.opening.Value / 2 if obj.HemType == "Open" else 0.0, 180.0
+    return obj.radius.Value, angle_of(obj)
 
 
 def kind_of(obj):
@@ -153,20 +195,64 @@ def _ends_in(obj):
     return hits
 
 
+def _hem_beside(obj, edge):
+    """[how far from the edge's start, from its end] another hem lies on the sheet where this one folds to: made one after
+    the other round a corner, the second would run into the first."""
+    out = [0.0, 0.0]
+    base = obj.baseObject[0].Shape
+    sides = [f for f in base.ancestorsOfType(edge, Part.Face) if f.Surface.TypeId == "Part::GeomPlane"]
+    if edge.Curve.TypeId != "Part::GeomLine" or not sides:
+        return out
+    t = smedgegeom.thickness(obj) or 1.0
+    wall = max(sides, key=lambda f: f.Area)
+    up = wall.normalAt(*wall.Surface.parameter(edge.CenterOfMass)) * (-1.0 if obj.invert else 1.0)
+    a, b = edge.Vertexes[0].Point, edge.Vertexes[-1].Point
+    d = b - a
+    long = d.Length
+    d.normalize()
+    into = up.cross(d)
+    if into.dot(wall.CenterOfMass - a) < 0:
+        into = into * -1.0
+    low = (t if obj.invert else 0.0) + 1e-6
+    high = low + t + (obj.opening.Value if obj.HemType in ("Flat", "Open") else 2 * obj.radius.Value + t)
+    for f in base.Faces:
+        flat = f.Surface.TypeId == "Part::GeomPlane"
+        points = [p - a for p in ([v.Point for v in f.Vertexes] if flat else f.tessellate(t / 10.0)[0])]
+        if not points or min(p.dot(up) for p in points) > high:
+            continue
+        points = [p for p in points if p.dot(up) > low]
+        if not points:
+            continue
+        along, deep = [p.dot(d) for p in points], [p.dot(into) for p in points]
+        if min(deep) > obj.width.Value + _reach(obj) or max(deep) < 1e-4 or max(along) < 1e-4 or min(along) > long - 1e-4:
+            continue
+        if min(along) < 4 * t + _reach(obj) and max(along) < long / 2:
+            out[0] = max(out[0], max(along))
+        elif max(along) > long - 4 * t - _reach(obj) and min(along) > long / 2:
+            out[1] = max(out[1], long - min(along))
+    return out
+
+
+def _reach(obj):
+    """The radius or opening of the hem, whichever is larger."""
+    return max(obj.radius.Value, obj.opening.Value)
+
+
 def clear_ends(obj):
-    """Stops a hem one thickness short at each end that runs into a flange beside it (see END_CLEAR)."""
+    """Stops a hem one thickness short at each end that runs into a flange or another hem beside it (see END_CLEAR)."""
     if not is_hem(obj) or not hasattr(obj, "gap1"):
         return False
     if END_CLEAR not in obj.PropertiesList:
         obj.addProperty("App::PropertyFloatList", END_CLEAR, "Sheet Metal", "End gaps added where the hem meets a flange")
         obj.setEditorMode(END_CLEAR, 2)
-    added = list(getattr(obj, END_CLEAR, []) or []) + [0.0, 0.0]
+    held = list(getattr(obj, END_CLEAR, []) or [])
+    added = held + [0.0] * 3
     g1, g2 = obj.gap1.Value - added[0], obj.gap2.Value - added[1]
     t = smedgegeom.thickness(obj) or 1.0
 
-    def build(c1, c2):
+    def build(c1, c2, turned=0.0):
         obj.gap1, obj.gap2 = g1 + c1, g2 + c2
-        setattr(obj, END_CLEAR, [c1, c2])
+        setattr(obj, END_CLEAR, [c1, c2, turned, 1.0])
         obj.recompute()
 
     hits = _ends_in(obj)
@@ -182,21 +268,29 @@ def clear_ends(obj):
         for q in hits:
             i = 0 if (q - a).Length < (q - b).Length else 1
             want[i] = t
-            ends.append((q, (b - a) if i == 0 else (a - b)))
+        for i, far in enumerate(_hem_beside(obj, edge)):
+            if far and not want[i]:
+                want[i] = far + t
+        ends = [(q, inward, c) for q, inward, c in ((a, b - a, want[0]), (b, a - b, want[1])) if c]
     elif hits:
         want = [t, t]                   # several edges: both ends of the set
     if want == added[:2]:
+        if len(held) < 4:               # looked at and free: a later change can still bring the other hem here
+            touched = "Touched" in obj.State
+            setattr(obj, END_CLEAR, [added[0], added[1], added[2], 1.0])
+            if not touched:
+                obj.purgeTouched()
         return False
     build(want[0], want[1])
-    if ends and not _short_of(obj, ends, t):
-        build(want[1], want[0])         # the engine's Left/Right the other way round on this edge
-        if not _short_of(obj, ends, t):
+    if ends and not _short_of(obj, ends):
+        build(want[1], want[0], 1.0)    # the engine's Left/Right the other way round on this edge
+        if not _short_of(obj, ends):
             build(want[0], want[1])
     return _done(obj)
 
 
-def _short_of(obj, ends, t):
-    """True when the hem's own material stops at least a thickness short of each (end, inward) given."""
+def _short_of(obj, ends):
+    """True when the hem's own material stops far enough from each (end, inward, how far) given."""
     try:
         extra = obj.Shape.cut(obj.baseObject[0].Shape)
         pts = [p.Point for p in extra.Vertexes]
@@ -205,12 +299,44 @@ def _short_of(obj, ends, t):
         return True
     if not pts:
         return True
-    for v, inward in ends:
+    for v, inward, far in ends:
         inward = App.Vector(inward)
         inward.normalize()
-        if min((p - v).dot(inward) for p in pts) < t - 1e-4:
+        if min((p - v).dot(inward) for p in pts) < far - 1e-4:
             return False
     return True
+
+
+def _follow_beside(obj):
+    """The hem beside this one was changed since: this one still stops a thickness short of it. Gives the ends to check
+    when it stops short for the first time: which gap belongs to which end is not known yet."""
+    added = [float(c) for c in getattr(obj, END_CLEAR, []) or []]
+    looked = len(added) > 3             # hems of older files that ran through each other stay as they were saved
+    added += [0.0] * (4 - len(added))
+    t = smedgegeom.thickness(obj) or 1.0
+    if not looked and max(added[:2]) < t + 1e-6 or len(obj.baseObject[1]) != 1:
+        return []
+    try:
+        edge = obj.baseObject[0].Shape.getElement(obj.baseObject[1][0])
+        far = _hem_beside(obj, edge)
+    except Exception as _fw_err:
+        _fw_log("smhem.py:beside", _fw_err)
+        return []
+    if added[2]:
+        far.reverse()
+    now = [f + t if f and (c > t + 1e-6 or looked and not c) else c for f, c in zip(far, added)]
+    if max(abs(n - c) for n, c in zip(now, added)) < 1e-7:
+        return []
+    _set_clear(obj, added, now + added[2:])
+    if max(added[:2]):
+        return []
+    a, b = edge.Vertexes[0].Point, edge.Vertexes[-1].Point
+    return [(q, inward, c) for q, inward, c in ((a, b - a, now[0]), (b, a - b, now[1])) if c]
+
+
+def _set_clear(obj, old, new):
+    obj.gap1, obj.gap2 = obj.gap1.Value - old[0] + new[0], obj.gap2.Value - old[1] + new[1]
+    setattr(obj, END_CLEAR, new)
 
 
 def _done(obj):
@@ -228,7 +354,8 @@ def is_hem(obj):
     return proxy is not None and type(proxy).__name__ == "SMHem"
 
 
-def make(base, edges):
+def make(base, edges, build=True):
+    """A new Hem. The page builds it itself, with its own settings."""
     doc = base.Document
     engine = _engine()
     body = next((p for p in base.InList if p.TypeId == "PartDesign::Body"), None) or _active_body(doc)
@@ -241,19 +368,18 @@ def make(base, edges):
         if body is not None:
             body.addObject(obj)
         root = _root(base)
-        if root is not None and hasattr(root, "SWReliefRatio"):
-            obj.UseReliefFactor = bool(root.SWUseReliefRatio)
-            obj.ReliefFactor = root.SWReliefRatio
-            obj.reliefType = RELIEF_TYPES.get(root.SWAutoRelief) or "Rectangle"
+        smrelief.put(obj, smrelief.default(root), float(obj.radius), smedgegeom.thickness(obj))
         set_kind(obj, "Flat")
+        smedgegeom.mark_clears(obj)
         obj.BendType = "Material Inside"
         obj.Label = naming.next_label(doc, LABEL)
         try:
             base.ViewObject.Visibility = False
         except Exception as _fw_err:
             _fw_log("smhem.py:132", _fw_err)
-        doc.recompute()
-        clear_ends(obj)
+        if build:
+            doc.recompute()
+            clear_ends(obj)
         return obj
     except BaseException:
         try:
@@ -327,11 +453,12 @@ class Panel(EdgePicks):
         if self.types.checkedButton() is None:
             self.types.button(0).setChecked(True)
         f.addRow(row)
-        self.length = _spin("SWSMHemLength", obj.width.Value if obj else 10.0, 0.01, 10000.0)
+        # a Tear Drop's length comes from its angle and radius, and the page doesn't show it
+        self.length = _spin("SWSMHemLength", obj.width.Value if obj and obj.HemType != "Teardrop" else 10.0, 0.01, 10000.0)
         self.length.setToolTip("Length")
         self.gap = _spin("SWSMHemGap", obj.opening.Value if obj and not getattr(obj, "SWClosedHem", False) else 1.0, 0.0, 1000.0)
         self.gap.setToolTip("Gap distance")
-        self.angle = _spin("SWSMHemAngle", obj.RollAngle.Value if obj else 225.0, 1.0, 359.0, suffix=" deg")
+        self.angle = _spin("SWSMHemAngle", angle_of(obj) if obj else 225.0, 1.0, 359.0, suffix=" deg")
         self.angle.setToolTip("Angle")
         radius = obj.radius.Value if obj else (root.Radius.Value if root is not None and hasattr(root, "Radius") else 1.0)
         self.radius = _spin("SWSMHemRadius", radius, 0.0, 10000.0)
@@ -364,17 +491,18 @@ class Panel(EdgePicks):
                 k = None
         self.custom_k.setChecked(k is not None and k >= 0 and abs(k - self.root_k) > 1e-9)
         self.kfactor = _spin("SWSMKFactor", k if k is not None and k >= 0 else self.root_k, 0.0, 1.0,
-                             suffix="", decimals=4, step=0.05)
+                             suffix="", step=0.05)
         f.addRow(self.custom_k)
         f.addRow(self.allowance)
         f.addRow("K", self.kfactor)
         self.custom = smallowance.CustomAllowance(self.allowance, self.kfactor, f, obj, self._changed)
-        self.custom_k.setChecked(self.custom_k.isChecked() or self.custom.kind() != "K-Factor")
+        self.custom_k.setChecked(self.custom.was_on(self.custom_k.isChecked()))
 
         relief = _box("Custom Relief Type")
         f = relief.layout()
         self.custom_relief = QtWidgets.QCheckBox("Custom Relief Type")
         self.custom_relief.setObjectName("SWSMCustomRelief")
+        smrelief.show_custom(self, obj, root)
         self.relief = QtWidgets.QComboBox()
         self.relief.setObjectName("SWSMRelief")
         self.relief.addItems(RELIEFS)
@@ -384,12 +512,18 @@ class Panel(EdgePicks):
         self.ratio_on = QtWidgets.QCheckBox("Use relief ratio")
         self.ratio_on.setObjectName("SWSMReliefRatioOn")
         self.ratio_on.setChecked(bool(obj.UseReliefFactor) if obj else True)
-        self.ratio = _spin("SWSMReliefRatio", obj.ReliefFactor if obj else 0.5, 0.05, 2.0, suffix="", decimals=2, step=0.05)
+        self.ratio = _spin("SWSMReliefRatio", obj.ReliefFactor if obj else 0.5, 0.05, 2.0, suffix="", step=0.05)
         f.addRow(self.custom_relief)
         f.addRow(self.relief)
         self.tear = smtear.TearRows(self.relief, f, obj, self._changed)
         f.addRow(self.ratio_on)
         f.addRow("Ratio", self.ratio)
+        self.relief_w = _spin("SWSMReliefWidth", obj.reliefw.Value if obj else 1.0, 0.0, 1000.0)
+        self.relief_w.setToolTip("Relief width")
+        self.relief_d = _spin("SWSMReliefDepth", obj.reliefd.Value if obj else 1.0, 0.0, 1000.0)
+        self.relief_d.setToolTip("Relief depth")
+        f.addRow("Width", self.relief_w)
+        f.addRow("Depth", self.relief_d)
 
         self.error = error_label()
         edges.layout().addRow(self.error)
@@ -400,7 +534,8 @@ class Panel(EdgePicks):
             for sub in obj.baseObject[1]:
                 self.edges.addItem(sub)
         smlive.live(self)          # before _changed: using a box turns its option on first
-        for w in (self.length, self.gap, self.angle, self.radius, self.miter, self.kfactor, self.ratio):
+        for w in (self.length, self.gap, self.angle, self.radius, self.miter, self.kfactor, self.ratio,
+                  self.relief_w, self.relief_d):
             w.valueChanged.connect(self._changed)
         for w in (self.invert, self.custom_k, self.custom_relief, self.ratio_on):
             w.toggled.connect(self._changed)
@@ -409,6 +544,10 @@ class Panel(EdgePicks):
         self.relief.currentIndexChanged.connect(self._changed)
         self._show()
         self.busy = False
+        self.opened_as = smedgegeom.settings(obj)
+        if obj is not None and obj.HemType in ("Teardrop", "Rolled") and not getattr(obj, BY_ANGLE, False):
+            # an older hem that did not follow its angle: the angle it has, shown and stored, is no change
+            self.opened_as.update(RollAngle=round(self.angle.value(), 6), opened=obj.HemType == "Rolled")
         if obj is None:
             self._report()      # the hint: which edge to pick
         Gui.Selection.clearSelection()
@@ -433,7 +572,8 @@ class Panel(EdgePicks):
         if obj is None:
             return
         text, kind, _uses = self._type()
-        obj.width = self.length.value()
+        if kind != "Teardrop":          # (the angle gives its length, see BY_ANGLE)
+            obj.width = self.length.value()
         set_kind(obj, kind, self.gap.value())
         obj.RollAngle = self.angle.value()
         obj.radius = self.radius.value()
@@ -442,17 +582,18 @@ class Panel(EdgePicks):
         obj.BendType = CLOSED_OUTSIDE if kind == "Flat" and position == "Thickness Outside" else position
         obj.minGap = self.miter.value()
         try:
-            obj.kfactor = smallowance.k_for(self, obj, 180.0) if self.custom_k.isChecked() else self.root_k
-            self.custom.save(obj)
+            radius, angle = bend_of(obj)
+            obj.kfactor = smallowance.k_for(self, obj, angle, radius) if self.custom_k.isChecked() else self.root_k
+            self.custom.save(obj, self.custom_k.isChecked())
         except Exception as _fw_err:
             _fw_log("smhem.py:322", _fw_err)
-        if self.custom_relief.isChecked():
-            obj.reliefType = RELIEF_TYPES.get(self.relief.currentText()) or "Rectangle"
-            obj.UseReliefFactor = self.ratio_on.isChecked()
-            obj.ReliefFactor = self.ratio.value()
-            self.tear.apply(obj, float(obj.radius), smedgegeom.thickness(obj))
-        obj.Document.recompute()
-        clear_ends(obj)
+        smrelief.apply(self, obj, _root(self.base), smedgegeom.thickness(obj))
+        changed = smedgegeom.page_changed(self, obj)
+        if changed:
+            smedgegeom.mark_clears(obj)
+        smbuild.rebuild(self, obj)
+        if changed:
+            clear_ends(obj)
         self._report()
         smallowance.report(self)
 
@@ -533,35 +674,45 @@ def width_sketch(obj, create=False):
     return sk
 
 
-def limit_width(obj, shape):
-    """The hem cut down to the Edit Hem Width line: the base part plus the hem's material between the
-    line's two ends (planes square to the edge)."""
+def _stretch(obj):
+    """(where the Edit Hem Width line starts on the edge, how far before the edge's end it stops), or None when the hem
+    has the whole edge."""
     sk = getattr(obj, "SWHemWidth", None)
     framed = _edge_frame(obj) if sk is not None else None
     if framed is None:
-        return shape
+        return None
     pl, length = framed
-    lines = [e for e in sk.Shape.Edges]
-    if not lines:
-        return shape
     inv = pl.inverse()
-    xs = [inv.multVec(v.Point).x for e in lines for v in e.Vertexes]
-    x0, x1 = max(min(xs), -1e6), min(max(xs), 1e6)
+    xs = [inv.multVec(v.Point).x for e in sk.Shape.Edges for v in e.Vertexes]
+    if not xs:
+        return None
+    x0, x1 = max(min(xs), 0.0), min(max(xs), length)
     if x1 - x0 < 1e-6 or (x0 <= 1e-6 and x1 >= length - 1e-6):
-        return shape
-    base = obj.baseObject[0].Shape
-    big = 10 * (shape.BoundBox.DiagonalLength + 1)
-    slab = Part.makeBox(x1 - x0, 2 * big, 2 * big, App.Vector(x0, -big, -big))
-    slab.Placement = pl.multiply(slab.Placement)
-    extra = shape.cut(base)
-    kept = extra.common(slab)
-    out = base.fuse(kept) if kept.Solids else base
+        return None
+    return x0, length - x1
+
+
+def build_width(obj, build):
+    """Builds the hem on the stretch of the edge its Edit Hem Width line covers, with the bend relief beside it. Cut
+    down from the whole hem, it stood on the uncut sheet and the part did not unfold."""
+    ends = _stretch(obj)
+    if ends is None:
+        return build()
+    kept = obj.gap1.Value, obj.gap2.Value
+    clear = [float(c) for c in getattr(obj, END_CLEAR, []) or []] + [0.0, 0.0, 0.0]
+    clear = clear[1::-1] if clear[2] else clear[:2]
+    pl, length = _edge_frame(obj)
+    inv = pl.inverse()
+    want = [max(e, c) for e, c in zip(ends, clear)]
     try:
-        out = out.removeSplitter()
-    except Exception as _fw_err:
-        _fw_log("smhem.py:435", _fw_err)
-    solids = out.Solids
-    return solids[0] if len(solids) == 1 else out
+        for g1, g2 in (want, want[::-1]):           # the engine's own start can be the edge's other end
+            obj.gap1, obj.gap2 = g1, g2
+            build()
+            xs = [inv.multVec(v.Point).x for v in obj.Shape.cut(obj.baseObject[0].Shape).Vertexes]
+            if xs and abs(min(xs) - want[0]) < 1e-4 and abs(max(xs) - (length - want[1])) < 1e-4:
+                break
+    finally:
+        obj.gap1, obj.gap2 = kept
 
 
 def start():
@@ -599,12 +750,29 @@ def _patch_execute():
     _patched["execute"] = cls.execute
 
     def execute(self, fp, original=_patched["execute"]):
-        original(self, fp)
-        if getattr(fp, "SWHemWidth", None) is not None:
-            try:
-                fp.Shape = limit_width(fp, fp.Shape)
-            except Exception as e:
-                App.Console.PrintWarning("FreeCAD: Edit Hem Width: %s\n" % e)
+        with smedgegeom.sheet_sides(fp):
+            build(self, fp, original)
+
+    def build(self, fp, original):
+        if fp.HemType == "Teardrop" and getattr(fp, BY_ANGLE, False):
+            long = teardrop_length(smedgegeom.thickness(fp) or 1.0, fp.radius.Value, fp.RollAngle.Value)
+            if abs(fp.width.Value - long) > 1e-9:
+                fp.width = long
+        if fp.HemType == "Rolled" and fp.opened:
+            most = _engine().generateRolledHem(smedgegeom.thickness(fp) or 1.0, fp.radius.Value)[1]
+            if fp.RollAngle.Value > most + 1e-9:
+                raise ValueError("The angle of this rolled hem can be at most %.1f degrees: its end is on the sheet then."
+                                 % (math.floor(most * 10) / 10))
+        ends = _follow_beside(fp)
+        build_width(fp, lambda: original(self, fp))
+        if ends and not _short_of(fp, ends):        # the engine's Left/Right the other way round on this edge
+            now = [float(c) for c in getattr(fp, END_CLEAR)]
+            turned = [now[1], now[0], 1.0, 1.0]
+            _set_clear(fp, now, turned)
+            build_width(fp, lambda: original(self, fp))
+            if not _short_of(fp, ends):
+                _set_clear(fp, turned, now)
+                build_width(fp, lambda: original(self, fp))
     cls.execute = execute
 
 

@@ -16,7 +16,7 @@ On:
 - a placed slot callout follows the slot as a hole's does (refresh_hole_callouts), unless typed over.
 A round hole's callout is made exactly as before.
 
-Off by default until the PC check passes: Preferences parameter "SlotHoleCallout" (Mod/FreeWorks/Drawings) =
+On by default. Switch: Preferences parameter "SlotHoleCallout" (Mod/FreeWorks/Drawings) =
 True, read live (off: as before). install() (drawannot calls it when it loads) wraps drawannot.callout_text and
 HoleCalloutPanel.sheet_click.
 """
@@ -43,7 +43,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 

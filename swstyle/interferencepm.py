@@ -137,18 +137,24 @@ def _meet(sa, sb, coincidence):
     except Exception:
         return None
     try:
-        common = sa.common(sb)
-        vol = common.Volume if not common.isNull() else 0.0
+        from . import commonvolume
+        common = commonvolume.common(sa, sb)
+        vol = common.Volume if common is not None else 0.0
+    except commonvolume.NotFound as about:
+        import Part
+        return about.volume, Part.Shape(), False
     except Exception as _fw_err:
         _fw_log("interferencepm.py:common", _fw_err)
         return None
     if vol > TINY:
-        return vol, common, False
+        from . import exactmass
+        return exactmass.volume(common), common, False
     if not coincidence:
         return None
     try:
         if sa.distToShape(sb)[0] < TOUCH:
-            return 0.0, common, True
+            import Part
+            return 0.0, common or Part.Shape(), True
     except Exception as _fw_err:
         _fw_log("interferencepm.py:touch", _fw_err)
     return None
@@ -207,7 +213,7 @@ def result_text(k, f, unit="mm", ignored_keys=()):
     if f["coincident"]:
         text = "Interference%d - Coincident" % (k + 1)
     else:
-        text = "Interference%d - %.2f%s^3" % (k + 1, f["volume"], unit)
+        text = "Interference%d - %s%.2f%s^3" % (k + 1, "about " if f["common"].isNull() else "", f["volume"], unit)
     return text + (" (Ignored)" if f["key"] in ignored_keys else "")
 
 
@@ -340,7 +346,7 @@ def _panel_class():
                                     "FW_InterferenceExcludedMenu")
             base.results_menu(self, self.results, "FW_InterferenceResultsMenu",
                               lambda k: [self.found[k]["common"]] if k is not None else [])
-            for s in Gui.Selection.getSelectionEx(asm.Document.Name):
+            for s in Gui.Selection.getSelectionEx(asm.Document.Name, 0):
                 for sub in (s.SubElementNames or ("",)):
                     c = self._component_of(s.ObjectName, sub)
                     if c is not None:

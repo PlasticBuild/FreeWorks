@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 """Recover the operands and operation of a measured SOLIDWORKS Combine feature."""
 
+import re
 from math import isclose, isfinite
 from pathlib import PureWindowsPath
 from struct import pack, unpack_from
 
 from .archive import read_scalars
+from .normalize import row_position
 
 
 _INPUTS = (26, 32, 33, 40)
@@ -99,25 +101,12 @@ def corner_fillet(history, names):
     return boundary, drivers[0]
 
 
-_GENERAL_TAIL = (bytes(4) + b"\xff" * 4 + bytes(4) + b"\xc7\xcf\xff\xff" * 3 + bytes(20) + b"\xff" * 4)
+_GENERAL_TAIL = re.compile(rb"\0{4}\xff{4}\0{4}(?:\xc7\xcf\xff\xff){3}\0{4}(.{4})\0{12}\xff{4}", re.S)
+_FORMATS = (0, *range(8000, 21000, 1000))
 
 
-def general_record(history, start, end):
-    """(operation, main body id, listed body ids) of a Combine record of any shape, or None.
-
-    The record ends: u32 count, the listed body ids, 4 bytes, 16 zero bytes, the main body id,
-    u32 0, u32 -1, u32 0, three ``c7 cf ff ff`` words, 20 zero bytes, u32 -1, the result, u32 0 and
-    the operation (0 add, 1 subtract, 2 common). The two-pad layout ``operation_record`` reads is one
-    case of it.
-    """
-    hits = []
-    at = history.find(_GENERAL_TAIL, start, end)
-    while at >= 0:
-        hits.append(at)
-        at = history.find(_GENERAL_TAIL, at + 1, end)
-    if len(hits) != 1:
-        return None
-    at = hits[0]
+def _selection(history, start, at):
+    """What general_record gives, for the record whose tail stands at ``at``, or None."""
     if at - 24 < start or at + 60 > len(history) or history[at - 20:at - 4] != bytes(16):
         return None
     main, = unpack_from("<I", history, at - 4)
@@ -136,6 +125,21 @@ def general_record(history, start, end):
     return None
 
 
+def general_record(history, start, end):
+    """(operation, main body id, listed body ids) of a Combine record of any shape, or None.
+
+    The record ends: u32 count, the listed body ids, 4 bytes, 16 zero bytes, the main body id,
+    u32 0, u32 -1, u32 0, three ``c7 cf ff ff`` words, u32 0, a file format number or 0, 12 zero bytes,
+    u32 -1, the result, u32 0 and the operation (0 add, 1 subtract, 2 common). The two-pad layout
+    ``operation_record`` reads is one case of it. In front of it a body list with the same tail but
+    no operation can stand.
+    """
+    found = [_selection(history, start, hit.start()) for hit in _GENERAL_TAIL.finditer(history, start, end)
+             if unpack_from("<I", hit[1])[0] in _FORMATS]
+    found = [selection for selection in found if selection]
+    return found[0] if len(found) == 1 else None
+
+
 def _general(tree, raw, history, names, combined):
     """Add a Combine of any shape as a "combine_bodies" row in its tree position."""
     owners = [item for item in names if item.object_id == combined["source_id"] and item.value == combined["name"]]
@@ -152,13 +156,8 @@ def _general(tree, raw, history, names, combined):
     record = {"name": combined["name"], "type": "Combine", "kind": "combine_bodies",
               "operation": operation.lower(), "parents": [], "suppressed": bool(combined["suppressed"]),
               "native_body_ids": {"main": main, "listed": listed}}
-    order = {row["name"]: row["source_id"] for row in raw}
     features = tree["features"]
-    position = len(features)
-    for index, item in enumerate(features):
-        if order.get(item.get("name"), -1) > combined["source_id"]:
-            position = index
-            break
+    position = row_position(features, raw, names, combined)
     # A boss after the first solid that starts a new body (Merge result off) is only named when it
     # is the one way to get the bodies Combine lists: as many bosses as extra bodies, and no
     # pattern, mirror, split or body operation in between.
@@ -181,9 +180,9 @@ def annotate(tree, raw, history, names, version):
     records = [row for row in raw if row["kind"] == "Combine"]
     if not records:
         return True
-    if version != 17000 or history is None:
+    if version not in (16000, 17000) or history is None:
         return False
-    if len(records) != 1 or records[0]["source_id"] != 41:
+    if version == 16000 or len(records) != 1 or records[0]["source_id"] != 41:
         return all(_general(tree, raw, history, names, row) for row in records)
     combined, = records
     if combined["source_id"] != 41 or combined["suppressed"]:

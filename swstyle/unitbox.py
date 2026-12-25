@@ -86,7 +86,10 @@ def watch_input(edit, callback):
 
     def selection():
         nonlocal selected
-        selected = edit.hasSelectedText() and edit.selectedText() == edit.text()
+        try:
+            selected = edit.hasSelectedText() and edit.selectedText() == edit.text()
+        except RuntimeError:        # the page closed: Qt drops the selection while it deletes the box
+            selected = False
 
     def edited(text):
         nonlocal selected

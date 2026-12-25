@@ -399,20 +399,41 @@ def _solids_of(o):
 def _bodies(doc):
     """The part's bodies: each PartDesign Body, and (extapps117) every other top-level solid, so an imported STEP or a Part
     workbench solid has a mass too. A feature a later one is built on and a weld bead are left out (visibility does not
-    matter: a property is the file's own, shown or not)."""
-    out = []
+    matter: a property is the file's own, shown or not). What is in a Part container counts itself, not the container
+    beside it."""
+    from . import emptybody, evaluate
+    from .massprops import _in_place
+    from . import asmcore, wesuppress
+    if asmcore.assembly_of(doc) is not None:
+        return _parts(doc)
+    out, kept = [], wesuppress.bodies(doc)
     for o in doc.Objects:
-        if not _solids_of(o):
+        if o.TypeId == "App::Part" or o.Name in kept or not _solids_of(o):
             continue
         try:
-            if any(_solids_of(p) for p in o.InList if p.TypeId != "App::Part" and p.Document is o.Document):   # an assembly's link to it does not consume it
+            inside = evaluate.part_containers(o)
+            if evaluate.in_an_assembly(inside):
+                continue
+            if emptybody.in_one(o) or evaluate.made_of(o):
                 continue
         except Exception:
             continue
         if getattr(o, "FwWeldBead", "") or type(getattr(o, "Proxy", None)).__name__ == "WeldBead":
             continue
-        out.append(o)
+        out.append(_in_place(o, inside))
     return out
+
+
+def _parts(doc):
+    """An assembly's: what Mass Properties weighs with nothing picked and Include hidden bodies/components on."""
+    from . import asmcore, asmevaluate, asminsert, massprops
+    was, massprops.INCLUDE_HIDDEN = massprops.INCLUDE_HIDDEN, True
+    try:
+        return [p for p in asmevaluate.weighed([c for c in asmcore.components(asmcore.assembly_of(doc))
+                                                if not asminsert.is_envelope(c) and not asmevaluate._suppressed(c)])
+                if massprops._solids_of(p)]
+    finally:
+        massprops.INCLUDE_HIDDEN = was
 
 
 def _link_name(text):
@@ -446,7 +467,7 @@ def remember_mass(doc, config=None):
         from . import fileprops
         config = config or fileprops.active_configuration(doc)
         values = {what: _linked(doc, what, None, 0) for what in MASS_LINKS}
-        values["_volume_mm3"] = sum(b.Shape.Volume for b in _bodies(doc))     # fh238: the volume whatever the units
+        values["_volume_mm3"] = _size(_bodies(doc))[0]     # fh238: the volume whatever the units
         meta = dict(doc.Meta or {})
         text = json.dumps(values)
         if meta.get(CFG_MASS + config) != text:
@@ -605,6 +626,13 @@ def _dimension(doc, text, config=None):
     return "%.6g" % (v.Value if hasattr(v, "Value") else v)
 
 
+def _size(bodies):
+    """(mm^3, mm^2), as Mass Properties reports them."""
+    from . import exactmass
+    sizes = [exactmass.total(b.Shape) for b in bodies]
+    return sum(volume for volume, _ in sizes), sum(area for _, area in sizes)
+
+
 def _measured(doc, bodies, density):
     """Mass Properties' result: each body's own material, and Override Mass Properties."""
     from . import massprops
@@ -620,7 +648,7 @@ def _mass(doc, bodies, density):
             return r["mass"]
     except Exception as _fw_err:
         _fw_log("customprops.py:398", _fw_err)
-    return sum(b.Shape.Volume for b in bodies) * density * 1000.0
+    return _size(bodies)[0] * density * 1000.0
 
 
 def _box_value(doc, what):
@@ -645,7 +673,7 @@ def _linked(doc, what, config, depth):
         return kept                       # another configuration's mass properties, as last shown
     bodies = _bodies(doc)
     if what in MASS_LINKS:
-        vol = sum(b.Shape.Volume for b in bodies)            # mm^3
+        vol, area = _size(bodies)            # mm^3, mm^2
         from . import material as mat
         density = mat.density(doc) * 1.0e-9                  # kg/m^3 -> kg/mm^3
         # fh238: in the part's own Mass/Section Properties units, whichever document is active
@@ -656,7 +684,7 @@ def _linked(doc, what, config, depth):
         if what == "Density":
             return _density_text(density * 1.0e9, doc)
         if what == "Surface Area":
-            return _area_text(sum(b.Shape.Area for b in bodies), doc)
+            return _area_text(area, doc)
         if what == "Center of Mass":
             if not bodies or vol <= 0:
                 return "0, 0, 0"
@@ -666,7 +694,8 @@ def _linked(doc, what, config, depth):
                     return _point_text(r["center"], doc)
             except Exception as _fw_err:
                 _fw_log("customprops.py:424", _fw_err)
-            c = sum((b.Shape.CenterOfMass * b.Shape.Volume for b in bodies), App.Vector()) * (1.0 / vol)
+            c = sum((b.Shape.CenterOfMass * b.Shape.Volume for b in bodies), App.Vector()) * \
+                (1.0 / sum(b.Shape.Volume for b in bodies))
             return _point_text((c.x, c.y, c.z), doc)
         return mat.current(doc)[1] or "Material <not specified>"
     if what == "File Name":

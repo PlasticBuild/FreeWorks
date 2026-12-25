@@ -507,27 +507,16 @@ class _ZebraRedraw:
 # ------------------------------------------------------------------ Body Compare
 def compare_bodies(a, b, tol=1e-6):
     """Volumes of common / only-in-A / only-in-B and how many faces match exactly."""
-    sa, sb = a.Shape, b.Shape
+    from . import evaluate, exactmass
+    sa, sb = evaluate.in_place(a).Shape, evaluate.in_place(b).Shape
     common = sa.common(sb)
     only_a = sa.cut(sb)
     only_b = sb.cut(sa)
 
-    def key(face):
-        c = face.CenterOfMass
-        return (round(face.Area, 4), round(c.x, 4), round(c.y, 4), round(c.z, 4))
-    kb = {}
-    for f in sb.Faces:
-        kb.setdefault(key(f), 0)
-        kb[key(f)] += 1
-    same = 0
-    for f in sa.Faces:
-        k = key(f)
-        if kb.get(k):
-            kb[k] -= 1
-            same += 1
+    same = evaluate.same_faces(sa, sb).count(True)
     return {"common": common, "only_a": only_a, "only_b": only_b,
             "faces_same": same, "faces_a": len(sa.Faces), "faces_b": len(sb.Faces),
-            "volume_a": sa.Volume, "volume_b": sb.Volume}
+            "volume_a": exactmass.volume(sa), "volume_b": exactmass.volume(sb)}
 
 
 def all_bodies():
@@ -579,12 +568,13 @@ class BodyCompareWindow(ReportWindow):
             self.summary.setText("Pick two different bodies.")
             return
         r = self.result = compare_bodies(a, b)
+        from . import exactmass
         from .evaluate import len_text
         rows = [(("Reference volume", len_text(r["volume_a"], 3, 2)), []),
                 (("Comparison volume", len_text(r["volume_b"], 3, 2)), []),
-                (("Common volume", len_text(r["common"].Volume, 3, 2)), []),
-                (("Only in reference (blue)", len_text(r["only_a"].Volume, 3, 2)), []),
-                (("Only in comparison (red)", len_text(r["only_b"].Volume, 3, 2)), []),
+                (("Common volume", len_text(exactmass.volume(r["common"]), 3, 2)), []),
+                (("Only in reference (blue)", len_text(exactmass.volume(r["only_a"]), 3, 2)), []),
+                (("Only in comparison (red)", len_text(exactmass.volume(r["only_b"]), 3, 2)), []),
                 (("Identical faces", "%d of %d / %d" % (r["faces_same"], r["faces_a"], r["faces_b"])), [])]
         self.set_rows(rows)
         same = r["only_a"].Volume < 1e-6 and r["only_b"].Volume < 1e-6
@@ -668,11 +658,14 @@ SENSOR_KINDS = ["Volume", "Mass", "Surface Area", "Center of Mass X", "Center of
 
 def sensor_value(kind, bodies, density=7.85e-6):
     """Value of a mass property over the bodies (mm, mm^2, mm^3, kg with density in kg/mm^3)."""
+    from . import exactmass
     solids = []
     for b in bodies:
         solids += _solids_of(b)
     if not solids:
         return 0.0
+    if not kind.startswith("Bounding Box"):
+        solids = [exactmass.of(s) for s in solids]
     vol = sum(s.Volume for s in solids)
     if kind == "Volume":
         return vol

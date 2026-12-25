@@ -39,6 +39,7 @@ import FreeCAD as App
 
 TITLE = "Design Table for: %s"
 HIDDEN = "FreeWorks:DesignTableDeleted"
+UNLISTED = "SWTableUnlisted"            # parameters taken out of the design table: column aliases, or the header itself
 ORDER = "FreeWorks:CfgTreeOrder"
 ORDERS = ("History", "Numeric", "Literal", "Manual")
 PRP = "FreeWorks:CfgPrp:"
@@ -230,9 +231,85 @@ def header_row(rows):
     return 0
 
 
-def apply_table(doc, rows):
+def apply_table(doc, rows, drop=None):
     """A design table's rows into the part: a configuration per row, each header a parameter.
-    Returns {"configurations": [...], "parameters": [...], "skipped": [...]}."""
+    Returns {"configurations": [...], "parameters": [...], "skipped": [...]}.
+    drop: {"delete": names, "keep": names, "columns": headers} taken out of the table (see taken_out)."""
+    with _cm().one_step(doc, "Design Table"):       # one Undo takes the whole table back
+        out = _apply_rows(doc, rows)
+        if drop:
+            _take_out(doc, drop, out)
+        return out
+
+
+def _same_header(doc, header):
+    return parse_header(doc, header) or str(header).strip().upper()
+
+
+def taken_out(doc, rows):
+    """(configurations, headers) the design table lists now and rows no longer has."""
+    now = table_rows(doc)
+    if not now:
+        return [], []
+    have = {str(r[0]).strip() for r in rows if r}
+    heads = [_same_header(doc, c) for c in rows[header_row(rows)][1:] if str(c).strip()] if rows else []
+    return ([r[0] for r in now[2:] if str(r[0]).strip() not in have],
+            [h for h in now[1][1:] if _same_header(doc, h) not in heads])
+
+
+def unlisted(t):
+    return list(getattr(t.sheet, UNLISTED, None) or [])
+
+
+def _set_unlisted(t, keys):
+    if keys != unlisted(t):
+        if UNLISTED not in t.sheet.PropertiesList:
+            t.sheet.addProperty("App::PropertyStringList", UNLISTED, "Design Table", "", 0, False, True)
+        setattr(t.sheet, UNLISTED, keys)
+
+
+def _column_headers(doc, t):
+    """[(column, alias, header)] of the part's configured parameters."""
+    out = []
+    for c in t.columns():
+        try:
+            alias = t.sheet.getAlias("%s%d" % (c, t.first - 1))
+        except Exception:
+            alias = None
+        h = header_of(doc, t.sheet, alias) if alias else None
+        if h:
+            out.append((c, alias, h))
+    return out
+
+
+def _take_out(doc, drop, out):
+    """SolidWorks: a configuration taken out of the table is deleted or stays in the part without a row; a
+    parameter taken out keeps each configuration's value, the table just doesn't list it."""
+    cm = _cm()
+    t = cm.table(doc)
+    gone = [_same_header(doc, h) for h in drop.get("columns", ())]
+    if gone:
+        columns = _column_headers(doc, t)
+        keys = [a for _c, a, h in columns if _same_header(doc, h) in gone]
+        shown = [_same_header(doc, h) for _c, _a, h in columns]
+        keys += [str(h).strip().upper() for h in drop["columns"] if _same_header(doc, h) not in shown]
+        _set_unlisted(t, unlisted(t) + [k for k in keys if k not in unlisted(t)])
+    for name in drop.get("keep", ()):
+        if name in t.names():
+            cm.set_outside_table(doc, name, True)
+    dead = [n for n in drop.get("delete", ()) if n in t.names()]
+    if dead and t.active() in dead:         # the one shown goes too: the table's first one shows
+        left = [n for n in out["configurations"] if n not in dead]
+        if left:
+            cm.show(t, left[0])
+    for name in dead:
+        cm._delete_one(cm.table(doc), name)
+
+
+_TEXTS = {"partnumber": "part_number", "description": "description"}
+
+
+def _apply_rows(doc, rows):
     cm, cf = _cm(), _cfg()
     t = cf.table(doc)
     if table_deleted(doc):
@@ -248,46 +325,49 @@ def apply_table(doc, rows):
             App.Console.PrintWarning("FreeCAD design table: %s is driven by an equation; the equation is kept and "
                                      "the table's values for it are not used\n" % heads[i])
             parsed[i] = None
+        elif p and p[0] == "value":
+            parsed[i] = (p[0], p[1], cf.usable(p[1], p[2]))
     active = t.active()
+    if unlisted(t):                     # a parameter typed in again: the table lists it again
+        back = [_same_header(doc, c) for c in out["parameters"]]
+        columns = {a: hd for _c, a, hd in _column_headers(doc, t)}
+        _set_unlisted(t, [k for k in unlisted(t) if _same_header(doc, columns.get(k, k)) not in back])
     data = [r for r in rows[h + 1:] if r and str(r[0]).strip()]
     pcol = [i for i, p in enumerate(parsed) if p and p[0] == "parent"]
-    doc.openTransaction("Design Table")
-    try:
-        for row in data:
-            name = str(row[0]).strip()
-            made = name not in t.names()
-            # SolidWorks' $PARENT: the row is a derived configuration of the one named (listed above it)
-            parent = str(row[pcol[0]]).strip() if pcol and pcol[0] < len(row) else ""
-            if parent not in t.names() or parent == name or name in [parent] + cm.parents_up(doc, parent):
-                parent = ""
-            if made:
-                if parent and t.active() != parent:
-                    cm.show(t, parent)          # it starts with its parent's values
-                    t = cm.table(doc)
-                cm.add(t, name, from_table=True)
-                t = cm.table(doc)
-            elif name in cm.outside_table(doc):
-                cm.set_outside_table(doc, name, False)      # typed into the table: the table has it now
-            if parent and cm.parent_of(doc, name) != parent:
-                meta = dict(doc.Meta)
-                meta[cm.PARENT + name] = parent
-                doc.Meta = meta
-            out["configurations"].append(name)
-            for i, p in enumerate(parsed):
-                if not p:
+    for row in data:
+        name = str(row[0]).strip()
+        made = name not in t.names()
+        # SolidWorks' $PARENT: the row is a derived configuration of the one named (listed above it)
+        parent = str(row[pcol[0]]).strip() if pcol and pcol[0] < len(row) else ""
+        if parent not in t.names() or parent == name or name in [parent] + cm.parents_up(doc, parent):
+            parent = ""
+        if made:
+            # it starts with its parent's values, else with those shown when the table came in: a size left
+            # blank took the one of the row above
+            cm.add(t, name, from_table=True, like=parent or active)
+            t = cm.table(doc)
+        elif name in cm.outside_table(doc):
+            cm.set_outside_table(doc, name, False)      # typed into the table: the table has it now
+        if parent and cm.parent_of(doc, name) != parent:
+            meta = dict(doc.Meta)
+            meta[cm.PARENT + name] = parent
+            doc.Meta = meta
+        out["configurations"].append(name)
+        for i, p in enumerate(parsed):
+            if not p:
+                continue
+            cell = row[i] if i < len(row) else ""
+            if str(cell).strip() == "":
+                # SolidWorks: a blank state cell is the default, resolved and shown (in a
+                # configuration the table makes; an existing one keeps what it has)
+                if made and p[0] == "asm" and p[2] in ("suppress", "msup", "hide"):
+                    cell = "Y" if p[2] == "hide" else "U"
+                elif made and p[0] in ("partnumber", "description") and cf.properties(doc, name)[_TEXTS[p[0]]]:
+                    pass                # nor does it have the text of the one it was made from
+                else:
                     continue
-                cell = row[i] if i < len(row) else ""
-                if str(cell).strip() == "":
-                    # SolidWorks: a blank state cell is the default, resolved and shown (in a
-                    # configuration the table makes; an existing one keeps what it has)
-                    if made and p[0] == "asm" and p[2] in ("suppress", "msup", "hide"):
-                        cell = "Y" if p[2] == "hide" else "U"
-                    else:
-                        continue
-                _apply(doc, t, name, p, cell)
-                t = cm.table(doc)
-    finally:
-        doc.commitTransaction()
+            _apply(doc, t, name, p, cell)
+            t = cm.table(doc)
     t = cm.table(doc)
     cm.show(t, active if active in t.names() else (out["configurations"] or [active])[0])
     return out
@@ -299,9 +379,9 @@ def _apply(doc, t, name, parsed, value):
     if kind == "description":
         cf.set_properties(doc, name, description=str(value))
     elif kind == "partnumber":
-        cf.set_properties(doc, name, part_number=str(value), bom="User Specified")
+        cf.set_properties(doc, name, part_number=str(value), bom="User Specified" if str(value) else "Document Name")
     elif kind == "state":
-        alias = cf.SUPPRESS + cf._safe(obj.Name)
+        alias = cf.alias_of(obj, cf.SUPPRESS, t=t)
         cf.ensure_column(t, alias, "1" if cf.is_suppressed(obj) else "0")
         cf.set_cell(t, alias, "1" if _truthy_state(value) else "0", [name])
         obj.setExpression("Suppressed", "%s.%s == 1" % (t.sheet.Name, alias))
@@ -314,12 +394,12 @@ def _apply(doc, t, name, parsed, value):
         from . import asmconfigure as acf
         prefix = dict((k, p) for k, p, _h in _asm_kinds())[prop]
         alias = acf._alias(prefix, obj)
-        cf.ensure_column(t, alias, acf.now_value(obj, prop))
-        cf.set_cell(t, alias, _asm_cell(prop, value), [name])
+        cf.ensure_column(t, alias, acf.text_of(prop, acf.now_value(obj, prop)))
+        cf.set_cell(t, alias, acf.text_of(prop, _asm_cell(prop, value)), [name])
     elif kind == "var":
         from . import configtable, equations
         col = configtable.variable_column(doc, prop)
-        alias = configtable.VAR + cf._safe(prop)
+        alias = col.alias
         cf.ensure_column(t, alias, cf._number(col.current()))
         cf.set_cell(t, alias, cf._number(value), [name])
         if _variable_bound_to(doc, "%s.%s" % (t.sheet.Name, alias)) is None:
@@ -468,7 +548,7 @@ def header_of(doc, sheet, alias):
         return "$PARTNUMBER"
     if alias.startswith(cf.SUPPRESS):
         for o in doc.Objects:
-            if cf._safe(o.Name) == alias[len(cf.SUPPRESS):]:
+            if hasattr(o, "Suppressed") and cf.alias_of(o, cf.SUPPRESS) == alias:
                 return "$STATE@" + o.Label
     asm = _asm_header(doc, alias)
     if asm:
@@ -498,16 +578,9 @@ def table_rows(doc):
     t = cm.table(doc)
     if t is None:
         return []
-    cols, heads = [], []
-    for c in t.columns():
-        try:
-            alias = t.sheet.getAlias("%s%d" % (c, t.first - 1))
-        except Exception:
-            alias = None
-        h = header_of(doc, t.sheet, alias) if alias else None
-        if h:
-            cols.append(c)
-            heads.append(h)
+    left_out = unlisted(t)
+    columns = [(c, h) for c, alias, h in _column_headers(doc, t) if alias not in left_out]
+    cols, heads = [c for c, _h in columns], [h for _c, h in columns]
     gone = set(cm.outside_table(doc))
     names = [n for n in t.names() if n not in gone]     # added while Options > New configurations was off
     from . import asmconfigure as acf
@@ -515,8 +588,8 @@ def table_rows(doc):
              ("$COLOR", lambda n: cm.extras(doc, n)["color"]), ("$COMMENT", lambda n: cm.extras(doc, n)["comment"])]
     if acf.never_expand_on():
         extra.append(("$NEVER_EXPAND_IN_BOM", lambda n: "Yes" if acf.never_expand(doc, n) else ""))
-    extra = [(h, fn) for h, fn in extra if any(fn(n) for n in names)]
-    props = sorted({p for n in names for p in config_properties(doc, n)})
+    extra = [(h, fn) for h, fn in extra if h not in left_out and any(fn(n) for n in names)]
+    props = sorted({p for n in names for p in config_properties(doc, n) if ("$PRP@" + p).upper() not in left_out})
     rows = [[TITLE % doc.Label], [""] + heads + [h for h, _f in extra] + ["$PRP@" + p for p in props]]
     lengths = {}
     for c, h in zip(cols, heads):
@@ -765,6 +838,11 @@ def paste(doc):
     while new in t.names():
         new = "Copy of %s (%d)" % (src, n)
         n += 1
+    with cm.one_step(doc, "Paste Configuration"):
+        return _paste(doc, cm, t, src, new)
+
+
+def _paste(doc, cm, t, src, new):
     srow = t.row_of(src)
     shown = t.active()
     if not cm.add(t, new):

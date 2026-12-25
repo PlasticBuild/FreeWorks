@@ -261,6 +261,11 @@ def stage(src, dst, mate_values=None, limits=None, moves=None, aligns=None, dept
     "add_components" is not in STRUCTURE.
     """
     add_components = dict(add_components or {})
+    if components.CONFIG not in container.read(src).streams and any(
+            (mate_values, limits, moves, aligns, depths, gears, remove_mates, remove_components, add_mates, states,
+             renames, add_components)):
+        raise WriteError("this assembly has no configuration number 0 in its file, and changes to such a file are not "
+                         "written yet. Save it as a FreeCAD file instead")
     if add_components:
         if "add_components" not in STRUCTURE:
             raise WriteError("adding components (%s) is not written to SOLIDWORKS files yet"
@@ -586,7 +591,9 @@ def stage(src, dst, mate_values=None, limits=None, moves=None, aligns=None, dept
     out = container.repack(arch, replacements) if replacements else arch.raw
     tmp = _write_temp(dst, out)
     try:
-        _verify(tmp, mate_values, limits, moves, aligns, depths, gears, removed, added, changed_states)
+        if replacements:        # else the source itself, byte for byte
+            _verify(tmp, mate_values, limits, moves, aligns, depths, gears, removed, added, changed_states,
+                    [n for n in tree["notes"] if n.split(":")[0] not in moves])
         if renames:
             report["renames"] = _rename(tmp, renames)
     except BaseException:
@@ -742,7 +749,8 @@ def _add_mates(ml, bc, specs, mh=None):
 
 
 def _verify(dst, mate_values, limits, moves, aligns=None, depths=None, gears=None, removed=(), added=(),
-            states=None):
+            states=None, known=()):
+    """known: what the reader already said about the source."""
     tree, _ = reader.read_one(dst)
     if states:
         rows = {c["name"]: c for c in tree["components"]}
@@ -807,5 +815,5 @@ def _verify(dst, mate_values, limits, moves, aligns=None, depths=None, gears=Non
             r = rows[name]["transform_si"]
             if not _close((r[0], r[1], r[2], r[4], r[5], r[6], r[8], r[9], r[10]), target["r"], 1e-7):
                 raise WriteError("verify: %s reads back with another rotation" % name)
-    if any("differ" in n for n in tree["notes"]):
+    if any("differ" in n and n not in known for n in tree["notes"]):
         raise WriteError("verify: component tree and configuration placements disagree after the edit")

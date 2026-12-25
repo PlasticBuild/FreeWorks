@@ -7,7 +7,7 @@ import json
 from math import isclose
 from pathlib import Path
 
-from . import native_drawing, native_drawing_sheets as sheets
+from . import fcsheets, native_drawing, native_drawing_sheets as sheets
 from .sldtree import read_tree
 from .sldtree.container import read_streams
 
@@ -100,7 +100,7 @@ def write(doc, source, target, dimensions, same_solid, author_model):
     require(set(doc.RootObjects) <= {*pages, *(linked.body for linked in parts.values())},
             "The drawing has additional document objects")
 
-    stock_template = Path(App.getResourceDir()) / "Mod" / "TechDraw" / "Templates" / "ISO" / "A4_Landscape_blank.svg"
+    stock_template = Path(fcsheets.stock("ISO/A4_Landscape_blank.svg"))
     template_data = stock_template.read_bytes()
     positions = {}
     note_edits = {}

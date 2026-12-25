@@ -8,7 +8,7 @@ from runpy import run_path
 from struct import pack
 
 
-ASSETS = Path(__file__).resolve().with_name('generated-history-records.json')
+ASSETS = Path(__file__).resolve().with_name('generated-history-records-clean.json')
 HISTORY = 'Contents/Config-0-ResolvedFeatures'
 HEADER = 'Contents/Config-0-ModelHeader'
 TITLE = 'FreshFW'

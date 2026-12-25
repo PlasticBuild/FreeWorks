@@ -28,6 +28,8 @@ import math
 
 import FreeCAD as App
 
+from . import symbolbox
+
 HATCH_ROW = "Display sketch hatch behind geometry"
 PICTURE_ROW = "Display sketch pictures in drawings"
 PIC_TAG = "SWSketchPictureOf"
@@ -158,7 +160,7 @@ def _shown_in(view, pic):
     d, x, y = D.view_frame(view)
     if abs(normal.dot(d)) < 0.999:
         return None
-    c = DV.model_centre(view)
+    c = DV.placed_centre(view)
     rel = pl.Base - c
     u, w = rel.dot(x), rel.dot(y)
     px = pl.Rotation.multVec(App.Vector(1, 0, 0))
@@ -186,19 +188,14 @@ def _svg(path, width, height, biggest=1600):
     img.save(buf, "PNG")
     buf.close()
     b64 = base64.b64encode(bytes(data)).decode("ascii")
-    return ('<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="%gmm" '
-            'height="%gmm" viewBox="0 0 %g %g"><image x="0" y="0" width="%g" height="%g" preserveAspectRatio="none" '
-            'xlink:href="data:image/png;base64,%s"/></svg>' % (width, height, width, height, width, height, b64))
+    return symbolbox.whole('<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="%gmm" '
+                           'height="%gmm" viewBox="0 0 %g %g"><image x="0" y="0" width="%g" height="%g" preserveAspectRatio="none" '
+                           'xlink:href="data:image/png;base64,%s"/></svg>' % (width, height, width, height, width, height, b64))
 
 
 def _page_of(view):
-    try:
-        p = view.findParentPage()
-        if p is not None:
-            return p
-    except Exception as _fw_err:
-        _fw_log("drawsketchopts.py:page", _fw_err)
-    return next((p for p in view.InListRecursive if p.isDerivedFrom("TechDraw::DrawPage")), None)
+    from . import drawings as D
+    return D.page_of(view) or next((p for p in view.InListRecursive if p.isDerivedFrom("TechDraw::DrawPage")), None)
 
 
 def refresh_pictures(doc):

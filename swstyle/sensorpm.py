@@ -96,9 +96,19 @@ def dimension_value(obj):
             return 0.0
 
 
+def _watched_bodies(obj):
+    """The sensor's bodies, or every visible one, each in its place; an assembly's components."""
+    from . import asmcore, asmevaluate, evaluate
+    asm = asmcore.assembly_of(obj.Document)
+    if asm is not None:
+        return list(obj.Bodies) or [c for c in asmcore.components(asm) if c.Visibility and not asmevaluate._suppressed(c)]
+    return evaluate.placed(list(obj.Bodies) or [b for b in evaluate.visible_bodies(obj.Document) if b != obj])
+
+
 def interference_value(obj):
-    from .evaluate import _solids_of, visible_bodies
-    bodies = list(obj.Bodies) or [b for b in visible_bodies(obj.Document) if b != obj]
+    from . import commonvolume
+    from .evaluate import _solids_of
+    bodies = _watched_bodies(obj)
     solids = []
     for b in bodies:
         solids += _solids_of(b)
@@ -107,7 +117,7 @@ def interference_value(obj):
         for j in range(i + 1, len(solids)):
             try:
                 if solids[i].BoundBox.intersect(solids[j].BoundBox):
-                    vol += solids[i].common(solids[j]).Volume
+                    vol += commonvolume.volume(solids[i], solids[j])
             except Exception as _fw_err:
                 _fw_log("sensorpm.py:111", _fw_err)
     return vol
@@ -115,8 +125,7 @@ def interference_value(obj):
 
 def mass_value(obj):
     from . import evaluate2
-    from .evaluate import visible_bodies
-    bodies = list(obj.Bodies) or [b for b in visible_bodies(obj.Document) if b != obj]
+    bodies = _watched_bodies(obj)
     density = _density(obj.Document)        # the part's material now (SolidWorks), not the one at creation
     if obj.Property == "Density":
         return density
@@ -202,9 +211,7 @@ def costing_value(obj):
     if (getattr(obj, "CostProperty", "") or COSTING[0]) == "Cost per kg":
         return per
     from . import evaluate2
-    from .evaluate import visible_bodies
-    bodies = list(obj.Bodies) or [b for b in visible_bodies(obj.Document) if b != obj]
-    return evaluate2.sensor_value("Mass", bodies, _density(obj.Document)) * per
+    return evaluate2.sensor_value("Mass", _watched_bodies(obj), _density(obj.Document)) * per
 
 
 def missing(obj):
@@ -390,7 +397,7 @@ class SensorPanel:
         self.rule.currentIndexChanged.connect(lambda i: self._show(False))
         self._show(sensor is None)
         Gui.Selection.clearSelection()
-        Gui.Selection.addObserver(self)
+        Gui.Selection.addObserver(self, 0)      # 0: the pick as the assembly sees it, not as the part's own file does
 
     # --- what shows
     def _show(self, reset_limit):
@@ -505,7 +512,8 @@ class SensorPanel:
             return
         obj = self.doc.getObject(name)
         if obj is not None:
-            from . import safe_later as _sl; _sl.later(0, lambda: self.picked(obj, sub), self, "type")
+            from . import refplane, safe_later as _sl
+            _sl.later(0, lambda: self.picked(*refplane.resolve_placed(obj, sub)), self, "type")
 
     def picked(self, obj, sub):
         if not self._alive():

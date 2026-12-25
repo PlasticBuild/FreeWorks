@@ -45,6 +45,7 @@ STYLE = {
     "RotationGizmoActiveColor": "#f5c800",
 }
 SKETCH_BLUE = (0.30, 0.65, 1.0)
+DIMENSIONS = "SketchDimensionPreview"
 SKETCH_FEATURES = {"PartDesign::Pad", "PartDesign::Pocket", "PartDesign::Revolution", "PartDesign::Groove"}
 
 
@@ -115,8 +116,13 @@ def _linear_layout(sketch, c):
     if c.SecondPos:
         a = sketch.getPoint(c.First, c.FirstPos)
         b = sketch.getPoint(c.Second, c.SecondPos)
-    elif c.Second >= 0:
-        return None  # e.g. a distance to a curve
+    elif c.Second != -2000:     # to a line: an edge of the part and the axes count down from -1
+        import Part
+        g = sketch.Geometry[c.Second] if c.Second >= 0 else sketch.ExternalGeo[-c.Second - 1]
+        if c.Type != "Distance" or not c.FirstPos or not isinstance(g, Part.LineSegment):
+            return None  # e.g. a distance to a curve
+        a, run = sketch.getPoint(c.First, c.FirstPos), g.EndPoint - g.StartPoint
+        b = g.StartPoint + run * ((a - g.StartPoint).dot(run) / run.dot(run))
     elif c.FirstPos:
         a, b = v(), sketch.getPoint(c.First, c.FirstPos)
     elif c.First >= 0:
@@ -191,22 +197,98 @@ def _angle_layout(geometry, c, scale, flat):
     return center + direction(mid) * (radius + scale * gap), heading, runs
 
 
-def _dimensions(sketch, place, root):
-    """Placed dimensions on the sketch plane. Keep existing annotations if enabled."""
+def _text_size(sketch):
+    """The height of a dimension's text in model units: the same on the screen at any zoom, as in SolidWorks
+    ("Always display text at the same size") and as featuredimshow's text. None without a 3D view."""
+    try:
+        view = Gui.getDocument(sketch.Document.Name).ActiveView
+        ratio = view.graphicsView().viewport().devicePixelRatioF()
+        size = (view.getPoint(0, 0) - view.getPoint(100, 0)).Length * ratio * .195
+        return size if 0 < size < float("inf") else None
+    except Exception as exc:
+        _fw_log("previewstyle.text_size", exc)
+        return None
+
+
+def dim_layout(sketch, i, c, scale, flat, memo):
+    """Constraint c (number i) where it was placed, in sketch coordinates: the text's point, its heading in
+    degrees, and the lines and arrowheads. None: not a dimension that can be drawn. "scale": the height of the
+    text; "memo": a dict for one round over a sketch (each .Geometry builds the whole list)."""
     import math
+    from . import dimdisplay
+    if c.Type not in ("Distance", "DistanceX", "DistanceY", "Radius", "Diameter", "Angle"):
+        return None
+    radial = c.Type in ("Radius", "Diameter")
+    if (radial or c.Type == "Angle") and "geometry" not in memo:
+        memo["geometry"] = sketch.Geometry
+    if c.Type == "Angle":
+        return _angle_layout(memo["geometry"], c, scale, flat)
+    if radial:
+        import Part
+        if c.First < 0:
+            return None
+        g = memo["geometry"][c.First]
+        if c.Type == "Diameter" and isinstance(g, Part.Circle):
+            if "flags" not in memo:
+                memo["flags"] = dimdisplay.display_flags(sketch)
+            if ((c.LabelPosition, c.LabelDistance) == (10., 10.)
+                    or dimdisplay.display_key(c, i) + dimdisplay.LINEAR in memo["flags"]):
+                if "styles" not in memo:
+                    memo["styles"] = dimdisplay.diameter_styles(sketch)
+                return dimdisplay.diameter_layout(g, c, flat, memo["styles"], scale)
+        if not isinstance(g, (Part.Circle, Part.ArcOfCircle)):
+            return None
+        # label_for stores the angle and distance from the near rim.
+        ray = App.Vector(math.cos(c.LabelPosition), math.sin(c.LabelPosition), 0)
+        y = g.Center + ray * g.Radius
+        x = g.Center - ray * g.Radius if c.Type == "Diameter" else g.Center
+        mid = y + ray * c.LabelDistance
+    else:
+        layout = _linear_layout(sketch, c)
+        if layout is None:
+            return None
+        a, b, x, y = layout
+    axis = y - x
+    size = min(scale, axis.Length * 0.12)
+    axis.normalize()
+    normal = App.Vector(-axis.y, axis.x, 0)
+    if not radial:
+        mid = (x + y) * 0.5 + axis * c.LabelPosition
+    heading = math.degrees(math.atan2(axis.y, axis.x))
+    if heading > 90 or heading <= -90:
+        heading += 180
+        normal = normal * -1
+    label = mid + normal * (size if flat else size * .25)
+    # Witness lines and two open arrowheads.
+    h, w = axis * size, normal * (size * 0.22)
+    if radial:
+        end = mid + h * 2 if c.LabelDistance > 0 else y
+        runs = [(x, end), (y-h+w, y, y-h-w)]
+        if c.Type == "Diameter":
+            runs.append((x+h+w, x, x+h-w))
+    else:
+        runs = [(a, x, y, b), (x+h+w, x, x+h-w), (y-h+w, y, y-h-w)]
+        if abs(c.LabelPosition) > (y - x).Length * .5:      # the text is outside: the line goes on under it
+            runs.append((y, mid + axis * scale) if c.LabelPosition > 0 else (x, mid - axis * scale))
+    return label, heading, runs
+
+
+def _dimensions(sketch, place, scale):
+    """Placed dimensions on the sketch plane, with text "scale" high. None: nothing to draw, or the
+    annotations of the part are on and show them already."""
     from . import featuredims
     if featuredims.on(sketch.Document):
-        return
+        return None
     local = place.inverse().multiply(sketch.Placement)
-    scale = sketch.Shape.BoundBox.DiagonalLength * 0.018
     group = coin.SoSeparator()
-    group.setName("SketchDimensionPreview")
+    group.setName(DIMENSIONS)
     skip = coin.SoPickStyle()
     skip.style = coin.SoPickStyle.UNPICKABLE
     draw = coin.SoDrawStyle()
     draw.lineWidth = 1
     font = coin.SoFont()
     flat = featuredims.flat_to_screen()
+    font.name = "Arial"     # Coin's own stroke font is thin and has no diameter sign
     font.size = 16 if flat else scale
     # A driving dimension keeps its ink even if the sketch is still blue.
     from .style import scene_dark
@@ -219,86 +301,22 @@ def _dimensions(sketch, place, root):
     for node in (skip, appearance, font):
         group.addChild(node)
     points, counts = [], []
-    geometry = angle_sketch = flags = styles = None
+    angle_sketch = None
     constraints = sketch.Constraints
-    from . import dimdisplay
+    memo = {}
     for i, c in enumerate(constraints):
-        radial = c.Type in ("Radius", "Diameter")
         if (c.Type not in ("Distance", "DistanceX", "DistanceY", "Radius", "Diameter", "Angle") or
                 not c.IsActive or c.InVirtualSpace):
             continue
         try:
-            projected = False
-            if c.Type == "Diameter" and c.First >= 0:
-                import Part
-                if geometry is None:
-                    geometry = sketch.Geometry
-                g = geometry[c.First]
-                if flags is None:
-                    flags = dimdisplay.display_flags(sketch)
-                projected = (isinstance(g, Part.Circle) and
-                             ((c.LabelPosition, c.LabelDistance) == (10., 10.)
-                              or dimdisplay.display_key(c, i) + dimdisplay.LINEAR in flags))
-            if projected:
-                if styles is None:
-                    styles = dimdisplay.diameter_styles(sketch)
-                label, heading, runs = dimdisplay.diameter_layout(g, c, flat, styles)
-            elif c.Type == "Angle":
-                if geometry is None:
-                    geometry = sketch.Geometry
-                layout = _angle_layout(geometry, c, scale, flat)
-                if layout is None:
-                    continue
-                label, heading, runs = layout
-            else:
-                if radial:
-                    import Part
-                    if c.First < 0:
-                        continue
-                    if geometry is None:
-                        geometry = sketch.Geometry
-                    g = geometry[c.First]
-                    if not isinstance(g, (Part.Circle, Part.ArcOfCircle)):
-                        continue
-                    # label_for stores the angle and distance from the near rim.
-                    ray = App.Vector(math.cos(c.LabelPosition), math.sin(c.LabelPosition), 0)
-                    y = g.Center + ray * g.Radius
-                    x = g.Center - ray * g.Radius if c.Type == "Diameter" else g.Center
-                    mid = y + ray * c.LabelDistance
-                else:
-                    layout = _linear_layout(sketch, c)
-                    if layout is None:
-                        continue
-                    a, b, x, y = layout
-                axis = y - x
-                size = min(scale, axis.Length * 0.12)
-                axis.normalize()
-                normal = App.Vector(-axis.y, axis.x, 0)
-                if not radial:
-                    mid = (x + y) * 0.5 + axis * c.LabelPosition
-                heading = math.degrees(math.atan2(axis.y, axis.x))
-                if heading > 90 or heading <= -90:
-                    heading += 180
-                    normal = normal * -1
-                label = mid + normal * (size if flat else size * .25)
-                # Witness lines and two open arrowheads.
-                h, w = axis * size, normal * (size * 0.22)
-                if radial:
-                    end = mid + h * 2 if c.LabelDistance > 0 else y
-                    runs = [(x, end), (y-h+w, y, y-h-w)]
-                    if c.Type == "Diameter":
-                        runs.append((x+h+w, x, x+h-w))
-                else:
-                    runs = [(a, x, y, b), (x+h+w, x, x+h-w), (y-h+w, y, y-h-w)]
+            layout = dim_layout(sketch, i, c, scale, flat, memo)
+            if layout is None:
+                continue
+            label, heading, runs = layout
             pos = coin.SoTranslation()
             pos.translation = tuple(local.multVec(label))
             value = coin.SoSeparator()
             value.addChild(pos)
-            if c.Type in ("Diameter", "Angle"):
-                face = coin.SoFont()
-                face.name = "Arial"
-                face.size = .105 * g.Radius if projected and not flat else font.size.getValue()
-                value.addChild(face)
             if flat:
                 text = coin.SoText2()
                 text.justification = coin.SoText2.CENTER
@@ -325,14 +343,31 @@ def _dimensions(sketch, place, root):
                 counts.append(len(run))
         except Exception as exc:
             _fw_log("previewstyle.dimension", exc)
-    if points:
-        coords = coin.SoCoordinate3()
-        coords.point.setValues(0, len(points), points)
-        lines = coin.SoLineSet()
-        lines.numVertices.setValues(0, len(counts), counts)
-        group.addChild(coords)
-        group.addChild(lines)
-        root.addChild(group)
+    if not points:
+        return None
+    coords = coin.SoCoordinate3()
+    coords.point.setValues(0, len(points), points)
+    lines = coin.SoLineSet()
+    lines.numVertices.setValues(0, len(counts), counts)
+    group.addChild(coords)
+    group.addChild(lines)
+    return group
+
+
+def _place_in(sketch, feature):
+    """The placement the preview node of the feature is drawn with."""
+    try:
+        # A sketch shape already has its placement inside its Body.
+        # The parent transform is inherited by the preview node as well.
+        if sketch.getParentGeoFeatureGroup() == feature.getParentGeoFeatureGroup():
+            return feature.Placement
+        owner = sketch.getParentGeoFeatureGroup()
+        place = feature.getGlobalPlacement()
+        if owner is not None:
+            place = owner.getGlobalPlacement().inverse().multiply(place)
+        return place
+    except Exception:
+        return feature.Placement
 
 
 def _overlay(sketch, feature):
@@ -343,18 +378,7 @@ def _overlay(sketch, feature):
     shape = sketch.Shape.copy()
     if shape.isNull() or not shape.Edges:
         return None
-    try:
-        # A sketch shape already has its placement inside its Body.
-        # The parent transform is inherited by the preview node as well.
-        if sketch.getParentGeoFeatureGroup() == feature.getParentGeoFeatureGroup():
-            place = feature.Placement
-        else:
-            owner = sketch.getParentGeoFeatureGroup()
-            place = feature.getGlobalPlacement()
-            if owner is not None:
-                place = owner.getGlobalPlacement().inverse().multiply(place)
-    except Exception:
-        place = feature.Placement
+    place = _place_in(sketch, feature)
     shape.transformShape(place.inverse().toMatrix())
     root = _late_node()
     root.setName("FreeWorksSketchOnTop")
@@ -399,7 +423,9 @@ def _overlay(sketch, feature):
     except Exception as exc:
         _fw_log("previewstyle.construction profile", exc)
     try:
-        _dimensions(sketch, place, root)
+        group = _dimensions(sketch, place, _text_size(sketch) or shape.BoundBox.DiagonalLength * 0.018)
+        if group is not None:
+            root.addChild(group)
     except Exception as exc:
         _fw_log("previewstyle.dimensions", exc)
     corners = [(v.Point.x, v.Point.y, v.Point.z) for v in shape.Vertexes]
@@ -415,9 +441,56 @@ def _overlay(sketch, feature):
     return root
 
 
+class _Zoom:
+    """While a preview shows: its dimensions are drawn again, at the same size, after a zoom."""
+
+    def __init__(self, sketch, feature, node):
+        self.sketch, self.feature, self.node = sketch, feature, node
+        self.size = _text_size(sketch)
+        self.waiting = False
+        self.sensor = coin.SoNodeSensor(self._moved, None)
+        self.sensor.attach(Gui.getDocument(sketch.Document.Name).ActiveView.getCameraNode())
+
+    def stop(self):
+        sensor, self.sensor = self.sensor, None
+        if sensor is not None:
+            sensor.detach()
+
+    def _moved(self, *_args):
+        if self.sensor is not None and not self.waiting:
+            self.waiting = True
+            QtCore.QTimer.singleShot(60, self._fit)
+
+    def _fit(self):
+        self.waiting = False
+        if self.sensor is None:
+            return
+        try:
+            size = _text_size(self.sketch)
+            if size is None or self.size and abs(size / self.size - 1) < .03:
+                return      # turned or moved, not zoomed
+            for i in range(self.node.getNumChildren()):
+                old = self.node.getChild(i)
+                if old.getName().getString() == DIMENSIONS:
+                    new = _dimensions(self.sketch, _place_in(self.sketch, self.feature), size)
+                    if new is not None:
+                        self.node.replaceChild(old, new)
+                        self.size = size
+                    return
+        except Exception as error:
+            _fw_log("previewstyle.zoom", error)
+
+
+def _drawn(profile):
+    """The sketch to draw for a profile. Flip side to cut makes the profile a helper with a square far outside the
+    part: the person's own sketch is drawn, and Zoom to Fit stays on the part."""
+    return getattr(profile, "SWFlipSource", None) or profile
+
+
 class _SketchOnTop:
     def __init__(self):
         self.shown = {}     # (document, feature name) -> (scene graph, overlay node)
+        self.zoom = {}      # the same key -> _Zoom
 
     def slotInEdit(self, view_provider):
         try:
@@ -427,7 +500,7 @@ class _SketchOnTop:
         if coin is None or feature.TypeId not in SKETCH_FEATURES:
             return
         profile = getattr(feature, "Profile", None)
-        sketch = profile[0] if isinstance(profile, tuple) else profile
+        sketch = _drawn(profile[0] if isinstance(profile, tuple) else profile)
         if sketch is None or sketch.TypeId != "Sketcher::SketchObject":
             return
         key = (feature.Document.Name, feature.Name)
@@ -456,6 +529,7 @@ class _SketchOnTop:
             graph = editobj.of(edit).ViewObject.RootNode
             graph.addChild(node)
             self.shown[key] = (graph, node)
+            self.zoom[key] = _Zoom(sketch, editobj.of(edit), node)
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: could not draw the sketch over the preview (%s)\n" % error)
 
@@ -465,6 +539,7 @@ class _SketchOnTop:
             key = (feature.Document.Name, feature.Name)
         except Exception:
             return
+        self._stop(key)
         entry = self.shown.pop(key, None)
         if entry is not None:
             try:
@@ -473,8 +548,24 @@ class _SketchOnTop:
                 _fw_log("previewstyle.py:176", _fw_err)
 
 
+    def _stop(self, key):
+        zoom = self.zoom.pop(key, None)
+        if zoom is not None:
+            zoom.stop()
+
+    def slotDeletedDocument(self, doc):
+        try:
+            name = doc.Document.Name
+        except Exception:
+            return
+        for key in [k for k in self.zoom if k[0] == name]:
+            self._stop(key)
+            self.shown.pop(key, None)
+
+
 def show_now(feature, sketch):
     """Let the opening panel draw its sketch ahead of the fallback timer."""
+    sketch = _drawn(sketch)
     if (_observer is not None and coin is not None and feature.TypeId in SKETCH_FEATURES
             and sketch.TypeId == "Sketcher::SketchObject"):
         _observer._show((feature.Document.Name, feature.Name), sketch.Name)

@@ -61,7 +61,7 @@ def tools():
 
 @lru_cache(maxsize=1)
 def captured():
-    manifest = json.loads((HERE / 'active-cut-toggle-records.json').read_text(encoding='utf-8'))
+    manifest = json.loads((HERE / 'active-cut-toggle-records-clean.json').read_text(encoding='utf-8'))
     require(manifest['schema'] == 1, 'Unsupported native suppression asset version')
     return manifest
 

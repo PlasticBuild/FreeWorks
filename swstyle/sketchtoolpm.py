@@ -26,7 +26,7 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
-from . import contextbar, relationspm
+from . import contextbar, pagelook, pmundo, relationspm
 from .widgets import alive, ui_font
 from . import geomkeep
 
@@ -201,13 +201,19 @@ class ToolPage(QtWidgets.QWidget):
     ICON = None             # icon family, else a FreeCAD pixmap name in PIXMAP
     PIXMAP = None
     TRANSACTION = None      # history entry name; TITLE when None
+    TAKES_PICKS = False     # True: works with picks though it has neither changed() nor finish() of its own
+    LOOK_PICKED = False     # its picked lines stay lit in the view, and what it adds is yellow (pagelook.py)
+    LOOK_NEW = False
 
     def __init__(self, sketch, parent=None):
+        if _works(type(self)) or self.TAKES_PICKS:
+            end_running_tool()
         super().__init__(parent)
         self.sketch = sketch
         self.doc = sketch.Document
         self._open = False
         self._deferred = None   # fix284: (content, properties) while the page works outside history
+        self._recorded = False
         self.setObjectName("SWRelationsPM")     # the relations panel's style sheet
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setFont(ui_font())
@@ -431,6 +437,13 @@ class ToolPage(QtWidgets.QWidget):
         self.note.style().unpolish(self.note)
         self.note.style().polish(self.note)
         self.note.setText(text)
+        # its place stays once it was there: the rows below must not move away from under the pointer
+        if text and self.note.width() > 0:
+            keep = self.note.sizePolicy()
+            keep.setRetainSizeWhenHidden(True)
+            self.note.setSizePolicy(keep)
+            room = self.body.width() if self.note.isHidden() else self.note.width()
+            self.note.setMinimumHeight(max(self.note.minimumHeight(), self.note.heightForWidth(room)))
         self.note.setVisible(bool(text))
 
     def toggles(self, group, keys, icon, checked, per_row=5, rows=None, big=False):
@@ -471,6 +484,8 @@ class ToolPage(QtWidgets.QWidget):
     def begin(self):
         """Opens the page's history entry (once)."""
         if not self._open:
+            self._look()
+            self._look_ids = pagelook.geometry_ids(self.sketch) if self.LOOK_NEW or self.LOOK_PICKED else None
             self._snapshot = _sketch_state(self.sketch)
             self._deferred = None
             if type(self).__name__ in KEEP_REDO_PAGES and not getattr(self, "_no_defer", False):
@@ -490,18 +505,25 @@ class ToolPage(QtWidgets.QWidget):
             self.doc.openTransaction(self.TRANSACTION or self.TITLE)
             self._open = True
 
+    def _look(self):
+        """The marks in the view follow, once the work of this moment is done."""
+        if _host is not None and _host.page is self and _host.look is not None:
+            _host.look.soon()
+
     def undo_work(self, refresh=True):
         """Takes back what the page did so far and leaves the entry closed. When the aborted
         history entry did not bring the sketch back (an edit committed it on the way: tester
         SK9-09 left a pattern, SK9-12 moved lines after Cancel), the sketch as it was when the
         work began is put back."""
+        self._look()
         if self._open and self._deferred is not None:
             content, props = self._deferred
             self._deferred = None
             self._open = False
             self._snapshot = None
             _deferred_restore(self.sketch, content, props)
-            _refresh(self.sketch)
+            if refresh:
+                _refresh(self.sketch)
             return
         if self._open:
             self.doc.abortTransaction()
@@ -525,6 +547,10 @@ class ToolPage(QtWidgets.QWidget):
             self._snapshot = None
             if refresh:
                 _refresh(self.sketch)
+            else:
+                # FreeCAD 26.3: once a step was cancelled, delGeometries() takes EVERY relation of the sketch with it
+                # until the sketch was solved (Edit Pattern takes the old copies out next)
+                self.sketch.solve()
 
     def keyPressEvent(self, event):
         """Enter in a field of the page (Radius, Distance ...) is OK, as in a SolidWorks PropertyManager: the
@@ -592,6 +618,8 @@ class ToolPage(QtWidgets.QWidget):
                 return False
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: %s: %s\n" % (self.TITLE, error))
+            from .fwsketch import toolbase
+            toolbase.tell("%s could not finish: %s" % (self.TITLE, error))
         if self._open:
             self.doc.commitTransaction()
             try:
@@ -604,6 +632,7 @@ class ToolPage(QtWidgets.QWidget):
     def leave(self):
         """The sketch closed under the page: keep its work, as the sketch's own edits are kept."""
         self._deferred_commit()
+        self._record_work()
         if self._open:
             try:
                 self.doc.commitTransaction()
@@ -612,6 +641,16 @@ class ToolPage(QtWidgets.QWidget):
                 _fw_log("sketchtoolpm.py:263", _fw_err)
             self._open = False
         close(self)
+
+    def _record_work(self):
+        """The sketch closes and the work stays in it: what the check writes about it is written too, or Edit Pattern
+        and Edit Text do not find it. Called while the sketch is closing, so it belongs to the page's step."""
+        if self._open and self._deferred is None and not self._recorded and type(self).__name__ in RECORDED_PAGES:
+            self._recorded = True
+            try:
+                self.finish()
+            except Exception as error:
+                App.Console.PrintWarning("FreeCAD: %s: %s\n" % (self.TITLE, error))
 
     def reject(self):
         self.undo_work()
@@ -632,7 +671,7 @@ class ToolPage(QtWidgets.QWidget):
             unchanged = False
         self._no_defer = True
         try:
-            self.undo_work()                  # back as it was, unrecorded
+            self.undo_work(refresh=unchanged)       # back as it was, unrecorded
             if not unchanged:
                 type(self).changed(self)      # the same work again, now in the page's history step (at once: fix287)
         except Exception as error:
@@ -654,6 +693,46 @@ def _sketch_key(sketch):
 # fix284: the pages whose preview may work outside history while Redo waits (each rebuilds its work
 # in changed()): Esc in them leaves Undo and Redo as they were (tracker item 8)
 KEEP_REDO_PAGES = ("OffsetPage", "LinearPatternPage", "CircularPatternPage")
+# the pages whose check writes a record of the work, by which its Edit page finds it again, or finishes it (Fit Spline:
+# the fitted lines become construction lines and the spline follows them)
+RECORDED_PAGES = ("LinearPatternPage", "CircularPatternPage", "SketchTextPage", "FitSplinePage")
+
+
+def shows_work(page):
+    """The page works with the values typed on it (Offset, the patterns, Move, Sketch Fillet ...). The pages of the
+    drawing tools (Line, Circle ...), of a dimension and of the hole positions do not: a tool runs beside them."""
+    return alive(page) and _works(type(page))
+
+
+def _works(cls):
+    return not getattr(cls, "TOOL_IS_PAGE", False) and (
+        getattr(cls, "changed", None) is not None or cls.finish is not ToolPage.finish)
+
+
+def make_way():
+    """Before Display/Delete Relations or Add Relations opens: the running tool and the open page go, or the relations page
+    does not show beside them and the click does nothing. The Hole Position page stays, it holds a hole being made."""
+    page = current()
+    if page is not None:
+        if getattr(page, "TOOL_IS_PAGE", False):
+            return
+        page.reject()
+    end_running_tool()
+
+
+def end_running_tool():
+    """A page that takes its own picks (Offset, Mirror, Move ...) ends the sketch tool that still runs, as one tool ends the
+    other: else Smart Dimension took the same clicks and added a dimension of its own to the sketch."""
+    try:
+        from .fwsketch import toolbase
+        tool = toolbase.active()
+        if tool is not None:
+            tool.end()
+        else:
+            from . import nativepms
+            nativepms._end_tool()       # FreeCAD's own sketch tool (from its menu), as toolbase.begin does
+    except Exception as _fw_err:
+        _fw_log("sketchtoolpm.py:running tool", _fw_err)
 
 
 def _deferred_start(sketch):
@@ -691,12 +770,16 @@ def _restore_content(sketch, content, engine=None):
         if want is not None:
             # restoreContent leaves expressions set since the dump in place: take them out first,
             # while the constraints they sit on are still there
-            for path, _expr in list(sketch.ExpressionEngine):
-                if path not in want:
-                    try:
-                        sketch.setExpression(path, None)
-                    except Exception as _fw_err:
-                        _fw_log("sketchtoolpm.py:deferred-expr", _fw_err)
+            gone = [path for path, _expr in sketch.ExpressionEngine if path not in want]
+            from .fwsketch import holdstill
+            if len(gone) > 1 and len(sketch.Constraints) > holdstill.MANY:
+                # an open sketch is solved at each: with its relations off, which the content brings back, at no cost
+                sketch.Constraints = [holdstill.altered(c, IsActive=0) for c in sketch.Constraints]
+            for path in gone:
+                try:
+                    sketch.setExpression(path, None)
+                except Exception as _fw_err:
+                    _fw_log("sketchtoolpm.py:deferred-expr", _fw_err)
         sketch.restoreContent(content)
         if want is not None:
             have = dict(sketch.ExpressionEngine)
@@ -733,6 +816,21 @@ def _sketch_state(sketch):
         return None
 
 
+def settle(sketch, solved=False):
+    """_refresh() for work in an open sketch: solved once, not again when the tool's last step was a solve, and not
+    rebuilt (0.7 s in a sketch with 475 relations). What is built on the sketch follows when it is left, as after every
+    drawing tool. solved: the caller has just solved it."""
+    from .fwsketch import dragwatch, overdefined, relations
+    if solved:
+        relations.mark_solved(sketch)
+    dragwatch.settle(sketch)
+    overdefined.solved()
+    try:
+        Gui.updateGui()
+    except Exception as _fw_err:
+        _fw_log("sketchtoolpm.py:settle", _fw_err)
+
+
 def _refresh(sketch, update_gui=True):
     try:
         sketch.solve()
@@ -749,24 +847,36 @@ def _refresh(sketch, update_gui=True):
         _fw_log("sketchtoolpm.py:306", _fw_err)
 
 
+def window_of(sketch):
+    """The (Gui) document in whose window the sketch is open: its own, or the assembly's in which its part is being edited;
+    None when it is not open."""
+    own = Gui.getDocument(sketch.Document.Name)
+    if getattr(own.getInEdit(), "Object", None) is sketch:
+        return own
+    for name in App.listDocuments():
+        try:
+            gdoc = Gui.getDocument(name)
+        except Exception:
+            continue                # opened without a window
+        if getattr(gdoc.getInEdit(), "Object", None) is sketch:
+            return gdoc
+    return None
+
+
 def elsewhere(page):
     """toolpage r2: the user switched to another document window while this tool page's sketch is still being
-    edited in its own window. The page stays (SolidWorks keeps the PropertyManager of the window behind) and comes
-    back with that window. Param ToolPageKeepsPane."""
+    edited in its own window (or in its assembly's). The page stays (SolidWorks keeps the PropertyManager of the
+    window behind) and comes back with that window. Param ToolPageKeepsPane."""
     try:
         from . import paths
         if not paths.params().GetBool("ToolPageKeepsPane", True):
             return False
         sketch = getattr(page, "sketch", None)
-        if sketch is None:
-            return False
-        doc = sketch.Document
         front = Gui.ActiveDocument
-        if front is None or front.Document is doc:
+        if sketch is None or front is None:
             return False
-        own = Gui.getDocument(doc.Name)
-        edit = own.getInEdit() if own is not None else None
-        return edit is not None and getattr(edit, "Object", None) is sketch
+        home = window_of(sketch)
+        return home is not None and home.Document is not front.Document
     except Exception:
         return False
 
@@ -778,10 +888,21 @@ class _Host(QtCore.QObject):
         super().__init__()
         self.page = None
         self.pane = None
+        self.look = None
         self.view = []
         self.timer = QtCore.QTimer(self)
         self.timer.setInterval(250)
         self.timer.timeout.connect(self._check)
+        Gui.addDocumentObserver(self)
+
+    def slotResetEdit(self, view):
+        """The sketch closes with the page open; its history step is still open. _check then closes the page."""
+        page = self.page
+        try:
+            if page is not None and alive(page) and getattr(view, "Object", None) is page.sketch:
+                page._record_work()
+        except Exception as _fw_err:
+            _fw_log("sketchtoolpm.py:closing sketch", _fw_err)
 
     def open(self, page):
         if self.page is not None:
@@ -802,13 +923,28 @@ class _Host(QtCore.QObject):
         except Exception as _fw_err:
             _fw_log("sketchtoolpm.py:338", _fw_err)
         self._watch_view(shell, True)
+        if page.LOOK_PICKED or page.LOOK_NEW:
+            self.look = pagelook.Look(page)
+            self.look.soon()
         self.timer.start()
+        pmundo.clear()
+        QtCore.QTimer.singleShot(0, self._watch_fields)
         return True
+
+    def _watch_fields(self):
+        """Undo with the page open takes back the last value typed on it (see pmundo.py)."""
+        page = self.page
+        if page is not None and alive(page) and shows_work(page):
+            pmundo.install(page)
 
     def close(self, page):
         if page is not self.page:
             return
         self.timer.stop()
+        look, self.look = self.look, None
+        if look is not None:
+            look.page = None
+            look.clear()
         shell = _shell()
         self._watch_view(shell, False)
         # The check or cross already finished the history step. Hiding the
@@ -823,6 +959,7 @@ class _Host(QtCore.QObject):
             _fw_log("sketchtoolpm.py:352", _fw_err)
         pane = self.pane
         self.page = None
+        pmundo.clear()
         if shell is not None:
             shell.sketch_tool_page = None
         if pane is not None and alive(pane):
@@ -862,6 +999,7 @@ class _Host(QtCore.QObject):
         if page is None:
             self.timer.stop()
             return
+        self._watch_fields()            # some fields come in sight later
         if not alive(page):
             self.close(page)
         elif hasattr(page, "part_dimension_active"):
@@ -869,6 +1007,8 @@ class _Host(QtCore.QObject):
                 page.leave()
         elif contextbar.sketch_in_edit() is not page.sketch:
             page.leave()
+        elif self.look is not None:
+            self.look.watch()
 
     def _watch_view(self, shell, on):
         for w in self.view:
@@ -941,7 +1081,10 @@ class PickObserver:
         page = self.page
         if page is None or not alive(page) or obj != page.sketch.Name or doc != page.doc.Name or not sub:
             return
-        QtCore.QTimer.singleShot(0, lambda s=sub.rsplit(".", 1)[-1]: page.picked(s))
+        name = sub.rsplit(".", 1)[-1]
+        if name.startswith("Constraint"):
+            name = under_label(page.sketch, name) or name
+        QtCore.QTimer.singleShot(0, lambda s=name: page.picked(s))
 
     def removeSelection(self, doc, obj, sub):
         page = self.page
@@ -952,6 +1095,30 @@ class PickObserver:
         page = self.page
         if page is not None and alive(page):
             QtCore.QTimer.singleShot(0, page.selection_changed)
+
+
+def under_label(sketch, sub):
+    """The name of the point or curve under the pointer when the click went to a dimension's thin lines or to a relation's
+    symbol lying over it: a tool's page picks entities, and FreeCAD gives such a click to the constraint. None on a
+    dimension's value, and where nothing is under it."""
+    try:
+        from .fwsketch import dimension, toolbase
+        window = window_of(sketch)
+        view = window.ActiveView if window is not None else None
+        if view is None:
+            return None
+        x, y = view.getCursorPos()
+        p, beside = (toolbase.sketch_point(sketch, view, x + dx, y) for dx in (0, 10))
+        px = (beside - p).Length / 10.0 * view.graphicsView().viewport().devicePixelRatioF()
+        index = int(sub[len("Constraint"):]) - 1
+        c = sketch.Constraints[index]
+        if c.Type in dimension.DIMENSIONAL and dimension.on_label_text(index, (p.x, p.y), px):
+            return None
+        pick = dimension.element_under(sketch, (p.x, p.y), px * 6.0, external=True)
+        return pick.name if pick is not None else None
+    except Exception as _fw_err:
+        _fw_log("sketchtoolpm.py:under-label", _fw_err)
+        return None
 
 
 def item_of(sketch, sub):

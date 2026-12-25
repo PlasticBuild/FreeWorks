@@ -8,6 +8,7 @@ import json
 from pathlib import Path, PureWindowsPath
 from struct import unpack_from
 
+from . import fcsheets
 from .sldtree.keywords import _parse_xml
 
 SHEET_NAMES = "SheetPreviews/SheetNames"
@@ -272,13 +273,12 @@ def open_sheets(path, payload, streams):
                            f"Expected one editable body in {model.name}")
             body.Visibility = False
             imported[key] = body
-        blank_template = (Path(App.getResourceDir()) / "Mod" / "TechDraw" / "Templates" /
-                          "ISO" / "A4_Landscape_blank.svg")
+        blank_template = fcsheets.stock("ISO/A4_Landscape_blank.svg")
         for sheet in layout.sheets:
             page = doc.addObject("TechDraw::DrawPage", "Sheet")
             page.Label = sheet.name
             template = doc.addObject("TechDraw::DrawSVGTemplate", "DrawingTemplate")
-            template.Template = str(blank_template)
+            template.Template = blank_template
             page.Template = template
             page.Scale = sheet.scale
             for data in sheet.views:

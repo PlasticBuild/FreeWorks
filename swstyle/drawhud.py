@@ -26,7 +26,7 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
-from . import drawings as D
+from . import drawings as D, viewpixel
 
 MAX_STEPS = 20
 
@@ -228,16 +228,8 @@ class DrawingView3DPanel(object):
         gd = Gui.getDocument(self.model.Name)
         if gd is None:
             return False
-        try:
-            Gui.setActiveDocument(self.model.Name)
-            gd.activeView()
-            for w in Gui.getMainWindow().findChild(QtWidgets.QMdiArea).subWindowList():
-                if w.widget() is not None and "View3DInventor" in type(w.widget()).__name__ or \
-                        self.model.Label in w.windowTitle() and "TechDraw" not in w.windowTitle():
-                    Gui.getMainWindow().findChild(QtWidgets.QMdiArea).setActiveSubWindow(w)
-                    break
-        except Exception as _fw_err:
-            _fw_log("drawhud.py:239", _fw_err)
+        from . import drawviewcmds
+        drawviewcmds.show_model_window(self.model)
         av = gd.activeView()
         if av is None or not hasattr(av, "getCameraNode"):
             return False
@@ -247,7 +239,7 @@ class DrawingView3DPanel(object):
             cam = av.getCameraNode()
             q = rot.Q
             cam.orientation.setValue(q[0], q[1], q[2], q[3])
-            av.fitAll()
+            viewpixel.fit(av)
         except Exception:
             try:
                 av.setViewDirection((-d.x, -d.y, -d.z))
@@ -294,13 +286,13 @@ class DrawingView3DPanel(object):
                 self.apply()
             except Exception as error:
                 App.Console.PrintWarning("FreeCAD: 3D Drawing View: %s\n" % error)
+        D.close_page(self)
         self.back()
-        Gui.Control.closeDialog()
         return True
 
     def reject(self):
+        D.close_page(self)
         self.back()
-        Gui.Control.closeDialog()
         return True
 
     def getStandardButtons(self):
@@ -318,7 +310,7 @@ def drawing_view_3d(view=None):
     if Gui.Control.activeDialog():
         Gui.Control.closeDialog()
     panel = DrawingView3DPanel(view)
-    Gui.Control.showDialog(panel)
+    D.show_page_dialog(panel)
     return panel
 
 

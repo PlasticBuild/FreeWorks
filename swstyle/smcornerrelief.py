@@ -157,10 +157,21 @@ def two_corners(shape):
     return [c for c in corners(shape) if frozenset((c[1], c[2])) not in inner]
 
 
+def _apart(shape, c, at, point, faces):
+    """How far corner c is from point. The same corner on the sheet's other side is not apart: a relief cut before it in
+    the same feature can turn the order of the faces round, and corners() then finds each corner on the other side."""
+    t = thickness(shape, c) / len(faces)
+    up = [f.normalAt(0, 0) * t for f in faces]
+    ways = [V()]
+    for n in up:
+        ways = [w + n * k for w in ways for k in (0, 1, -1)]
+    return min((at - point + w).Length for w in ways)
+
+
 def nearest_three(shape, point, reach=None):
     best = None
     for c in three_corners(shape):
-        d = (c[4] - point).Length
+        d = (c[4] - point).Length if reach is None else _apart(shape, c, c[4], point, (c[0], c[5]))
         if best is None or d < best[0]:
             best = (d, c)
     if best is None or (reach is not None and best[0] > reach):
@@ -171,7 +182,7 @@ def nearest_three(shape, point, reach=None):
 def nearest_corner(shape, point, reach=None, among=None):
     best = None
     for c in (corners(shape) if among is None else among):
-        d = (c[3] - point).Length
+        d = (c[3] - point).Length if reach is None else _apart(shape, c, c[3], point, (c[0],))
         if best is None or d < best[0]:
             best = (d, c)
     if best is None or (reach is not None and best[0] > reach):
@@ -317,19 +328,16 @@ def relieve3(shape, corner, kind, size, kfactor, tangent=False, fillet=0.0, suit
     f, ka, kk, kb, _p, _f2 = corner
     bends = bends_of(shape)
     p1 = next(c[3] for c in corners(shape) if {c[1], c[2]} == {ka, kk})
-    flat, steps = smunfold.unfold(shape, [probe(*bends[ka]), probe(*bends[kk]), probe(*bends[kb])],
-                                  inside_point(f), kfactor)
-    cut = flat.cut(tool3(steps, kind, size, tangent, fillet, p1, suitcase))
-    return smunfold.fold(shape, flat, cut, steps)
+    return smunfold.cut_flat(shape, [probe(*bends[ka]), probe(*bends[kk]), probe(*bends[kb])], inside_point(f), kfactor,
+                             lambda steps: tool3(steps, kind, size, tangent, fillet, p1, suitcase))
 
 
 def relieve(shape, corner, kind, size, centered, kfactor, tangent=False, fillet=0.0, width=0.0):
     """shape with a relief cut at corner."""
     f, ka, kb, _p = corner
     bends = bends_of(shape)
-    flat, steps = smunfold.unfold(shape, [probe(*bends[ka]), probe(*bends[kb])], inside_point(f), kfactor)
-    cut = flat.cut(tool(steps, kind, size, centered, tangent, fillet, width))
-    return smunfold.fold(shape, flat, cut, steps)
+    return smunfold.cut_flat(shape, [probe(*bends[ka]), probe(*bends[kb])], inside_point(f), kfactor,
+                             lambda steps: tool(steps, kind, size, centered, tangent, fillet, width))
 
 
 # ================================================================ feature
@@ -362,10 +370,12 @@ class SWCornerRelief:
         base = obj.BaseFeature
         if base is None:
             raise ValueError("Corner Relief: needs a sheet metal part")
+        from . import simplefeature        # take: a part begun on the Front Plane has a Placement, the step gets it too
         shape, kept = smedgegeom.corner_base(base)
         trimmed = shape
         _more_props(obj)
         three = obj.Scope == "3 Bend Corner"
+        _follow(obj, shape)
         for i, p in enumerate(obj.Corners):
             corner = nearest_three(shape, p, reach=1e-3) if three else nearest_corner(shape, p, reach=1e-3)
             if corner is None:
@@ -380,13 +390,49 @@ class SWCornerRelief:
                 continue
             shape = relieve(shape, corner, o["ReliefType"], size, o["CenteredOnBendLines"], obj.KFactor,
                             o["TangentToBend"], fillet, o["SlotWidth"])
-        obj.Shape = smedgegeom.corner_result(obj, trimmed, shape, kept)
+        simplefeature.take(obj, smedgegeom.corner_result(obj, trimmed, shape, kept))
+
+    def onDocumentRestored(self, obj):
+        from . import pointrefs
+        pointrefs.restored(obj, _follow)
 
     def dumps(self):
         return None
 
     def loads(self, state):
         return None
+
+
+def _follow(obj, shape=None):
+    """The corners as they are after an edit before the relief: each is kept by the faces of its bends."""
+    from . import pointrefs
+    base, three = obj.BaseFeature, obj.Scope == "3 Bend Corner"
+    shape = smedgegeom.corner_base(base)[0] if shape is None else shape
+    bends, found = bends_of(shape), three_corners(shape) if three else corners(shape)
+    keys, at = (slice(1, 4), 4) if three else (slice(1, 3), 3)
+
+    def same(f, g):
+        a, b = f.Surface, g.Surface
+        return a.TypeId == b.TypeId == "Part::GeomCylinder" and abs(a.Radius - b.Radius) < 1e-6 and \
+            abs(abs(a.Axis.dot(b.Axis)) - 1) < 1e-9 and (a.Center - b.Center).cross(a.Axis).Length < 1e-6
+
+    def faces_of(p):
+        c = min(found, key=lambda c: (c[at] - p).Length, default=None)
+        if c is None or (c[at] - p).Length > 1e-3:
+            return []
+        out = []
+        for k in c[keys]:
+            near = [(f.distToShape(Part.Vertex(p))[0], i) for i, f in enumerate(base.Shape.Faces, 1)
+                    if any(same(f, g) for g in bends[k][1])]
+            out += ["Face%d" % min(near)[1]] if near else []
+        return out if len(out) == len(c[keys]) else []
+
+    def point_of(faces, old):
+        """The corner of these bends, the one nearest to where it was."""
+        cs = [c for c in found if all(any(same(f, g) for k in c[keys] for g in bends[k][0] + bends[k][1]) for f in faces)]
+        return min((c[at] for c in cs), key=lambda q: (q - old).Length, default=None)
+
+    pointrefs.follow_made(obj, base, "Corners", faces_of, point_of)
 
 
 def _more_props(obj):
@@ -803,6 +849,7 @@ class Panel:
             QtCore.QTimer.singleShot(0, lambda: self._picked(doc, name, sub, at))
 
     def _picked(self, doc_name, name, sub, at):
+        at = smedgegeom.click(doc_name, name, sub, at)
         try:
             Gui.Selection.clearSelection()
         except Exception as _fw_err:

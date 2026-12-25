@@ -38,6 +38,7 @@ from .vec import sub, add, mul, length, unit
 from . import inference as I
 from . import relations as R
 from . import geom
+from . import holdstill
 from . import topology
 from .snap import NORMAL_POINT, ANGLE_STEP, AXIS_ALIGN, PARALLEL, PERPENDICULAR
 from . import snap as _S
@@ -152,10 +153,10 @@ def _level_too(sk, geo, degrees=1.0):
     if kind is None:
         return
     k = sk.ConstraintCount
+    before = set(holdstill._spare(sk))
     sk.addConstraint([Sketcher.Constraint(kind, geo)])     # a list: no solve and redraw of its own (review 1119 perf3)
     sk.solve()
-    if k + 1 in set(sk.ConflictingConstraints) | set(sk.RedundantConstraints) \
-            | set(getattr(sk, "PartiallyRedundantConstraints", []) or []):
+    if set(holdstill._spare(sk)) - before:      # FreeCAD can name an older relation of the group instead of this one
         sk.delConstraint(k)
         sk.solve()
 
@@ -218,7 +219,7 @@ class LineTool(SketchTool):
 
     # --- moves -----------------------------------------------------------------------------
     def on_move(self, p, px):
-        self.preview_alignments = ()
+        self.preview_alignments = self.preview_glyphs_after = ()
         if self.state == self.FIRST:
             self.snapper.set_reference(None)
             self.preview_glyphs = []
@@ -310,12 +311,13 @@ class LineTool(SketchTool):
                     self.sug2 = [R.Suggestion("CenterOnLine", d.geo, I.MID)
                                  if s.type == "Perpendicular" and s.geo == d.geo else s
                                  for s in self.sug2]
-                self._quadrant_tangent_glyph()
+                shown = self._click_adds()
                 if label != fmt_length(n) and _perp_label_length_only() and any(
                         s.type == "Perpendicular" and s.geo == self.previous_curve and s.geo >= 0 for s in self.sug2):
                     # SOLIDWORKS 2024 (read 04b): while the Perpendicular glyph shows, the label is the
                     # length alone
                     self.readout(self.end_point, fmt_length(n))
+                return shown
             elif point_on_tangent and not self.suppress_transition:
                 self.sug2 = [s for s in self.seek(pos, (0.0, 0.0)) if s.type == "Coincident"]
             elif on_curve:
@@ -326,6 +328,7 @@ class LineTool(SketchTool):
         # an arc leaving the previous segment
         self.snap45 = S_shift_held()
         tangent = geom.transition_tangent(self.dir_vec, self.transition)
+        pos = self._arc_angle_snap(d, tangent)
         self.arc = geom.tangent_arc(self.start, tangent, pos, self.snap45)
         self.end_point = pos
         if self.arc is None:
@@ -357,34 +360,60 @@ class LineTool(SketchTool):
         self.sug2 = self.seek(pos, (0.0, 0.0))
         return self.sug2
 
-    def _quadrant_tangent_glyph(self):
-        """SolidWorks (snap-gui-02 G14): a level or plumb line leaving a circle along it (from a
-        quadrant) shows the Tangent glyph beside the Horizontal one while its end is placed; the
-        Tangent is added on the click (relations.prefer_tangent_between_circles, 5 degrees). The
-        glyph showed only the Horizontal/Vertical. Switch: Mod/Sketcher/Snap FwQuadrantTangentGlyph."""
+    def _arc_angle_snap(self, d, tangent):
+        """The Angle snap (Options > Relations/Snaps, 45 degrees) for the sweep of an arc that leaves the previous
+        segment: SolidWorks 2024 stops at exactly "A = 90 deg" with the Angle symbol (snap reads 02 G10 and G11,
+        03 case 8) and shows neither at 67.16 degrees (T1 read 6). Moves d, the end under the pointer, and
+        returns its place. A point or curve under the pointer comes first; on a dotted line or an axis the end
+        stays on it. Switch: Mod/Sketcher/Snap FwArcAngleSnap."""
         try:
-            if not _quadrant_tangent_glyph_on():
-                return
-            if not any(s.type in ("Horizontal", "Vertical") and s.geo == I.GEO_UNDEF and s.pos == I.NONE
-                       for s in self.sug2):
-                return
-            start_sug = self.sug1 if self.sug1 else self.virtual_sug1
-            circle = R._circle_of(self.snapper.geometry, start_sug)
-            if circle == I.GEO_UNDEF:
-                return
-            c = I.point_of(self.snapper.geometry(circle), I.MID)
-            seg = sub(self.end_point, self.start)
-            n, r = length(seg), length(sub(self.start, c))
-            if n < 1e-7 or r < 1e-7:
-                return
-            radial = sub(self.start, c)
-            if abs((radial[0] * seg[0] + radial[1] * seg[1]) / (n * r)) > math.sin(math.radians(5.0)):
-                return
-            from .cursor import TANGENT as _T
-            if _T not in self.preview_glyphs:
-                self.preview_glyphs = list(self.preview_glyphs) + [_T]
+            p, snapper = self.snapper.p, self.snapper
+            if self.snap45 or self.typed_entry or not p.guides.angles or not param_bool(SNAP_GROUP, "FwArcAngleSnap", True):
+                return d.position
+            along = None
+            if d.winner in (_S.AXIS, _S.SKETCH_CURVE) and d.geo in (I.H_AXIS, I.V_AXIS):
+                along = (1.0, 0.0) if d.geo == I.H_AXIS else (0.0, 1.0)
+            elif d.winner == _S.ALIGNMENT and not snapper.last_guides.crossing and len(d.aligned_points) == 1:
+                along = (1.0, 0.0) if d.aligned_points[0][2] else (0.0, 1.0)
+            elif d.winner != _S.FREE:
+                return d.position
+            if snapper.gauge.length(sub(d.position, self.start)) < p.min_direction_pixels * snapper.pixel_size:
+                return d.position
+            at = geom.sweep_step_point(self.start, tangent, d.position, p.angle, p.band_angle, along,
+                                       p.radius * snapper.pixel_size)
+            if at is not None:
+                d.position = at
+                self.preview_alignments = (ANGLE_STEP,)
         except Exception as _fw_err:
-            _fw_log("line.py:quadrant tangent glyph", _fw_err)
+            _fw_log("fwsketch/line.py:_arc_angle_snap", _fw_err)
+        return d.position
+
+    def _click_adds(self):
+        """The suggestions as the click will add them (relations.line_relations), for the symbols beside the
+        pointer: the Tangent of a line drawn along a circle from its quadrant (SolidWorks snap-gui-02 G14: beside
+        the Horizontal one) or from one circle to another, and no Horizontal where the ends hold the line level
+        already. The preview follows. Switch: Mod/Sketcher/Snap FwQuadrantTangentGlyph."""
+        try:
+            from .toolbase import automatic_relations
+            if not _quadrant_tangent_glyph_on() or length(sub(self.end_point, self.start)) < 1e-7 \
+                    or not automatic_relations():
+                return self.sug2
+            first = self.sug1 if self.sug1 else self.virtual_sug1
+            sug1, sug2 = list(first), list(self.sug2)
+            start, end, stands_for = R.line_relations(self.sketch, self.snapper.geometry, sug1, sug2, self.start, self.end_point,
+                                                      virtual_start=not self.sug1, quiet=True)
+            if stands_for is not None:
+                sug2.append(stands_for)
+            if any(s.type == "Tangent" for s in sug1) and not any(s.type == "Tangent" for s in first):
+                from .cursor import TANGENT as _T
+                if _T not in self.preview_glyphs:
+                    self.preview_glyphs_after = (_T,)       # G14: Horizontal, then Tangent
+            if (start, end) != (self.start, self.end_point):
+                self.preview([[start, end]])
+            return sug2
+        except Exception as _fw_err:
+            _fw_log("line.py: symbols of the click", _fw_err)
+            return self.sug2
 
     TANGENT_PIXELS = 8.0
 
@@ -675,8 +704,10 @@ class LineTool(SketchTool):
         fixed = orientation() if segment == LINE and transition == FREE and not self.typed_entry else None
         endless = segment == LINE and infinite()
         end_axis = self._axis_pick(d) if self._first_axis is not None else None
+        decision = d
 
         def body():
+            from .toolbase import automatic_relations
             if endless:
                 a = App.Vector(self.start[0], self.start[1], 0)
                 b = App.Vector(self.end_point[0], self.end_point[1], 0)
@@ -701,7 +732,6 @@ class LineTool(SketchTool):
                     self.add_relations([s for s in sug1 + sug2 if s.type in ("Horizontal", "Vertical")][:1],
                                        geo, I.END)
                 # the clicked points lie on it (SolidWorks' infinite line has no end points)
-                from .toolbase import automatic_relations
                 for sug in ((sug1 if sug1 else virtual_sug1) + sug2 if automatic_relations() else ()):
                     if sug.type == "Coincident" and sug.geo is not None and sug.pos in (I.START, I.END, I.MID):
                         try:
@@ -710,8 +740,13 @@ class LineTool(SketchTool):
                             _fw_log("fwsketch/line.py:504", _fw_err)
                 return geo, I.END        # transaction() recomputes (solves) the sketch
             if segment == LINE:
-                geo = self.add_geometry(Part.LineSegment(App.Vector(self.start[0], self.start[1], 0),
-                                                         App.Vector(self.end_point[0], self.end_point[1], 0)))
+                start, end = self.start, self.end_point
+                if fixed is not None:
+                    sug1[:] = [s for s in sug1 if s.type not in ("Horizontal", "Vertical")]
+                start, end, _own = R.line_relations(sk, self.snapper.geometry, sug1 or virtual_sug1, sug2, start, end,
+                                                    virtual_start=not sug1, may_move=typed_length <= 0 and fixed is None
+                                                    and automatic_relations())
+                geo = self.add_geometry(Part.LineSegment(App.Vector(start[0], start[1], 0), App.Vector(end[0], end[1], 0)))
             else:
                 center, radius, a0, a1, arc_angle = arc
                 circle = Part.Circle(App.Vector(center[0], center[1], 0), App.Vector(0, 0, 1), abs(radius))
@@ -723,7 +758,6 @@ class LineTool(SketchTool):
                 sk.addConstraint([Sketcher.Constraint("Distance", geo, typed_length)])
             # Automatic Relations off: no join to an entity that was there before the chain (the
             # chain's own segments still join, as in SolidWorks)
-            from .toolbase import automatic_relations
             outside = 0 <= self.previous_curve < self.first_curve
             if self.previous_pos != I.NONE and not (outside and not automatic_relations()):
                 kind = "Coincident"
@@ -757,14 +791,11 @@ class LineTool(SketchTool):
                     dd = seg.EndPoint - seg.StartPoint
                     want = angle + (math.pi if math.cos(math.atan2(dd.y, dd.x) - angle) < 0 else 0.0)
                     sk.addConstraint([Sketcher.Constraint("Angle", geo, want)])
-                sug1[:] = [s for s in sug1 if s.type not in ("Horizontal", "Vertical")]
-            if segment == LINE:
-                R.remove_redundant_hv(sk, sug1 if sug1 else virtual_sug1, sug2, self.snapper.geometry)
             if close:
                 self.add_relations([s for s in sug2 if s.type != "Coincident"], geo, end_pos)
             else:
                 if sug1:
-                    self.add_relations(sug1, geo, I.START)
+                    self.add_relations(sug1, geo, start_pos)     # a clockwise arc starts at its END
                 # Two free clicks snapped to the same axis hold the origin
                 # on the line extension. Neither endpoint is fixed. Batch
                 # with the direction so the usual solver checks apply once.
@@ -778,13 +809,18 @@ class LineTool(SketchTool):
                     R.add_without_redundancy(sk, [R.Pending(sug2[0].type, geo),
                                                   R.Pending("PointOnObject", I.ROOT, I.START, geo)])
                 else:
-                    self.add_relations(sug2, geo, end_pos)
+                    added = self.add_relations(sug2, geo, end_pos)
+                    if (added == 0 and len(sug2) == 1 and sug2[0].type == "Tangent"
+                            and segment == LINE and transition == FREE and fixed is None and not self.typed_entry
+                            and decision.winner == _S.ARC_TANGENT and automatic_relations()):
+                        self._retain_quadrant_direction(decision, geo, sug2[0].geo)
             if dimension_clicked:
                 seg = sk.Geometry[geo]
                 k = sk.ConstraintCount
+                before = set(holdstill._spare(sk))
                 sk.addConstraint([Sketcher.Constraint("Distance", geo, (seg.EndPoint - seg.StartPoint).Length)])
                 sk.solve()
-                if k + 1 in set(sk.ConflictingConstraints) | set(sk.RedundantConstraints):
+                if set(holdstill._spare(sk)) - before:
                     sk.delConstraint(k)      # it would over-define the sketch: left out
             # no sk.solve() here: transaction() recomputes the sketch right after, which solves it
             # (a solve here solved a 2000-entity sketch twice per click, fix152)
@@ -830,6 +866,42 @@ class LineTool(SketchTool):
                 self.reset()
             else:
                 self.end()
+
+    def _retain_quadrant_direction(self, d, geo, circle):
+        # At a constrained quadrant the axis is equivalent to tangency, even if the solver drops whole-curve Tangent.
+        sk = self.sketch
+        if (circle < 0 or circle != d.geo or _S.inference_suppressed()
+                or R._problem(sk) or getattr(sk, "MalformedConstraints", ())):
+            return
+        geometry = sk.Geometry
+        if not (circle < len(geometry) and isinstance(geometry[circle], Part.Circle)
+                and 0 <= geo < len(geometry) and isinstance(geometry[geo], Part.LineSegment)):
+            return
+        line = geometry[geo]
+        a, b, c = line.StartPoint, line.EndPoint, geometry[circle].Center
+        eps = 1e-7
+        if abs(a.x - c.x) < eps and abs(b.y - a.y) < eps and abs(b.x - a.x) > eps:
+            radial, direction = "Vertical", "Horizontal"
+        elif abs(a.y - c.y) < eps and abs(b.x - a.x) < eps and abs(b.y - a.y) > eps:
+            radial, direction = "Horizontal", "Vertical"
+        else:
+            return
+        if self.first_segment:
+            prev, pos = geo, I.START
+        else:
+            prev, pos = self.previous_curve, self.previous_pos
+            if prev < 0 or pos not in (I.START, I.END):
+                return
+        required = {("PointOnObject", prev, pos, circle, I.NONE),
+                    (radial, prev, pos, circle, I.MID)}
+        if not self.first_segment:
+            required.add(("Coincident", prev, pos, geo, I.START))
+        for constraint in sk.Constraints:
+            if constraint.Type in ("PointOnObject", radial, "Coincident") and constraint.IsActive and constraint.Driving:
+                required.discard((constraint.Type, constraint.First, constraint.FirstPos,
+                                  constraint.Second, constraint.SecondPos))
+        if not required:
+            self.add_relations([R.Suggestion(direction)], geo, I.END)
 
     def _update_transition_data(self):
         """dir_vec and start from the end (previous_pos) of previous_curve, after the solver."""
@@ -1115,6 +1187,18 @@ class MidpointLineTool(SketchTool):
         if self.ends is not None:
             self._place_midpoint(d.position)
 
+    @staticmethod
+    def _middle_tangent(sug1, sug2):
+        """The circle or arc the line's middle is on and the line runs along the tangent of: taken out of sug2,
+        because line and curve as wholes, with the middle on the curve as well, say the same thing twice."""
+        for s in sug2:
+            if s.type == "Tangent" and s.pos == I.NONE and s.geo >= 0 and any(
+                    h.geo == s.geo and (h.type == "PointOnObject" or h.type == "Coincident" and h.pos in (I.START, I.END))
+                    for h in sug1):
+                sug2.remove(s)
+                return s.geo
+        return I.GEO_UNDEF
+
     def _place_midpoint(self, pos, typed_length=0.0):
         fixed, endless = orientation(), infinite()
         size = fixed_length() if fixed is not None and not endless else typed_length
@@ -1142,20 +1226,26 @@ class MidpointLineTool(SketchTool):
                     sk.addConstraint([Sketcher.Constraint(fixed[0], geo)])
             if size > 0 and param_bool(GENERAL_GROUP, "NumericInputAddsDimension", True):
                 sk.addConstraint([Sketcher.Constraint("Distance", geo, size)])
-            R.remove_redundant_hv(sk, sug1, sug2, self.snapper.geometry)
+            # the middle is not the line's start: what it snapped to goes to a helper point below, not to the line
+            tangent = self._middle_tangent(sug1, sug2)
+            R.line_relations(sk, self.snapper.geometry, [], sug2, self.mid, end, may_move=False, quiet=True)
+            R.remove_redundant_hv(sk, sug1, sug2, self.snapper.geometry, self.mid, end)
             from .toolbase import automatic_relations
-            held = False
+            held, via = False, None         # via: the point that holds the line's middle
             mids = R.resolve_model(self.snapper, sug1) if automatic_relations() else []
             for s in mids:
                 if s.type == "Coincident" and s.pos != I.NONE:
                     sk.addConstraint(Sketcher.Constraint("Symmetric", geo, I.START, geo, I.END, s.geo, s.pos))
-                    held = True
+                    held, via = True, (s.geo, s.pos)
                     break
             if not held and mids:
                 # the middle on a curve, a line's midpoint or a quadrant: SolidWorks relates the
                 # line's midpoint there; FreeCAD has no such point, so a hidden helper point holds it
                 from . import helpers
-                helpers.lock_line_middle(sk, geo, self.mid, mids, lambda sugs, h: self.add_relations(sugs, h, I.MID))
+                h = helpers.lock_line_middle(sk, geo, self.mid, mids, lambda sugs, h: self.add_relations(sugs, h, I.MID))
+                via = (h, I.MID) if h is not None else None
+            if tangent != I.GEO_UNDEF and via is not None and automatic_relations():
+                R.add_without_redundancy(sk, [R.Pending("Tangent", geo, I.NONE, tangent, I.NONE, *via)])
             self.add_relations(sug2, geo, I.END)
             # solved by transaction() right after (review 1119 perf3: one solve a tool action)
             return geo
@@ -1185,7 +1275,9 @@ def _through_center(sk, prev, prev_geo, geo):
     if d.Length < 1e-9 or radial.Length < 1e-9:
         return
     sin_off = abs(d.x * radial.y - d.y * radial.x) / (d.Length * radial.Length)
-    if sin_off > math.sin(math.radians(1.0)):
+    if sin_off > 1e-6:
+        # (the pointer's radial snap puts the end exactly there. An end that took another snap a fraction of a degree
+        # beside it stays there: the relation turned the line, or moved the arc)
         return
     sk.addConstraint([Sketcher.Constraint("PointOnObject", prev_geo, I.MID, geo)])
 

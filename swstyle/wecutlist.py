@@ -90,7 +90,8 @@ def mass_of(obj, material_name=None):
         _fw_log("wecutlist.py:79", _fw_err)
     density = density or _density_named(material_name) or DENSITY
     try:
-        return obj.Shape.Solids[0].Volume * density if obj.Shape.Solids else 0.0
+        from . import exactmass
+        return exactmass.of(obj.Shape.Solids[0]).Volume * density if obj.Shape.Solids else 0.0
     except Exception:
         return 0.0
 
@@ -119,26 +120,132 @@ def _fingerprint(shape):
         return ()
 
 
+def _farthest(edge, along):
+    """The least and the greatest along(point) on a curved edge: a mitre's oval has them between its ends."""
+    a, b = edge.FirstParameter, edge.LastParameter
+    step = (b - a) / 32
+    seen = [(along(edge.valueAt(a + k * step)), k) for k in range(33)]
+    out = []
+    for sign in (-1, 1):
+        _best, k = max(seen, key=lambda s: sign * s[0])
+        lo, hi = a + max(0, k - 1) * step, a + min(32, k + 1) * step
+        for _n in range(40):
+            m1, m2 = lo + (hi - lo) / 3, hi - (hi - lo) / 3
+            if sign * along(edge.valueAt(m1)) < sign * along(edge.valueAt(m2)):
+                lo = m1
+            else:
+                hi = m2
+        out.append(sign * max(sign * seen[k][0], sign * along(edge.valueAt((lo + hi) / 2))))
+    return out
+
+
+def reach(shape, u):
+    """How far a body goes along the direction u: (from, to). Its corners alone do not tell for a round one."""
+    at = [v.Point.dot(u) for v in shape.Vertexes]
+    for e in shape.Edges:
+        kind = e.Curve.TypeId
+        if kind == "Part::GeomLine":
+            continue
+        if kind not in ("Part::GeomCircle", "Part::GeomEllipse"):
+            at += _farthest(e, lambda p: p.dot(u))
+            continue
+        c = e.Curve
+        a, b = ((c.Radius, c.Radius) if kind == "Part::GeomCircle" else (c.MajorRadius, c.MinorRadius))
+        x, y = a * c.XAxis.dot(u), b * c.YAxis.dot(u)
+        if math.hypot(x, y) < 1e-7:
+            continue
+        for turn in (math.atan2(y, x), math.atan2(y, x) + math.pi):
+            if (turn - e.FirstParameter) % (2 * math.pi) <= e.LastParameter - e.FirstParameter + 1e-9:
+                at.append(c.Center.dot(u) + x * math.cos(turn) + y * math.sin(turn))
+    return min(at), max(at)
+
+
+def end_faces(shape, u):
+    """The flat faces at a member's ends. A steep one (a mitre at a sharp corner) counts when it goes across the
+    whole profile: the slope of a flange or of a small cut does not."""
+    flat = [(f, abs(f.normalAt(0, 0).dot(u))) for f in shape.Faces if f.Surface.TypeId == "Part::GeomPlane"]
+    most = max((f.Area * c for f, c in flat), default=0.0)
+    return [f for f, c in flat if c > 0.3 or c > 0.02 and f.Area * c > most / 2]
+
+
+def _arc_of(body):
+    """The arc that a member body was swept along (wemember.ArcMember) before all trims and cuts, or None."""
+    while body is not None and not hasattr(body, "Target"):
+        if _kind(body) == "ArcMember":
+            return body
+        body = getattr(body, "TrimmedBody", None)
+    return None
+
+
+def _arc_data(body, arc):
+    """(length, the angles of its two ends) of a member on an arc: as long as the arc through the middle of its profile."""
+    from . import weplace
+    path, (sub,) = arc.Path
+    edge = weplace.placed(weplace.placed(path.Shape.getElement(sub), weplace.path_place(arc.Source)), wetrim.moved(body))
+    centre, axis = edge.Curve.Center, edge.Curve.Axis
+    first, last = edge.FirstParameter, edge.LastParameter
+    ahead = (edge.valueAt((first + last) / 2) - centre).normalize()
+    side = axis.cross(ahead)
+
+    def out(p):
+        return p - centre - axis * (p - centre).dot(axis)
+
+    def turn(p):
+        return math.atan2(out(p).dot(side), out(p).dot(ahead))
+
+    def ends(shape, least):
+        """The flat faces that lie across the arc: [(how far round it, how much each looks along it)]."""
+        found = []
+        for f in shape.Faces:
+            if f.Surface.TypeId == "Part::GeomPlane" and out(f.CenterOfMass).Length > 1e-6:
+                along = min(1.0, abs(f.normalAt(0, 0).dot(axis.cross(out(f.CenterOfMass)).normalize())))
+                if along > least:
+                    found.append((turn(f.CenterOfMass), along, f))
+        return sorted(found, key=lambda end: end[0])
+    whole = weplace.placed(arc.Shape, wetrim.moved(body))
+    middle = ends(whole, 0.99999)
+    radius = out(middle[0][2].CenterOfMass).Length if middle else edge.Curve.Radius
+    at = [turn(v.Point) for v in body.Shape.Vertexes]
+    for e in body.Shape.Edges:
+        if e.Curve.TypeId != "Part::GeomLine" and not edge.isClosed():
+            at += _farthest(e, turn)
+    length = radius * (last - first if edge.isClosed() or not at else max(at) - min(at))
+    cut = ends(body.Shape, 0.3)
+    return length, [round(math.degrees(math.acos(end[1])), 2) for end in (cut[0], cut[-1])] if cut else [0.0, 0.0]
+
+
 def member_data(body):
     """(key, properties) for a structural member body (a merged mitered chain: its members' lengths added)."""
-    if getattr(body, "Merged", False):
-        parts = [member_data(p)[1] for p in body.Parts]
+    from . import weends
+    merged = weends.under(body)
+    if getattr(merged, "Merged", False):            # also after trims, cuts and end caps
+        parts = [member_data(p)[1] for p in merged.Parts]
         sm = _member_feature(body)
         kind = getattr(sm, "Type", "") if sm is not None else ""
         size = getattr(sm, "Size", "") if sm is not None else ""
-        length = round(sum(p["Length"] for p in parts), 2)
+        length = round(weends.length(body, sum(p["Length"] for p in parts)), 2)
         key = ("merged", kind, size, length, len(parts), _fingerprint(body.Shape))
         return key, {"Description": ("%s %s" % (kind, size)).strip().upper(), "Length": length, "Angle1": 0.0,
-                     "Angle2": 0.0, "Material": _material(sm, body)}
+                     "Angle2": 0.0, "Material": next((p["Material"] for p in parts if p["Material"]), "")}
+    arc = _arc_of(body)
+    if arc is not None:
+        length, angles = _arc_data(body, arc)
+        sm = _member_feature(body)
+        kind, size = (getattr(sm, "Type", ""), getattr(sm, "Size", "")) if sm is not None else ("", "")
+        from . import wemember
+        key = ("arc", kind, size, round(length, 2), tuple(sorted(angles)), _fingerprint(body.Shape))
+        return key, {"Description": ("%s %s" % (kind, size)).strip().upper(), "Length": round(length, 2), "Angle1": angles[0],
+                     "Angle2": angles[1], "Material": wemember.material_of(sm, arc.Source), "AngleDirection": "",
+                     "AngleRotation": 0.0}
     base = wetrim.base_of(body)
-    p0, p1 = wetrim.line_of(base)
+    p0, p1 = wetrim.line_at(body)
     u = (p1 - p0).normalize()
     shape = body.Shape
-    proj = [v.Point.dot(u) for v in shape.Vertexes]
-    length = max(proj) - min(proj)
+    first, last = reach(shape, u)
+    length = last - first
     angles = []
+    ends = end_faces(shape, u)
     for far in (min, max):
-        ends = [f for f in shape.Faces if f.Surface.TypeId == "Part::GeomPlane" and abs(f.normalAt(0, 0).dot(u)) > 0.3]
         if not ends:
             angles.append(0.0)
             continue
@@ -183,11 +290,6 @@ def _linked():
     return LINKED + tuple(n for n, _k in (more.member_names() if more is not None else ()))
 
 
-def _material(sm, body):
-    from . import wemember
-    return wemember.material_of(sm, wetrim.base_of(body))
-
-
 def _member_feature(body):
     ref = wetrim.ref_of(body)
     if ref is None:
@@ -195,25 +297,77 @@ def _member_feature(body):
     return body.Document.getObject(ref.rpartition(":")[0])
 
 
+def _box(solid):
+    """The three sizes of a plate, measured along the plate itself: it can stand at any angle in the part."""
+    flat = [f for f in solid.Faces if f.Surface.TypeId == "Part::GeomPlane"]
+    if flat:
+        side = max(flat, key=lambda f: f.Area)
+        n = side.normalAt(0, 0)
+        lines = [(e.Vertexes[1].Point - e.Vertexes[0].Point) for e in side.Edges
+                 if e.Curve.TypeId == "Part::GeomLine" and len(e.Vertexes) == 2]
+        if lines:
+            # along the direction that most of its outline runs in or square to
+            along = max(lines, key=lambda a: (round(sum(
+                b.Length for b in lines if min(a.cross(b).Length, abs(a.dot(b))) < 1e-6 * a.Length * b.Length), 4), a.Length))
+        else:
+            along = n.cross(min((App.Vector(1, 0, 0), App.Vector(0, 1, 0), App.Vector(0, 0, 1)), key=lambda v: abs(v.dot(n))))
+        turned = App.Rotation(along, n.cross(along), n, "ZXY")
+        if any(min(abs(abs(a.dot(v)) - k) for k in (0, 1)) > 1e-9 for a in (n, App.Vector(along).normalize()) for v in (
+                App.Vector(1, 0, 0), App.Vector(0, 1, 0), App.Vector(0, 0, 1))):
+            solid = solid.copy()
+            solid.Placement = App.Placement(App.Vector(), turned.inverted()).multiply(solid.Placement)
+            return solid.optimalBoundingBox(False)
+    return solid.BoundBox
+
+
+def _sizes(b):
+    return tuple(sorted(round(x, 2) for x in (b.XLength, b.YLength, b.ZLength)))
+
+
 def plate_data(obj, solid, what):
-    b = solid.BoundBox
-    dims = tuple(sorted(round(x, 2) for x in (b.XLength, b.YLength, b.ZLength)))
-    key = (what, round(solid.Volume, 2), dims)
-    return key, {"Description": "%s %s" % (what.upper(), " X ".join("%g" % d for d in reversed(dims))),
-                 "Length": 0.0, "Angle1": 0.0, "Angle2": 0.0, "Material": ""}
+    dims, volume = _sizes(_box(solid)), round(solid.Volume, 2)
+    return (what, volume, dims), {
+        "Description": "%s %s" % (what.upper(), " X ".join("%g" % d for d in reversed(dims))), "Length": 0.0,
+        "Angle1": 0.0, "Angle2": 0.0, "Material": "", "OldKey": repr((what, volume, _sizes(solid.BoundBox)))}
+
+
+def _alike(a, b):
+    """True for the keys of identical bodies. They are rounded, and a turned part's numbers can fall on either side."""
+    if isinstance(a, tuple):
+        return isinstance(b, tuple) and len(a) == len(b) and all(map(_alike, a, b))
+    if isinstance(a, float) and isinstance(b, float):
+        return abs(a - b) < (0.11 if abs(a) > 1000 else 0.011)
+    return a == b
 
 
 PLATES = {"EndCap": "End cap", "Gusset": "Gusset", "ConnectionElement": "Connection element",
           "ConnectionPattern": "Connection element"}
 
 
+def _grown_from(body):
+    """The member or plate feature that a mirrored or patterned body, and what later features made of it, repeats."""
+    from . import weplates
+    seen = set()
+    while body is not None and body.Name not in seen:
+        seen.add(body.Name)
+        source = getattr(body, "WeldMirrorSource", None) or getattr(body, "WeldPatternSource", None)
+        if source is None:
+            ref = weplates.tip_ref(body)
+            holder = weplates.holder_of(body.Document, ref)[0] if ref is not None else None
+            if holder is None or holder is body:
+                return body
+            source = holder
+        body = source
+    return body
+
+
 def entries(doc):
     """[(key, properties, object)] for every body of the weldment, in tree order."""
-    from . import wemember
+    from . import wemember, weplates, werebuild
     out = []
     for sm in wemember.structural_members(doc):
-        for k in range(len(sm.Bodies)):
-            tip = wetrim.current_tip(doc, "%s:%d" % (sm.Name, k))
+        for ref in wetrim.refs_of(sm):
+            tip = wetrim.current_tip(doc, ref)
             if tip is None or tip.Shape.isNull():
                 continue
             try:
@@ -222,39 +376,40 @@ def entries(doc):
                 _fw_log("wecutlist.py:187", _fw_err)
                 continue
             out.append((key, props, tip))
+    made = sorted(doc.Objects, key=lambda o: o.ID)         # an Undo puts what it brings back at the end of doc.Objects
     # SolidWorks 2025: mirrored and patterned structure members are members of the cut list too
-    for o in doc.Objects:
+    parted = weplates.changed(doc)      # those whose bodies later features changed: what these made of them
+    for o in made:
         src = getattr(o, "WeldMirrorSource", None) or getattr(o, "WeldPatternSource", None)
-        if src is None or o.Shape.isNull():
+        if src is None or o.Shape.isNull() or getattr(o, "Suppressed", False):
             continue
-        seen = {o.Name}
-        while src is not None and src.Name not in seen and \
-                (getattr(src, "WeldMirrorSource", None) or getattr(src, "WeldPatternSource", None)):
-            seen.add(src.Name)          # a pattern of a mirror (or a mirror of a pattern): back to the member
-            src = getattr(src, "WeldMirrorSource", None) or getattr(src, "WeldPatternSource", None)
+        src = _grown_from(src)              # a pattern of a mirror (or a mirror of a pattern): back to the member
         what = PLATES.get(_kind(src))
-        try:
-            if what is not None:            # a mirrored / patterned end cap, gusset or connection element
-                for solid in o.Shape.Solids:
-                    key, props = plate_data(o, solid, what)
-                    props["Material"] = next((p["Material"] for _k, p, _o in out if p["Material"]), "")
-                    out.append((key, props, o))
+        for one in [t for _ref, t in parted[o.Name]] if o.Name in parted else [o]:
+            try:
+                if what is not None:            # a mirrored / patterned end cap, gusset or connection element
+                    for solid in one.Shape.Solids:
+                        key, props = plate_data(one, solid, what)
+                        props["Material"] = next((p["Material"] for _k, p, _o in out if p["Material"]), "")
+                        out.append((key, props, one))
+                    continue
+                key, props = member_data(src)
+                if one is not o:                # changed by itself: an item of its own
+                    key += (_fingerprint(one.Shape),)
+            except Exception as _fw_err:
+                _fw_log("wecutlist.py:210", _fw_err)
                 continue
-            key, props = member_data(src)
-        except Exception as _fw_err:
-            _fw_log("wecutlist.py:210", _fw_err)
-            continue
-        out.append((key, props, o))
-    for o in doc.Objects:
-        what = {"EndCap": "End cap", "Gusset": "Gusset", "ConnectionElement": "Connection element",
-                "ConnectionPattern": "Connection element"}.get(_kind(o))
-        if what is None or o.Shape.isNull():
-            continue
-        for solid in o.Shape.Solids:
-            key, props = plate_data(o, solid, what)
-            # plates are cut from the members' stock material
-            props["Material"] = next((p["Material"] for _k, p, _o in out if p["Material"]), "")
-            out.append((key, props, o))
+            out.append((key, props, one))
+    for o in made:
+        what = PLATES.get(_kind(o))
+        if what is None or o in wetrim._LEAVING or o.Shape.isNull() or werebuild.lost_member(o):
+            continue                    # (one that has lost its member keeps its last shape under the error mark)
+        for one in [t for _ref, t in parted[o.Name]] if o.Name in parted else [o]:
+            for solid in one.Shape.Solids:
+                key, props = plate_data(one, solid, what)
+                # plates are cut from the members' stock material
+                props["Material"] = next((p["Material"] for _k, p, _o in out if p["Material"]), "")
+                out.append((key, props, one))
     return out
 
 
@@ -381,33 +536,146 @@ class ViewProviderCutListItem(_FolderView):
         return False
 
 
-def update(doc, force=False):
-    """Groups the weldment's bodies into cut list items."""
+def _rename_key(box, old, new):
+    """What the user set for a cut list item goes with it to its new key."""
+    if old in (getattr(box, "ExcludedKeys", None) or []):
+        box.ExcludedKeys = [new if k == old else k for k in box.ExcludedKeys]
+    import json
+    data = _store(box)
+    if old in data and new not in data:
+        data[new] = data.pop(old)
+        box.ItemProps = json.dumps(data)
+
+
+def follow(doc):
+    """The weldment's bodies have new shapes: the cut list is updated when it does not agree with them any more."""
     box = folder(doc)
-    if box is None or (not box.UpdateAutomatically and not force):
-        return box
-    groups = []                 # [(key, props, [objects], count)]
-    _ensure_box(box)
-    collect = bool(box.CollectIdentical)
+    if box is None or not box.UpdateAutomatically:
+        return
+    groups = _groups(doc, box)
+    now = [(repr(key), count[0], [o.Name for o in objs]) for key, _props, objs, count in groups]
+    was = [(item.Key, item.Quantity, [o.Name for o in item.Bodies]) for item in box.Items]
+    if now == was:
+        _show_items(doc, box.Items)
+        return
+    update(doc, groups=groups)
+
+
+def _body_refs(doc):
+    """{name of a body: its reference}. A weldment that is built again makes its bodies anew: the reference (which member, which
+    piece of it) stays, and is renumbered with the members (werebuild). A plate that is as it was made: its own name."""
+    from . import weplates, wetrim
+    out = {}
+    for ref in weplates.all_refs(doc):
+        tip = wetrim.current_tip(doc, ref)
+        if tip is not None:
+            out.setdefault(tip.Name, ref)
+    return out
+
+
+def remember(doc):
+    """Before the weldment is built again: the items of a file from before this version note which bodies they are."""
+    box = folder(doc)
+    old = [item for item in (box.Items if box is not None else []) if REFS not in item.PropertiesList and item.Bodies]
+    if not old:
+        return
+    refs = _body_refs(doc)
+    for item in old:
+        still = "Touched" not in item.State
+        _ensure_item(item)
+        setattr(item, REFS, [refs.get(o.Name, o.Name) for o in item.Bodies])
+        if still:
+            item.purgeTouched()
+
+
+def _keys_follow(box, now, was):
+    """What the user typed for an item, or that it is excluded, is stored under a key that holds the length: it goes with the
+    item's bodies to their new key. now, was: {key: names or references of its bodies}. All at once: one member can get the
+    length another had."""
+    import json
+    moves, stays = {}, set()
+    for item in box.Items:
+        mine = was.get(item.Key, ())
+        if set(mine) & set(now.get(item.Key, ())):
+            stays.add(item.Key)
+        else:
+            new = next((key for one in mine for key, names in now.items() if one in names), None)
+            if new is not None:
+                moves[item.Key] = new
+    if not moves:
+        return
+    data, typed = _store(box), {}
+    for old, new in moves.items():
+        if old in data:
+            typed.setdefault(new, data.pop(old))
+    if typed:
+        data.update({new: rows for new, rows in typed.items() if not (new in stays and new in data)})
+        box.ItemProps = json.dumps(data)
+    old_keys = list(getattr(box, "ExcludedKeys", None) or [])
+    out = [k for k in old_keys if k in stays or k not in moves and k not in moves.values()]
+    for new in dict.fromkeys(moves.values()):       # members that become alike: left out only when all of them were
+        if new not in stays and all(old in old_keys for old, to in moves.items() if to == new):
+            out.append(new)
+        elif new in out and not all(old in old_keys for old, to in moves.items() if to == new):
+            out.remove(new)
+    if out != old_keys:
+        box.ExcludedKeys = out
+
+
+def _groups(doc, box):
+    """[(key, props, [objects], [count])] of the cut list items."""
+    groups = []
+    collect = bool(getattr(box, "CollectIdentical", True))
     for key, props, obj in entries(doc):
         if not collect:                     # Sorting Options: every body its own item
             key = (key, obj.Name, len(groups))
-        g = next((g for g in groups if g[0] == key), None)
+        g = next((g for g in groups if _alike(g[0], key)), None)
         if g is None:
             groups.append((key, props, [obj], [1]))
         else:
             if obj not in g[2]:
                 g[2].append(obj)
             g[3][0] += 1
-    groups = sort_groups(groups, box.SortBy)
+    return sort_groups(groups, box.SortBy) if "SortBy" in box.PropertiesList else groups
+
+
+def _show_items(doc, items):
+    """Only these cut list items are in the tree: one that is put aside (see update) isn't."""
+    for o in doc.Objects if App.GuiUp else ():
+        if type(getattr(o, "Proxy", None)).__name__ == "CutListItem" and o.ViewObject.ShowInTree != (o in items):
+            o.ViewObject.ShowInTree = o in items
+
+
+def update(doc, force=False, groups=None):
+    """Groups the weldment's bodies into cut list items. groups: _groups(), when it is known already."""
+    from . import wesuppress
+    wesuppress.ready(doc)
+    box = folder(doc)
+    if box is None or (not box.UpdateAutomatically and not force):
+        return box
+    _ensure_box(box)
+    follows = groups is not None
+    if not follows:
+        groups = _groups(doc, box)
+    refs = _body_refs(doc)
+    bodies = [[refs.get(o.Name, o.Name) for o in objs] for _key, _props, objs, _count in groups]
+    _keys_follow(box, {repr(g[0]): names for g, names in zip(groups, bodies)},
+                 {item.Key: list(getattr(item, REFS, None) or []) or [refs.get(o.Name, o.Name) for o in item.Bodies] for item in box.Items})
     items = list(box.Items)
+    spare = [o for o in doc.Objects if type(getattr(o, "Proxy", None)).__name__ == "CutListItem" and o not in items]
     while len(items) < len(groups):
+        if spare:
+            items.append(spare.pop(0))
+            continue
         item = doc.addObject("App::FeaturePython", "CutListItem")
         CutListItem(item)
         if App.GuiUp:
             ViewProviderCutListItem(item.ViewObject)
         items.append(item)
-    for extra in items[len(groups):]:
+    # an item that is deleted while no Undo step is open would stop the Undo of what was done before: it is put aside until then
+    aside = follows and not doc.HasPendingTransaction
+    _show_items(doc, items[:len(groups)])
+    for extra in [] if aside else items[len(groups):] + (spare if doc.HasPendingTransaction else []):
         try:
             doc.removeObject(extra.Name)
         except Exception as _fw_err:
@@ -419,8 +687,13 @@ def update(doc, force=False):
     from . import weldprops
     for n, (item, (key, props, objs, count)) in enumerate(zip(items, groups), 1):
         _ensure_item(item)
+        setattr(item, REFS, bodies[n - 1])
+        old = props.get("OldKey")           # a turned plate, as versions before 0.6.0 called it
         props = weldprops.item_props(doc, props)        # Document Properties > Weldments
         item.Key = repr(key)
+        if old not in (None, item.Key) and all(repr(g[0]) != old for g in groups):
+            _rename_key(box, old, item.Key)
+            excluded = list(getattr(box, "ExcludedKeys", []) or [])
         item.Excluded = item.Key in excluded
         item.Bodies = objs
         item.Quantity = count[0]
@@ -1025,6 +1298,9 @@ def show_sorting(box):
         set_sorting(box, collect.isChecked(), by.currentText())
 
 
+REFS = "BodyRefs"
+
+
 def _ensure_item(item):
     if not hasattr(item, "Excluded"):
         item.addProperty("App::PropertyBool", "Excluded", GROUP, "Exclude from cut list")
@@ -1032,6 +1308,8 @@ def _ensure_item(item):
     if not hasattr(item, "Key"):
         item.addProperty("App::PropertyString", "Key", GROUP, "Grouping key")
         item.setEditorMode("Key", 2)
+    if not hasattr(item, REFS):
+        item.addProperty("App::PropertyStringList", REFS, GROUP, "Which members and pieces these are", 0, False, True)
 
 
 def set_update_automatically(box, on):

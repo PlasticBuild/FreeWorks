@@ -251,17 +251,21 @@ def _place(sketch, target, comp, point):
 def outside_refs(sketch):
     """How many pieces of other geometry the sketch refers to (its external geometry)."""
     try:
-        return len(sketch.ExternalGeometry)
+        return len(sketch.ExternalGeo) - 2      # the two axes come first
     except Exception:
         return 0
 
 
 def _drop_outside(sketch):
-    for i in reversed(range(outside_refs(sketch))):
-        try:
-            sketch.delExternal(i)
-        except Exception as _fw_err:
-            _fw_log("treedrag.py:external", _fw_err)
+    try:
+        count = outside_refs(sketch)
+        while count:
+            sketch.delExternal(count - 1)       # all edges of a face go with one of them
+            count, before = outside_refs(sketch), count
+            if count >= before:
+                break
+    except Exception as _fw_err:
+        _fw_log("treedrag.py:external", _fw_err)
 
 
 def _show_only(new, old_tip, sketch=None):

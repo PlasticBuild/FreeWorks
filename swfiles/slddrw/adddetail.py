@@ -19,10 +19,11 @@ feature ids and names are renumbered for the target drawing.
 
 The detail's geometry (circle in the parent's sketch and circle block, the view's place, scale, outline and the
 model fields) is written from the drawing by the rules in the template's "fields" (tools/learn_detail_fields.py,
-8 SOLIDWORKS saves). The scale is SOLIDWORKS's own: relative to the parent view ("2 : 1").
-ON since drw-e2e-13 / drw-e2e-14 (12-04): SOLIDWORKS opened all 15 of our detail saves (4 parts, self, cross-part
-and computed geometry) with no errors or warnings, the other views unchanged, and the detail at SOLIDWORKS's own
-position, outline and scale."""
+8 SOLIDWORKS saves).
+OFF: SOLIDWORKS opened all 15 of our detail saves without an error (drw-e2e-13 / drw-e2e-14), but every parent view had the
+scale 1:1 there. Drawings SOLIDWORKS saved with other scales show what this gets wrong: a detail's scale is stored as it is,
+not relative to its parent, and the circle in metres of the model from the view's middle, not in sheet metres. The rules
+have to be learnt again from parents at other scales, and seen to open, before this may be on."""
 import json
 import math
 import re
@@ -33,7 +34,7 @@ from ..sldasm import container
 from . import addview, caches, delview
 from .mfc import insert, renumber
 
-ENABLED = True                  # drw-e2e-13 / 14 PASS (15 of 15); set False to refuse detail views again
+ENABLED = False                 # wrong size and circle for a parent view that isn't 1:1, see above
 DEFINITION = "Contents/Definition"
 HEADER2 = "Header2"
 TEMPLATE = Path(__file__).with_name("data") / "detail_w12.json"

@@ -29,6 +29,7 @@ def _fw_log(site, err):
         return
 
 
+from . import viewpixel
 import FreeCAD as App
 import FreeCADGui as Gui
 
@@ -98,7 +99,7 @@ def _corners(box):
 
 def screen_size(view, box):
     """The box's size on screen: the diagonal of its corners' screen rectangle, in pixels."""
-    pts = [view.getPointOnViewport(App.Vector(*c)) for c in _corners(box)]
+    pts = [viewpixel.on_screen(view, App.Vector(*c)) for c in _corners(box)]
     xs, ys = [p[0] for p in pts], [p[1] for p in pts]
     return ((max(xs) - min(xs)) ** 2 + (max(ys) - min(ys)) ** 2) ** 0.5
 

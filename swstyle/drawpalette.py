@@ -20,6 +20,8 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
+from . import cosmeticsafe
+from . import drawcut
 from . import drawings as D
 from . import drawviews as DV
 
@@ -32,7 +34,7 @@ NAMED = "named:"         # + a model's named view (View Orientation > New View):
 EXPLODED = "exploded:"    # + an assembly exploded view's name: SolidWorks' palette offers the exploded isometric
 ASK = {}                 # checks: ASK["browse"] = a file path answers the Browse box
 PHANTOM = 5           # TechDraw line style: dash-dot-dot
-CURRENT_VIEW = False    # SolidWorks' *Current: the model's view as its 3D window shows it now (palette + Model View)
+CURRENT_VIEW = True    # SolidWorks' *Current: the model's view as its 3D window shows it now (palette + Model View)
 CURRENT = "*Current"
 
 
@@ -196,11 +198,7 @@ class ViewPalette(QtWidgets.QWidget):
         except Exception:
             sm = False
         if sm:                                   # SolidWorks: a sheet metal part also offers (A) Flat pattern
-            try:
-                fv = smflatview.flat_view(doc, create=False)
-                icon = preview_icon([fv], "Top") if fv is not None else QtGui.QIcon()
-            except Exception:
-                icon = QtGui.QIcon()
+            icon = flat_icon(doc)
             it = QtWidgets.QListWidgetItem(icon, "(A) Flat pattern")
             it.setData(QtCore.Qt.UserRole, FLAT)
             it.setToolTip("(A) Flat pattern of %s: click, then click the sheet, or drag it onto the sheet" % doc.Label)
@@ -410,11 +408,44 @@ def orientation(doc, name):
     return D.ORIENTATIONS[name]
 
 
+SEEN_EDGES = 400        # a model with more edges is pictured by all its edges: finding the visible lines takes too long
+SEEN_POLES = 100        # so is one whose free-form edges and faces have more poles: one picture of a piston with crossing
+                        # round faces (54 edges) took 8 seconds, of a thread 15, of a free-form face 24
+
+
+def _seen_lines(shapes, d, x, y):
+    """The lines a view from d shows: visible edges and the outlines of round faces."""
+    import Part
+    import TechDraw
+    turned = Part.makeCompound(shapes).transformed(App.Matrix(x.x, x.y, x.z, 0, y.x, y.y, y.z, 0, d.x, d.y, d.z, 0, 0, 0, 0, 1))
+    sharp, smooth, _seam, outline = TechDraw.projectEx(turned, V(0, 0, 1))[:4]
+    fine = max(turned.BoundBox.DiagonalLength / 200.0, 1e-3)
+    return [[(p.x, p.y) for p in e.discretize(Deflection=fine)]
+            for s in (sharp, smooth, outline) if not s.isNull() for e in s.Edges]
+
+
+def _quick(shapes):
+    """The visible lines of shapes are found in a moment."""
+    if not 0 < sum(len(s.Edges) for s in shapes) <= SEEN_EDGES:
+        return False
+    poles = sum(getattr(e.Curve, "NbPoles", 0) for s in shapes for e in s.Edges if not e.Degenerated)
+    poles += sum(getattr(f.Surface, "NbUPoles", 0) * getattr(f.Surface, "NbVPoles", 0) for s in shapes for f in s.Faces)
+    return poles <= SEEN_POLES
+
+
 def _edges2d(shapes, name, dx=None):
     d, x = dx or D.ORIENTATIONS[name]
     d, x = D._unit(d), D._unit(x)
     y = d.cross(x)
     lines = []
+    try:
+        solid = [s for s in (getattr(o, "Shape", None) for o in shapes) if s is not None and not s.isNull()]
+        if _quick(solid):
+            lines = _seen_lines(solid, d, x, y)
+    except Exception as _fw_err:
+        _fw_log("drawpalette.py:seen lines", _fw_err)
+    if lines:
+        return lines
     for o in shapes:
         try:
             shape = o.Shape
@@ -427,6 +458,29 @@ def _edges2d(shapes, name, dx=None):
                 continue
             lines.append([(p.dot(x), p.dot(y)) for p in pts])
     return lines
+
+
+_FLAT_ICONS = {}                    # {document: (its sheet metal body's shape, the picture)}: a part with many bends takes a moment
+
+
+def flat_icon(doc):
+    """The picture of (A) Flat pattern, seen square to its fixed face. The part gets its flat pattern feature only when the view
+    is placed, so the pattern is worked out for the picture alone. A white tile when it can't be laid flat."""
+    from types import SimpleNamespace
+    from . import smflatview
+    try:
+        body = smflatview.sheet_body(doc)
+        kept = _FLAT_ICONS.get(doc.Name)
+        if kept is not None and kept[0].isSame(body.Shape):
+            return kept[1]
+        fv = smflatview.flat_view(doc, create=False)
+        shape, n, x = (fv.Shape, fv.Normal, fv.XAxis) if fv is not None else smflatview.pattern(body)
+        icon = preview_icon([SimpleNamespace(Shape=shape)], FLAT, dx=(n, x))
+        _FLAT_ICONS[doc.Name] = body.Shape, icon
+        return icon
+    except Exception as error:
+        _fw_log("drawpalette.py:flat picture", error)
+        return preview_icon([], FLAT, dx=(V(0, 0, 1), V(1, 0, 0)))
 
 
 def preview_icon(shapes, name, size=64, dx=None):
@@ -533,14 +587,35 @@ class DropTarget(QtCore.QObject):
 
 
 def place(page, doc, name, at, auto_projected=True, imports=None):
-    """A palette view of doc on page at sheet point at; with auto_projected, Projected View starts from it;
-    imports (design, dimxpert, hidden): the model's annotations brought into the view, as the palette's Import
+    """A palette view of doc on page at sheet point at (one Undo step); with auto_projected, Projected View starts from
+    it; imports (design, dimxpert, hidden): the model's annotations brought into the view, as the palette's Import
     Annotations."""
     if doc is None:
         return None
     drawing = page.Document
     if not D.saved_source(doc, drawing):
         return None
+    drawing.openTransaction("Drawing View")
+    try:
+        v = place_view(page, doc, name, at, imports)
+    except Exception:
+        drawing.abortTransaction()
+        raise
+    drawing.commitTransaction()
+    if auto_projected and v is not None and name != FLAT and not name.startswith(CUT_ITEM):     # none from these
+        try:
+            panel = D.ProjectedViewPanel(page, v)
+            from . import drawpagestep
+            drawpagestep.one_each(panel)
+            D._show(panel)
+        except Exception as error:
+            App.Console.PrintWarning("FreeCAD: Projected View: %s\n" % error)
+    return v
+
+
+def place_view(page, doc, name, at, imports=None):
+    """place() inside its step."""
+    drawing = page.Document
     if name == FLAT:
         from . import smflatview
         fv = smflatview.flat_view(doc)
@@ -553,18 +628,20 @@ def place(page, doc, name, at, auto_projected=True, imports=None):
         drawing.recompute()
         from . import drawtables
         drawtables.flat_pattern_placed(page, v)
-        return v                                 # no Projected View from a flat pattern
+        return v
     if name.startswith(CUT_ITEM):
         return cut_list_item_view(page, doc, doc.getObject(name[len(CUT_ITEM):]), at)
     exploded = name[len(EXPLODED):] if name.startswith(EXPLODED) else ""
     if exploded:
         name = "Isometric"
     d, x = orientation(doc, name)
-    v = D.new_view(page, D.model_shapes(doc), D._unit(d), D._unit(x), at)
     try:
         D.sheet_defaults(page)
     except Exception as _fw_err:
         _fw_log("drawpalette.py:458", _fw_err)
+    v = D.new_view(page, D.model_shapes(doc), D._unit(d), D._unit(x), at)
+    from . import drawpartcfg
+    drawpartcfg.placed(v)
     v.addProperty("App::PropertyString", "SWOrientation", "FreeCAD", "named view")
     v.SWOrientation = name[len(NAMED):] if name.startswith(NAMED) else name
     if name.startswith(NAMED) and not (CURRENT_VIEW and name == NAMED + CURRENT):
@@ -588,13 +665,6 @@ def place(page, doc, name, at, auto_projected=True, imports=None):
             drawing.recompute()
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: View Palette Import Annotations: %s\n" % error)
-    if auto_projected:
-        try:
-            panel = D.ProjectedViewPanel(page, v)
-            panel.keep_placing = True
-            D._show(panel)
-        except Exception as error:
-            App.Console.PrintWarning("FreeCAD: Projected View: %s\n" % error)
     return v
 
 
@@ -703,13 +773,39 @@ def components(view):
 
 def alternate_position(page, view, moves, name=None):
     """A phantom-line view of view's model with components moved: moves = {object: Placement (extra, global)}.
-    The moved copies live in the model's file (saved), the view sits over view, aligned to its model."""
+    The moved copies live in the model's file, the view sits over view, aligned to its model."""
     parts = components(view)
     if not parts:
         return None
     doc = parts[0].Document
     n = 1 + len([o for o in page.Document.Objects if getattr(o, "SWAlternateOf", "")])
     name = name or "Alternate Position%d" % n
+    other = doc is not page.Document                # the caller's undo step is the drawing's: the model gets its own
+    clean = other and doc.FileName and not Gui.getDocument(doc.Name).Modified
+    if other:
+        doc.openTransaction("Alternate Position")
+    try:
+        shapes = _moved_copies(doc, parts, moves, name)
+        doc.recompute()
+    except BaseException:
+        if other:
+            doc.abortTransaction()
+        raise
+    if other:
+        doc.commitTransaction()
+    if clean:                       # a model with changes of the user's own is saved when they save it
+        try:
+            doc.save()
+        except Exception as error:
+            App.Console.PrintWarning("FreeCAD: Alternate Position: %s not saved: %s\n" % (doc.Label, error))
+    v = _alt_view(page, view, shapes, name)
+    if v is not None:
+        v.addProperty("App::PropertyStringList", "SWAltMoves", "FreeCAD", "the components in another place")
+        v.SWAltMoves = [o.Label for o in parts if o in moves]
+    return v
+
+
+def _moved_copies(doc, parts, moves, name):
     grp = doc.addObject("App::DocumentObjectGroup", "AltPosition")
     grp.Label = name
     shapes = []
@@ -728,16 +824,7 @@ def alternate_position(page, view, moves, name=None):
     grp.Visibility = False
     grp.addProperty("App::PropertyBool", "SWAltPosition", "FreeCAD", "an alternate position configuration")
     grp.SWAltPosition = True
-    doc.recompute()
-    try:
-        doc.save()
-    except Exception as error:
-        App.Console.PrintWarning("FreeCAD: Alternate Position: %s not saved: %s\n" % (doc.Label, error))
-    v = _alt_view(page, view, shapes, name)
-    if v is not None:
-        v.addProperty("App::PropertyStringList", "SWAltMoves", "FreeCAD", "the components in another place")
-        v.SWAltMoves = [o.Label for o in parts if o in moves]
-    return v
+    return shapes
 
 
 def solved_moves(view, moves):
@@ -804,101 +891,84 @@ def existing_position(page, view, grp):
 
 
 def _alt_view(page, view, shapes, name):
-    d, x, y = D.view_frame(view)
-    c0 = DV.model_centre(view)
-    box = None
-    for f in shapes:
-        b = f.Shape.BoundBox
-        if box is None:
-            box = App.BoundBox(b)
-        else:
-            box.add(b)
-    off = box.Center - c0
-    k = DV.view_scale(view)
-    x0, y0 = D.view_position(view)
-    at = (x0 + off.dot(x) * k, y0 + off.dot(y) * k)
-    v = D.new_view(page, shapes, view.Direction, view.XDirection, at, k, label=name)
+    v = D.new_view(page, shapes, view.Direction, view.XDirection, D.view_position(view), DV.view_scale(view), label=name)
     v.LockPosition = True
     v.addProperty("App::PropertyString", "SWAlternateOf", "FreeCAD", "the view this is the alternate of")
     v.SWAlternateOf = view.Name
-    page.Document.recompute()
-    phantom_later(v)
+    phantom(v)
     return v
 
 
-def phantom_later(view, tries=40):
-    """TechDraw finds a view's lines in the background: style them once they are there."""
-    def step(n=tries):
+def lay_over(base, alt):
+    """The alternate position view alt put over its view base: the parts that did not move lie on themselves. It goes with
+    base when that is moved, turned or scaled."""
+    _d, x, y = D.view_frame(base)
+    off = DV.placed_centre(alt) - DV.placed_centre(base)
+    k = DV.view_scale(base)
+    drawcut.tie(alt, base, off.dot(x) * k, off.dot(y) * k, scaled=True)
+
+
+def _phantom_lines(view):
+    """The lines of the alternate position view, sheet mm from its centre, y up, as the turned view shows them: runs of
+    points, inside the crop when the view under it is cropped."""
+    x, y = D.view_position(view)
+    box = crop_box(view)
+    out = []
+    for e in view.getVisibleEdges():
         try:
-            view.getEdgeByIndex(0)
-            ready = True
+            pts = [(q.x, -q.y) for q in e.discretize(Deflection=0.02)]       # TechDraw's own y points down
         except Exception:
-            ready = False
-        if ready:
-            phantom(view)
-        elif n > 0:
-            QtCore.QTimer.singleShot(250, lambda: step(n - 1))
-    step()
+            continue
+        out += [pts] if box is None else clip_polyline(pts, (box[0] - x, box[1] - y, box[2] - x, box[3] - y))
+    return out
+
+
+def phantom_sig(view):
+    """What the phantom lines depend on. (The turn and the scale it takes from its view reach its own lines only at the
+    next rebuild.)"""
+    box = crop_box(view)
+    if box is not None:
+        x, y = D.view_position(view)
+        box = (box[0] - x, box[1] - y, box[2] - x, box[3] - y)
+    base = view.Document.getObject(view.SWAlternateOf) or view
+    return drawcut.signature(DV.source_shapes(view), "alternate", view.Direction, view.XDirection,
+                             DV.view_scale(base), base.Rotation, box)
 
 
 def phantom(view):
-    """The view's lines redrawn in phantom style (dash-dot-dot) as SolidWorks draws an alternate position: an SVG
+    """The view's lines drawn in phantom style (dash-dot-dot) as SolidWorks draws an alternate position: an SVG
     overlay on the sheet, made from the view's own lines; the view itself is hidden (TechDraw's per-edge formats
-    crash FreeCAD 1.1 when the drawing closes)."""
-    from . import drawannot as DA
-    page = next((o for o in view.InList if o.TypeId == "TechDraw::DrawPage"), None)
+    crash FreeCAD 1.1 when the drawing closes). Part of the caller's undo step."""
+    from . import drawready
+    from .drawrotfollow import turn
+    page = _page_of(view)
     if page is None:
-        return 0
-    paths = []
-    for e in view.getVisibleEdges():
-        try:
-            pts = e.discretize(Deflection=0.02)
-        except Exception:
-            continue
-        paths.append("M" + " L".join("%g %g" % (q.x, -q.y) for q in pts))
-    bb = None
-    for e in view.getVisibleEdges():
-        b = e.BoundBox
-        bb = App.BoundBox(b) if bb is None else (bb.add(b) or bb)
-    x, y = D.view_position(view)
-    box = crop_box(view)
-    if box is not None:                  # the base view is cropped: its alternate position is cropped with it
-        paths = []
-        for e in view.getVisibleEdges():
-            try:
-                pts = [(q.x, q.y) for q in e.discretize(Deflection=0.02)]
-            except Exception:
-                continue
-            for run in clip_polyline(pts, (box[0] - x, box[1] - y, box[2] - x, box[3] - y)):
-                paths.append("M" + " L".join("%g %g" % (u, -v) for u, v in run))
-    if not paths:
-        return 0
-    body = ('<path d="%s" fill="none" stroke="#000" stroke-width="0.25" stroke-dasharray="6 1.2 1 1.2 1 1.2"/>'
-            % " ".join(paths))
-    reach = max(abs(bb.XMin), abs(bb.XMax), abs(bb.YMin), abs(bb.YMax)) if bb else 5
-    old = [o for o in page.Views if getattr(o, "SWPhantomOf", "") == view.Name]
-    if old:
-        s = old[0]
-        s.Symbol = _svg(body, reach)
-        s.X, s.Y = x, y
-    else:
-        s = DA.svg_symbol(page, "AltPositionLines", body, reach, (x, y), view.Label + " lines", "AlternatePosition")
-        s.addProperty("App::PropertyString", "SWPhantomOf", "FreeCAD", "the alternate position view")
-        s.SWPhantomOf = view.Name
-    if "SWPhantomEdges" not in view.PropertiesList:
-        view.addProperty("App::PropertyInteger", "SWPhantomEdges", "FreeCAD", "edges drawn phantom")
-    view.SWPhantomEdges = len(paths)
-    try:
+        return []
+    doc = page.Document
+    base = doc.getObject(view.SWAlternateOf)
+    if base is not None:
+        lay_over(base, view)
+    view.touch()                    # its parts can have changed
+    doc.recompute()
+    if not drawready.settle():
+        return []
+    again = drawcut.Redraw(page, phantoms_of(view), phantom_sig(view))
+    deg = float(view.Rotation)
+    runs = [[turn(p, (0.0, 0.0), -deg) for p in run] for run in _phantom_lines(view)]    # the symbol turns by itself
+    if runs:
+        body = ('<path d="%s" fill="none" stroke="#000" stroke-width="0.25" stroke-dasharray="6 1.2 1 1.2 1 1.2"/>'
+                % " ".join("M" + " L".join("%g %g" % (x, -y) for x, y in run) for run in runs))
+        reach = max(abs(c) for run in runs for p in run for c in p) + 5.0
+        again.put("AltPositionLines", body, max(10.0, reach), D.view_position(view), view.Label + " lines",
+                  "AlternatePosition", {"SWPhantomOf": ("App::PropertyString", view.Name, "the alternate position view")},
+                  view, tied=True)
+    lines = again.done()
+    if view.ViewObject.Visibility:
         view.ViewObject.Visibility = False
-    except Exception as _fw_err:
-        _fw_log("drawpalette.py:776", _fw_err)
-    page.Document.recompute()
+    doc.recompute()
     if TRAVEL_DIMENSIONS:
-        try:
-            refresh_travels(view)
-        except Exception as _fw_err:
-            _fw_log("drawpalette.py:travel refresh", _fw_err)
-    return len(paths)
+        refresh_travels(view)
+    return lines
 
 
 def crop_box(view):
@@ -967,95 +1037,21 @@ def alternates_of(view):
     return [o for o in doc.Objects if getattr(o, "SWAlternateOf", "") == view.Name]
 
 
-# SolidWorks: an alternate position belongs to its view: moving the view or changing its scale takes the
-# alternate position (and its phantom lines) with it. Off (as shipped): the alternate position stays where it
-# was made, at the scale it was made with.
-ALT_FOLLOWS = False
+# SolidWorks: an alternate position belongs to its view: moving, turning or scaling the view takes the alternate
+# position (and its phantom lines) with it (lay_over), and it looks where the view looks. Off: the last is left out.
+ALT_FOLLOWS = True
 _ALT_OBS = []
-_ALT_DUE = {}
-
-
-def alt_place(base, alt):
-    """((x, y), scale) the alternate position view alt takes over its view base now (as _alt_view placed it)."""
-    d, x, y = D.view_frame(base)
-    c0 = DV.model_centre(base)
-    box = None
-    for f in list(getattr(alt, "Source", []) or []):
-        try:
-            b = f.Shape.BoundBox
-        except Exception as _fw_err:
-            _fw_log("drawpalette.py:alt box", _fw_err)
-            continue
-        if box is None:
-            box = App.BoundBox(b)
-        else:
-            box.add(b)
-    if box is None:
-        return None
-    off = box.Center - c0
-    k = DV.view_scale(base)
-    x0, y0 = D.view_position(base)
-    return (x0 + off.dot(x) * k, y0 + off.dot(y) * k), k
-
-
-def follow_base(base):
-    """The alternate positions of view base moved (and scaled) to it again; their phantom lines with them.
-    Returns the alternate views that changed."""
-    out = []
-    for alt in alternates_of(base):
-        got = alt_place(base, alt)
-        if got is None:
-            continue
-        (ax, ay), k = got
-        moved = abs(float(alt.X) - ax) > 1e-6 or abs(float(alt.Y) - ay) > 1e-6
-        scaled = abs(DV.view_scale(alt) - k) > 1e-9
-        if not (moved or scaled):
-            continue
-        dx, dy = ax - float(alt.X), ay - float(alt.Y)
-        alt.X, alt.Y = ax, ay
-        if scaled:
-            alt.ScaleType = "Custom"
-            alt.Scale = k
-        page = next((o for o in alt.InList if getattr(o, "TypeId", "") == "TechDraw::DrawPage"), None)
-        for s in [o for o in (page.Views if page is not None else []) if getattr(o, "SWPhantomOf", "") == alt.Name]:
-            s.X, s.Y = float(s.X) + dx, float(s.Y) + dy       # the lines go with it now; a new scale redraws them
-        out.append((alt, scaled))
-    return out
-
-
-def _follow_later(name, doc):
-    """Once per view and event loop turn: the view's alternate positions follow it (a drag sets X and Y many times)."""
-    key = (doc.Name, name)
-    if key in _ALT_DUE:
-        return
-    _ALT_DUE[key] = True
-
-    def run():
-        _ALT_DUE.pop(key, None)
-        try:
-            base = doc.getObject(name)
-            if base is None:
-                return
-            changed = follow_base(base)
-            if changed:
-                doc.recompute()
-                for alt, scaled in changed:
-                    if scaled:
-                        phantom_later(alt)
-        except Exception as error:
-            App.Console.PrintLog("FreeCAD: alternate position follow: %s\n" % error)
-    QtCore.QTimer.singleShot(0, run)
 
 
 class _AltFollow:
+    """The alternate positions of a view look where it looks, in the undo step that changes that."""
+
     def slotChangedObject(self, obj, prop):
-        if prop not in ("X", "Y", "Scale") or getattr(obj, "SWAlternateOf", ""):
+        if prop not in ("Direction", "XDirection") or obj.Document.Transacting or obj.Document.Restoring:
             return
-        try:
-            if alternates_of(obj):
-                _follow_later(obj.Name, obj.Document)
-        except Exception as _fw_err:
-            _fw_log("drawpalette.py:alt follow", _fw_err)
+        for alt in alternates_of(obj):
+            if phantoms_of(alt) and (getattr(alt, prop) - getattr(obj, prop)).Length > 1e-9:
+                setattr(alt, prop, getattr(obj, prop))
 
 
 def install_alt_follow():
@@ -1067,9 +1063,9 @@ def install_alt_follow():
 
 # SolidWorks keeps an alternate position as a configuration of the assembly: it rebuilds with the model. With
 # ALT_REBUILDS on, each moved copy remembers its component and its move (SWAltSource, SWAltMove); when the model's
-# document is recomputed and a component's shape changed, its copy is made again and the alternate position views
-# drawn from it redraw their phantom lines. Off (as shipped): the copies are a snapshot, as before.
-ALT_REBUILDS = False
+# document is recomputed and a component's shape changed, its copy is made again, and the sheet's refresh
+# (drawcut.follow) redraws the phantom lines. Off: the copies are a snapshot.
+ALT_REBUILDS = True
 _REBUILD_OBS = []
 _REBUILDING = []
 
@@ -1116,49 +1112,18 @@ def rebuild_alternates(doc):
     return out
 
 
-def views_of_copies(copies):
-    """The alternate position views (any open drawing) that show one of copies."""
-    names = {(c.Document.Name, c.Name) for c in copies}
-    out = []
-    for d in App.listDocuments().values():
-        for v in d.Objects:
-            if getattr(v, "SWAlternateOf", "") and any(
-                    (s.Document.Name, s.Name) in names for s in list(getattr(v, "Source", []) or [])):
-                out.append(v)
-    return out
-
-
-def _redraw_later(doc, copies):
-    def run():
-        try:
-            views = views_of_copies(copies)
-            for v in views:
-                v.touch()
-            for d in {v.Document.Name: v.Document for v in views}.values():
-                d.recompute()
-            for v in views:
-                phantom_later(v)
-        except Exception as error:
-            App.Console.PrintLog("FreeCAD: alternate position rebuild: %s\n" % error)
-    QtCore.QTimer.singleShot(0, run)
-
-
 class _AltRebuild:
     def slotRecomputedDocument(self, doc):
         if _REBUILDING:
             return
         _REBUILDING.append(True)
         try:
-            copies = []         # a part edited in its own file changes the assembly's links: every open model
-            for d in list(App.listDocuments().values()):
-                copies += rebuild_alternates(d)
+            for d in list(App.listDocuments().values()):    # a part edited in its own file changes the assembly's links
+                rebuild_alternates(d)
         except Exception as error:
             App.Console.PrintLog("FreeCAD: alternate position rebuild: %s\n" % error)
-            copies = []
         finally:
             _REBUILDING.pop()
-        if copies:
-            _redraw_later(doc, copies)
 
 
 def install_alt_rebuild():
@@ -1172,8 +1137,8 @@ def install_alt_rebuild():
 # deletes its alternate positions. On: the view's right-click menu (and the phantom lines') has Alternate Position
 # Views > <name> > Hide / Show and Delete (one undo step each), and Delete on the sheet takes a view's alternate
 # positions with it (deleting the phantom lines deletes their alternate position). The assembly keeps the moved
-# copies (SolidWorks keeps the configuration). Off (as shipped): none of this, as before.
-ALT_MANAGE = False
+# copies (SolidWorks keeps the configuration). Off: none of this, as before.
+ALT_MANAGE = True
 
 
 def _page_of(o):
@@ -1268,8 +1233,8 @@ def delete_alternate(alt, ask=False):
 # phantom lines (how far a part travels). On: Alternate Position Views > <name> > Travel Dimension... picks a vertex
 # of the view and a vertex of the alternate position (either order), then where the dimension goes; horizontal,
 # vertical or aligned by where it is put, as Smart Dimension. The far end is a point of the view's own (a cosmetic
-# vertex) kept on the alternate position's vertex when its lines are drawn again. Off (as shipped): none of this.
-TRAVEL_DIMENSIONS = False
+# vertex) kept on the alternate position's vertex when its lines are drawn again. Off: none of this.
+TRAVEL_DIMENSIONS = True
 
 
 def _near_vertex(view, p, tol_mm=2.0):
@@ -1315,33 +1280,38 @@ def _vertex_ref(view, q):
 
 
 def _set_travel(dim, base, alt, index):
-    """Put dim's far end (a cosmetic vertex of base) on alt's vertex index. False when alt has no such vertex."""
+    """Puts dim's far end (a cosmetic point of base) on alt's vertex index. False when alt has no such vertex."""
+    from . import drawmaint, drawstay
     try:
         q = alt.getVertexByIndex(int(index)).Point
     except Exception:
         return False
-    old = getattr(dim, "SWTravelTag", "") or ""
-    if old:
-        try:
-            base.removeCosmeticVertex(old)
-        except Exception as _fw_err:
-            _fw_log("drawpalette.py:travel drop", _fw_err)
     t = travel_point(base, alt, q)
-    tag = base.makeCosmeticVertex(t)
-    base.Document.recompute([base])
+    tag = getattr(dim, "SWTravelTag", "")
+    for own in list(base.CosmeticVertexes or []) if tag else []:
+        if own.Tag == tag:
+            if (cosmeticsafe.shown(base, own.Point) - t).Length > 1e-6:
+                with cosmeticsafe.editing(base):
+                    own.Point = cosmeticsafe.flat(base, t)
+                base.CosmeticVertexes = list(base.CosmeticVertexes)
+                cosmeticsafe.redrawn(base)
+                drawmaint.measured_anew(dim)
+                dim.touch()
+                dim.Document.recompute([dim])
+            drawstay.put_anew(base, tag)
+            return True
+    near = cosmeticsafe.references(dim)[0]
+    tag = cosmeticsafe.point(base, t)
+    cosmeticsafe.redrawn(base)
     ref = _vertex_ref(base, t)
     if ref is None:
         return False
-    near = [r for (v, r) in dim.References2D if r != ref][:1] if dim.References2D else []
     for prop, val in (("SWTravelOf", alt.Name), ("SWTravelTag", str(tag)), ("SWTravelVertex", str(index))):
         if prop not in dim.PropertiesList:
             dim.addProperty("App::PropertyString", prop, "FreeCAD", "travel dimension to an alternate position")
         setattr(dim, prop, val)
-    keep = getattr(dim, "SWTravelNear", "") or (near[0] if near else "")
-    if "SWTravelNear" not in dim.PropertiesList:
-        dim.addProperty("App::PropertyString", "SWTravelNear", "FreeCAD", "the view's own end")
-    dim.SWTravelNear = keep
-    dim.References2D = [(base, keep), (base, ref)]
+    dim.References2D = [near, (base, ref)]
+    drawmaint.measured_anew(dim)
     return True
 
 
@@ -1353,8 +1323,6 @@ def travel_dimension(page, base, alt, base_index, alt_index, at):
     r = alt.getVertexByIndex(int(alt_index)).Point
     b = (D.view_position(alt)[0] + r.x * DV.view_scale(alt), D.view_position(alt)[1] + r.y * DV.view_scale(alt))
     dim = DA.dimension(page, base, travel_kind(a, b, at), ["Vertex%d" % int(base_index)], at)
-    dim.addProperty("App::PropertyString", "SWTravelNear", "FreeCAD", "the view's own end")
-    dim.SWTravelNear = "Vertex%d" % int(base_index)
     if not _set_travel(dim, base, alt, alt_index):
         page.Document.removeObject(dim.Name)
         return None
@@ -1385,7 +1353,7 @@ def drop_travels(alt):
     for dim in travels_of(alt):
         if base is not None and getattr(dim, "SWTravelTag", ""):
             try:
-                base.removeCosmeticVertex(dim.SWTravelTag)
+                cosmeticsafe.drop_vertices(base, dim.SWTravelTag)
             except Exception as _fw_err:
                 _fw_log("drawpalette.py:travel delete", _fw_err)
         doc.removeObject(dim.Name)
@@ -1492,15 +1460,9 @@ def _hook_crop():
     DV.make_crop, DV.remove_crop = make_crop, remove_crop
 
 
-def _svg(body, reach):
-    R = max(5.0, reach + 5.0)
-    return ('<svg xmlns="http://www.w3.org/2000/svg" width="%gmm" height="%gmm" viewBox="%g %g %g %g">%s</svg>'
-            % (2 * R, 2 * R, -R, -R, 2 * R, 2 * R, body))
-
-
 # SolidWorks proposes AltPosition_<active configuration>_<n> (for example AltPosition_Default_1) for a new
-# alternate position configuration. Off until the GUI check confirms it (FreeWorks' old name: AltPosition_Config<n>).
-ALT_SW_NAME = False
+# alternate position configuration. Off: FreeWorks' old name, AltPosition_Config<n>.
+ALT_SW_NAME = True
 
 
 def alt_default_name(view, n):
@@ -1579,8 +1541,12 @@ class AlternatePositionPanel(D._Panel):
             self.pick(sel[0])
 
     def pick(self, view):
+        from . import drawmodeldocs
         self.view = view
         self.parts = components(view)
+        if self.parts and drawmodeldocs.in_part(self.parts[0].Document):       # it is going to be changed
+            drawmodeldocs.load_whole(self.doc, [self.parts[0].Document])
+            self.parts = components(view)
         n = 1 + len([o for o in self.doc.Objects if getattr(o, "SWAlternateOf", "")])
         self.config.setText(alt_default_name(view, n))
         self.component.blockSignals(True)

@@ -264,6 +264,12 @@ def register(force=False):
     from . import toolbase
     toolbase._watch_steps()   # Undo under a running tool; a stale selection after Undo
     try:
+        from . import tallpick
+        tallpick.start()      # the line under the pointer in a view taller than wide
+    except Exception as error:
+        import FreeCAD as App
+        App.Console.PrintLog("FreeCAD: picks in a tall view: %s\n" % error)
+    try:
         # fix230 (look audit K5): SolidWorks draws Exit Sketch pressed while the sketch is open
         from .. import checkstate
         checkstate.register("Sketcher_LeaveSketch", lambda: bool(sketch_in_edit()))
@@ -335,6 +341,11 @@ def register(force=False):
         FreeCAD.Console.PrintWarning("FreeCAD: Edit Sketch Plane not added: %s\n" % error)
     from . import pointshow
     pointshow.start()      # Options > Sketch: arc centrepoints and entity points shown or not
+    from . import overpart, placepick
+    overpart.start()       # the open sketch is drawn over the part
+    placepick.start()      # and picked where it is drawn, on a part inside an assembly
+    from .. import sketchfill
+    sketchfill.start()     # a closed sketch shows its lines only
     from . import splinecommands
     splinecommands.register()  # Insert Spline Point, Simplify, Relax, Proportional, the Show entries
     _registered = True

@@ -1,0 +1,1102 @@
+# FreeWorks 0.6.0
+
+**Merry Christmas!** 🎄 Thank you for trying FreeWorks.
+
+FreeWorks 0.6.0 is for FreeCAD 26.3. FreeCAD 27.1 is not out yet, and FreeWorks was only tried briefly with its weekly builds.
+
+Work on copies of your files, and keep the originals.
+
+## The most important changes
+- **Editing an early feature** keeps the fillets, chamfers, sketches, holes and mates that were picked on it, or says which pick is missing. In 0.5.4 they broke, or went to another edge without a message.
+- **Assemblies:** mates stay on their face, parts can be edited in place with nearly all features, and holes and cuts go through parts inside subassemblies.
+- **Drawings:** dimensions stay on their own line when the part changes, a drawing opens with its whole sheet in sight, and PDF, DXF and DWG are complete.
+- **Sketches** look and snap as in SOLIDWORKS, with automatic relations, and patterns and mirrors follow their original.
+- **SOLIDWORKS files:** many more parts open with features you can edit, and drawings and assemblies open more completely. This is still not finished: see the known limits.
+- **Wrong results without a message** were looked for in every tool. The ones that are left stand under Known limits, marked "Look out for these".
+- **Files from 0.5.4** open as they are. Read "Parts from 0.5.4 that change" before you rebuild them.
+
+## Stability
+- A Shell on a part with an oval or free-form face can no longer make FreeCAD stand still for good. It is calculated in a second, invisible FreeCAD, and an old part with such a Shell can be rebuilt (also in 0.5.4).
+- A Draft of round walls that cross, Thicken, Offset Surface, Indent and Cavity can no longer make FreeCAD stand still for good (also in 0.5.4).
+- A fillet that would close FreeCAD is tried in a second, invisible FreeCAD first, and refused with a message.
+- A fillet that kept FreeCAD busy for ever gets its right shape on more parts, and the red mark no longer comes and goes from one rebuild to the next.
+- An assembly with a flexible subassembly whose parts stand turned far against each other no longer freezes FreeCAD at Rebuild, and no longer turns a part over by 180 degrees without a message (also in 0.5.4).
+- A drawing of a part that was cut hundreds of times one after the other, by a macro for example, no longer closes FreeCAD (also in 0.5.4 and in FreeCAD without the add-on).
+- A long rebuild says which feature it is at, "Rebuilding Fillet3 (12 of 45)", and that Esc stops it.
+- Big sketches react much faster: with 200 lines, Offset Entities opens in 1.7 s instead of 25 s, and a step of a sketch pattern takes 1.7 s instead of 12 s.
+- Patterns and mirrors with hundreds of copies are 3 to 7 times faster: with 500 holes, OK takes 2 s instead of 11 s and a size change 4 s instead of 27 s.
+- A drawing of a big assembly opens its views much faster: with 120 components, the first view takes 7 s instead of 46 s.
+- The Extrude and Cut pages open before a big part is rebuilt: 1.4 s instead of 3.7 s on a part with 100 faces.
+- Edit Sketch and Exit Sketch without a change no longer rebuild the part, and Redo stays.
+- FreeWorks gets ready for the next FreeCAD: what it changes in FreeCAD switches itself off when a newer FreeCAD doesn't need it any more, and names that FreeCAD plans to remove are replaced.
+- Update FreeWorks to this version before you update FreeCAD to 27.1: older versions of FreeWorks are not ready for it.
+- When FreeCAD is newer than the newest one FreeWorks was tested with, a small window says so once, with what isn't safe yet.
+- Undo or Cancel of a step that had made and deleted a table no longer closes FreeCAD.
+- A fillet along the rim of an undercut pocket that a small cut runs into no longer makes FreeCAD stand still for minutes.
+- A fillet beside an edge that is already rounded, with little flat face left between them, no longer closes FreeCAD.
+- A Shell that you stopped with Cancel stays stopped until you change it, press Rebuild or click OK on its page. Before, it was made again by itself some seconds later, and a helper process could run on.
+- A chamfer round the top of a cone that stands against a higher wall no longer makes FreeCAD stand still. Where FreeCAD finds no end, the chamfer is made another way or refused with a message.
+- A Thicken or Thickened Cut of a free-form face no longer makes FreeCAD stand still: such a wall is made another way, or refused with a message.
+- A fillet that ends in a very short piece on another round is tried in a second FreeCAD first. On Linux, FreeCAD could close there.
+- Undo of Paste Sheet with the mouse on a view no longer closes FreeCAD.
+- FreeCAD no longer locks up when a part rebuilds while two or more reference planes are showing. This includes Extrude, Up To Body.
+- Double-clicking OK or Cancel on a feature page no longer crashes FreeCAD.
+- FreeCAD no longer freezes when you open a part that was saved with crossing reference planes showing, or pick a curved model edge in a sketch while the part rebuilds.
+- Calls that waited for a rebuild run in the order they came due.
+- FreeCAD no longer crashes now and then while the update check, a slicer job or a printer connection runs.
+- A macro that waits during its own rebuild no longer stops FreeCAD.
+- FreeCAD no longer crashes when a macro closes a file right after opening it.
+- FreeCAD no longer freezes on a Variable Size fillet with a control point on two edges that run smoothly into each other.
+- After a Filled Surface, other features no longer fail until you restart FreeCAD (wrong in 0.5.4).
+- Edit Feature on an extrusion or revolve with picked contours no longer freezes FreeCAD (also in 0.5.4). The same goes for Edit Feature with reference planes showing.
+- FreeCAD no longer crashes now and then right after it was closed (Windows, also in 0.5.4).
+- Typing a depth, then Tab and the green check at once no longer closes FreeCAD.
+- Ctrl+Z after placing drawing views no longer closes FreeCAD.
+- Closing a part, Close All or closing FreeCAD after Cancel on a Broken-out Section in its drawing no longer crashes FreeCAD.
+- Closing a drawing (Ctrl+W, or its tab) while a view, a dimension or an edge is selected no longer closes FreeCAD (also in 0.5.4 and in FreeCAD without the add-on).
+- FreeCAD no longer stops for good when a feature is clicked on a pattern's page while reference planes are showing.
+- Thickness Analysis and Undercut Analysis show their progress, can be cancelled, and are 2 to 20 times faster.
+- Faces that do not touch, picked to make a body, no longer close FreeCAD without a message (Table Driven Pattern, or an STL of loose triangles; also in 0.5.4 and in FreeCAD without the add-on).
+- FreeCAD no longer closes when two parts that stand askew get a Concentric mate with Lock rotation. In such parts pipe fittings, Move Body mates, Insert Part mates, lofts with a centerline, and planes that touch a round face no longer vanish or turn the wrong way.
+- A Coincident or Distance mate between two flat faces that stand square to each other no longer freezes FreeCAD for good (about 1 mate in 500, also in 0.5.4 and in FreeCAD without the add-on).
+- A sketch that Replace refused to change no longer crashes FreeCAD.
+- Opening a part right after a rebuild could stop FreeCAD for good, without a message.
+- Changing a part no longer closes FreeCAD when its drawing has a section view made from another section view. A detail view of a section view also follows the part now.
+- FreeCAD no longer stands still for many seconds after a rebuild of a part with hundreds of faces and a fillet or chamfer on it.
+- A fillet of exactly the radius of an arc it runs along, or one wider than its face that runs on round a corner, no longer closes FreeCAD (also in 0.5.4 and in FreeCAD without the add-on).
+- Replace in Display/Delete Relations no longer closes FreeCAD (also in 0.5.4).
+- Keys and clicks during a rebuild wait until it is finished. In 0.5.4 a Rib that was typed quickly could get a wrong shape.
+- Rebuilding a part with many features takes less time: on a Windows PC, 2.7 s instead of 5.1 s for a part with 19 features. The progress bar is drawn less often; Esc still stops a rebuild.
+- After a rebuild that failed, FreeWorks could wait for good: Undo left the part in error, and fillets and sketches were not updated until a later rebuild. Rare.
+- Ctrl+Tab lists only your own documents. After a Fillet a hidden helper document could come first, and what was drawn in its window was lost without a question.
+- With an earlier step broken, Undo of an equation on a later fillet, cut or pattern gives the old value back too. Before, the size stayed wrong without a message.
+- Deleting a boss with Merge result off is one step, and Undo brings it back whole.
+- FreeCAD's red notice "Invalid edge link" shows only when a feature is really in error.
+- Closing a file, or bringing another one to the front, no longer closes FreeCAD now and then (also in 0.5.4).
+
+## Features
+- A sketch dimension or extrude depth that is called W, H, T, min or any other unit keeps its equation when the file is opened again. Files that have lost one say so. Before, the equation was gone without a message (also in 0.5.4 and in FreeCAD without the add-on).
+- A picked area of a sketch (Selected Contours) that vanishes or falls apart after an early change is marked. Before, the boss or cut was built from another area without a message (also in 0.5.4).
+- A sketch or plane on a face of a Shell no longer turns by half a turn after an early change (without a message, also in 0.5.4).
+- A circle or rectangle that is placed by its distance to an outside edge stays on its side of that edge after Undo and Cancel (without a message, also in 0.5.4 and in FreeCAD without the add-on).
+- Undo of an early change no longer gives a sketch a second, wrong outside edge.
+- A sketch that isn't fully defined and uses outside edges goes back to its place with Undo, also when the change took away the face it lies on.
+- A sketch that offsets, converts or measures to edges of the part stays right when those edges move far in one go. Before, it often came out bent or in error (also in 0.5.4).
+- A sketch or plane on a chamfer no longer turns by 90 or 180 degrees when the chamfer's size changes (without a message, also in 0.5.4).
+- When a boss or cut gets a Direction 2 or loses it, the sketches, planes, fillets and mates on its ends stay on their end. Before, they could jump to the other one without a message (also in 0.5.4).
+- A feature that is moved in the tree keeps what is picked on it and on what it passes.
+- Fewer edges are asked for again after an early change, also in opened SOLIDWORKS parts.
+- Fillets, holes and sketches on features made from picked sketch areas, or on Parting Line drafts, keep their picks after each rebuild and each start.
+- The page of a Draft lists the faces that were picked. Before, it could name other faces after an early change, and a new angle then drafted those.
+- Sheet metal: a hole, a cut or an Unfold and Fold between two flanges no longer makes the sheet narrower on its other sides without a message.
+- Sheet metal: a hole or any other step put in before a flange, hem or bend no longer makes FreeCAD ask to repair it (also in 0.5.4).
+- Sheet metal: a Miter Flange drawn down from the picked edge has its right length, and later bends that aren't 90 degrees stay in place. Miter flanges in older files keep their shape (also in 0.5.4).
+- Sheet metal: a Swept Flange from one straight line has its shape. Before, it came out empty or as a sliver without a message.
+- Sheet metal: the Angle of Rolled and Tear Drop hems works, and a custom Bend Allowance or Deduction of a hem is checked with the right values.
+- Sheet metal: a second hem on an edge next to another hem stops before it, instead of running through it.
+- Sheet metal: forms made with a tool that has a rounded foot, an inner corner or a draft angle are whole. Before, a piece of the wall could be missing without a message.
+- Sheet metal: a Lofted Bend whose bends meet at one point has the right outer corners and the right flat pattern, which was up to 6 % too large or too small. Older files keep their shape until you edit them.
+- Sheet metal: a bend allowance or deduction that the page calls out of range is refused with the reason. Before, OK took it and the bend kept its old K-Factor.
+- Sheet metal: Flatten is about three times faster on sheets with many holes.
+- Sheet metal: Edit Sketch and Rollback are in the icon row of the features that have a sketch.
+- Weldments: End Trim to a body keeps the right end of a slanted member. Before, only a stub could be left (also in 0.5.4).
+- Weldments: Corner Management trims all members where three or more meet, and cuts them at the right length. Before, some overlapped or were left too long without a message (also in 0.5.4).
+- Weldments: the cut list has the right length for mitred pipes and rounded tubes, and the right angle for steep mitres. Lengths were up to the pipe's diameter too short (also in 0.5.4).
+- Weldments: a member along an arc is in the cut list and in the drawing's table (also in 0.5.4).
+- Weldments: descriptions typed in the cut list, and excluded members, stay when the profile's size or the frame changes.
+- Weldments: a Weld Bead between two pipes has its length and its right shape, also in the weld table and the mass (also in 0.5.4).
+- Weldments: members with an end cap, a gusset, a connection element or a weld bead are in the mass again, also in title blocks and tables (left out without a message, also in 0.5.4).
+- Weldments: the sizes of HEA, HEB and HEM beams and of several angles, tubes and IPE and UPE beams in the ISO profile table are corrected. Width and height of the HE beams were swapped (also in 0.5.4).
+- A boss with Up To Next in Direction 2 ends at a structural member, end cap or gusset too.
+- Hole Wizard: sketches, holes and fillets stay on their hole when a tapped hole is made plain, or its thread or countersinks are switched off. The angle and Head clearance are right after a change of size (also in 0.5.4).
+- Hole Wizard: a blind countersunk or counterbored hole that is shallower than its head is as deep as typed. Before, it was made one hole size deeper without a message (also in 0.5.4).
+- Hole Wizard: Advanced Hole on a pocket's floor no longer grooves the wall beside it, and positions added later get the right depth.
+- Hole Wizard: Advanced Hole takes the next picked face without an error message.
+- Hole Wizard: slots with Up To Next that end on a round or slanted face go all the way through.
+- Thread: a thread no longer vanishes when the size of its hole or shaft changes, and one that doesn't fit any more has a yellow mark. The same goes for a Cosmetic Thread.
+- Thread: a thread as long as its through hole is cut. Before, it often cut nothing without a message (also in 0.5.4). Opening an older file or a plain rebuild still shows the saved shape: press Ctrl+Q once.
+- Thread: threads longer than 20 turns, threads with two starts and Extrude thread in a hole have their right shape (also in 0.5.4).
+- Thread: a thread at a shoulder or at the bottom of a blind hole no longer runs into the block when a cross hole is near.
+- Thin Feature: the wall is whole on outlines with arcs that meet in corners (also in 0.5.4).
+- Thin Feature: the wall is whole with several Selected Contours that touch each other (also in 0.5.4).
+- Thin Feature: a sketch on it stays when Cap ends is switched off.
+- When a hole in a sketch touches the outer outline, Extrude, Cut and Revolve ask you to pick the areas under Selected Contours, and a feature that ends up wrong gets the red mark. Before, the hole could be filled without a message (also in 0.5.4).
+- Selected Contours: a sketch line that ends inside the picked area no longer stays in the part as a loose face.
+- An Extrude or Cut From a round face is made once. Before, it could also appear on the far side without a message (also in 0.5.4).
+- An Extrude from a picked face that goes up to a round face or Up To Next ends at the near side (also in 0.5.4).
+- An Extrude with Draft is drafted with a custom direction and from a slanted face too. When a draft can't be made, the page says why.
+- Offset From Surface keeps the typed distance everywhere on a cylinder, cone, ball or bore, as in SOLIDWORKS. Features in older files stay as they are until you change them.
+- Revolve with Offset From Surface keeps the distance along the whole outline, and not only at its middle.
+- Revolved Cut with Up To Surface stops at the picked face behind a gap too (without a message, also in 0.5.4).
+- Extruded Cut with Flip side to cut follows a redrawn outline (also in 0.5.4).
+- A boss whose outline has two arcs that nearly touch before their corner keeps its shape at each rebuild (also in 0.5.4).
+- Cuts, bosses and holes across the rounded rim of a pocket, or in a part with a modelled thread, are whole. Before, some came out as a broken solid without a message (also in 0.5.4).
+- A fillet or chamfer on the edges of a pocket or boss that a later hole, slot or pocket runs into is made. Before, about one in three was refused, and a few were wrong (also in 0.5.4).
+- A fillet or chamfer round a rim that another cut runs into, and one on many edges at once, is made in most cases where FreeCAD refuses it.
+- Fillet and Chamfer work on the edges of a boss or cut that another cut runs into, with FreeWorks' own types too.
+- Many fillets that touch each other: no yellow marks on right ones, and corner patches keep their shape.
+- A fillet or chamfer on a rounded edge beside a slot that starts in almost the same direction is made (also in 0.5.4).
+- A Shell has its walls round pockets and bosses. Before, they could be missing without a mark (also in 0.5.4).
+- The pages and rebuilds of Shell, Fillet and Chamfer are faster on parts with many rounded edges.
+- After a Parting Line draft on a round part, What's Wrong no longer opens at each rebuild with features the part doesn't have.
+- A boss or cut that is patterned or mirrored together with its fillet or chamfer is copied whole, also where it meets another feature. Before, a copy could be short or missing (also in 0.5.4).
+- Mirror and all patterns keep a boss that stands inside a copied pocket (lost without a message, also in 0.5.4).
+- A copy of a round cut that just touches the rounded edge of a smaller pocket takes away the right amount.
+- Faces to Pattern and Faces to Mirror on imported parts take bosses with holes, holes in a pipe's wall and several separate holes (also in 0.5.4).
+- Linear Pattern, Circular Pattern and Mirror open their full page on a freshly opened STEP part.
+- **Instances to Vary and Variable Pattern** can change fillets, chamfers, sweeps, lofts, drafts and domes from copy to copy. Before, these were refused.
+- Vary sketch copies an Extrude with its draft and its Direction 2 (left out without a message, also in 0.5.4).
+- A pattern or mirror of a fillet, chamfer, draft or dome without its boss says which feature is missing.
+- A Mirror Body from 0.5.4 or older is put right when its file is opened.
+- Parts that were derived, inserted or mirrored with an older version repair themselves when they are opened, so their sketches stay on their boss.
+- A body whose features are all suppressed is no longer in exported files, in the mass or in assemblies (also in 0.5.4).
+- Mass Properties and sensors count a part whose bodies are in a FreeCAD Part container once, not twice (also in 0.5.4).
+- Measure: Maximum Distance from a circle or arc and the projected area of balls and rings are right. Section Properties is right in a moved body too (wrong without a message, also in 0.5.4).
+- **Configurations:** a dimension that is renamed keeps its sizes, a feature with an old name starts fresh, and names such as 001, 10mm, α and β work. An empty size in a design table is no longer filled from the row above (all without a message, also in 0.5.4).
+- A dimension with a value for each configuration takes a size typed or dragged on the model into the configuration that is shown.
+- A design table takes the letters e, v and x. Before, they were lost while typing (also in 0.5.4).
+- Cut With Surface works with cylinders, cones and balls, and keeps the right pieces.
+- Swept Surface with a twist is right when its profile isn't where the path starts. The page has Direction 1, Bidirectional and Direction 2.
+- Revolved Surface with Up To Surface or Offset From Surface stands on the picked face along its whole profile, and Extruded Surface goes up to cylinders and balls (also in 0.5.4).
+- Extruded Surface has a draft and a Cap end for Direction 2 too.
+- Loft with a guide on a corner and a Direction Vector keeps its shape at each opening. Before, a side could bulge by chance (also in 0.5.4).
+- Edit Feature and then Cancel no longer marks a freshly opened file as changed. A new color no longer asks for a rebuild at Save.
+- Sketch: a side next to a rounded corner stops when it is dragged past the other side. Before, the corner turned inside out (also in 0.5.4 and in FreeCAD without the add-on).
+- Sketch: Sketch Fillet, Sketch Chamfer and Trim work on corners and lines from Convert Entities, and these stay on their model edge.
+- Sketch: Move, Copy, Rotate, Scale and Mirror take rounded corners, splines and ellipses along whole, with their sizes (also in 0.5.4).
+- Sketch: one click on a letter takes the whole sketch text in Move, Copy, Rotate, Scale, Mirror and the patterns.
+- Sketch: a converted line that is split stays on its model edge.
+- Sketch: tools that can't do anything with what was picked say why.
+- Sketch: snapping on curves close to an axis, on the guide line of another point and at the end of an arc lands where it shows.
+- Sketch: in a part edited in its assembly, drawing and Smart Dimension snap to the ends, middles, centers and edges of the other components.
+- FreeCAD no longer asks to repair a fillet or chamfer that FreeWorks makes in another way a moment later.
+- Edit Table asks what to do when a configuration's row or a parameter's column was emptied: delete it, keep it in the part without a row, or go back. Before, it came back without a word. Delete and Backspace empty the picked cells.
+- A slow Shell that is made again after an earlier change can be stopped with Cancel. It is marked then, and Rebuild makes it.
+- Opening a part no longer turns a sketch that lies on a 45 degree chamfer, so its hole stays in place at the next rebuild.
+- A vent with draft and a round rib is right on the rib's inner side, and a lip round a hole made from above is no longer refused. Older vents keep their shape until they are changed.
+- Weldments: Trim/Extend cuts at a reference plane too, and at a slanted face it cuts the whole end of a wide member; the cut list has the new length. Older trims keep their shape until they are changed.
+- Weldments: End Cap fits slanted ends, and the cut end of a pipe. Older caps keep their shape until they are changed.
+- 3D sketches keep what you type: sizes are no longer rounded to two decimals. A point on a corner of the part no longer jumps to another corner when its own is gone, but stays and is marked. Trim, Split, Sketch Fillet and Sketch Chamfer no longer move the sketch, and ask before a relation goes. A converted ellipse or spline edge follows the part.
+- A fillet or chamfer along the rim or floor of a pocket or boss with rounded corners is made also when a hole goes through its edge.
+- Weldments: an End Cap whose chamfer is larger than the tube's round corner is refused with a message. Before, it was a broken body.
+- An outside edge in a sketch inside a Shell stays on its edge at each rebuild, also in older files. Before, it could go to another edge by chance.
+- Patterns and Mirror of a boss or pocket with a fillet or chamfer round its foot or rim are whole where it stands against another feature. Before, the copies had a gap in that fillet. Many copies with fillets are made about three times as fast.
+- After opening an older file, check a Loft whose guide has the tangency Direction Vector, with the vector square to a side of the profile: its shape can change once at the first rebuild.
+- The Fillet page shows a new size sooner on parts with many edges.
+- A draft on a hole through the part, an open slot or a symmetric boss can vary in Variable Pattern, Instances to Vary and Vary sketch.
+- Thin Feature in Sweep and Loft makes the right wall also for a profile with bends or corners. Before, it could be wrong or fail. Older features keep their shape until they are changed. Open profiles with guide curves and a corner can still be wrong.
+- A modelled Thread cuts right also in a hole of almost exactly its inner diameter, and on a shaft of almost exactly its outer one.
+- Weldments: End Trim of a short brace that is more than half inside a wide beam cuts the end inside the beam. Before, it could cut the free end. Older trims keep their shape until they are changed.
+- A new spacing for a circular sketch pattern turns only the copies. Before, the original moved too, and copies with a spline could come out bent or too large.
+- One Fillet or Chamfer over edges of bosses or pockets that run into each other is made in more cases. Before, FreeCAD refused it.
+- A Linear, Circular or Mirror copy of a boss or cut with a fillet round its foot on a round face, beside another feature, is whole. Before, the copy had a gap without a message.
+- Extruded Surface, Up To Surface or Offset From Surface at a flat face that crosses the profile, stops with a message. Before, part of the surface was left out. Older files keep their shape until it changes.
+- Mirror of whole bodies in a weldment, or in a part without a Part Design body, about a reference plane gives the right copy. Before, it was empty or a huge sheet without a message.
+- Thickness Analysis measures walls only: corners and rounds are no longer taken for thin walls, and only the thin places of a face count. Before, a 20 mm block with rounds was given 6 mm.
+- Draft, Parting Line and Undercut Analysis use the right direction in a turned body or part and when an axis is picked, and Draft Analysis finds every steep face. Before, the colors could be wrong without a message.
+- Linear and Circular Pattern of whole bodies, in weldments and in parts with several solids, have Direction 2, Symmetric, Pattern seed only, a preview and Instances to Skip, and can be edited afterwards; the copies follow the picked edge or plane. Older copies stay as they are.
+- A Fillet or Chamfer on the rim of a mirrored or patterned pocket stays on its own copy when a pocket that hid part of another copy is moved away. Before, it took that copy's edge too without a message.
+- In a sketch, a side of a slot can be dragged over the other side without flickering or jumping back.
+- Weldments: End Trim to a member that is bent on an arc cuts the brace flat at the place where it meets the arc. Before, it cut nothing or up to 480 mm too far. Older files keep their shape until you change the trim.
+- In a sketch, dropping the center of a rounded corner beside the shape's opposite side no longer leaves the sketch over-defined.
+- Undercut Analysis also finds a small hook or tab over a wide face. Before, it could say "No undercut".
+- Weldments: mirrored and patterned structural members keep their length when a later trim changes the first one. Before, they became longer, in the cut list too. Older files keep their shape until you change the trim.
+- Linear Pattern takes a dimension of the boss, cut or hole, clicked in the view, as its direction.
+- Symmetry Check compares the whole outline of the faces, about the body's own planes. Before, a turned boss or a hole that is slightly off counted as symmetric, and a turned body had no symmetric face at all.
+- The position dimensions of a hole on a turned or slanted face show in the view.
+- Mirror of whole bodies in a part that was moved or turned puts the copy in the right place, and the copy goes along with the part. Before, it stood somewhere else.
+- Check's Minimum Radius finds the smallest radius of every curved face, and Body Compare takes the place of each part into account.
+- A Boundary Boss or Cut with Thin Feature is a wall, or is refused with a message. Before, it could stay a solid without a message or never finish. Thicken of two flat faces side by side stops with a message where it stood still before. A wall that is wrong in a saved file stays until its thickness, type or direction, or a section, is changed.
+- Annotations > Show Feature Dimensions shows real dimensions with lines and arrows for every feature; double-click one to change it. Before, loose numbers lay on top of each other. It is off by default.
+- An Extruded Cut, a pattern of cuts or a Cavity right through a structural member makes a body of each piece, each with its own line in the cut list. Before, a later End Trim could throw a piece away without a message. In older files this comes once you edit the cut.
+- Up To Next over an uneven part (a step, a pit, a cross hole) meets the part everywhere: each piece of the outline goes to where it first meets it. Before, the end was flat under the middle of the outline, without a message. Older files keep their shape until Up To Next is chosen again.
+- End Trim also trims a structural member that runs along an arc. What can't be done is said on the page and marked in the tree; before, such a trim did nothing without a message. Older trims stay as they are until you change them.
+- Delete on a plane, axis or point that a pattern or mirror made asks whether to delete that instance or the whole pattern. Before, the next rebuild brought it back.
+- The status bar shows the distance or angle of two reference planes, or of a plane and a face.
+- Advanced Hole: while you place the holes, a click on an edge or a corner places a hole too. Before, it turned the hole red and the places clicked before were lost.
+- Instant3D has its arrow for the depth of a boss or cut on every plane, also Front, Right, slanted and offset planes.
+- Up To Next over a cross hole or a small pit: a cut that meets one goes on as it should, and is marked when it can't end anywhere.
+- A size change that makes picks be found and lost in turn no longer makes FreeCAD rebuild for ever. The features that failed are red, and Undo brings all back.
+- End Cap works on members that run along an arc and on merged bent members, and Trim/Extend says why it doesn't take a mirrored or patterned copy.
+- Linear and Circular Pattern keep a number, spacing or angle that differs per configuration when you type it on their page. Before, it was gone after OK, without a message.
+- Thicken and Thickened Cut work on faces that run smoothly into each other, such as the bottom and the side of a slot, and are made again or marked when a wall comes out wrong.
+- Structural Member says when a corner with an arc can't be trimmed.
+- A second chamfer distance, chamfer angle, shell thickness or draft angle that differs per configuration is kept when you change it on its page. Before, the old number came back after OK, without a message.
+- After Undo a pick stays on the face or edge it was on, also in the next rebuild, and a sketch keeps its outside edges.
+- Revolve and Revolved Cut Up To Surface end at the right angle when the picked face is on another body that was moved or turned. In older files, open the feature's page and press OK once.
+- Offset Surface of faces that run smoothly into each other, such as the bottom and the side of a slot, gets its right shape.
+- Hole Wizard's page shows and keeps the hole sizes of the shown configuration.
+- A rib's thickness or draft, a thread's length and a moved face's distance that differ per configuration are kept when you change them on their page.
+- Structural Member refuses an ellipse, a spline and an arc tighter than the profile, and says why. Before, it made a wrong member without a message. On a full circle the ring is closed.
+- A sheet thickness, bend radius, flange length or angle that differs per configuration is kept when you change it on its page.
+- A size per configuration changed on the page of End Cap, Gusset or weldment Chamfer is kept, and a weldment Chamfer that no longer fits is marked.
+- Offset Surface on neighbouring sides of a loft meets at the corners.
+- A Mirror Body from 0.5.4 or older about a face picked in the view stays where the first rebuild puts it. Before, its copy could jump to another side of the body, or go away, a moment later.
+- After a feature and the one it stands on were taken back with Undo or Cancel and made again, FreeWorks goes on following picked edges and faces in that part. Before, it stopped without a message until the part was closed (also in 0.5.4).
+- The cut list of a weldment, and its table in a drawing, follow when only a dimension of the frame's sketch changes. Before, they kept the old lengths and masses without a message (also in 0.5.4).
+- After the page of a reference plane, axis, point or coordinate system, Cancel on the next feature's page puts the old size back, and OK can be undone. Before, Cancel kept the new size without a message (also in 0.5.4).
+- Cut list: end caps, gussets and connection elements on a leaning member or in a turned part have their right sizes, and equal plates are one item.
+- A fillet or chamfer on the bottom edge of a pocket that crosses another pocket's rim comes out right. FreeCAD made some of these wrong, a part of them without a message.
+- Weldments: a mirrored structural member has its member's color. Before, it was drawn black.
+- Freeform works on a part with more than one solid body.
+- Weldments: Combine takes a solid body of the part together with structural members, end caps and gussets (Add, Subtract, Common), and follows the frame.
+- Mirror Body about a face picked in the view keeps its copy. Before, the copy went away at the next rebuild without a message.
+- Parts made with Save Bodies, Create Assembly or Insert into New Part follow their body after later fillets, chamfers and cuts, and say so when the body is gone. Before, they kept an old shape without a message (also in 0.5.4).
+- In a part edited in its assembly, an over defined sketch turns yellow or red like in the part's own window.
+- In a part edited in its assembly, the green icons of relations can be clicked and dragged like in the part's own window.
+- A Parting Line draft works on almost flush walls beside an inner corner too.
+- Linear Pattern of a boss together with its fillet makes its copies over the rounded rim of a pocket too.
+- A boss with Up To Next ends at a structural member, an end cap or a gusset in its way, and follows the frame. Bosses in older files stay as they are until you change them.
+- Selected Contours in a part edited in its assembly takes a click inside an area, and shades the right one.
+- A later sketch keeps its edge after Split Entities on a side and a size change.
+- Equations that read the part's volume, area, mass, center of mass or moments of inertia are right on spline shapes too, and SW-Mass works with a density typed in Document Properties without a material.
+- A Split Line on a round wall stays after later features, after Scale, and when the round wall is drafted with the walls beside it. Before, it could disappear without a message.
+- An older chamfer or wide fillet that meets a corner too tight for it has a yellow mark now, and What's Wrong says what to do.
+- Mirror Entities: the copy of an arc no longer turns over after a large size change, and a spline point on the mirror line stays there in the copy.
+- A Circular or Linear Sketch Pattern of a closed outline keeps every copy tied when a size changes. Before, one could come loose at a corner without a message.
+- Derive Part, Insert Part and Mirror Part: a sketch, fillet or chamfer stays on its boss when another boss of the original is deleted or moved. Before, it went to the neighbouring boss without a message.
+- A copied round cut that grazes the rounded edge of a pocket takes away the right amount. Before, it took a little too much without a message (also in 0.5.4).
+- The weldment's Chamfer takes edges of end caps, gussets, connection elements and mirrored or patterned members too.
+- A slow Shell can be cancelled while the part is built too, and the window shows how long it takes.
+- What FreeWorks changes in FreeCAD's own functions steps aside when a FreeCAD update has changed that function. The Report view and Help > About say so.
+- Mesh Controls of a Simulation study work in FreeCAD 26.3 (they did nothing there, also in 0.5.4).
+- Cancel after Positions on a new hole leaves a freshly opened file unchanged, so closing it doesn't ask to save.
+- Cut with Surface, Cavity, Snap Hook Groove and a pattern with Instances to Vary go through structural members too. A Cavity whose Design Component is gone shows an error; before, the part was whole again without a message.
+- Intersect: a tick stays with its region when the part changes. Before, the wrong region could be left out without a message (also in 0.5.4).
+- A fillet, chamfer or sketch beside a Parting Line draft whose line climbs around the part keeps its edge when the draft's angle or the part changes.
+- A feature that asks for a deleted face keeps asking after the file is saved and opened. Before, it could take another face of the same size that was moved to the old place.
+- An equation that reads an object in another document follows it again after that object was deleted and brought back with Undo.
+- **A bend table, bend allowance or bend deduction reaches every bend** of a sheet metal part, each with the value for its own angle and radius. Before, flanges, hems, jogs and sketched bends were laid flat with K 0.5, and the flat pattern, its DXF and Unfold came out wrong without a message (0.2 to 0.8 mm with a table, more with a fixed allowance; also in 0.5.4). Parts on a K-Factor don't change. Check flat patterns that you made with a table or an allowance.
+- Undo, Redo and Cancel of the first step in a part saved by 0.5.4 or by FreeCAD itself no longer build the whole part again.
+- Convert to Sheet Metal of a part with holes puts the sheet on the right side of its faces and gives each bend its right radius. Before, both could be wrong without a message.
+- The Extrude and Cut pages open about twice as fast on a part with many features.
+- Edit Sketch Pattern shows the pattern as it is, and Cancel changes nothing. Before, Cancel put a changed spacing back to its first value and the cut moved, without a message.
+- A click on a face of a big part no longer makes the window stand still (about 10 s before).
+- A sketch keeps its link to an outside edge when the outline of the part gets more sides, and a binder keeps its own face. Before, both could go wrong without a message.
+- A fillet or chamfer that reaches a closed hollow only after an earlier step is changed keeps the hollow open, or gets the red mark. Before, it filled the hollow without a message.
+- A pattern of a boss or cut with its fillet, where the solid is faulty at that fillet, says so and gets a red mark. Before, copies were missing or swallowed most of the part without a message.
+- FreeCAD no longer freezes for good when a rebuild makes a fillet or chamfer with a face that winds around itself. It is made again, or gets the red mark (also in 0.5.4).
+- The row of a cut, chamfer or body tool on structural members no longer looks suppressed in the tree.
+- Rounding a sketch corner that has a dimension no longer breaks later sketches and features on its two sides (also in 0.5.4).
+- A fillet or chamfer that reaches a closed hollow in the part has the right shape. Before, it could fill the hollow without a message (also in 0.5.4). A saved part gets the right shape when that step is next rebuilt.
+- A double-click on a sketch dimension in the model opens its value.
+- End Cap takes a click anywhere on a tube's end, also on a thin wall.
+- Sheet metal: Break Corner on a face breaks its outer corners only. Beside a bend relief it could remove far too much without a message. Edge Flange and Hem take the next edge after the first one.
+- Weldments: a sketch, plane or cut on a member's face goes along when the frame changes. When the face is gone, the sketch shows an error. Before, the cut could be gone or in the wrong place without a message (also in 0.5.4).
+- Weldments: Cancel on a part's first Structural Member leaves the part as it was, and one Undo takes the member away. Before, the members stayed without a message.
+- Section Properties, Measure, Costing, Sustainability, Interference Detection, sensors and drawing tables are right for lofted faces and for outlines drawn as splines. They were a few percent off, moments of area up to 25 % (also in 0.5.4).
+- Smart Dimension puts a distance to a line, between two parallel lines or a slanted length where you click. Before, it landed a little beside the pointer.
+- A Linear Pattern, Circular Pattern or Mirror of a round cut that ends right beside a fillet's rim is calculated again when FreeCAD gets it wrong, or gets a red mark. Before, the part could be empty or lose most of its solid without a message (also in 0.5.4).
+- Cancel on a new Hole Wizard hole leaves nothing behind: no sketch in the tree and nothing on the Undo list. When Esc closes the page once too often, one Redo (Ctrl+Y) brings the hole centers back. Undo always takes a new hole together with its sketch.
+- Table Driven Pattern: a table file with decimal commas or a blank before the unit is read right, and a line that can't be read is named on the page. In 0.5.4 copies stood in a wrong place or were missing, without a message.
+- Split Entities, Jog Line and Stretch keep the equation of a size they do not change, and a Circular Sketch Pattern of a line held level by its two end points stands in the right place (up to 70 mm off without a message, also in 0.5.4).
+- Surface Loft has the same connector lines and tangent arrows in the view as Loft.
+- **Picks follow an early edit in all features now**, also in Dome, Wrap, Full Round and Face Fillet, Multiple Radius and Vertex Chamfer, Multi-thickness Shell, Parting Line Draft, patterns, Mirror, surfaces and curves. A pick that is gone now says so (these could go to another face without a message, also in 0.5.4).
+- When all the lines of a sketch are deleted and drawn again, the sketches, holes, fillets and Domes that stand on the boss stay on it (also in 0.5.4 they went to another face or failed).
+- Combine, Move/Copy Body and Delete/Keep Body work on structural members, end caps, gussets and connection elements. Extruded, revolved, swept and lofted cuts and Hole Wizard holes go through them too, also in a part that has a solid body. In a part from an older version this happens when you close the cut's page with OK.
+- Weldments: Trim/Extend can keep several pieces of a member. Delete on a weldment feature names what needs it and is one Undo step. A weld bead stays on its edge after an early edit, or shows an error.
+- **Loft and Loft Cut:** connectors anywhere along a profile, with dots to drag; arrows for the tangent length; the right shape with start and end constraints, along guide curves that turn back, between guides that are not opposite each other, and with Close loft (all of these could be wrong without a message). Lofts from older versions keep their shape until you edit them, except those through three or more profiles with a start or end constraint (see below).
+- Loft and Sweep pages show the names of the picked sketches beside them in the view.
+- Editing an early Loft, Sweep, Dome, Wrap or pattern: a click on the part takes the edge or face you clicked, or nothing. In 0.5.4 another one could go into the box without a message.
+- **Fillet and Chamfer:** a constant fillet beside a pocket, slot or boss that is closer than its radius gets its right shape. Asymmetric, conic and curvature continuous work on round edges, and Keep features works for every type.
+- A slow Shell no longer blocks FreeCAD for minutes. It is tried in the background, OK shows a window with Cancel, and after two minutes the page says that it couldn't be made in that time.
+- **Parting Line drafts** are right along edges that climb or turn, at inner corners, beside slots, small chamfers and roundings that are not picked, and on walls that lean already. Before, they could be up to a few percent off or leave small steps without a message. Saved drafts keep their shape.
+- Up To Surface, Offset From Surface, Up To Vertex, Up To Body and From follow a face on a body that was moved or turned (wrong without a message in 0.5.4). A feature from an older version follows after you pick the face again.
+- A boss or cut that comes out empty or broken beside a fillet's rim or a thread is built again in another way, or shows an error. Before, most of the part could disappear.
+- Through All goes through all of the part, and is much faster with many outlines (100 holes in 2 s instead of 11 s).
+- **Pattern sizes are dimensions in the view:** double-click the spacing, the angle or the number of instances to change it. Fill Pattern has them too.
+- Delete on a copy of a pattern asks whether to delete that copy or the whole pattern. Before, it offered to delete the first feature.
+- Variable Pattern and Instances to Vary: the copies stay on their own dimensions, in the right place and at the right size, also in a moved part, with Display As Diameter and after copy and paste (wrong without a message, also in 0.5.4). Variable Pattern also takes revolved features, holes and extrusions with a draft.
+- The tables of Table Driven and Variable Pattern are in the part's unit. In an inch part they took millimeters without saying so (also in 0.5.4).
+- Suppress and Delete of a pattern of reference planes, axes or points take along what is built on them. Instances to Skip leaves out the copy you click, also in a moved part.
+- **Advanced Hole has the tabs Type and Positions.** The hole stands where you click, and its positions can be dragged, dimensioned and related. Positions on an existing Hole Wizard hole opens the same page. One Undo takes back the whole edit.
+- Hole Wizard taps with Remove thread: a new hole is a plain hole of the thread's diameter, as in SOLIDWORKS. A hole that is there keeps its shape until you choose the option again.
+- **Mass Properties, Measure and the Center of Mass point are right for lofted faces that are made of several pieces.** They were up to 9 % off (also in 0.5.4). A Center of Mass point on such a part moves to its right place at the next rebuild, and what is built on it moves with it.
+- The green check and the red X of a page always react to the click. Now and then one click did nothing.
+- Direction 2 in the right-click menu of Extrude, Cut and Revolve sets the end condition you choose, and Through All and Up To Next are there.
+- Undo and Redo of a size for one configuration no longer leave another configuration with the wrong size.
+- **Sketch: look while drawing.** Highlighted lines, guide lines, yellow squares on midpoints and the previews of Mirror, Offset and the patterns look as in SOLIDWORKS. A tangent arc snaps to exactly 90 degrees.
+- **Mirror Entities:** the copies follow their originals when a size changes or a line is dragged, also ellipses, elliptic arcs and splines, and with Copy unticked. Mirroring many lines is much faster.
+- Trim, Split, Extend and Segment cut the right piece of ellipses and splines, and work on a click near a line's end.
+- Offset Entities is right on chains with arcs and on the underside of a part. Convert Entities is right on the underside and on round ends with flats or keyways, and Close Sketch to Model works in moved or turned bodies.
+- Sketch Fillet keeps typed lengths and equations, also rounds corners with an arc, and shows the arcs before OK. Sketch Chamfer keeps the size to the sharp corner.
+- Stretch Entities and Jog Line no longer move corners that were not picked. Move, Copy, Rotate, Scale and Stretch take several lines clicked one after the other and have a box for the point.
+- A large change of a size, also through an equation or a configuration, no longer turns a sketch chamfer or the whole part over.
+- Sketches that use edges of a moved part (App::Part) or of several pattern copies stay on the right edges. Display/Delete Relations names the relation that is really lost.
+- Sketch patterns keep arcs between two corners the right way round when a size changes.
+- With documents side by side, Zoom to Fit, the standard views and the Space bar's box work as in a wide window.
+- **Editing an early feature** no longer breaks, moves or silently drops the fillets, chamfers, sketches and holes that were picked on it (wrong in 0.5.4).
+- Shell and Draft: shells that came out wrong or broke, drafts on round walls and DraftXpert Change are fixed, a failed shell says where, and big parts are faster. A new shell has sharp corners where walls turn away from each other; saved shells keep theirs.
+- A new Draft on a part whose first sketch is on the Front or Right Plane leans the right way (it leaned the wrong way or failed at OK).
+- A Shell with pockets no longer comes out a few mm3 short or, rarely, solid.
+- A value typed just before clicking the green check is kept in Extrude, Cut, Revolve, Revolved Cut and plane offset.
+- Offset From Surface on a sloped flat face measures the real gap to the face. The new Translate surface box gives the old way. Parts made earlier keep their size.
+- Slot, Counterbore Slot, Countersink Slot and Legacy Hole place their first point where you click. Undo, Redo and Cancel work in one step.
+- An angle typed with a degree sign on the Circular Pattern page is taken.
+- The distance label of a pattern keeps clear of OK, Cancel and the view toolbar.
+- Ctrl+B rebuilds also when Skip Recomputes is on.
+- Saving a part no longer warns that the model changed during Save, and Save all closes the part again (wrong in 0.5.4).
+- A part you only opened no longer asks to be saved when you close it, and it opens in the view it was saved in.
+- A double-click in a value box selects the whole value. Before, typing 5 over 10.00mm could give 10.50m (wrong in 0.5.4).
+- Dimensions to a model edge are drawn in the right place in a feature preview.
+- An inch part stays in inches when it is saved while a millimetre assembly uses it. Files saved in 0.5.4 after such a switch stay in millimetres until you set the units back.
+- No more "Negative sizes" and "Cannot find icon" boxes over the view (seen on Linux).
+- Shown reference planes are drawn with their full outline and name again (in 0.5.4 only a small square showed, and a new plane was not drawn at all).
+- A sketch lands on the plane you click in the tree. Before, a click in the view just before it could put the sketch on a face (wrong in 0.5.4).
+- Esc clears a selection made in the tree. Blend Curve no longer ends in an error.
+- A thin extrusion, or one made from picked contours, no longer fails at its next rebuild.
+- When you type a value and then click the next box, the next number goes into that box. In 0.5.4 it could replace the first value without a message.
+- Changing one value on a feature page no longer rounds the other values to 2 decimals (wrong in 0.5.4).
+- The unit list and the = list in the sketch dimension box can be clicked (did not work in 0.5.4).
+- Thin extrusions, extrusions from picked contours and extrusions with a From setting land in the right place in a body that was moved or turned (wrong in 0.5.4). A part saved with such a feature gets it in the right place at its next rebuild. The same goes for a From face on another body or part that was moved.
+- Linear Pattern, Circular Pattern and Mirror keep their options when you edit them. Picking a second face while the preview shows no longer crashes FreeCAD.
+- Sketch Driven and Table Driven Pattern put their copies in the right place in a body that was moved or turned (wrong in 0.5.4). An older part with such a pattern changes at its next rebuild.
+- Fill Pattern and Curve Driven Pattern are marked when the picked face or edge is gone. Before, they went on with another one (wrong in 0.5.4).
+- Edit Feature and OK without typing keeps the exact depth and angle. In 0.5.4 a depth of 1/16 in became 0.06 in.
+- Fillet and Chamfer: missing options added, saved options kept on Edit Feature. A fillet with Round corners loses a bulge at its first rebuild.
+- Variable Size fillets: Asymmetric, Profile, Keep features and Tangent propagation. A new one is one smooth face instead of 8 strips; older files keep their strips.
+- Asymmetric and conic fillets no longer add material on the wrong side at sharp corners.
+- An asymmetric or conic fillet on an inside corner now fills the corner; 0.5.4 cut into the wall. The part changes at its next rebuild, and a later feature picked on the old shape may ask for its face or edge again.
+- A fillet on an inside edge that is wider than the face beside it keeps its radius and ends on that face's edge, when that edge is straight all along. This changes older parts too.
+- A fillet or chamfer that ends on a slanted wall runs on to that wall where there is room.
+- A second sketch, pattern or mirror gets its number, and names stay the same after opening.
+- Sweep, Loft, Rib, Dome and Wrap: missing options, and the right place in a moved or turned body.
+- Older lofts through three or more profiles with a start or end constraint rebuild to another, now correct, shape (up to 18% in volume). An older Close loft gets its missing part when you open its page and click OK, so its volume can grow a lot. Close loft with a Centerline no longer crashes FreeCAD (also in 0.5.4).
+- The numbers in a feature preview are readable at any zoom. A value list goes away when another window comes to the front.
+- Smart Dimension takes the edge you click. In 0.5.4 it could take the hidden sketch axis behind it and show a wrong number without a message.
+- Enter in an open drop-down list no longer closes the feature page. Reset in Options puts back every setting on the page.
+- The drag arrows of a feature stand on the part when its body was moved or turned.
+- Hole Wizard and Advanced Hole: missing options added. Each hole position ends at its own depth, and each tap in an Advanced Hole has its cosmetic thread.
+- Edit Feature on a slot or Legacy Hole opens the Hole Wizard page with the end condition.
+- A saved hole with the first size of its thread table opens with that size. In 0.5.4 a 1/16 NPT hole came back as 3/8 and was cut that way at the next rebuild.
+- One Undo takes back one whole hole. Undo, Redo and Cancel on a hole no longer leave another drill, head or thread size.
+- Patterns driven by a sketch, table, curve or reference work on FreeWorks holes.
+- Hole callouts, hole tables and cosmetic threads read the same in a moved or turned part, and a hole table no longer lists a tapped hole twice (some of this also wrong in 0.5.4).
+- Patterned and mirrored reference planes, axes and points land in the right place in a moved or turned part, and stay when you edit the pattern (wrong in 0.5.4).
+- Sketch: the first dimension in a sketch on an existing part no longer scales the sketch or moves the hole.
+- Sketch: 36 options for the sketch tools and Smart Dimension are on by default, each with a row in Options. A choice you stored is kept.
+- Sketch relations, Pierce and Convert Entities work on part edges in a moved or turned body, and existing circles stay where they are when you put a rectangle corner on them.
+- Circular sketch patterns of polygons and rectangles stay together far more often when a size changes. Making a big one takes longer than in 0.5.4.
+- Copies in a sketch pattern stay with the original when you drag it or change a size, and each pattern has one Patterned relation.
+- Full Round Fillet works over several faces and in closed grooves, and says so when the side faces are too low.
+- A pattern or mirror whose direction, axis or plane was deleted is marked in the tree, says what is missing, and is not exported.
+- Extrude, Cut, Revolve and Cut-Revolve: options that did nothing or went wrong now work, also with Thin Feature. Flip side to cut works in a moved or turned body, and follows a part that grows (wrong in 0.5.4).
+- Draft in Extruded Boss and Cut works with every end condition whose end is flat and square to the direction. In 0.5.4 it was left out without a message for Up To Surface, Offset From Surface, Up To Vertex, Up To Body and Up To Next.
+- Up To Body and the end planes of a saved extrusion or revolve can be picked again after opening the file, also with Reverse Direction on. An old offset no longer stays when the end condition changes.
+- Revolve: Reverse Direction, Thin Feature and Selected Contours keep an Up To Surface, Up To Vertex or Offset From Surface end where it was picked.
+- Normal cut and Optimize geometry on the sheet metal Extruded Cut work. The tick did nothing before. Link to thickness is on the page of a cut in a sheet metal part. Saved cuts keep their shape.
+- Linear, Circular, Curve Driven, Sketch Driven, Table Driven and Fill Pattern: missing options, among them Feature Scope and Full or Partial preview.
+- A copy of a hole whose positions end at different depths is as deep as the hole itself.
+- A pattern shows only the size that is in use as a dimension. In 0.5.4 a number typed into the other one was taken and changed nothing.
+- Body tools (Combine, Split, Move/Copy Body, Delete/Keep Body, Scale, Flex, Deform): the picked bodies and edges stay the right ones after an earlier edit, mates in Move/Copy Body are solved together, Deform gives smooth faces, and the pages are quicker on big parts. A Combine that leaves nothing now fails, also in an older file at its next rebuild.
+- A feature with Feature Scope on picked bodies keeps them after an earlier edit. In 0.5.4 it could lose one and leave a wrong shape without a message. When a picked body is gone, the feature says so.
+- Surface, curve, mold and split tools, Cavity, Indent and Join build in the right place in a moved or turned part (wrong in 0.5.4). An older part with such a feature changes at its next rebuild. This includes a sweep along a 3D sketch that lies in no part.
+- A 6 typed on a new Rib page gives 6, not 10.006 (wrong in 0.5.4).
+- Dimensions of a picked feature or sketch are drawn with extension lines, dimension line and arrows, at the same size at any zoom.
+- In a sheet metal part the tree lists Sheet-Metal right after Origin and Flat-Pattern last. The status bar shows one text at a time.
+- Cosmetic threads show on the copies of a pattern or mirror, also in drawings.
+- A Tapered Tap in an Advanced Hole narrows as a pipe thread does, 1.79 degrees a side, also with Through All. Before, it narrowed about 9 degrees a side. Saved ones keep their shape until you change one of their values.
+- Sheet metal: Width and Depth for the relief, flanges follow a changed radius, thickness or relief, walls stop at inner corners, and a part that cannot be laid flat says why.
+- Weld Bead: Both sides, All around, From/To Length, Gap or Pitch, and Staggered.
+- Edge Flange: Offset with Blind, Up To Vertex, Up To Surface and Offset From Surface. The four bend positions of Sketched Bend and Jog put the bend where their name says. Saved parts keep their shape until you change the position.
+- Sheet metal: a hole or a broken corner beside a bend no longer cuts a flange off when you add another one. Rip starts where you click on a round part.
+- Lofted Bend makes real bends with their radius, and its flat pattern has the right length and shows later holes. Vents work on curved faces, and ribs with draft stay joined to the wall. Saved parts keep their shape until you change something on the page.
+- The flat pattern, its drawing view and its DXF are right in a moved or turned part.
+- The flat pattern, its DXF and its drawing view now always agree. In 0.5.4 the DXF ignored a flange's own bend allowance and could leave out a bend with its wall, and a hole across a bend was lost or broke the flat pattern.
+- Forming tools show in the flat pattern with their outline and center mark, and holes through them stay.
+- Weldments stand where their sketch is in a moved or turned part, and move with it (wrong in 0.5.4). Saved ones go to the right place when you press OK on the page of one of their members.
+- Weldment Cut has more end conditions, and Draft. Trim/Extend lets you keep or discard each piece, and End Butt works at every angle.
+- Weldment Cut also has From, Direction of Extrusion, Thin Feature and Selected Contours, and Up To Next in both directions.
+- Corner Management: Body trim leaves the member. In 0.5.4 the member went away and a short piece inside the tube stayed. Members follow arcs.
+- Weldment and Base Flange pages keep the exact size you typed. In 0.5.4 OK turned 3.175 into 3.18.
+- Indent: a tool that goes right through a thin plate makes a dent, not a hole with two collars (wrong in 0.5.4 without a message). You can choose the side and the body.
+- Boundary Surface: tangent types in both directions, and Create solid. Extend, Trim and Filled Surface: missing options.
+- Thicken has Direction Vector, works inwards on an open box and on boxes with rounded edges, and uses its surface up. Radiate Surface can be edited. Untrim Surface takes every face of a box. An open loop no longer empties a Planar Surface. Saved Knit and Radiate Surfaces keep their shape. A thickness that would make the sheet run into itself is refused; before, it could give a wrong solid without a message.
+- Extend Surface with Up To Surface reaches a slanted or curved target along the whole edge. An older one on a curved surface that ran backwards or far too large gets its right shape at its next rebuild (wrong in 0.5.4).
+- The copies of a Table Driven Pattern stand exactly where the table says. In 0.5.4 they were up to 0.005 mm off. A saved part changes by that much at its next rebuild.
+- Edit Feature of a pattern shows the same page as a new pattern.
+- A flipped cut from 0.5.4 in a moved or turned part is also repaired when you open the part a second time.
+- Detailed Preview and dropped library features stand on the part in a moved or turned part.
+- Tab hides and shows a body without leaving a half-made feature behind after the red X. Round holes no longer look like octagons after Undo and Redo of a fillet.
+- Drag the end face of a simple boss through its sketch plane, and it becomes a cut.
+- A Hole Wizard hole placed on the center of a round face stays on that center.
+- When a pattern gets fewer copies, a chamfer on a copy that is gone is marked as missing. It no longer moves to another copy that now stands in the same place.
+- A new Linear Pattern with varied spacing adds the increment from the first gap on. Saved patterns keep their spacing.
+- Shell stops with a message when a picked opening or a wall with its own thickness is gone. A mirror of a face that is gone is marked and not exported.
+- Cancel on the first preview of a thin cut puts the part back as it was.
+- The 3D view no longer stands still when you start Extrude, Cut or Revolve, or open a sketch with the axes shown, in Wireframe, Hidden Lines Visible or Hidden Lines Removed.
+- Offset Entities and Convert Entities take the first click on the part, and the outline of a ball or a rounded edge lands in the right place. While you edit a part in an assembly, a click on another part's edge uses that edge. In 0.5.4 it could take an edge of the same name in your own part.
+- Convert Entities of a line and an arc on a cylinder's seam stay joined when the part changes. An arc that goes on from a circle's quadrant keeps its horizontal or vertical relation.
+- Trim Surface says so when the second pick crosses the first.
+- Undo and Redo while a page is open change the page and no longer the part under it. Cancel gives the part back as it was when the page opened, whatever else was done meanwhile.
+- **Edit Feature works on Delete Face.** The only way to change one was to delete it.
+- **A pattern of a body keeps the copies as bodies**, also in a part with one body; they were melted into one solid. A pattern made before 0.6.0 keeps its old result until you pick the body again.
+- The sketch hides again after OK when a contour of it was picked. Axis of Revolution names the right line.
+- After Undo, Redo or Cancel brings back a deleted feature, its equations still work.
+- An arc of the part that a Front Plane sketch uses (Convert Entities, Offset Entities) is no longer turned by 90 degrees after you save and open the file. Files saved before are put right when they open.
+- Holes in imported parts: a tap can be made on a part with a ball-shaped corner, and Advanced Hole, slot and Thread no longer damage the part without a message.
+- While a feature page is open, the faces and edges you pick stay in the color of their selection box: first box blue, second pink, third violet. The colors follow Options > Colors > Selected Item 2 to 6. Pages of assemblies and drawings are unchanged.
+- **Edit Feature and OK on a box, cylinder or other basic shape keeps the exact sizes and position.** In 0.5.4 10.125 mm became 10.12 with nothing typed, and a tilted axis changed a little.
+- A size such as 10.125 is rounded the same way in its box and on its label.
+- Extrude: the boxes of Direction 1 stand above Direction 2. Revolve asks for its axis.
+- A fillet that runs into the corner of two larger rounds is now made correctly. In an older part where it came out broken, edit the fillet and click OK to mend it.
+- Select Tangency, Check, Circular Pattern, Reference Axis, Break Corner, Rip, Convert to Sheet Metal, Insert Bends, Miter Flange, Weld Bead and Cosmetic Thread no longer stop on a part with a ball-shaped corner, where three rounded edges meet.
+- A number typed in a box with a word before the value, such as Padding on the Balloon page, is taken as you type it. Before, 1.65 became 16.00.
+- Linear Pattern with one direction: the second spacing, not used, no longer moves copies when the second direction is switched on later.
+- Curves: Helix/Spiral with a table for a variable pitch, more options for Projected Curve and Composite Curve, and sweeps along them. An older helix with a variable pitch keeps its shape until you edit it; OK then gives it the exact height, up to 1% different, and what is built on it moves along.
+- The Delete key with a face picked asks about the feature or component that the face belongs to. In 0.5.4 it deleted the last feature, in an assembly even in the part's own file, without a question.
+- OK on a new Fillet is quicker on big parts.
+- A sketch pattern or sketch text can still be edited when the sketch was closed with its page open. Undo with the page of a sketch tool open takes back the last value, and OK still makes the pattern.
+- After Split and other features that leave bodies side by side, a fillet no longer goes to another hole when a hole is moved (wrong in 0.5.4).
+- A value that is typed or dragged changes the right thing, once, and Undo brings it back. Instant2D arrows work on angles, radii and diameters too. Instant2D is on in a new profile.
+- The open sketch is drawn over the part, and a closed sketch shows only its lines, so a click inside it picks the face behind. Both can be turned off on the sketch options page.
+- Sketch dimensions stand where you click. A new size for an offset moves the offset and not the original, and Extend works on offset arcs.
+- Curve Driven Pattern and Chain Pattern take a whole helix or curve with one click.
+- A Split Line stays on the part when later features are added.
+- A Draft made directly after a Split Line works, and a line on a flat wall stays when that wall is drafted.
+- A part no longer comes back moved or turned after a failed Move/Copy Body that is taken back.
+- Cancel gives back everything a page changed. After some Undo and Redo steps it gave nothing back, and one Undo took back all the work since (also in 0.5.4).
+- Move Face takes the face you click while its page is open. It could add another face or another axis without a message (also in 0.5.4).
+- Extend Surface works on round and curved edges. On the rim of a disk it said OK and added nothing.
+- With a Section View on, the faces, edges and corners of the kept side can be clicked, and the model keeps its light and shade.
+- Mirror or a pattern of another pattern or mirror copies all of it. It left copies out or put them in the wrong place without a message (also in 0.5.4). A click on a copy takes its pattern, as in SOLIDWORKS.
+- Mirror and the patterns copy a boss or cut together with its fillet, chamfer or draft in every case. A reference plane, axis or point alone can be mirrored, and OK says what is missing.
+- A part whose first sketch is on the Front or Right Plane no longer turns onto the Top Plane when Merge result is switched, or with Hole Wizard on several faces, a Library Feature, Cross Break and other steps (also in 0.5.4).
+- Cancel on a fillet with Keep features gives back the fillet that was there.
+- An imported part keeps its shape when a feature joins flat faces that lie side by side (Wrap, Move Face and others could damage it).
+- A hidden surface or 3D sketch that you show right after opening a file stays shown.
+- An area of a sketch picked for an Extrude, Cut or Revolve stays the same area when a size moves it. In 0.5.4 another area could take its place without a message, for example a bore was filled. When the area can't be told, the feature asks for it.
+- A second Draft works on a wall that a Split Line ends on.
+- Extruded Boss and Cut with Up To Surface, Up To Next, Up To Body or Offset From Surface end on a bore, cone or sphere. In 0.5.4 they could remove nothing, go right through the part or go the other way, without a message. An extrude that can't end there gets a red mark, and its page says why.
+- Draft works on an extrude that ends on a slanted, round or stepped face.
+- With both directions of an extrude on Up To Surface, each face you pick goes into its own box. In 0.5.4 a face for Direction 1 could replace the one of Direction 2.
+- In a part with two or more bodies, a chamfer or fillet on the edge of a hole no longer moves to another hole when a hole is deleted or added.
+- Swept Boss, Cut and Surface with Specify Direction Vector are closed solids where the path runs along that direction.
+- The green check no longer refuses a right extrude as "self-intersecting (invalid) solid" after a new depth.
+- Combine, Subtract: the first body you pick goes into Main Body. A Split Line on a body that the feature does not touch stays.
+- Combine is no longer marked as failed after Cancel. Scale, Sweep, Deform and Indent say which pick is missing instead of making a feature that does nothing. Extend Surface across a gap makes the middle once.
+- Planes, axes, points and coordinate systems follow everything they are made from. An angled, parallel, mid or tangent plane stayed behind when the model changed. One from an older part follows once you edit it and press OK.
+- Plane takes every set of references that fixes it, several planes at once each with its own distance or angle, and an offset for Parallel to Screen. Point has all six ways, and X, Y and Z to type.
+- An axis from a slanted cylinder runs along the cylinder. It took the direction of the slanted rim.
+- Linear and Circular Sketch Pattern: the copies of a spline follow all of its points. Before, only the two ends followed.
+- The Fillet page answers a typed value in about half the time on parts with many free-form faces.
+- Sheet metal: Corner Relief and Unfold work after a Closed Corner with closed bend ends. Closed Corner finds flanges from 15 to 165 degrees and no longer makes a tab under the sheet.
+- **An imported part (STEP, IGES, SOLIDWORKS) takes its first sketch, boss, cut, hole, rib or thread at once.** In 0.5.4 FreeCAD answered "Active Body Required", or made an empty body beside it. With several solids in the file, the page asks which one. An imported solid no longer jumps when it gets its first feature.
+- A round face or an edge picked before Extruded Boss, Cut or Revolve is no longer taken as the profile. In 0.5.4 Revolved Boss froze FreeCAD, and Extruded Boss left only a small piece of the part.
+- A key that you gave to Extruded Boss, Cut, Revolve, Sweep, Loft or Sketch does what the button does.
+- A fillet, chamfer, draft or mate on a copy of a pattern or mirror stays on that copy. When a row, a copy or the first copy goes away, the pick is marked as missing. In 0.5.4 it could go to the next copy without a message, or get lost at the next change.
+- One Undo no longer takes back two changes after something was removed in another open file while a page was open.
+- **Delete takes only what was built on the feature.** Later features that only had an edge or a face picked stay, and so do their picks. In 0.5.4 deleting the first fillet could take a cut, another fillet and a chamfer elsewhere on the part with it.
+- A fillet or chamfer that crosses the start line of a round boss gets the right shape, or a red mark with a row in What's Wrong. In 0.5.4, and in FreeCAD alone, it could be a wrong solid that says Up-to-date.
+- A fillet or chamfer size that can't be made no longer damages the features below it. Going back to the old size brings the part back.
+- Swept Boss and Swept Cut with Keep Normal Constant refuse a path that turns back on itself. In 0.5.4 the result was a wrong solid without a message.
+- A value typed into a pattern's table is taken when you click OK right after it. In 0.5.4 it could be lost.
+- A Shell with walls thicker than the part is refused at once, with a message.
+- Undo and Redo on an imported part: one Undo takes back a whole Dome or Hole, Cancel leaves nothing in Redo, and the Solid Bodies row stays.
+- An open What's Wrong box follows Undo, Redo, a rebuild and Delete.
+- Skipping a copy in Edit of a Linear Pattern, Circular Pattern or Mirror keeps everything that was built on the pattern: mirrors, sketches, planes, fillets, equations and configurations. Only what stood on the skipped copy is lost, and it is marked. Pattern seed only, Instances to Vary and a second mirror plane do the same. In 0.5.4 all of it came loose.
+- When two outlines nearly touch, an edit of an early feature no longer leaves a later boss or cut wrong.
+- A Swept Boss or Cut along a closed path goes all the way round, also when the profile is not at the start of the path.
+- Shell no longer ends up to date with an impossible shape. It says that it can't be made.
+- A fillet between a cone and an arm that stands against it can be made at more sizes.
+- On an imported part, Sketch and Cut also work after a plane, an axis, a sketch or a surface was made. They answered "Active Body Required".
+- In a sketch, a new size for a chamfer or fillet no longer moves other corners, and Mirror leaves the original where it is.
+- A feature that was put in at the rollback bar stands at its right place in the tree, also after Undo, and the bar stays where it was.
+- Sketch with an edge picked makes a plane normal to the edge, at the end nearest to your click, and opens the sketch there. The feature pages that ask for a plane take an edge too.
+- A new sketch that you leave empty is gone, with nothing left on Undo. Ctrl+Z in a new sketch no longer keeps the feature's page from opening after Exit Sketch.
+- Holes on round faces: the head of a hole in a bore is open all the way, no hole or countersink is left out, and a hole follows its face when the shaft gets thicker. Patterns and mirrors keep near and far side countersinks. These were wrong in 0.5.4, mostly without a message.
+- Move Face carries the faces beside a moved face on to meet it: slanted faces, chamfers, fillets, countersinks, and two moved faces that touch. In 0.5.4 it left notches and steps without a message.
+- Swept Boss and Cut with a twist or a guide curve keep their full section round sharp corners. A circle beside the path (a rope, a spring) can be swept.
+- A sweep takes every closed loop of its profile: a tube with a twist or a thin wall is hollow, and two bars are two bars. In 0.5.4 only the first loop was swept, without a message.
+- Sheet metal steps (gusset, relief, closed corner, jog, vent and others) stay in their place when an earlier step is edited.
+- Weldments follow an edit of the frame's sketch at once: trims, mitres, gussets, weld beads and chamfers. A deleted line takes away its own member only, and a step whose member is gone says so.
+- Corner Relief takes several corners of a tray at once. In 0.5.4 it always failed.
+- Split Line with a reference plane picked first splits the faces that the plane crosses. On an imported part it is a step of that part.
+- Extend Surface and the other surface tools stay on their page and say what is missing. Before, OK could leave an empty step in the tree.
+- A part made from an imported or knit solid keeps its place when you move the part or the solid and then add a step.
+- A chamfer or fillet that can't be made at its place no longer goes to another hole when an earlier hole is added, deleted or moved.
+- A Shape Binder on a face of a pattern copy stays on that copy when the pattern changes. In 0.5.4 it could go to another copy or become the whole part, without a message.
+- A Fillet, Chamfer, Draft, Shell, Mirror or pattern that you edit right after it was made opens with its own picks and sizes, not with an empty page.
+- Shell outward works on parts with pockets, slots and bosses. In 0.5.4 it was often refused, and rarely a pocket was filled without a message.
+- **Sketch snapping.** A line drawn to an edge of the part ends on that edge, also after an earlier line was deleted. Midpoints, quadrants and crossings near an origin axis can be picked. In a tilted view the snaps, Instant2D, Move Entities, blocks and pictures find the pointer at the right distance.
+- **Automatic relations.** A relation whose symbol shows at the pointer is added. Tangent was shown but not added for a line along a circle's tangent, and a line tangent to two circles moved one of them.
+- Edit Sketch opens in the right place in a body that was moved or turned.
+- Move, Copy, Rotate, Scale and Stretch Entities: a point clicked on a line no longer adds that line to the entities.
+- Sizes that a sketch tool keeps for itself (the 60 degrees of a hexagon, the 0 of a converted arc, further sizes of an offset) no longer show on the model or in drawings. Dragging one could break the sketch without a message.
+- Renaming a sketch in the tree no longer puts "(-)" into its name.
+- Offset Entities: OK on an offset that can't be made keeps the page open and says why.
+- A size from a corner of the part to a sketch line shows with the feature's other sizes.
+- A sketch, fillet or chamfer stays on its own face or edge when an earlier feature is suppressed and unsuppressed, or a size is changed and set back. Before, it could move to another one, or a fillet could lose or gain an edge, without a message.
+- Coordinate systems, planes, axes and points no longer turn red after an early edit when their face is still there.
+- Shape Binders and references to another file stay on their face when that file is changed while this one is closed, or they are marked. A Shape Binder that loses one of its faces no longer becomes the whole part (also in 0.5.4).
+- Sketches, planes and fillets on a Loft, a Sweep or the fins of a Mounting Boss stay on their face when a size changes. In 0.5.4 many asked to be picked again.
+- Adding a second wall thickness to a Shell, choosing another type of Draft, or a new option of a Loft or Sweep no longer cuts the later sketches, planes and fillets loose.
+- Instances to Vary: a fillet, chamfer or mate on a varied copy stays on that copy.
+- A revolve about an edge beside the sketch plane, with the profile on both sides of it, is refused with a message. In 0.5.4 it ran through itself.
+- Suppress takes a feature's pattern along from everywhere: the icon in the tree, its configurations menu, Feature Properties and Simplify. In 0.5.4 a pattern of a suppressed hole went on cutting its copies, without a message. One Undo brings all of them back.
+- Offset From Surface: a new boss or cut ends on the side of the face that its page says, also when the outline lies beside the picked face. In 0.5.4 a 5 mm offset could end 5 mm past the face instead of 5 mm short of it, without a message. Saved parts keep their length.
+- After Undo and Redo of a deleted feature, an extrude that ends Up To Body or Up To Next on that feature no longer ends on itself.
+- Up To Body with Reverse Direction: the preview and the feature go the same way.
+- A new chamfer larger than a rounded corner it runs into is refused with a message, for example 2 mm at R1 corners, as in SOLIDWORKS. A chamfer exactly as big as the corner's radius is made. A new fillet wider than its face that runs into a corner too tight for it is refused too.
+- A chamfer that no longer fits because an earlier fillet made it run on round a tight corner is left out with an error, instead of leaving a broken solid. It comes back when it fits again.
+- Boundary Boss/Base and Boundary Cut: a click on an edge or face of the part is taken. Before, it did nothing.
+- Surface Loft with guide curves works when the curves run opposite ways.
+- Trim Surface takes a surface that lies on a face of a solid, and a second piece can be picked on a curved surface.
+- With Show preview off, Deform, Dome, Loft, Sweep and the mold tools leave the part on the screen.
+- Combine, Move/Copy, Delete/Keep and Mirror for bodies refuse a click on another part's body. Before, they took the nearest body of the part.
+- Sheet metal: a hole or slot made before an Edge Flange, Hem, Miter Flange, Jog, Sketched Bend, Extend or Relief is in the part, the flat pattern and the export. In 0.5.4 it could be missing without a message.
+- Sheet metal: Mirror and patterns can copy sheet metal features, and forming tools can take a configuration of their file.
+- A Corner Relief follows its corner again after a flange was suppressed and the step undone.
+- With two parallel round faces picked, the status bar shows the distance between their axes, as Measure does.
+- Sketch tools started from a face, Hole Wizard Positions, and Edit Sketch in What's Wrong also open in the right place in a body that was moved or turned.
+- Suppress and Unsuppress work in a part with configurations when the feature carries others. In 0.5.4 the part stayed as it was, with errors.
+- An automatic relation that can't hold together with the sizes is left out, with a note. Before, dropping a corner could leave sizes up to 0.5 mm off without a message.
+- With Smart Dimension on, Offset, Mirror, Move, Convert Entities, Baseline, Ordinate and the other sketch tools with a page end it when they open. In 0.5.4 one click did both: it offset the line and added a dimension. Display/Delete Relations also opens while a sketch tool is on.
+- Undo of Suppress brings a hole or boss that is a feature of its own (a PartDesign cylinder, box or cone) back at its own place. Before, it could come back on top of the feature before it, without a message.
+- The walls of a Parting Line draft meet the walls, ribs and chamfers beside them. In 0.5.4 slivers could stay at corners that aren't 90 degrees, without a message. Drafts saved in 0.5.4 keep their shape until you change them on the page. Where a face beside a round wall can't meet it, the draft fails and says so.
+- In a 3D view that is taller than wide, for example with two documents side by side, Box select and the sketch lasso take what is inside them, and the sizes and drag handles on the model can be clicked (also in 0.5.4). In an open sketch the line or point under the pointer is the one that lights up and is picked.
+- Swept Boss with Profile Twist Natural refuses a path whose bend changes sides, and says which twist to use.
+- Smart Dimension in the Hole Wizard's positions sketch makes as many dimensions as you want, and the page comes back after it.
+- Structural members copied with Mirror or a Linear or Circular Pattern follow later changes of the frame. A trim or cut made after the copy changes the member only. Before, a patterned copy became empty and a mirrored one kept its old shape, without a message (also in 0.5.4). A copy that already lost its member has to be made again.
+- A fillet beside a pocket, slot or boss that is closer to the edge than the radius is still refused with a message where the edge runs on round a corner smaller than the radius, where three picked edges meet at its end, and with Variable Size. Before, it came out too small without a message (also in 0.5.4).
+- Draft with a Parting Line on the edge of a sloped top drafts the wall beside the edge. Before, it could stand the sloped top itself upright and destroy the part without a message (also in 0.5.4). Older files keep their shape until you press OK on the draft's page again.
+- A fillet or chamfer that comes after a Multiple Radius fillet or an Offset Face chamfer stays on its edges when a cut is added or changed earlier in the tree.
+
+## Assemblies
+- **Flexible subassemblies** are right after a mate is changed, suppressed or deleted in the subassembly's own file, also when one flexible subassembly is inside another. Before, parts could stand in the wrong place without a message (also in 0.5.4).
+- A component that is suppressed in a subassembly's own file is out of the assemblies above too: view, mass, exported files and Interference Detection (also in 0.5.4).
+- A component that was suppressed in the assembly stays suppressed when its subassembly is set to another configuration, and one that is resolved again comes back.
+- Each component keeps its own configuration when the part shows another one in its own window. Undo of Show Configuration brings back suppressed components and the material (also in 0.5.4).
+- A component in another configuration than its part shows stays in view, in exported files and in the mass, with its newest size (also in 0.5.4).
+- Undo and Cancel after a change of a part keep components in another configuration at their right size.
+- A component with an assembly hole or cut can have a configuration of its own.
+- A part keeps its colors when an assembly hole or cut goes through it (also in 0.5.4).
+- A part with an assembly cut keeps its mates, color and hidden state when its subassembly changes.
+- Reorganize Components moves the part that was picked, and one Undo puts it back in both files. Before, another part could be taken without a message (also in 0.5.4).
+- Suppressed and hidden components and lost mates stay as they were after Form New Subassembly, Dissolve, Reorganize and dragging in the tree.
+- Make Independent, Replace Component, Save Part (in External File) and Make Virtual keep suppressed and hidden parts, assembly cuts and the copies of a part.
+- Make Independent keeps the configuration that the component shows.
+- Edit Feature and OK on a component pattern keeps deleted, hidden and suppressed copies as they are. Before, they came back without a message (also in 0.5.4).
+- Delete on an assembly's hole, cut or pattern asks first and names what goes along.
+- Interference Detection finds clashes of pressed pins, of screws in their thread, of hidden bodies and in subassemblies inside subassemblies, and leaves suppressed parts out (also in 0.5.4).
+- Mass Properties and sensors of an assembly are right with suppressed components, hidden bodies and bodies that have their own material (also in 0.5.4).
+- A flexible subassembly of an opened SOLIDWORKS file stays in its place when it is set to rigid.
+- When a Toolbox part can't be saved, Hole Series and Smart Fasteners say so and keep the screws that are there. Before, they put nothing in without a message.
+- Convert Entities and Offset from another component take all picked edges, also a circle together with others.
+- What's Wrong and File Not Found leave out suppressed components, and "Suppress this component" can be undone.
+- Save Part (in External File) and Make Virtual keep a component whole that shows another configuration than its part. Before, the copy could lose its part, and Make Virtual did nothing.
+- A Fixed component stays where it is when another part was put far away or turned far round. Before, it could move, with everything mated to it.
+- Undo of Dissolve Subassembly or Save Assembly (in External File) no longer closes FreeCAD, and mates on a part with an assembly hole keep their face. Save Assembly (in External File) keeps flexible, suppressed and hidden parts and their colors.
+- Undo and Redo of Save Part (in External File) put a component back whole, also with another configuration or an assembly hole, and no longer close FreeCAD.
+- Copies, patterns and mirrors of a component that shows another configuration keep their part and their place. Before, they could come out empty after the part changed or the file was opened.
+- Open Subassembly on a virtual subassembly no longer closes FreeCAD at Undo, Redo or Delete, and copies made there in another configuration are kept.
+- Save Part (in External File) no longer empties components that have a hole or cut of the assembly.
+- Mass Properties weighs virtual parts and components in another configuration with their own material. Before, it could take 1000 kg/m3 without a message, and a material of FreeWorks' own list was lost after Make Virtual.
+- Motion studies use the mass of virtual parts, of components in another configuration and of components with an assembly hole. Before, they took steel for them.
+- Save Assembly (in External File) keeps a virtual subassembly that is inside another one. Before, the inner one was left behind in the top assembly.
+- Redo of a configuration change keeps the component on its own file and in its own size, also with a copy made by Make Independent open. Before, it could take the other part's file.
+- When a part gets its first other configuration, its components in assemblies stay with Default. Before, they jumped to the new one, with its sizes.
+- A virtual part goes along when its subassembly is saved to a file of its own or its components are reorganized. Before, it stayed in the top assembly's file, and an assembly hole in the subassembly was gone after opening.
+- A sketch on another component's face stays in its place when the part goes into a subassembly that you save to a file of its own. Before, it could jump without a message.
+- Edit Feature on a component pattern keeps its copies as they are: a copy in another configuration, a virtual or independent copy, and one that went into a subassembly. Before, it replaced them or made them twice without a message.
+- The Rotate bar of Insert Components waits when the pointer comes near, so its buttons and its angle can be used.
+- FreeCAD's joint markers (grey discs with colored lines) no longer stay in the view after Form New Subassembly with a flexible subassembly.
+- Edit Feature on Mirror Components keeps copies that were made virtual or independent, went into a subassembly or were deleted.
+- A Cam mate works with a follower that is guided by faces or that turns on an arm, and a vertex follower no longer counts as touching when it is level with the cam's end face.
+- Rotate Component and Move Component take along everything that meshes: all gears of a row, a rack, and what is fixed to them, by their ratios. Before, a gear could be left up to half a turn off the one it meshes with, without a message.
+- A subassembly inserted with "Make virtual" keeps its parts, colors and mates after saving and opening, and shows the configuration that was chosen. In a file saved that way before, the parts show again, but their own colors and the mates on them are gone.
+- Replace Components shows the configuration you asked for, on that component only. Before, it could put in another one, and list it under the wrong name, without a message.
+- Rotate Component with a typed angle takes the second shaft of a Universal Joint along the right way, also past 90 degrees, with the gears behind it. A gear that another mate holds takes nothing along, and a component locked to a fixed one stays in place.
+- Replace Components on the first part of a component pattern changes the copies too when that part shows another configuration.
+- Edit Feature on Mirror Components with an opposite-hand copy keeps that copy, its part file and the mates on it.
+- An opposite-hand copy (Mirror Components) of a component in another configuration follows when the part changes. For older assemblies: Edit Feature and OK once.
+- Make Virtual on a flexible subassembly keeps it flexible and its parts where they are.
+- Insert Components with Browse no longer shows a red box with error text at the click that places the part, and the page closes as it should.
+- Slot mate, Free: the pin stops at the end of the slot also when the slot gets shorter, and a mate that wants it outside shows an error. Before, it stood past the end without a message.
+- Form New Subassembly, Dissolve and Reorganize keep the parts of a flexible subassembly inside a flexible one in their places. Before, they all landed at the origin without a message.
+- After a part change, a rigid subassembly shows its parts at their new places, and a mate outside that can't hold any more shows its error. Before, a part could stay at its old place without a message.
+- Exploded views show parts inside a subassembly at the right place, in a drawing and after a rebuild. Before, they could stand elsewhere without a message.
+- Smart Fasteners and Hole Alignment find the right holes when parts stand in a subassembly that is moved or turned. Before, screws came beside the holes, or two in one, without a message (also in 0.5.4).
+- A Hole Series goes through parts inside a subassembly too.
+- An assembly saved with 0.5.4 that has a pattern or mirror of a Hole Series: What's Wrong names copies with an old hole size, and Ctrl+B puts them right. The mates stay.
+- Edit Feature on a component pattern keeps the mates on its copies.
+- A mated copy of a component pattern or of Mirror Components goes with its pattern when that changes, and the mated parts come along. Before, it stayed at its old place without a message.
+- A component pattern on a sketch of the assembly follows the sketch at once. Before, the copies stayed at the old place until Ctrl+B.
+- Component patterns follow what they were made on: Mirror and Circular move with their face or hole, Pattern Driven starts from the right hole, and a new or deleted sketch point brings or removes its copy. Before, they stayed behind without a message.
+- The small Mate box keeps the keyboard for a typed distance or angle.
+- Mate, Insert Components, Move Component, the component patterns, Exploded View, Interference Detection and Bill of Materials also open while a sketch of the assembly is open: the sketch closes first.
+- A part made longer in its own file while the assembly is closed is cut by the assembly's holes again at the next rebuild. Before, it could stay whole without a message.
+- Extruded Cut and the other assembly features work from a sketch that is still open.
+- Rebuild and save, in the question at Save, also brings the holes and cuts of an assembly up to date (wrong in 0.5.4).
+- Undo of a new face for a mate puts the mate back on the old face, also when the part was changed in between. Before, it could stay on another face without a message.
+- Mates stay on their face when a subassembly cuts its part. Before, they could go to another face without a message or be lost when the file was opened again (also in 0.5.4).
+- Table Driven Pattern in an assembly: the point table is in the assembly's unit, and a value typed with its unit is taken. In 0.5.4 inches were taken as millimeters, and a value with a unit dropped the copy without a message.
+- **A sketch on a part that is edited inside the assembly can be clicked:** Smart Dimension, Trim, relations, dragging and Delete work there.
+- **Assembly holes and cuts go through parts inside subassemblies too**, in the assembly only; the part files stay as they are. An older assembly opens as it was, with a warning, until you press Ctrl+B.
+- An assembly hole, fillet, chamfer, weld bead or belt goes with the face or edge it was placed on, also on the floor of a pocket that another assembly cut made. When the face is gone, it says so.
+- The Hole Wizard in an assembly also makes slots, Legacy Holes and tapered taps, with Remove thread, Reverse direction, Up To Vertex, Up To Surface and Offset From Surface. Edit Feature changes type, size, positions and the cut components.
+- Extruded Cut in an assembly has every start and end of the part's page, in both directions, with Draft and Flip side to cut, also with several outlines (wrong shapes without a message in 0.5.4).
+- Suppress of an assembly hole takes its pattern or mirror along, and Unsuppress of the pattern brings its hole back.
+- Right-click on an assembly's own hole, cut, fillet or pattern has Edit Feature, Edit Sketch and Rollback. The rollback bar can be dragged in an assembly.
+- After a component with an assembly hole is moved, the holes, the mated parts and the drawings follow at the next rebuild.
+- Component patterns and mirrored components go along when the part with their axis or plane moves.
+- Mass Properties of an assembly weighs every part in a subassembly, and every part with an assembly hole, with its own material (they counted as 1000 kg/m3, also in 0.5.4). Such a part keeps its description in the bill of materials.
+- Cosmetic threads show in an assembly.
+- An assembly with a cut opens without being marked as changed. Edit Part on a component with an assembly hole keeps Undo and Redo as they were.
+- A Hole Series with Use existing hole gives the last part its tap drill hole, and the head goes no deeper than it should.
+- Mates: many combinations that crashed FreeCAD or put a component in the wrong place now work. A Concentric on a second bolt hole no longer ends in "over defining".
+- New in mates: distance conditions on round faces, changing the type or the faces of a mate while editing, alignment, Flip and Lock on several mates at once, and Hinge limits.
+- A misaligned Concentric has Align this mate, Align linked mate and Symmetric, with a page Mates in Document Properties.
+- Link dimensions, Link Values and Unlink Value on mates.
+- A part file with several bodies in one Part container comes in whole. In 0.5.4 only the first body came in, without a message.
+- Component circular pattern: Rotate instances.
+- Mates on the corners of patterned parts stay on their corner when the pattern changes.
+- Mate: two flat faces give Coincident, also from the second assembly on. Before, it could become a Distance or Angle mate with an old value.
+- Insert, Delete or Replace of an assembly that holds a sub-assembly, then Undo and Redo, no longer crashes or loses parts.
+- An assembly cut with Propagate feature to parts no longer cuts the part again after Save As, and leaves nothing behind when it is moved.
+- Measure, the status bar, Section and Mass Properties of a picked part in an assembly use the place where it sits (wrong numbers in 0.5.4).
+- Plane, Axis, Point, Coordinate System, Section View, Interference Detection, Clearance Verification, Sensor and other pages take a click on a part in the view, and use the place where the part sits.
+- Undo and Redo in an assembly also take back what you changed in a part while editing it from the assembly. Before, that work could be lost (also in 0.5.4).
+- FreeCAD's own joint and Insert commands work with the add-on on. In 0.5.4 they did nothing in an assembly.
+- Exploded View: the picked component has its arrows and rings to drag. SmartMates: Alt and drag a part onto a hole makes the mate. A component picked in the tree shows the orange triad.
+- Swept Cut in an assembly has the same shape as in a part. With Specify Direction Vector it could cut too much or too little without a message. A cut that can no longer be made is listed in What's Wrong instead of vanishing.
+- **Edit Component: the features of the part work in the assembly.** Plane, Axis, patterns, Mirror, Fillet, Chamfer, Shell, Draft and more take the faces you click, show their preview on the part where it sits, and Cancel leaves nothing behind. In 0.5.4 many of these pages took no clicks. A double-click on a feature in the tree opens it.
+- A right click on a face names the feature that made it, and Edit Feature opens that one. In 0.5.4 it was always the part's last feature.
+- FreeCAD's "Solver messages" box, with "Over-constrained" for ordinary mates, is gone from the Mate page. The steps of a part in the assembly's tree are no longer gray.
+- **A mate stays on its face, edge or hole when a part is edited**, and holds by it as it is now, or it shows an error. In 0.5.4 mates were lost on faces that were still there, could move to another hole without a message, and Width, Hinge, Slot, Lock, Rack and Screw did not follow the edit.
+- Every row of the assembly tree acts on the part it shows. In 0.5.4 Delete, Hide and Suppress on a part inside a subassembly could take a part of the same name in the main assembly.
+- Pattern Driven components start at the hole that the first component sits in, whichever hole you click. Component patterns still follow after Save As with another name.
+- Saving an exploded assembly no longer asks for a rebuild each time.
+- **Form New Subassembly, Dissolve, Reorganize, and Move to or out of a subassembly keep every mate as it is**, with its limits, ratio and options, and take subassemblies too. In 0.5.4 a Symmetric or Path mate was gone, a Gear lost its ratio, and parts could move.
+- More mates: Tangent, Distance and Concentric on a ball, Concentric, Parallel and Angle on a cone (a countersunk screw goes Coincident into its hole), Tangent and Angle for a straight edge with a round face, and Linear/Linear Coupler on flat faces.
+- Replace Components also replaces a subassembly by a part, and a part by a subassembly. The new one keeps the place, colour, mates, folder and patterns.
+- Edit Component: a face and then Sketch makes the new sketch there. In 0.5.4 the part's first sketch moved onto that face, and the part broke without a message.
+- Form New Subassembly, Dissolve and Move no longer turn a Distance mate to the other side of its face.
+- A mate whose hole was deleted no longer goes to the next hole that is drawn after the file was saved and opened again.
+- Form New Subassembly fixes the component that was fixed before. Browse in Replace and Insert Components starts in the assembly's folder.
+- A colour or Change Transparency on a subassembly shows. A coloured component has its colour on every side, and its blue highlight moves with the part.
+- A mate on a copy of a pattern or mirror stays on that copy when the pattern changes, also after Undo, Redo and opening the file. When the copy is gone, the mate shows its error and comes back with the copy.
+- In a part edited in its assembly, an edge of that part and then Sketch, Extruded Boss, Cut or Revolve makes a plane normal to the edge, as in the part's own window.
+- A mate on a part with an assembly cut or hole stays on its face when the part changes. A face that the cut took away shows as missing and comes back with it. This also holds for a part with several bodies, where the mated part could move away without a message.
+- Mates on planes, axes, points and coordinate systems follow them, also when they were moved while the assembly was closed. When one is deleted, the part stays in place and the mate shows its error. In 0.5.4 the part could jump.
+- Mates on an imported part (STEP) stay on their faces when the file is read in again.
+- A part set to another configuration (Referenced configuration) keeps its mates on the right faces, and a mate that cannot follow says so.
+- The Alignment of a Mate Reference (Aligned, Anti-Aligned) is used when the part is inserted.
+- Swept Cut in an assembly with a tube profile cuts a tube, not a full bar.
+- Assembly Features patterns: a click on a hole adds it to the features to pattern and no longer replaces the axis or direction. Mirror Components takes a face of the component itself as mirror plane.
+- Linear Component Pattern: an edge picked for Direction 2 goes into Direction 2.
+- In Edit Component, a right click on a feature has its own Edit Feature, Suppress and Delete. In 0.5.4 the only Delete there took the whole component.
+- Hide and Show of a component is one Undo step. Colour, transparency and hidden state go along through Form New Subassembly, Dissolve and Reorganize.
+- A wrong Reference component of a Linear/Linear Coupler can be taken out.
+- An assembly that was only opened is no longer marked as changed, also with a subassembly in it. The same goes for a part without a Solid Bodies folder.
+- Saving an assembly with a hole or cut in it no longer says that the model changed during Save, and the assembly is no longer marked as changed after it.
+- A sketch on a face of a component stays on that face after a later assembly cut. Before, the sketch could go to another face and its hole disappeared without a message (also in 0.5.4).
+- Hole Series and Propagate feature to parts put the holes of every copy into the part's file when the same part is in the assembly more than once. Before, only the holes of the last copy were there, without a message (also in 0.5.4).
+- A pattern or mirror of a Hole Series gives every part its own hole size: the last, tapped part gets tap drill holes in the copies too. Copies of an assembly pattern that run into each other cut the parts, and Suppress works on a Hole Series saved in 0.5.4. All three were wrong in 0.5.4 without a message.
+- Sketch Driven and Table Driven Pattern in an assembly put the copies of a hole at the right depth (also wrong in 0.5.4).
+- FreeCAD no longer ends by itself some time after an assembly with a sketch in it was closed. Unsaved work was lost. It is a fault in FreeCAD 26.3 itself, so 0.5.4 has it too.
+- Undo after deleting a hole or cut of the assembly brings it back in the parts too, in one step. Before, it came back in the tree only (also in 0.5.4).
+- Undo of an assembly hole no longer brings back a part at the size it had before.
+- Unsuppress of an assembly hole cuts it into its part again, also when a part was changed in between. Before, the hole stayed away without a message.
+- FreeCAD no longer closes by itself in a Redo after you deleted something, pressed Undo twice, made something else and pressed Undo again. It is a fault in FreeCAD 26.3 itself, so 0.5.4 has it too.
+- The Hole Wizard makes holes in an assembly. Before, its page closed without a hole (also in 0.5.4).
+- When you change a part in its own window and an assembly hole or cut goes through it, the assembly, the parts mated to it and its drawings follow as soon as you come back to the assembly.
+
+## Drawings
+- **A view of a named configuration** shows the sizes of that configuration, also after it is renamed or deleted or the model shows another one. Before, it could show other sizes without a message (also in 0.5.4).
+- Dimensions on imported parts stay on their own edges when several sizes change at once, or when a block hides the part (wrong numbers without a message, also in 0.5.4).
+- A dimension on the lines of a center mark follows the hole (it kept the old number without a message, also in 0.5.4).
+- Bolt circles, centerlines and the lines between center marks go along with their holes (also in 0.5.4).
+- Center Mark: "Slot center" puts the mark in the middle of the slot, and the mark follows the slot. Marks on all holes of a pattern stay on them.
+- Smart Dimension on a line of a center mark measures from the center of its hole.
+- Aligned and stepped section views and Section Depth are right wherever the part lies in its file. Before, a view could be empty or show the part uncut (also in 0.5.4).
+- A section view whose line has nothing behind it any more is empty, and comes back with Undo. Before, it kept its old lines (also in 0.5.4).
+- Break View keeps the cutting lines and detail circles of a view, and a Detail View on a broken view shows the right place (also in 0.5.4).
+- A detail view takes dimensions, center marks, callouts, balloons and hatches by click like any other view, and a new one can be dragged.
+- Deleting a view from the tree or the menu asks first and takes its dimensions, hatches and notes along. Before, they stayed on the sheet (also in 0.5.4).
+- An Area Hatch follows its area when the part changes, and is marked when the area is gone (it kept its old shape without a message, also in 0.5.4).
+- The leaders of balloons follow their part when it moves or gets smaller (also in 0.5.4).
+- Tables show small numbers such as .125 and item numbers such as 1.10 as they are, and Leading zeroes and Trailing zeroes work (also in 0.5.4).
+- Bill of Materials: columns of your own without a header, or with the same one, keep their texts at Update Table (also in 0.5.4).
+- A Family Table follows the design table of its part (also in 0.5.4).
+- PDF, DXF and prints look at all dimensions once more before they are written.
+- Ctrl+Tab shows a picture of the drawing, and lists only open windows.
+- View Palette: Flat pattern has its picture before the first flat view is placed.
+- Centerline with Select View on a detail view stays inside its circle.
+- The leader of a note, datum or other symbol that ends on a face goes along when the part changes or moves. Before, it could point at another part.
+- A Hole Callout whose hole is suppressed or deleted no longer shows the text of another hole.
+- A new detail view can be dragged at once.
+- A dimension or balloon can be picked and dragged where its text stands over another view.
+- A right-click on a sheet item picks only that item, so Delete no longer removes the one picked before as well.
+- Weldment drawings: balloons, notes and symbols stay on their member and follow the cut list when members are added, deleted or moved. Before, a balloon could keep an old number or point at another member.
+- Cosmetic threads in a view keep following the part after a body was hidden in that view, and the hidden body's thread goes with it.
+- A drawing view made before the part had configurations stays with Default when you add the first one. Before, it jumped to the new one, with its sizes.
+- An assembly drawing shows the copies of a component pattern that is made while it is open. Before, they were missing without a message, while the parts list counted them.
+- Ctrl+B in the drawing of an assembly also takes in a size that was changed for a configuration the part's own window doesn't show. Before, the views kept the old size without a message.
+- A Section View of an assembly that runs exactly through a hole no longer closes FreeCAD, and the cutting line catches hole centers.
+- Straight edges in section views, above all in offset sections, can be dimensioned, picked for an angle and converted.
+- Small parts far from the middle of a section get their hatching. Hatching of a suppressed or hidden component no longer stays in section and detail views, and Section Scope no longer brings a suppressed component back into the section.
+- A view of an assembly whose components are all hidden, suppressed or deleted is crosshatched, and PDF and DXF ask you to show a component. Before, the last picture stayed without a message.
+- Broken-out Section, Mirror View, Section Depth and Section Scope show an assembly the way their view does: components hidden only in that view stay hidden, and an exploded view stays exploded. In older drawings make the cut again.
+- A broken-out section, Mirror View or Section Depth of a part stays in the configuration of its view, and its hatching has the right size.
+- A section, broken-out or mirrored view of an assembly whose components are all hidden or suppressed is marked, and a PDF is no longer written with its old picture.
+- A right-click on a part's edge near a balloon, magnetic line or weld symbol opens the menu of the edge, not of the symbol.
+- Right-click Hide on a component in a drawing view hides the component you clicked. Before, it could hide another one.
+- A Bill of Materials keeps its parts when its view gets a broken-out section.
+- Balloons in a view with a broken-out section follow the parts list when parts come or go.
+- A suppressed subassembly is no longer counted in the drawing's Bill of Materials.
+- A Bill of Materials for a configuration that isn't shown leaves out what is suppressed there, not what is suppressed at the moment.
+- Ctrl+Tab to a drawing with an exploded view or a view of another configuration shows its sheet, not an empty 3D window.
+- In a view with hidden components or in an exploded state, dimensions stay on their edges when a component is turned or a part changes.
+- A drawing view of an assembly configuration that isn't the active one follows when a part changes, also in an export. Before, it kept the old size without a message (also in 0.5.4).
+- When two edges lie on the same line of a view, one in front and one at the back, a dimension stays on the edge in front after a component is turned or an earlier part changes. Before, it could go to the other edge without a message.
+- Aligned sections with less than 90 degrees between their legs are drawn right.
+- Dimensions stay on their edge when an imported plate is moved by the distance between its holes, when an edge gets shorter while the opposite one moves, and when an edge is partly hidden. Before, some went to another edge without a message (also in 0.5.4).
+- When FreeCAD can't draw an aligned section, its page says what helps.
+- A drawing opens with its whole sheet in sight. Before, it could show only a corner of it, or nothing (also in 0.5.4).
+- Undo of Show All Bodies or Hide/Show Bodies on a view of a weldment brings the view back as it was.
+- Travel dimensions in a view turned by an odd angle show the right number after the part changed.
+- A drawing saved with 0.5.4 keeps its dimensions on the right line when its assembly has changed meanwhile, also on a busy computer.
+- A hole callout ("7X") counts only holes that are really in the part, not copies beside it or copies that a later cut took away (also wrong in 0.5.4).
+- A travel dimension to an Alternate Position follows when the part is changed back. Before, it now and then kept the other number.
+- The bend notes of a flat pattern view go away when the part has no bends any more.
+- A dimension no longer goes to a neighbour's edge that comes in sight, to another component, or one hole too far after a move. It shows the right number or is marked as lost.
+- Ctrl+Tab goes to the sheet of an assembly's drawing, not to an empty 3D window.
+- In a drawing of an assembly, dimensions stay on their edge when a part changes its size, also when the drawing was closed meanwhile. Before, some were lost or showed another edge's number without a message.
+- A drawing whose part file can't be found shows all lines of its last saved views. Before, round holes and center marks were missing (also in 0.5.4).
+- **Dimensions stay on their own line** when a part is moved and changed in one step or while its drawing is closed (they could show another line's length, also in 0.5.4).
+- **Section, projected, auxiliary and broken-out views and hatches on a view turned with Rotate View** are cut and placed where you click. A detail view of a slanted view shows what is in its circle. A cut or hatch that was made in the wrong place in an older drawing stays there until you make it again.
+- Half sections and removed sections. Section, detail and removed section views are shown in blue while you place them.
+- Detail views have the circle styles Broken, Connected and Profile.
+- An edge that was hidden or got its own color or thickness keeps its look when the part changes.
+- Hole callouts and hole tables name each copy's own thread and depth, count only the holes that are there, use the drawing's unit, and list the countersinks of assembly holes.
+- Notes, balloons and symbols have the exact text height and the drawing's own font, and a longer text no longer moves the start of its note. Texts in older drawings look a little different.
+- Ordinate, chamfer, angular running and arc length dimensions work on cropped views and in projection groups.
+- The drawing of an assembly with its own hole or cut follows a changed part by itself.
+- 64 options that were built but switched off are on.
+- A drawing whose part file is missing or was moved keeps its tables, notes and values, and no longer crashes FreeCAD. Export stops and names the missing file.
+- A drawing opens on its sheet again. After closing its window with Ctrl+W it could open on an empty 3D view with a gray Sheet1. Drawings already saved that way open right too.
+- Drawings made in SOLIDWORKS open with their own sheet size, border, title block, views, section views and dimensions. An unchanged drawing is saved as an exact copy. A change that cannot be written safely is refused with a message.
+- Drawings: 71 more options, among them crop, broken and section view editing, hide components in a view, and dual dimensions. A view placed from the View Palette can be undone.
+- A drawing keeps its own units while a part in other units is in front, on the screen and in PDF, DXF and print (a known limit of 0.5.4).
+- A drawing dimension on a pattern copy stays on that copy (a known limit of 0.5.4).
+- Drawings: Don't Save closes the drawing while center marks are still being added; notes and dimensions of a pasted sheet stay on it; projected views have an Undo step.
+- Dragging a note or a view is one Ctrl+Z.
+- A dimension on a pattern copy stays on its copy in a part with several bodies.
+- A dimension whose edge is gone no longer shows the value of another edge.
+- A drawing of an assembly that was changed while the drawing was closed opens with the new sizes. A sheet that does not update automatically no longer opens blank.
+- Drawing tree: a click on Annotations no longer swaps the sheet for an empty 3D view, a Broken-out Section stands there once, and a view of an assembly shows the assembly.
+- Undo of a deleted section view brings back its hatch pattern, scale and angle, and other views keep their hidden lines and tangent edges.
+- Cancel in Model View no longer switches a drawing made in plain FreeCAD from first to third angle.
+- Undo, Redo or Cancel of a change of the part no longer leaves dimensions at 0.0 or at the size of another line, also in drawings made in SOLIDWORKS and on sheets that are not open.
+- Cropped views: a click no longer moves the picture in the file, the view moves as a whole, and its dimensions and balloons are drawn whole on the sheet, in PDF and in print.
+- A dimension no longer jumps to another line, with a wrong value, when something else in the part changes. It came most often on inch parts (also in 0.5.4).
+- DXF and DWG draw a cropped view where the sheet shows it, cut at the crop. It came out whole near the corner of the sheet. Copy to DWG gives the same as Save As DXF, and with all sheets in one file each dimension is on its own sheet.
+- Copy, Cut and Paste of a cropped view keep the crop. Picking a dimension no longer makes Undo steps or empties Redo.
+- Line Color, Line Thickness and Line Style show on the sheet and in the PDF. On FreeCAD 26.3 the line vanished.
+- **A SOLIDWORKS drawing without its part files shows its views**, with hatching, hidden lines, section lines and dimensions, from the lines stored in the file. They were empty.
+- **Select Bodies**: a view of a part with several solid bodies can show some of them only. Right-click a body in the view to hide it.
+- A dimension no longer shows the size of the next hole or line after a hole was deleted, a corner cut or a line split. A PDF, DXF or SVG written right after a change has the new numbers.
+- The drawing of an imported part shows its first cut. A STEP file with several solids goes on a drawing, with every solid.
+- Drawings of a part in a moved or turned group: center marks, centerlines, thread lines, hole tables, crop and break-out sit on the part. In 0.5.4 they stood beside it or were missing.
+- Mirror View carries center marks, centerlines and thread lines over to the mirrored side. For a drawing from 0.5.4 with marks on the wrong side, switch Mirror View off and on.
+- Center Mark no longer puts a second mark on a hole that has one.
+- **Dimensions, center marks and added lines stay on their own hole or edge** when the part or the assembly changes, a group is turned or a view is turned to another side. When a hole is gone, its dimension and center mark take the lost colour, and Undo brings them back. In 0.5.4 a dimension could show the size of another hole without a message.
+- A dimension with a dual value, its own unit, limits or a fit tolerance follows the part by itself, also in PDF, DXF and print. Before, it kept its old numbers until Update View. A text you typed stays.
+- Break View and Rotate View keep the dimensions, center marks and number formats of a finished view, and a dimension across a break shows the full length.
+- Broken-out, removed, mirrored and section views show the part as it is now, also when it was changed while the drawing was closed. A section view cut off-centre lines up with its parent view.
+- Undo of an edit no longer gives both limits the same number, Format Painter no longer copies a dimension's number onto others, Show Parentheses no longer freezes dual values and limits, and the "4X" before a hole size from Auto Dimension stays.
+- Lines in a PDF, print or picture have their right thickness, whatever the zoom of the window. Before, a PDF saved while zoomed in had hairlines.
+- Undo, Redo or Cancel of a section or detail view also takes its line off the parent view, on the sheet and in the PDF.
+- A click that slips a little while a drawing page is open no longer moves the view.
+- Text can be typed into a Note as soon as its page opens.
+- UP and DOWN in bend notes and Bend Tables are right for walls bent opposite ways and for moved or turned parts.
+- The title block of an inch drawing says inches.
+- A hole dimension in the drawing of an assembly is no longer lost because the mates left a component tilted by a tiny amount.
+- A drawing saved after Undo and Redo of its dimensions no longer opens as changed.
+- The drawing of an assembly follows it on Rebuild also when a mate in the assembly has an error: views, sections and dimensions, and components that were added, deleted or hidden. Before, the sheet kept the old sizes without a message.
+- Rebuild on a drawing also rebuilds the assembly it shows. The drawing of an assembly with a cut in it could keep an old size (also in 0.5.4).
+- A drawing keeps its assembly when every component is hidden or suppressed. Before, its views stayed empty for good after an update, without a message (also in 0.5.4).
+- A dimension on an edge that something new partly hides is shown in grey as lost, with its old number, until the whole edge is in sight again. Before, it showed the length of the visible piece without a message (also in 0.5.4).
+- A drawing of a weldment shows its members. Before, the view was empty when the path sketch stood in a body, without a message. Older empty views fill themselves when you open the drawing.
+
+## Files
+- After Save As was refused, because the file is locked or its name is too long for example, the open model keeps its own name. Before, a later Save could write over the other file (also in 0.5.4).
+- Don't Save stays possible after Make Independent, Envelope Publisher and Make Smart Component: they no longer save your open part with all its changes. Task Scheduler leaves open files alone, and a repeated Create Drawings task keeps the drawing with the dimensions that you added.
+- Make Independent keeps changes that aren't saved yet. When a disk is full or a drive drops out, FreeWorks says so and keeps the old file, also for STL, DXF and PDF. Before, work could be lost without a message.
+- When you change a part inside its assembly, save nothing, and then open the part, it still asks to be saved on closing. Before, the change could be lost without a question (also in 0.5.4).
+- Opening a part no longer marks its assembly as changed, and opening a drawing no longer marks the drawing. A real edit still does.
+- When a macro saves a document over the file of another open one, that one stays open as not saved yet, with a message, and drawings of the file find their model.
+- Opening an IGES file puts the colors of single faces on the right faces, and a big file opens about three times as fast.
+- Save asks for a rebuild only when a rebuild would change something. Before, the question came back at every Save in a file with a failed feature or mate, and in some assemblies with their own holes. Rebuild and save now also writes the features after a failed one.
+- Configuration, Display State and Open Read-only in the Windows Open box work.
+- Exports no longer leave a copy of your work in the folder for temporary files.
+- Parts with a Dome, Scale or pattern before the last feature no longer open with nothing on the screen (wrong in 0.5.4). The same after a save and Undo.
+- An assembly you only opened no longer asks to be saved when you close it.
+- Closing an assembly also closes the parts and sub-assemblies that were only loaded with it.
+- Save All closes an assembly at the first try when the changed part is in a sub-assembly. An assembly with a sub-assembly is no longer rebuilt each time its window comes to the front (wrong in 0.5.4).
+- FreeWorks' own templates for SOLIDWORKS files have neutral document properties.
+- **A FreeCAD file you save keeps your Windows account name: as "last modified by", as a SOLIDWORKS file does, and once with every feature.** Think of that before you send a file to someone.
+- A drawing or assembly recovered after a crash keeps its parts.
+- Save As of a drawing, an assembly, or a part that uses another file keeps every link. In 0.5.4 parts could go missing or be swapped for another part of the same name.
+- **Files saved while a PropertyManager is open are right.** They had the part as it was before the page, or an earlier step in place of the finished part.
+- Save no longer says that the model changed during Save when nobody edited it (drawings with a dimension, exploded assemblies).
+- Saving while Edit Component, Mate, Interference Detection, Assembly Visualization or a component pattern page is open no longer writes see-through, coloured or hidden components into the file. Undo no longer closes the component pattern pages.
+- A new drawing finds its model again after its first save. Before, it could open without its views.
+- Save As to STEP, STL and other types no longer asks to replace the part itself, and the file is no longer called Part.FCStd.step. Names with dots keep all of their name.
+- A Detached Drawing can't be saved over the drawing itself any more. In 0.5.4 that took the models out of the drawing.
+- When a save breaks off (a stick pulled out, a network drive gone), FreeCAD says so, puts the good file back and still counts the model as changed. In 0.5.4 the broken file counted as saved.
+- A drawing or part can be saved again after Paste Sheet, or a pasted picture, was undone (in 0.5.4 the work was lost).
+- Closing a part, or saving an assembly, with Save while a Fillet, Chamfer or Shell page is open writes the part with the new feature.
+- **Opened 3MF, AMF, STL, STEP, IGES and DXF files come in with the right size, place and number of parts.** In 0.5.4 a 3MF in inches was 25.4 times too small, copies in a 3MF were left out, a DXF with blocks had its lines more than once, and part of an ellipse came in as a whole one. AMF files can be opened.
+- Options, Import: with "Open assemblies with their structure" off, an assembly opens as one part with a body for each component. "Do not knit" also holds for IGES. B-Rep mapping is gone, because it could replace another body of the part.
+- Exporting a model, Pack and Go, saving a Detached Drawing or saving a copy no longer marks the open file as changed when nothing was edited.
+- A DXF opened as a new drawing, or inserted on a sheet, brings its notes, dimensions, line looks, sheet format and unit. In 0.5.4 much of it was lost without a message.
+- A PLY file that names its unit opens in that unit. In 0.5.4 a PLY saved in inches opened 25.4 times too small.
+- Insert Components, Design Library, Derive Part, Insert into New Part and Save Assembly (in External File) refuse the name of a file that is open. In 0.5.4 they could write over it.
+- File > Open shows a part in the configuration it was saved in. Before, it could open in its first configuration, with another size (also in 0.5.4).
+
+## Export
+- A part with its rollback bar up can be exported after a change.
+- STL, 3MF and OBJ files are closed also where a flat face's outline almost touches itself, or a message says so (also in 0.5.4).
+- JPG, PNG and TIF of a drawing: all sheets, one file each, with Options, Multiple sheet drawing.
+- A ball, stretched ball or ring with a hole over its seam comes back whole from an IGES or STEP file. Before, a piece could be missing without a message (also in 0.5.4).
+- Colors are kept in STEP and IGES files. Before, some got lost without a message.
+- A STEP file of an assembly names each part and subassembly by its file, and they keep these names when it is opened.
+- **PDF of a drawing:** bookmarks for sheets and views, and more options. Black and white PDFs and prints are black and white everywhere, and keep the lines under a section's cut face.
+- Saving a drawing as SVG no longer closes FreeCAD, and writes every sheet you choose.
+- DXF and DWG of a drawing contain what stands on layers that are off, on its right layer. There is an option for it. A DWG made with the ODA File Converter gets the name you chose.
+- IFC files have exact round shapes, or fine triangles where IFC can't hold the shape, the assembly's levels, colors, and IFC 2x3 beside IFC 4.
+- IGES files keep all colors, balls and rings, and NURBS surfaces can be chosen. An assembly of 60 plates takes 8 s instead of 65 s.
+- STEP and IGES: a component with another scale keeps its own size, and the options for curves and sketches also work for the parts of an assembly.
+- Pictures: Remove background, TIF compression, JPEG quality and a paper size of your own.
+- A part or assembly with a failed feature is not exported any more, in any format or from any export button. The file you had stays as it was.
+- A part that was changed but not rebuilt is rebuilt before it is exported.
+- Save Bodies and Insert, Create Assembly work again. Publish STEP 242 no longer writes each part twice.
+- STEP files from inch, metre and foot documents have the right size (wrong in 0.5.4: an inch part came out 25.4 times too small).
+- IGES, STL, 3MF, OBJ and AMF of an assembly put parts with a moved body in the right place (wrong in 0.5.4).
+- STEP keeps names and colors of parts with round faces. AMF files have names and colors.
+- Shorter Save As and Export lists.
+- Drawing exports refuse a failed part and rebuild a changed one first. Two crashes with drawings are fixed.
+- Exporting a file with several assemblies now writes the top one, and all of them when they are separate.
+- STEP has its own export options, with new ones: wireframe, and one file for each assembly component. STL, 3MF, AMF and OBJ can have a maximum facet size. Saving an STL first shows the triangle count and file size; this can be switched off in Options.
+- New export defaults: VRML in meters, PDF without the header line, 3MF without colors, STEP without 3D curves. A choice you made is kept. Reset puts back the whole Export page.
+- PLY export, and face and component colors in 3MF, AMF and PLY.
+- Exports no longer leave bodies out or write hidden components.
+- Separate STL files of an assembly keep their places. Separate files are now named like SOLIDWORKS names them ("Set - Pin A-1.stl").
+- A drawing with a section view no longer crashes, and is no longer exported with the old size, when its part changes.
+- Save As of an assembly to FreeCAD Part, with a choice of which geometry to save.
+- An assembly with a scaled or mirrored component is exported at the size and hand you see, also to STL, IGES and 3MF.
+- STEP files with domes, egg shapes and shelled domes open with the right shape. They came back as another solid or empty, without a message (also in 0.5.4). Bodies that overlap keep all their metal.
+- With one failed mate, or a failed sketch that nothing uses, the sound parts can be exported again, and Mass Properties and drawings show the parts as they are now.
+- **DXF and DWG of a drawing are complete**: notes, balloons, symbols, tables, section lines, detail circles, tolerances, the title block and the hatch patterns were missing, and one dimension with two lines of text lost every view. Hidden views stay out.
+- STEP of an assembly contains the copies made by component patterns and Mirror Components. In 0.5.4 they were missing without a message.
+- The DXF and DWG of a sheet metal flat pattern has the same side up as the Flat pattern view in the drawing. In 0.5.4 it could be the mirror image.
+- Pictures and PDFs of the 3D view show the Section View, cosmetic threads and hidden lines as the window does, and are as bright.
+- PDFs, pictures and prints of a drawing no longer show view frames or the blue lines under empty title block fields.
+- An assembly with a hole, cut or fillet of its own is brought up to date before it is written to STEP, PDF, DXF, a picture or the printer. Before, a part that was changed under the cut was written with its old size, without a message. In 0.5.4 PDF, DXF and pictures had this fault.
+
+## SOLIDWORKS files
+- Sketches of opened parts follow the straight and round model edges they are related to, where the file names the edge. A notice lists the sketches that don't follow.
+- Edit Feature on a Hole Wizard hole of an opened part opens the Hole Wizard with its type, size and end.
+- Parts with a Shell open faster (10 s instead of 54 s on a base plate).
+- Drawings without a sheet format open with their sheet again.
+- More sketches of an opened part follow its edges when a size changes, and their ties are the same at each opening.
+- A feature that couldn't follow a change of its sketch has a yellow mark, and What's Wrong names it.
+- Hiding or changing the sheet format of an opened SOLIDWORKS drawing keeps what was drawn on the sheet itself.
+- Where SOLIDWORKS builds a feature from only some areas of a sketch, the feature follows the sketch's dimensions here too. Where it can't, a message names it.
+- An assembly whose configurations don't start at number 0 opens with its mates again. Before, they were all left out without a message. Changes to such an assembly can't be saved as .sldasm yet; the save says so.
+- A SOLIDWORKS drawing made from a DWG opens with its blocks, title block, sheet lines, hatched areas and dimensions. Before, it opened nearly empty.
+- **More parts open with their features:** lofts with guide curves, drafts on edges, Full Round fillets, threads cut along a helix, the Thread feature, and parts of older versions. Reference planes stand in their own place.
+- Opening a slow part shows how far it is. "Open without features" or Esc stops the wait.
+- **Opened drawings look like SOLIDWORKS' own PDF of them:** arrows, text heights, tables, bent leaders, broken and cropped views, detail views at their right size, and section lines with several legs.
+- Save As .slddrw keeps hidden section lines and table fonts, and no longer refuses unchanged drawings.
+- Circular component patterns and mirrored components of an opened assembly stay patterns.
+- A part whose sketches use converted edges can be exported again.
+- Some parts that were refused with "no geometry" open.
+- Parts with a variable-radius fillet open as a closed solid. The fillet itself cannot be edited yet.
+- Two rounds on a patterned rim keep the order they had in the file.
+- If a face is lost while a part is read, the part is marked in the tree and is not exported.
+- A boss revolve with two blind angles opens as an editable revolve.
+- A thin revolved boss opens as an editable Revolve.
+- Extrusions that end Up To Next or Offset From Surface open as editable features.
+- A neutral-plane Draft opens as an editable Draft.
+- Parts with several configurations open, with fewer wrong faces.
+- Some cuts with two depths, or drawn with one open line, open as editable features and show the right depths on their page.
+- A cut, boss, hole, fillet or chamfer on an imported body (SOLIDWORKS, STEP, IGES) that would ruin the part is caught: it is made another way or marked, and the imported body stays as it was. In 0.5.4 this could go wrong without a message.
+- Some hole patterns with rounds on their rims, and some 2025 sketches that opened empty, open as editable features.
+- A part with a solid and a separate sheet keeps both. It opens as plain shapes and is not written back to a SOLIDWORKS file.
+- Cuts, holes and bosses work on SOLIDWORKS parts with long thread faces, which came out wrong or faulty. Such a thread shows a dividing line at each turn. Open the SLDPRT again to get the new faces.
+- Assemblies: parts with several configurations, or with solids and surfaces, are no longer left out or put in the wrong place. Many mates that were left out come in.
+- Parts with a Mirror or a pattern keep it, and parts open about a third faster. In 0.5.4 many of them opened as a plain body.
+- An opened SOLIDWORKS assembly whose parts were changed is no longer saved as .sldasm with the old parts and "Saved". The save stops and names the parts. Save such an assembly as a FreeCAD file, which keeps the changes (wrong in 0.5.4).
+- An opened SOLIDWORKS drawing can be saved as .slddrw. Changes that can't be written stop the save with the reason.
+- A part that opens as one imported body says so, and why.
+- Features come in the order of the FeatureManager, also after a sketch was dragged up or a feature was added with the rollback bar up. Some parts open with their features for the first time.
+- **Many more parts open with their features.** More fillets, chamfers, holes and Drafts stay editable, and so do thin extrusions, cuts with Flip side to cut, engraved text, and extrusions and revolves made from picked areas of a sketch.
+- **The sizes and relations of the sketches come in and can be edited.** Outside edges and points on faces stay tied to the part.
+- Sketches on added planes, and in parts with Z up, land in the right place. More sketches on model faces follow their face.
+- Parts saved by SOLIDWORKS in another language open with their features too.
+- Parts that can only open as a plain body do so faster: 68 parts took 4,294 s together instead of 7,504 s.
+- When a part opened with its features but its shape is not exactly the one in the file, FreeCAD says so and how far off it is. This was silent before.
+- A fillet that could close FreeCAD while a part opens is tried in a second, invisible FreeCAD first. If a file still closes FreeCAD, it opens as an imported body the next time, with a message.
+- SOLIDWORKS parts and assemblies open in the view and the colors they were saved in. A part without a color of its own gets the grey-blue that SOLIDWORKS shows, also in a STEP or 3MF file you save from it.
+- Of the 185 SOLIDWORKS parts we test with, 180 open with their features; early in the work on this release it was 112 of 173. In 9 of the 180 one or more features are missing, and some have a fillet with fewer edges or differ slightly from the saved shape. A message says so when the part opens. The other 5 open as one plain body with the saved shape, also with a message. Parts with many features can take up to four minutes, and on a slower computer some of these open as a plain body.
+- SOLIDWORKS assemblies whose part files are missing show those parts from the picture stored in the assembly. You can see, move and hide them, but not edit them.
+- Parts of an opened SOLIDWORKS assembly were sometimes not drawn, and features were missing in the tree, without a message (also in 0.5.4). Both show now.
+- SOLIDWORKS drawings show signs, stacked tolerances and the title block as they are, instead of codes such as <MOD-DIAM>. One object that can't be read no longer costs the rest of the drawing.
+
+## Parts from 0.5.4 that change
+- Nothing changes until a part is rebuilt or edited. Keep a copy of the part before you do.
+- A mirrored structural member that had lost its member in 0.5.4 (error mark in the tree) follows it again, when its shape still fits. A patterned member that vanished in 0.5.4 now shows an error mark: delete it and pattern the member again.
+- A boss, cut, pattern or mirror that came out empty or broken beside a fillet's rim gets its right shape at its next rebuild.
+- A constant fillet beside a pocket, slot or boss that 0.5.4 made far too small gets its right shape at the next rebuild. A later feature picked on the old round may ask to be picked again.
+- Thin bosses and cuts that stopped working after OK build again. The part gets its missing material or its cut back.
+- Thin features, picked contours, From settings and cap ends in a moved or turned body land on their sketch. In 0.5.4 a cut could miss the part.
+- Flip side to cut works again where the cut had failed, and the features after it follow.
+- A large fillet at an inner corner fills the corner. In 0.5.4 it could be cut out of the wall.
+- A Full Round fillet that follows such a filled inner corner gets the filled corner too, by itself.
+- A chamfer, or an asymmetric, conic or curvature continuous fillet, on an edge that ends at a slanted wall now ends flush with that wall. 0.5.4 ended it square and left small extra faces, for example on one edge of a hexagonal or octagonal hole. An older part changes slightly at its next rebuild: 0.33 mm3 for a 1 mm chamfer on an octagonal hole.
+- New shells get sharp corners where walls turn away from each other. Saved shells keep theirs.
+- Other features that change are named with their lines above: patterns, holes, lofts, surface tools and Combine.
+- A Curve Driven Pattern along a whole helix of about 8 turns or more spreads over the whole helix at the next rebuild. In 0.5.4 its copies were squeezed into the first part.
+- An Extend Surface on a round or curved edge keeps its 0.5.4 shape until you open its page and click OK. Then it grows as it should.
+- Older parts in which a pattern or Mirror copied only part of another pattern, or left a fillet off its copies, keep their shape and are marked yellow. Edit it and pick that pattern again to copy all of it.
+- After an edit of an early feature, a fillet, chamfer, sketch or hole that 0.5.4 had moved to another edge or face without a message now either goes back to its own or asks for it. The part gets the right shape again, so its volume can change.
+- Parts with Delete Face (with fill), Trim, Knit or Thicken: the first change that moves a picked edge asks for that edge once more. After that its name is right.
+- A sheet metal part's DXF and flat pattern can come out with another length or with walls and holes that were missing. Check a DXF that you have already sent to be cut.
+- In a part begun on the Front or Right Plane, Merge result, Hole Wizard on two faces, Library Feature, Cross Break and a few more steps turned the part onto the Top Plane in 0.5.4. New steps don't. A step that was saved turned stays as it was saved, and the Report view names it. To put it right, delete the step and insert it again.
+- An Extruded Boss or Cut that ended wrong on a bore, cone or sphere gets its right shape, or a red mark, at its next rebuild.
+- A Swept Boss, Cut or Surface with Specify Direction Vector gets its right shape at the next rebuild where the path starts, ends or continues along that direction. In 0.5.4 its corners stayed open there by up to 20 mm, without a message. A fillet at the far end of such a sweep can ask for its edge again. Where the shape cannot be made, the page now says so, and an older sweep keeps its shape until you edit it.
+- A fillet with Overflow on Keep edge, on a plate that ends nearer than the radius, fills the inside corner with a true arc. 0.5.4 cut into the part there.
+- A fillet or chamfer over the start line of a round boss that was saved with a wrong shape gets the right one at its next rebuild, or a red mark.
+- A mate on a ball or a cone that was in error in an older assembly can be solved now. Its part then moves into place when the assembly opens.
+- A twisted or guided sweep, and a sweep of several loops, keep the shape they were saved with until you change them. Then they get the right one. The same goes for a Move Face beside slanted faces: it changes when you edit it on its page.
+- A fillet wider than a face, on a long edge picked together with the edge at its end, had a step at that end. It is now one continuous round, so the part's volume changes at the next rebuild.
+- A fillet on an outside edge with a radius larger than the face beside it, with Overflow type Default or Keep edge, keeps its radius and ends on the face's far edge, as in SOLIDWORKS. For the old shape of Default choose Keep surface.
+- A saved pattern that lists a cut with the Normal cut option gets that option on its copies at the next rebuild.
+
+## Going back to 0.5.4, or to FreeCAD without the add-on
+- Files saved in 0.6.0 open in 0.5.4 and in FreeCAD without the add-on with the same shapes. Keep a copy before you edit them there.
+- 0.5.4 does not know options that are new in 0.6.0. The next rebuild there leaves them out without a message, and the shape can change: a Face Face chamfer set by Chord Width gets another size.
+- In 0.5.4, mirrored or patterned structural members that a later cut or chamfer changed no longer follow the frame, without a message.
+- Without the add-on, its features keep their last shape and do not follow edits. Solids that the add-on hides, such as the uncut structural members, show too.
+
+## Known limits
+
+In each part, the limits that can give a wrong result without a message, or close FreeCAD, come first.
+
+### Features
+
+**Look out for these: wrong without a message, or FreeCAD closes**
+
+- A thin Loft without a connector between two open profiles with different outlines can cross itself and come out almost empty, without a message. Look at the result, and check its volume.
+- Swept Surface: when the twist follows an equation or a linked value, changing Twist control from Degrees to Radians or Turns keeps the number and not the twist. Correct the equation as well.
+- An edge of another body as Direction of extrusion or Axis of Revolution can be read without that body's own position, so the direction is wrong. Draw a line in a sketch of the same body and pick that.
+- When a boss changes its direction (one side, two sides, symmetric) while an edit has taken an edge away for a time, a sketch tied to that edge can come back on the opposite end. Check such sketches after the change.
+- Edit Feature of a Linear or Circular Pattern that was made with FreeCAD's own tool can send all copies to the other side when its direction is a flat face or an edge. Look at the preview arrow and reverse the direction if needed.
+- A thin Loft between open profiles with a connector comes out a little too large, about 0.7 % in the test: its ends can stand past the sketch planes. Check the volume, or leave the connector out.
+- When a click on a reference plane does nothing, pick the plane in the tree or click its other half. This happens on the Sketch page and in From and Up To of Base Flange.
+- Don't pick a plane that sits on the boss you are editing as its own start or end; use Undo if you did.
+- Two tapered pipe taps in one feature that overlap can, rarely, leave a damaged solid without a red mark. Keep them apart.
+- On most Edit Feature pages (holes, threads, patterns, sheet metal, weldments, surfaces and others) and on the Mate page, a new number typed for a size that follows an equation or a linked value is gone after OK, without a message; the equation sets the old number again. Change the equation or the global variable instead, or remove the equation first. On Extrude, Cut and Revolve the depth and angle fields don't take the number at all.
+- A reference plane or axis made from an origin plane or axis of another body that stands elsewhere can lie in the wrong place. Pick a face or an edge of that body instead.
+- Offset Surface of several faces that meet at a slanted or twisted corner can leave that corner open, without a message. Check the corner, or offset the faces one at a time.
+- Sketches tied to a part's outside edge: the edge can still end up on the wrong side if a cut or boss is moved by exactly its own size and then back by the dimension, or if the file is closed while a cut's side lies exactly on the plate's side.
+- A thin loft that starts at the rim of a hole, and Radiate Surface round a hole, can go to the wrong side, so the size is wrong. Check it after making it.
+- A Shell from an older file that FreeCAD can't make stays solid. Only the Report view says so.
+- A Shell with a fillet that runs smoothly into the open face can, rarely, come out closed without a message. Look at the result.
+- Shell refuses a wall thinner than the fillets when all edges around the open face are rounded. Make the Shell first and the fillets after it, or a wall at least as thick as the fillets.
+- A Thread as long as its through hole appears after a full rebuild (Ctrl+Q). Opening an older file or a plain rebuild still shows the saved shape without it.
+- A boss or cut whose round wall almost touches a round wall of the part along a line can come out slightly wrong without a message (seen on one opened SOLIDWORKS part). Compare the volume, or move one wall a little.
+- Equations from an older version that read a part's volume, area, mass, center of mass or moments of inertia keep their old numbers until you open the Equations box and press OK. Those can be off where an outline or a face is a spline through many points.
+
+**Other limits**
+
+- In From of Extrude and Cut, a plane that is clicked in the tree is ignored. Show the plane and click it in the view.
+- With Show Feature Dimensions on, the dimensions of a hidden body stay in the view. Turn Show Feature Dimensions off, or show the body.
+- In a sketch, a long slot that is held near its center swings round quickly when you drag its end close to that center, and dragging a point of a very flat slot can now and then put it back where it was.
+- A hole of an imported surface asks for its chamfer's edge again when it is moved further than its own width, or when it gets another size.
+- A Split Line on a full round wall (a rod) keeps FreeCAD from drafting that wall; FreeCAD says so. Draft the wall first, then make the Split Line. When only the round wall is drafted and not the flat walls that touch it, a slanted or curved Split Line on it is lost. A Split Line in a part saved with 0.5.4 still goes with the features that were already after it.
+- An older chamfer or wide fillet that meets a corner too tight for it keeps its shape and has a yellow mark that says so.
+- Corner Relief on the flat pattern uses one bend value for the whole part. Where the bends have different values, its outline can be a few hundredths of a millimeter off.
+- A Loft with connectors along an edge that is opened in an older version of FreeWorks is joined at the start of that profile there, without a message.
+
+### Weldments and sheet metal
+
+**Look out for these: wrong without a message, or FreeCAD closes**
+
+- A Lofted Bend whose side leans a lot can have a gap at a corner, without a message. Look at the corners after making it.
+- After changing a weldment feature's size in the property list, use Force Rebuild (Ctrl+Q) when another weldment feature stands on the same member. Otherwise the member can keep the size before, without a message. Changing it on the feature's page is right.
+- Lofted Bend, Bent: with a bend radius of about the sheet's thickness or more, the bends can stay sharp without a message.
+- A size per configuration that is changed on the page of Convert to Sheet Metal, Break Corner, Cross Break, Lofted Bend or Swept Flange is the old one again after OK.
+- A weldment Chamfer that no longer fits after a change of the member's size, or whose edge is gone, can leave the member without its chamfer. Look at the result.
+- Structural Member doesn't trim a corner where an arc meets another segment at an angle; the page says so. Trim one at the other with Trim/Extend, End Trim.
+- Lofted Bend: a profile with a sharp corner that goes to an arc still has an outer corner that sticks out, and Formed sheets are up to 12 % thinner beside it.
+- Forming tools: a tool made of rounded shapes that run into each other can close FreeCAD when the sheet is thick. Save before you use such a tool.
+- A boss with Up To Next that starts partly inside a structural member, or ends where two members meet at a mitre, can end inside the member without a message. Check the end, or use Up To Surface.
+
+**Other limits**
+
+- Switching a Secondary Member's distance to Length Ratio and back rounds it, by up to 0.3 mm on a 6 m member. Type the distance again.
+- In a Subtract that has a solid body, a structural member can't be the Main Body. Use Cavity or Extruded Cut.
+
+### Assemblies
+
+**Look out for these: wrong without a message, or FreeCAD closes**
+
+- FreeCAD can close after a change of configuration, Edit Component, and then several Undo and Redo steps. Save after changing the configuration.
+- An envelope inside a subassembly is weighed in Mass Properties, counted as a clash in Interference Detection and listed in a drawing's Bill of Materials. Suppress it before you use these.
+- "Propagate feature to parts" and Hole Series can leave out a part that is made of several bodies or is an imported solid: the assembly shows the cut, the part's own file, its drawing and its export don't. Make the cut in that part.
+- A Fillet in an assembly on a free or slanted boss or pocket at a wall can come out broken without a message. Use Check after it, or make the fillet in the part.
+- A Bill of Materials made in the assembly, Indented and with two or more configurations ticked, can show a wrong quantity for a part that is in the assembly itself and also inside a subassembly: both rows get the same number. Tick one configuration at a time, or use Parts only.
+- In Pattern Driven components with two parts to pattern, a deleted copy comes back after Edit Feature.
+
+**Other limits**
+
+- Insert Components with "Make virtual" ticked puts a part in without the mate of its Mate Reference. Make the mate by hand, or make the component virtual afterwards.
+- Undo can get stuck after a subassembly was deleted in its own file and the assembly above was rebuilt. Save before you delete it.
+- A component pattern whose first part went into a subassembly can't be extended with Edit Feature. Make a new pattern.
+- A Hole Series made in an earlier version still passes parts inside a subassembly. What's Wrong names the part; Edit Feature and OK makes the hole there.
+
+### Drawings
+
+**Look out for these: wrong without a message, or FreeCAD closes**
+
+- A Bill of Materials with two or more configurations ticked doesn't follow a component that is suppressed in the other configuration while the drawing is open. Use Update Table.
+- A column title typed by hand into a Hole, Bend, Punch, Weld or Cut List table goes back to the first one at the next update. A quantity typed under it in a Bill of Materials with quantities by configuration is lost too.
+- An open drawing's Bill of Materials can keep old rows and quantities after a component is excluded from it or made an envelope, or after a part inside a subassembly gets another description or part number. Update the table, and check it before you print or export.
+- The balloon of a component that the parts list leaves out can show another part's number, and so can the balloon of a component in a configuration of its own. Compare such balloons with the list.
+- Hide Component in a broken-out or mirrored assembly view can empty the whole view. Undo it, and hide the component in another view.
+- A table that is pasted on the same drawing shares its cells with the first one, and a sheet pasted into another drawing has empty tables. Make the table again on the second sheet.
+- In a broken-out or mirrored assembly view, the balloon of a deleted component can take another part's number. Delete the balloon.
+- The parts list of a drawing view that shows another assembly configuration counts what the assembly shows now. Tick the view's configuration in the table's Configurations box.
+- A component that is hidden (not suppressed) inside a subassembly is still drawn in the drawing of the assembly above it. Use Hide / Show Components in that drawing view.
+- The first view of an assembly with hundreds of components can take a minute in a drawing.
+- After a size change in the part, a hole's center mark can stay at its old place in a drawing that is open, and in a PDF saved then. Press Ctrl+Q in the drawing before you print or export.
+
+**Other limits**
+
+- A drawing that you open again can ask "save changes?" when you close it, though nothing changed. Its sizes are correct and saved.
+- A table that gets wider or longer grows from its middle and can run over the sheet's border. Move it back.
+- General Table, Punch Table and Weldment Cut List: OK without a click on the sheet makes no table. Click the sheet to place it.
+- A drawing with a Bill of Materials asks to be saved each time it is opened, though nothing has changed.
+- A drawing view that leaves out a gusset or end cap doesn't take in structural members that are added later. Use Select Bodies or Show All Bodies.
+- Some aligned sections with a sharp angle can't be drawn. The page says so and what helps.
+- A drawing saved before 0.6.0 that shows only a solid of the part's body doesn't show the structural members by itself. Right-click the view, Show/Hide, Show All Bodies adds them.
+
+### Files
+
+**Look out for these: wrong without a message, or FreeCAD closes**
+
+- A feature that was deleted in an earlier version: a new one with the same name still takes the old one's sizes in the other configurations. Give it another name.
+- If a macro saves a document over the file of another open one, that one stays open as a document that is not saved yet. What was in the file before is gone.
+
+**Other limits**
+
+- In some opened SOLIDWORKS parts, a fillet after a feature made from several picked sketch areas rounds fewer edges than in SOLIDWORKS. A message tells you when that happens.
+- Where a feature's own copy of a sketch's areas can't follow its sketch (a thin wall, or areas that can't be traced), the message on opening names it, and lines you add to the sketch later are not added to the areas.
+- A Thread feature of a SOLIDWORKS part that ends at a face or has an end offset is left out, and the message names it.
+- Save As .slddrw refuses an opened SOLIDWORKS drawing with a detail or section view that you added. Export it as PDF or DXF, or save it as a FreeCAD file.
+- Changes to a part inside an opened SOLIDWORKS assembly can't be saved to the .sldasm file. The save stops and says so. Save such an assembly as a FreeCAD file.
+- After a size is changed, a fillet or chamfer in an opened SOLIDWORKS part may ask for its edges again. A sketch that is tied to edges of the part in SOLIDWORKS is not always tied to them here, so check the later features after you change an early one.

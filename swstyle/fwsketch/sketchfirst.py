@@ -106,7 +106,8 @@ def sketch_on(obj, sub):
         raise
     doc.recompute()
     Gui.Selection.clearSelection()
-    Gui.ActiveDocument.setEdit(sketch.Name)
+    from .. import contextbar
+    contextbar.edit_in_place(sketch)
     return sketch
 
 
@@ -125,7 +126,8 @@ def start_sketch_then(command):
         sub = subs[-1] if subs else ""
         if obj.TypeId == SKETCH and not sub:          # a sketch picked: edit it
             Gui.Selection.clearSelection()
-            Gui.ActiveDocument.setEdit(obj.Name)
+            from .. import contextbar
+            contextbar.edit_in_place(obj)
             then_command(command)
             return True
         if (obj.TypeId in PLANES and not sub) or flat_face(obj, sub):

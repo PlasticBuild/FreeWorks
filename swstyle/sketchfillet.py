@@ -36,7 +36,7 @@ TOL = 1e-6
 
 
 def constrained_only():
-    """Sketcher/General FwFilletConstrainedCorners (off by default): Keep constrained corners keeps the corner
+    """Sketcher/General FwFilletConstrainedCorners (on by default): Keep constrained corners keeps the corner
     point only where the corner has dimensions or relations of its own, as in SolidWorks; with it cleared, a corner
     with dimensions or relations asks before they are deleted."""
     try:
@@ -58,12 +58,18 @@ def _ends_at(sketch, point):
 
 def corner_constraints(sketch, point):
     """Indexes of the dimensions and relations on the corner at point: any that names an end meeting there,
-    except the Coincident that joins those ends to each other."""
+    except the Coincident that joins those ends to each other, the ones that hold a converted curve to its model edge
+    (it stays On the edge), and the length of a whole line that ends there: it goes from end to end, and FreeCAD
+    deletes it with the corner."""
+    from . import onedge
     ends = set(_ends_at(sketch, point))
-    out = []
+    curves = {g for g, _pos in ends}
+    out, own = [], onedge.own_edge(sketch)
     for i, c in enumerate(sketch.Constraints):
+        if i in own:
+            continue
         names = {(c.First, int(c.FirstPos)), (c.Second, int(c.SecondPos)), (c.Third, int(c.ThirdPos))}
-        mine = names & ends
+        mine = names & ends or _whole_length(c) and c.First in curves
         if not mine:
             continue
         if c.Type == "Coincident" and (c.First, int(c.FirstPos)) in ends and (c.Second, int(c.SecondPos)) in ends:
@@ -165,8 +171,8 @@ def too_large(sketch, corners, radius):
 
 def equal_chain():
     """SolidWorks ties each fillet of one Sketch Fillet Equal to the one before (sw-snap-02 t15: Equal
-    arc1-arc2, arc2-arc3). Off by default: every fillet Equal to the first. Mod/Sketcher/General
-    FwFilletEqualChain."""
+    arc1-arc2, arc2-arc3) and puts the one radius dimension on the last. Off: every fillet Equal to the
+    first, the first dimensioned. Mod/Sketcher/General FwFilletEqualChain."""
     try:
         return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General").GetBool("FwFilletEqualChain", False)
     except Exception:
@@ -193,6 +199,8 @@ def _guided_fillets(sketch, corners, radius, each, guides):
     # attach the trimmed profile only after the tangent arcs are in place.
     geometry = sketch.Geometry
     import Part
+    from . import geomkeep
+    solid = geomkeep.numbers(sketch)
     guides, (source, release) = guides
     for k in release:
         sketch.delConstraint(k)
@@ -212,6 +220,7 @@ def _guided_fillets(sketch, corners, radius, each, guides):
                               else C("Coincident", new, pos, i, pos)
                               for i, new in sides.items() for pos in (1, 2)
                               if i != new or (i, pos) in guides])
+        geomkeep.hand_on(sketch, solid)
     return arcs, failed
 
 
@@ -227,18 +236,77 @@ def _construction_set(sketch):
     return out
 
 
-def _hide_corner_tangents(sketch, geo_before, helpers, construction_before=None):
-    """Hide (virtual space) the Tangent relations between the new fillet arc's two lines and the
-    construction lines FreeCAD keeps at the corner. Only the corner's own stubs count: geometry that
-    was construction before the fillet is the user's, and its Tangent stays shown (review T1; FreeCAD
-    moves the user's relation from the old line onto the new trimmed line, so it looks new)."""
-    if not helpers.hide_tool_relations_on():
-        return
+SHARP = "FwFilletSharp_"        # FwFilletSharp_<fillet>_<n>: the relations between a fillet's lines and the kept corner's construction lines
+OWN = "FwFilletArc_"            # FwFilletArc_<fillet>_<n>: the fillet arc's two Tangents
+
+
+def sw_rows():
+    """Sketcher/General FwFilletSwRows: Display/Delete Relations lists a fillet as SolidWorks (GUI read 02 G26,
+    read 03 F3): its two Tangents and its Radius, and nothing for the kept corner."""
+    try:
+        return App.ParamGet(GENERAL).GetBool("FwFilletSwRows", False)
+    except Exception:
+        return False
+
+
+def _fillet_of(name):
+    """The number of the fillet a relation named OWN<k>_<n> belongs to, else None."""
+    if not name or not name.startswith(OWN):
+        return None
+    return name[len(OWN):].partition("_")[0]
+
+
+def fillet_arcs(constraints):
+    """The arcs made by Sketch Fillet: what the two Tangents of one fillet share."""
+    found = {}
+    for c in constraints:
+        k = _fillet_of(c.Name)
+        if k is not None:
+            found.setdefault(k, []).append({c.First, c.Second})
+    out = set()
+    for pairs in found.values():
+        for a in pairs:                 # a copy of the fillet keeps the names: its own pair shares its own arc
+            shared = [a & b for b in pairs if b is not a and a & b]
+            out |= shared[0] if shared else a
+    return out
+
+
+def _name_own(sketch, arc):
+    """Name the new fillet arc's two Tangents."""
+    constraints = sketch.Constraints
+    used = {_fillet_of(c.Name) for c in constraints}
+    k = 0
+    while str(k) in used:
+        k += 1
+    n = 0
+    for i, c in enumerate(constraints):
+        if c.Type == "Tangent" and arc in (c.First, c.Second) and not c.Name:
+            sketch.renameConstraint(i, "%s%d_%d" % (OWN, k, n))
+            n += 1
+
+
+def _name_sharp(sketch, ids):
+    """Name the kept corner's own relations."""
+    names = [c.Name for c in sketch.Constraints]
+    used = {n[len(SHARP):].partition("_")[0] for n in names if n.startswith(SHARP)}
+    k = 0
+    while str(k) in used:
+        k += 1
+    for n, i in enumerate(ids):
+        if not names[i]:
+            sketch.renameConstraint(i, "%s%d_%d" % (SHARP, k, n))
+
+
+def _corner_tangents(sketch, geo_before, construction_before=None):
+    """The Tangent relations between the new fillet arc's two lines and the construction lines
+    FreeCAD keeps at the corner. Only the corner's own stubs count: geometry that was construction
+    before the fillet is the user's, and its Tangent stays shown (review T1; FreeCAD moves the
+    user's relation from the old line onto the new trimmed line, so it looks new)."""
     geometry = sketch.Geometry
     arcs = [g for g in range(geo_before, len(geometry)) if dimtools._kind(geometry[g]) == "arc"]
     if not arcs:
-        return
-    arc = arcs[-1]
+        return []
+    arc = arcs[0]           # the fillet comes first; the rest of a kept corner's arc is a new arc too
     cons = sketch.Constraints
     sides = set()
     for c in cons:
@@ -247,7 +315,8 @@ def _hide_corner_tangents(sketch, geo_before, helpers, construction_before=None)
     sides.discard(arc)
     ids = []
     for i, c in enumerate(cons):
-        if c.Type != "Tangent" or c.First < 0 or c.Second < 0:
+        # a line and its stub are held together by Tangent, an arc and its stub by two Coincidents (end and center)
+        if c.Type not in ("Tangent", "Coincident") or c.First < 0 or c.Second < 0:
             continue
         pair = (c.First, c.Second)
         for a, b in (pair, pair[::-1]):
@@ -255,12 +324,80 @@ def _hide_corner_tangents(sketch, geo_before, helpers, construction_before=None)
                     and (construction_before is None or b not in construction_before)):
                 ids.append(i)
                 break
-    if ids:
+    return ids
+
+
+def _hide_corner_tangents(sketch, geo_before, helpers, construction_before=None):
+    """Hide (virtual space) the kept corner's own Tangents, and keep them out of the relations list."""
+    ids = _corner_tangents(sketch, geo_before, construction_before)
+    if ids and helpers.hide_tool_relations_on():
         sketch.setVirtualSpace(ids, True)
+    if ids and sw_rows():
+        _name_sharp(sketch, ids)
+
+
+def _beside_equal(sketch, arc, index):
+    """The radius of several fillets: FreeCAD puts its text over the middle of the arc, where the Equal symbol stands and hides it."""
+    try:
+        g = sketch.Geometry[arc]
+        at = g.value(g.FirstParameter + 0.85 * (g.LastParameter - g.FirstParameter)) - g.Location
+        sketch.setLabelPosition(index, math.atan2(at.y, at.x))
+    except Exception as _fw_err:
+        _fw_log("sketchfillet.py:label", _fw_err)
+
+
+def _whole_length(c):
+    """The length of a whole line or arc: typed while it was drawn, or made by FreeCAD's own dimension."""
+    return c.Type in ("Distance", "DistanceX", "DistanceY") and c.First >= 0 and int(c.FirstPos) == 0 and c.Second == -2000
+
+
+def _hold_equations(sketch):
+    """[(name, equation, had a name)] of the sizes said of a whole line: its length, a distance to it, an angle. FreeCAD makes
+    such a size anew, up to the kept corner, when it rounds an end of the line; it keeps the name then, but not the
+    equation. One without a name gets one for now."""
+    held, constraints = [], sketch.Constraints
+    texts = {path.lstrip("."): text for path, text in sketch.ExpressionEngine}
+    for i, c in enumerate(constraints):
+        text = texts.get("Constraints[%d]" % i) or (c.Name and texts.get("Constraints." + c.Name))
+        if text and (int(c.FirstPos) == 0 or c.Second > -2000 and int(c.SecondPos) == 0):
+            name = c.Name or "FwFilletLength_%d" % i
+            if not c.Name:
+                sketch.renameConstraint(i, name)
+            held.append((name, text, bool(c.Name)))
+    return held
+
+
+def _give_equations(sketch, held):
+    if not held:
+        return
+    there = {path.lstrip(".") for path, _text in sketch.ExpressionEngine}
+    index = {c.Name: i for i, c in enumerate(sketch.Constraints) if c.Name}
+    for name, text, named in held:
+        if name in index:
+            if "Constraints." + name not in there and "Constraints[%d]" % index[name] not in there:
+                sketch.setExpression("Constraints[%d]" % index[name], text)      # a name can have a space
+            if not named:
+                sketch.renameConstraint(index[name], "")
 
 
 def make_fillets(sketch, corners, radius, keep_corners=True, each=False):
     """Fillets every corner (points in sketch coordinates); (arcs made, corners that failed)."""
+    from . import geomkeep, onedge, touchkeep
+    held, solid = _hold_equations(sketch), geomkeep.numbers(sketch)
+    touching, converted = touchkeep.read(sketch), onedge.read(sketch)
+    try:
+        return _make_fillets(sketch, corners, radius, keep_corners, each)
+    finally:
+        pairs = []
+        geomkeep.hand_on(sketch, solid, pairs)
+        touchkeep.carry(sketch, pairs)
+        touchkeep.give_back(sketch, touching)
+        onedge.give_back(sketch, converted)
+        _give_equations(sketch, held)
+
+
+def _make_fillets(sketch, corners, radius, keep_corners, each):
+    from . import onedge
     arcs, failed = [], 0
     for point in corners:
         geometry = sketch.Geometry
@@ -274,14 +411,26 @@ def make_fillets(sketch, corners, radius, keep_corners=True, each=False):
         keep = bool(keep_corners)
         if keep and constrained_only() and not corner_constraints(sketch, point):
             keep = False            # nothing holds the corner: no point is left there (SolidWorks)
+        joined = onedge.join(sketch, *ends[0][:2], *ends[1][:2], keep)
         try:
-            if explicit:
+            if any(e[2] == "arc" for e in ends):
+                # FreeCAD rounds a corner with an arc only when it is told the two curves and where to touch them
+                from . import filletlook
+                where = filletlook.arc(sketch, [e[:2] for e in ends], float(radius))
+                if where is None:
+                    onedge.undo_join(sketch, joined)
+                    failed += 1
+                    continue
+                sketch.fillet(ends[0][0], ends[1][0], where[1], where[2], float(radius), True, keep)
+                filletlook.settle(sketch, geometry, [e[:2] for e in ends], before, where, keep)
+            elif explicit:
                 (a, pa, _), (b, pb, _) = ends
                 sketch.fillet(a, b, sketch.getPoint(a, 3 - pa), sketch.getPoint(b, 3 - pb),
                               float(radius), True, keep)
             else:
                 sketch.fillet(found[0], found[1], float(radius), True, keep)
         except Exception:
+            onedge.undo_join(sketch, joined)
             failed += 1
             continue
         geometry = sketch.Geometry
@@ -295,16 +444,24 @@ def make_fillets(sketch, corners, radius, keep_corners=True, each=False):
                 _fw_log("sketchfillet.py:hide corner tangents", _fw_err)
         new = [g for g in range(before, len(geometry)) if dimtools._kind(geometry[g]) == "arc"]
         if new:
-            arcs.append(new[-1])
+            arcs.append(new[0])     # the fillet comes first; the rest of a kept corner's arc is a new arc too
+            if sw_rows():
+                try:
+                    _name_own(sketch, new[0])
+                except Exception as _fw_err:
+                    _fw_log("sketchfillet.py:name", _fw_err)
         else:
             failed += 1
     C = dimtools._constraint
     chain = equal_chain()       # FwFilletEqualChain: Equal to the previous fillet, as SolidWorks
+    sized = len(arcs) - 1 if chain else 0       # SolidWorks dimensions the last fillet of the call
     for k, arc in enumerate(arcs):
-        if k == 0 or each:
-            sketch.addConstraint(C("Radius", arc, float(radius)))
+        if k == sized or each:
+            i = sketch.addConstraint([C("Radius", arc, float(radius))])[0]        # as a list: without a solve for each
+            if len(arcs) > 1 and not each:
+                _beside_equal(sketch, arc, i)
         else:
-            sketch.addConstraint(C("Equal", arcs[k - 1] if chain else arcs[0], arc))
+            sketch.addConstraint([C("Equal", arc, arcs[k + 1]) if chain else C("Equal", arcs[0], arc)])
     sketch.solve()
     return arcs, failed
 
@@ -413,15 +570,39 @@ def _take_sizes(page, *boxes):
     return True
 
 
+class _CornerObserver(sketchtoolpm.PickObserver):
+    """The picks, and what is under the pointer."""
+
+    def setPreselection(self, *args):
+        page = self.page
+        if page is not None and sketchtoolpm.alive(page):
+            QtCore.QTimer.singleShot(0, self._hovered)
+
+    removePreselection = setPreselection
+
+    def _hovered(self):
+        page = self.page
+        if page is not None and sketchtoolpm.alive(page):
+            try:
+                page.hovered()
+            except Exception as _fw_err:
+                _fw_log("sketchfillet.py:hovered", _fw_err)
+
+
+NO_CORNER = "Select a corner where two non-construction sketch edges meet."
+
+
 class SketchFilletPage(sketchtoolpm.ToolPage):
     TITLE = "Sketch Fillet"
     ICON = "SKETCH_FILLET"
     PIXMAP = "Sketcher_CreateFillet"
+    LOOK_PICKED = True
 
     def build(self):
         p = _params()
         self.corners = []
         self._first_line = None
+        self._under = None          # the corner under the pointer
         g = self.group("Entities to Fillet")
         self.list = _CornerList(g.body, self.doc)
         self.list.setObjectName("SWSelectedEntities")
@@ -436,6 +617,7 @@ class SketchFilletPage(sketchtoolpm.ToolPage):
         self.radius.setDecimals(12)
         self.radius.setValue(p.GetFloat("Radius", 10.0))
         self.radius.setToolTip("Fillet radius")
+        self.radius.valueChanged.connect(lambda *a: self._look())
         g.content.addWidget(self.radius)
         self.keep = QtWidgets.QCheckBox("Keep constrained corners", g.body)
         self.keep.setChecked(p.GetBool("KeepCorners", True))
@@ -443,7 +625,9 @@ class SketchFilletPage(sketchtoolpm.ToolPage):
         self.each.setChecked(p.GetBool("DimensionEach", False))
         g.content.addWidget(self.keep)
         g.content.addWidget(self.each)
-        self.observer = sketchtoolpm.PickObserver(self)
+        from . import pmboxes
+        pmboxes.bind(self.list, remove=self._take_out, clear=self._take_all_out)
+        self.observer = _CornerObserver(self)
         Gui.Selection.addObserver(self.observer)
         self._preselected(relationspm.picked_subs(self.sketch))
 
@@ -461,6 +645,8 @@ class SketchFilletPage(sketchtoolpm.ToolPage):
             Gui.Selection.clearSelection()
         except Exception as _fw_err:
             _fw_log("sketchfillet.py:167", _fw_err)
+        if subs and not corners:
+            self.show_note(NO_CORNER, True)
 
     def picked(self, sub):
         item = sketchtoolpm.item_of(self.sketch, sub)
@@ -477,11 +663,13 @@ class SketchFilletPage(sketchtoolpm.ToolPage):
             if self._first_line is None or self._first_line == item.geo:
                 self._first_line = item.geo
                 self.show_note("Now pick the other line of the corner.")
+                self._look()
                 return
             point = _corner_of_lines(self.sketch, self._first_line, item.geo)
             self._first_line = None
+            self._look()
         if point is None or corner_at(self.sketch, point) is None:
-            self.show_note("Select a corner where two non-construction sketch edges meet.", True)
+            self.show_note(NO_CORNER, True)
             return
         if any((point - c).Length < TOL for c in self.corners):
             return
@@ -493,6 +681,7 @@ class SketchFilletPage(sketchtoolpm.ToolPage):
         """SolidWorks lists each corner as the fillet it will be (Fillet<1>, Fillet<2>...) and asks
         for a look at them in the status bar."""
         self.list.add_point(point, "Fillet<%d>" % (self.list.count() + 1))
+        self._look()
         try:
             Gui.getMainWindow().statusBar().showMessage("Please review your selection.", 8000)
         except Exception as _fw_err:
@@ -500,6 +689,56 @@ class SketchFilletPage(sketchtoolpm.ToolPage):
 
     def selection_changed(self):
         pass
+
+    # the preview: yellow arcs at the corners in the list and at the one under the pointer (recorded in the engine
+    # block and triple clamp videos), and the first line of a pair light blue
+    entities = property(lambda self: [] if self._first_line is None else [self._first_line])
+
+    def look_lines(self):
+        from . import filletlook
+        corners = list(self.corners)
+        if self._under is not None and not any((self._under - c).Length < TOL for c in corners):
+            corners.append(self._under)
+        out = []
+        for ends, _more in _corner_groups(self.sketch, corners, self.sketch.Geometry):
+            if ends:
+                out.append(filletlook.points(self.sketch, [e[:2] for e in ends], self.radius.value()))
+        return out
+
+    def _arcs_fit(self):
+        """False when a corner with an arc has no room for the radius (too_large measures the lines)."""
+        from . import filletlook
+        for ends, _more in _corner_groups(self.sketch, self.corners, self.sketch.Geometry):
+            if any(e[2] == "arc" for e in ends) and \
+                    filletlook.arc(self.sketch, [e[:2] for e in ends], self.radius.value()) is None:
+                return False
+        return True
+
+    def hovered(self):
+        from .fwsketch import dragwatch
+        under = dragwatch.preselected_point(self.sketch)
+        point = None
+        if under is not None and under[0] >= 0 and under[1] in (1, 2):
+            point = self.sketch.getPoint(*under)
+        elif under is None and self._first_line is not None:
+            line = dragwatch.preselected_edge(self.sketch)
+            if line is not None and line >= 0 and line != self._first_line \
+                    and dimtools._kind(self.sketch.Geometry[line]) == "line":
+                point = _corner_of_lines(self.sketch, self._first_line, line)
+        if (point is None) != (self._under is None) or point is not None and (point - self._under).Length > TOL:
+            self._under = point
+            self._look()
+
+    def _take_out(self, row):
+        if 0 <= row < len(self.corners):
+            del self.corners[row]
+            self.list.takeItem(row)
+            self._look()
+
+    def _take_all_out(self):
+        self.corners, self._first_line = [], None
+        self.list.clear()
+        self._look()
 
     def _losing(self):
         """Relations SolidWorks warns about: a Midpoint on, or an Equal of, a line being filleted
@@ -522,6 +761,9 @@ class SketchFilletPage(sketchtoolpm.ToolPage):
             return False
         if self.corners and too_large(self.sketch, self.corners, self.radius.value()):
             self.show_note(TOO_LARGE, True)
+            return
+        if not self._arcs_fit():
+            self.show_note("This radius does not fit every corner.", True)
             return
         super().accept()
 
@@ -549,7 +791,7 @@ class SketchFilletPage(sketchtoolpm.ToolPage):
                                             self.each.isChecked())
             if failed or len(arcs) != len(self.corners) or self.sketch.solve() != 0:
                 raise ValueError("Could not round all selected corners. The sketch was restored.")
-            sketchtoolpm._refresh(self.sketch)
+            sketchtoolpm.settle(self.sketch, True)
         except Exception as error:
             self.undo_work()
             self.show_note(str(error), True)

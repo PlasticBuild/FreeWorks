@@ -25,14 +25,18 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import functools
 import json
+import math
 import re
 
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
+from . import breakkeep
 from . import drawings as D
+from . import symbolbox
 from . import drawpmparts as P
 from . import drawlive as DL
 
@@ -76,6 +80,7 @@ SYMBOLS = (("⌀", "Diameter"), ("°", "Degree"), ("±", "Plus/Minus"), ("□", 
            ("⌴", "Counterbore"), ("⌵", "Countersink"), ("↧", "Depth"), ("℄", "Centerline"))
 THICKNESS = ("Use document", "0.18mm", "0.25mm", "0.35mm", "0.5mm", "0.7mm", "1mm")
 DIM = "<DIM>"
+WRITTEN = "SWWrittenText"          # hidden: the texts as apply() wrote them, to tell one typed over them
 
 
 def _step(size):
@@ -249,12 +254,13 @@ def text_of(dim):
     t = getattr(dim, "SWDimText", "")
     if t:
         return t
-    spec = dim.FormatSpec or "%.2w"
+    spec, plain = breakkeep.own_text(dim)
+    spec = spec or "%.2w"
     if getattr(dim, "SWHoleCallout", False):
         if not getattr(dim, "SWSideCallout", False) and spec == getattr(dim, "SWCalloutAuto", None):
             return getattr(dim, "SWCalloutFormat", "") or "<HOLE-TEXT>"
         return spec  # a manual replacement, or an edge pair with no circle to expand
-    if getattr(dim, "Arbitrary", False):
+    if plain:
         return DIM
     return re.sub(r"%[-+ #0]*\d*(\.\d+)?[wfgGeE]", DIM, spec, count=1)
 
@@ -288,6 +294,28 @@ def arc_radii(dim):
     return out if any(x is not None for x in out) else []
 
 
+def _centre_distance(dim, subs):
+    """The distance between the two references of dim, a circle's edge taken at its centre; None when neither is a
+    circle's edge or one is a straight edge. TechDraw measures to where the line between them crosses the circle, so
+    a horizontal or vertical dimension to a circle that is not level with the point is off by part of the radius."""
+    if len(subs) != 2 or not any(s.startswith("Edge") for s in subs):
+        return None
+    from . import drawarcext
+    try:
+        view = dim.References2D[0][0]
+        pts = []
+        for s in subs:
+            c = drawarcext._circle_of(view, s) if s.startswith("Edge") else None
+            pts.append(c[0] if c is not None else drawarcext._point_of(view, s) if s.startswith("Vertex") else None)
+        if None in pts:
+            return None
+        dx, dy = pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]
+    except Exception as _fw_err:
+        _fw_log("drawdimpm.py:centre distance", _fw_err)
+        return None
+    return {"DistanceX": abs(dx), "DistanceY": abs(dy), "Distance": math.hypot(dx, dy)}.get(dim.Type)
+
+
 def arc_value(dim, conds):
     """The distance with SolidWorks' arc conditions: Min takes the radius off, Max adds it (model mm)."""
     v = value_of(dim)
@@ -296,8 +324,11 @@ def arc_value(dim, conds):
     except Exception:
         subs = []
     radii = arc_radii(dim) or [None, None]
+    centres = _centre_distance(dim, subs)
+    if centres is not None:
+        v = centres
     for r, sub in zip(radii, subs):
-        if r is not None and sub.startswith("Edge"):
+        if centres is None and r is not None and sub.startswith("Edge"):
             v += r                               # TechDraw measures a circle edge from its near side: to the centre
     for r, c in zip(radii, conds):
         if r is not None and c == "Min":
@@ -307,6 +338,19 @@ def arc_value(dim, conds):
     return v
 
 
+def _true_length(write):
+    """write(dim) works on the dimension's own text, not on the true length that a broken view gave it (breakkeep)."""
+    @functools.wraps(write)
+    def on_own_text(dim, *args, **options):
+        breakkeep.release(dim)
+        try:
+            return write(dim, *args, **options)
+        finally:
+            breakkeep.look(dim)
+    return on_own_text
+
+
+@_true_length
 def set_arc_condition(dim, conds):
     _sprop(dim, "SWArcCondition", "|".join(conds), "Arc condition (first|second)")
     edges = any(str(x).startswith("Edge") for x in list(dim.References2D[0][1])) if dim.References2D else False
@@ -318,9 +362,19 @@ def set_arc_condition(dim, conds):
         return
     if not getattr(dim, "SWArcText", ""):
         _sprop(dim, "SWArcText", dim.FormatSpec or "%.2w", "FormatSpec before the arc condition")
+    write_arc_text(dim, conds)
+
+
+def write_arc_text(dim, conds):
+    """The worked-out value of a Min / Max arc condition, with the dimension's own text options when it has any."""
+    options = options_of(dim)
+    if options:
+        apply(dim, from_doc=getattr(dim, "SWDocDefaults", "") == "1", **options)
+        return
     n = _digits((getattr(dim, "SWPrecision", "") or ".12|.12").split("|")[0])
     dim.Arbitrary = True
-    dim.FormatSpec = _fmt(arc_value(dim, conds) * 1.0, n)
+    dim.FormatSpec = _fmt(_doc_len(dim, arc_value(dim, conds)), n)
+    note_written(dim)
 
 
 def _round_prefix(text, kind):
@@ -437,10 +491,15 @@ _round_updates = _RoundUpdates()
 
 def value_of(dim):
     try:
-        return float(dim.getRawValue())
+        return float(breakkeep.measured(dim)) * (2 if _twice(dim) else 1)
     except Exception as _fw_err:
         _fw_log("drawdimpm.py:243", _fw_err)
         return 0.0
+
+
+def _twice(dim):
+    """dim goes from a centerline to an edge and shows the diameter, twice what TechDraw measures."""
+    return getattr(dim, "SWSymmetricDiameter", False)
 
 
 def options_of(dim):
@@ -555,6 +614,9 @@ def _nolead(text):
 def edit_options(dim, edits):
     """Apply only the fields edited by the user to this dimension."""
     options = options_of(dim)
+    if _twice(dim) and not options:
+        n = int(getattr(dim, "SWSymmetricPlaces", 2))
+        options.update(text="⌀" + DIM, precision="." + "123456789"[:n] if n else "None")
     options.setdefault("text", text_of(dim))
     if getattr(dim, "SWHoleCallout", False):
         options.setdefault("precision", _callout_precision(dim))
@@ -567,6 +629,7 @@ def edit_options(dim, edits):
     apply(dim, **options)
 
 
+@_true_length
 def apply(dim, tol="None", plus=0.0, minus=0.0, precision=".12", tol_precision=".12", text=DIM, parens=False,
           override=None, hole_fit="", shaft_fit="", dual=False, dual_unit="in", dual_place="To right",
           dual_precision=".123", units="Document", inspection=False, from_doc=False, tol_parens=False,
@@ -575,6 +638,8 @@ def apply(dim, tol="None", plus=0.0, minus=0.0, precision=".12", tol_precision="
     Arbitrary text; the options are kept on the dimension (SWDimOptions) so refresh_dimensions can write them
     again."""
     precision, tol_precision, prec_doc, tol_mode = _resolve_precisions(dim.Document, precision, tol_precision, _kept)
+    if _twice(dim) and "⌀" not in (text or DIM):
+        text = (text or DIM).replace(DIM, "⌀" + DIM, 1)
     opts = dict(tol=tol, plus=plus, minus=minus, precision=precision, tol_precision=tol_precision, text=text or DIM,
                 parens=parens, override=override, hole_fit=hole_fit, shaft_fit=shaft_fit, dual=dual,
                 dual_unit=dual_unit, dual_place=dual_place, dual_precision=dual_precision, units=units,
@@ -598,7 +663,12 @@ def apply(dim, tol="None", plus=0.0, minus=0.0, precision=".12", tol_precision="
     _sprop(dim, "SWDimOptions", json.dumps(opts, sort_keys=True), "Dimension PM options")
     v = value_of(dim)
     token = _spec(_doc_len(dim, v), n, tz)
-    frozen = False                     # True: the text holds worked-out numbers (Arbitrary)
+    frozen = bool(_twice(dim))         # True: the text holds worked-out numbers (Arbitrary)
+    arc = getattr(dim, "SWArcText", "") and (getattr(dim, "SWArcCondition", "") or "").split("|")
+    if arc and len(arc) == 2:          # to a circle's centre, near or far side: not TechDraw's own number
+        v = arc_value(dim, arc)
+        dim.SWArcText = (text or DIM).replace(DIM, token)      # back on Center: the measured value again
+        frozen = True
     if units in UNITS and not angle:
         token = (_nolead if nolead else str)(_ztext(_fmt(v / UNITS[units], n), tz)) + units
         frozen = True
@@ -658,6 +728,7 @@ def apply(dim, tol="None", plus=0.0, minus=0.0, precision=".12", tol_precision="
         dim.OverTolerance, dim.UnderTolerance = plus, minus
         dim.FormatSpecOverTolerance = _ztext(_fmt(lv + _doc_len(dim, plus), n), tz)
         dim.FormatSpecUnderTolerance = _ztext(_fmt(lv + _doc_len(dim, minus), n), tz)
+        note_written(dim)
         return
     if tol in ("Fit with tolerance", "Fit (tolerance only)") and devs is not None:
         dim.EqualTolerance = abs(devs[0] + devs[1]) < 1e-12
@@ -695,6 +766,12 @@ def apply(dim, tol="None", plus=0.0, minus=0.0, precision=".12", tol_precision="
     else:
         dim.FormatSpec = body.replace(DIM, token)    # the numeric format first: TechDraw warns on a plain text
         dim.Arbitrary = False                        # format the moment Arbitrary goes off ("no numeric format")
+    if isinstance(dim, _Trial):
+        return
+    if dim.Arbitrary or dim.ArbitraryTolerances or tol in FITS:
+        note_written(dim)
+    elif getattr(dim, WRITTEN, ""):
+        setattr(dim, WRITTEN, "")
     inspection_frame(dim, inspection)
     try:
         from . import drawmaint          # Highlight overridden dimensions in a different color
@@ -759,8 +836,7 @@ def inspection_frame(dim, on):
     body = ('<rect x="%g" y="%g" width="%g" height="%g" rx="%g" ry="%g" fill="none" stroke="#000" '
             'stroke-width="0.25"/>' % (-w / 2, -h / 2, w, h, h / 2, h / 2))
     R = max(w, h) / 2 + 5
-    svg = ('<svg xmlns="http://www.w3.org/2000/svg" width="%gmm" height="%gmm" viewBox="%g %g %g %g">%s</svg>'
-           % (2 * R, 2 * R, -R, -R, 2 * R, 2 * R, body))
+    svg = symbolbox.square(body, R)
     s = old
     if s is None:
         s = doc.addObject("TechDraw::DrawViewSymbol", "InspectionFrame")
@@ -770,10 +846,207 @@ def inspection_frame(dim, on):
         s.addProperty("App::PropertyString", "SWFrameOf", "FreeCAD", "the dimension it frames")
         s.SWFrameOf = dim.Name
     s.Symbol = svg
-    s.X = float(view.X) + float(dim.X)
-    s.Y = float(view.Y) + float(dim.Y)
+    x0, y0 = D.view_position(view)
+    s.X, s.Y = x0 + float(dim.X), y0 + float(dim.Y)
     _sprop(dim, "SWInspectionFrame", s.Name, "inspection frame symbol")
     return s
+
+
+class _Trial:
+    """Stands for a dimension while apply() works out its texts: what is written stays here, the dimension is left alone."""
+
+    def __init__(self, dim):
+        self.__dict__.update(_dim=dim, _set={})
+
+    def __getattr__(self, name):
+        if name == "PropertiesList":
+            return list(self._dim.PropertiesList) + list(self._set)
+        return self._set[name] if name in self._set else getattr(self._dim, name)
+
+    def __setattr__(self, name, value):
+        self._set[name] = value
+
+    def addProperty(self, _kind, name, *_):
+        self._set[name] = ""
+
+
+def _texts(dim):
+    """The text of dim, and its two tolerance texts when it has any."""
+    return [dim.FormatSpec] + ([dim.FormatSpecOverTolerance, dim.FormatSpecUnderTolerance] if dim.ArbitraryTolerances else [])
+
+
+def note_written(dim):
+    """dim's texts are kept as FreeWorks wrote them, to tell one typed over them."""
+    if not isinstance(dim, _Trial):
+        _sprop(dim, WRITTEN, json.dumps(_texts(dim)), "the texts as worked out")
+        dim.setPropertyStatus(WRITTEN, "Hidden")
+
+
+def _written(dim):
+    try:
+        return json.loads(getattr(dim, WRITTEN, "") or "null")
+    except ValueError:
+        return None
+
+
+def _with_numbers(text, form):
+    """text with form(number) for each of its numbers and number formats."""
+    text = re.sub(r"(%[-+ #0]*[0-9.]*)w", r"\1f", text or "")
+    return re.sub(r"\d+\.?\d*|\.\d+", lambda m: form(m.group()), text)
+
+
+def _typed(dim, trial):
+    """Which of dim's texts were typed over what FreeWorks had written: (the text, the tolerance texts)."""
+    now, was = _texts(dim), _written(dim)
+    if (was and len(was) == len(now) == 3 and now[0] == was[0] and now[1] == now[2] and was[1] != was[2] and now[1] in was[1:]
+            and (dim.EqualTolerance == trial.EqualTolerance or options_of(dim).get("tol") == "Limit")):
+        return False, False             # not typed: Undo gives the values back in no fixed order, and TechDraw copies
+    if was is None:                     # by an older version: all but the numbers is as it would be written now
+        if dim.Arbitrary != trial.Arbitrary and not options_of(dim).get("lead"):
+            return True, True
+        now, was = ([re.sub(r"%[-+ #0]*f|(?<!\w)[-+]", "#", _with_numbers(t, lambda _n: "#")).replace("##", "#") for t in texts]
+                    for texts in (now, _texts(trial)))
+        if _twice(dim):                 # an older version wrote half the diameter, without the sign
+            now[0], was[0] = now[0].replace("⌀", ""), was[0].replace("⌀", "")
+    return now[0] != was[0], now[1:] != was[1:]
+
+
+def follow_model(dim):
+    """dim's worked-out numbers (a dual value, its own unit, limits, a fit's tolerances, an arc condition's distance)
+    written again when the model has others now, as SolidWorks does by itself (the sheet's look after a change, and
+    before every export). A text typed over them is left alone."""
+    if _twice(dim) and not options_of(dim) and re.fullmatch("⌀[0-9.]+", dim.FormatSpec or ""):
+        from . import drawdimtools
+        text = drawdimtools.symmetric_text(dim)
+        if text and text != dim.FormatSpec and (_written(dim) or [dim.FormatSpec])[0] == dim.FormatSpec:
+            dim.FormatSpec = text
+            note_written(dim)
+            return True
+        return False
+    o = options_of(dim)
+    arc = getattr(dim, "SWArcText", "") and (getattr(dim, "SWArcCondition", "") or "").split("|")
+    if getattr(dim, "SWHoleCallout", False) or getattr(dim, "SWFrozen", False) or not (o or arc):
+        return False
+    tol = o.get("tol", "None")
+    if not (dim.Arbitrary or tol == "Limit" or tol in FITS or dim.ArbitraryTolerances and _written(dim)):
+        return False
+    trial = _Trial(dim)
+    _work_out(trial, o)
+    exact = lambda texts: [_with_numbers(t, lambda n: repr(float(n))) for t in texts]
+    if exact(_texts(trial)) == exact(_texts(dim)):
+        return False
+    text, tolerances = _typed(dim, trial)
+    if text or tolerances and (tol == "Limit" or tol in FITS):
+        return False
+    typed = _texts(dim)[1:] if tolerances else []
+    if typed and exact(_texts(trial)[:1]) == exact(_texts(dim)[:1]):
+        return False
+    _work_out(dim, o)
+    if typed:                           # a tolerance typed over stays beside the new size
+        dim.FormatSpecOverTolerance, dim.FormatSpecUnderTolerance = typed
+    return True
+
+
+def _sign(dim):
+    return "⌀" if _twice(dim) else {"Diameter": "⌀", "Radius": "R"}.get(dim.Type, "")
+
+
+def ours(dim):
+    """True when dim's text is the one its options give, not one typed over it."""
+    o = options_of(dim)
+    if _twice(dim) and not o:
+        return bool(re.fullmatch("⌀[0-9.]+", dim.FormatSpec or ""))
+    if not o or getattr(dim, "SWHoleCallout", False):
+        return False
+    trial = _Trial(dim)
+    _work_out(trial, o)
+    if not (dim.Arbitrary or trial.Arbitrary or _written(dim)):
+        return dim.FormatSpec.replace("w", "f") == trial.FormatSpec.replace("w", "f")       # its own decimals too
+    return not _typed(dim, trial)[0]
+
+
+def typed_over(dim):
+    """True when someone typed a text over dim's."""
+    o = options_of(dim)
+    if not o or not breakkeep.own_text(dim)[1] or getattr(dim, "SWHoleCallout", False):
+        return False
+    trial = _Trial(dim)
+    _work_out(trial, o)
+    return _typed(dim, trial)[0]
+
+
+def worked_out(dim):
+    """True when dim's text holds numbers that FreeWorks worked out."""
+    return bool(dim.Arbitrary or options_of(dim).get("tol") == "Limit") and ours(dim)
+
+
+def retext(dim, change):
+    """change(text) on dim's text round its value: a worked-out one goes on following the part."""
+    if not ours(dim):
+        dim.FormatSpec = change(dim.FormatSpec or "%.2f")
+        return
+    o = options_of(dim)
+    was = o.get("text") or DIM
+    text = change(was)
+    if text == was:
+        return
+    if _keep_prefix(dim, text) and getattr(dim, "SWDocDefaults", "") == "1":
+        apply(dim, from_doc=True, **dict(o, text=text))
+    else:
+        edit_options(dim, {"text": text})
+
+
+def _keep_prefix(dim, text):
+    """The words before the value kept, so that they stay when Document Properties write dim again."""
+    if not text.endswith(DIM) or not hasattr(dim, "SWDocPrefix"):
+        return False
+    dim.SWDocPrefix = text[:-len(DIM)]
+    return True
+
+
+def _sign_of(text, src, dim):
+    """src's text with dim's own sign and its own count of holes: a length painted from a diameter gets no ⌀."""
+    own = re.match(r"\(?(\d+X\s+)?", options_of(dim).get("text") or breakkeep.own_text(dim)[0] or "").group(1) or ""
+    text = re.sub(r"^(\(?)(\d+X\s+)?", lambda m: m.group(1) + own, text, count=1)
+    a, b = _sign(src), _sign(dim)
+    if a != b and a:
+        return re.sub(r"(^|[(\s])%s(?=<DIM>|%%)" % a, lambda m: m.group(1) + b, text, count=1)
+    if b and not re.search(r"[⌀R](?=<DIM>|%)", text):
+        return re.sub(r"(?=<DIM>|%)", b, text, count=1)
+    return text
+
+
+def paint(dim, src):
+    """Format Painter: src's format on dim, with dim's own numbers."""
+    if getattr(src, "SWHoleCallout", False) or getattr(dim, "SWHoleCallout", False):
+        return                          # a hole callout's text is its own hole's
+    from . import drawmaint
+    if drawmaint._shown_lost(dim):
+        return                          # it shows its last size, TechDraw can measure another line now
+    o = options_of(src)
+    text, typed = breakkeep.own_text(src)
+    if o and (worked_out(src) or not typed):
+        o.pop("override", None)
+        o["text"] = _sign_of(o.get("text") or DIM, src, dim)
+        _keep_prefix(dim, o["text"])
+        apply(dim, from_doc=getattr(src, "SWDocDefaults", "") == "1", **o)
+    if typed:
+        return                          # numbers or words of src alone
+    text = _sign_of(text, src, dim)
+    if not o and (dim.Arbitrary or dim.ArbitraryTolerances):
+        apply(dim)
+    if dim.FormatSpec != text and not dim.Arbitrary:
+        breakkeep.release(dim)
+        dim.FormatSpec = text
+
+
+def _work_out(dim, o):
+    if not o:
+        write_arc_text(dim, dim.SWArcCondition.split("|"))
+    elif isinstance(dim, _Trial):
+        apply.__wrapped__(dim, from_doc=getattr(dim, "SWDocDefaults", "") == "1", **o)
+    else:
+        apply(dim, from_doc=getattr(dim, "SWDocDefaults", "") == "1", **o)
 
 
 def refresh_dimensions(doc):
@@ -792,15 +1065,20 @@ def refresh_dimensions(doc):
             except Exception as error:
                 App.Console.PrintWarning("FreeCAD: dimension refresh: %s\n" % error)
             continue
+        if getattr(dim, "SWArcText", ""):
+            continue                    # an Arc Condition Min / Max value: drawarcdims writes it below
         if not o or not (o.get("dual") or o.get("units", "Document") in UNITS or o.get("tol") in FITS
                          or o.get("inspection") or o.get("lead") or set(o.get("tz") or ()) & {"Smart", "Standard"}):
+            continue
+        from . import drawmaint
+        if drawmaint._shown_lost(dim) or typed_over(dim):
             continue
         try:       # Trailing zeroes Smart follows the value (120 but 120.50); kept on the document's settings
             apply(dim, from_doc=getattr(dim, "SWDocDefaults", "") == "1", **o)
             n += 1
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: dimension refresh: %s\n" % error)
-    try:            # Arc Condition Min / Max follow the model too (drawarcdims, off by default)
+    try:            # Arc Condition Min / Max follow the model too (drawarcdims, on by default)
         from . import drawarcdims
         n += drawarcdims.refresh(doc)
     except Exception as _fw_err:
@@ -963,7 +1241,7 @@ def extension_beyond(dim):
     except Exception as _fw_err:
         _fw_log("drawdimpm.py:665", _fw_err)
         return None
-    vx, vy = float(view.X), float(view.Y)
+    vx, vy = D.view_position(view)
     pts = [(vx + a.x, vy - a.y), (vx + b.x, vy - b.y)]
     try:
         lw = float(dim.ViewObject.LineWidth)
@@ -1006,8 +1284,7 @@ def extension_beyond(dim):
     page.addView(s)
     s.addProperty("App::PropertyString", "SWBeyondOf", "FreeCAD", "the dimension whose extension lines it sets")
     s.SWBeyondOf = dim.Name
-    s.Symbol = ('<svg xmlns="http://www.w3.org/2000/svg" width="%gmm" height="%gmm" viewBox="%g %g %g %g">%s</svg>'
-                % (2 * R, 2 * R, -R, -R, 2 * R, 2 * R, body))
+    s.Symbol = symbolbox.square(body, R)
     s.X, s.Y = cx, cy
     try:
         s.ViewObject.KeepLabel = False
@@ -1112,7 +1389,7 @@ class DimensionPanel:
         self.precision = QtWidgets.QComboBox(box)
         self.precision.setObjectName("SWDimPrecision")
         self.precision.addItems(list(PRECISIONS) + [doc_label(dim.Document, "unit")])
-        cur = prec[0] if prec[0] else precision_of(dim.FormatSpec)
+        cur = prec[0] if prec[0] else precision_of(breakkeep.own_text(dim)[0])
         if not prec[0] and getattr(dim, "SWHoleCallout", False):
             cur = _callout_precision(dim)
             on_doc = False
@@ -1926,12 +2203,12 @@ class DimensionPanel:
 
     def accept(self):
         self._end(True)
-        Gui.Control.closeDialog()
+        D.close_page(self)
         return True
 
     def reject(self):
         self._end(False)
-        Gui.Control.closeDialog()
+        D.close_page(self)
         return True
 
     def close_quietly(self):
@@ -1952,8 +2229,7 @@ def open_for(dim, others=()):
                                                                            if o is not dim)
         if D.VIEW_PM[0].view is dim and same and Gui.Control.activeDialog():
             return D.VIEW_PM[0]
-        D.VIEW_PM[0].close_quietly()
-        D.VIEW_PM[:] = []
+        D.end_view_pm()
         if Gui.Control.activeDialog():
             Gui.Control.closeDialog()
     elif Gui.Control.activeDialog():
@@ -1970,12 +2246,12 @@ def open_for(dim, others=()):
         panel.form.setProperty("swKeepKeys", True)     # a picked dimension's PM leaves the keys on the sheet
     except Exception as _fw_err:
         _fw_log("drawdimpm.py:keep_keys", _fw_err)
-    Gui.Control.showDialog(panel)
+    D.show_page_dialog(panel)
     D.VIEW_PM[:] = [panel]
     return panel
 
 
-try:    # SolidWorks: an arc condition Min / Max puts the extension line on that side of the circle (drawarcext, off by default)
+try:    # SolidWorks: an arc condition Min / Max puts the extension line on that side of the circle (drawarcext, on by default)
     import sys as _fw_sys
     from . import drawarcext as _fw_arcext
     _fw_arcext.install(_fw_sys.modules[__name__])
@@ -1983,7 +2259,7 @@ except Exception as _fw_err:
     _fw_log("drawdimpm.py:arcext install", _fw_err)
 
 
-try:    # SolidWorks: Primary Value of a model dimension changes the model (drawdimprimary, off by default)
+try:    # SolidWorks: Primary Value of a model dimension changes the model (drawdimprimary, on by default)
     import sys as _fw_sys
     from . import drawdimprimary as _fw_primary
     _fw_primary.install(_fw_sys.modules[__name__])
@@ -1991,7 +2267,7 @@ except Exception as _fw_err:
     _fw_log("drawdimpm.py:primary install", _fw_err)
 
 
-try:    # SolidWorks: bend length, Foreshortened and second outside arrow on radius/diameter (drawradleader, off by default)
+try:    # SolidWorks: bend length, Foreshortened and second outside arrow on radius/diameter (drawradleader, on by default)
     import sys as _fw_sys
     from . import drawradleader as _fw_radleader
     _fw_radleader.install(_fw_sys.modules[__name__])

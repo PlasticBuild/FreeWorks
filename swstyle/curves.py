@@ -24,6 +24,7 @@ import math
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
+from . import elementrefs, ownframe
 from . import pmboxes
 
 from .widgets import ui_font
@@ -108,13 +109,18 @@ def _solids(obj):
     return list(shape.Solids) if shape is not None and not shape.isNull() else []
 
 
-def _element(shape, sub):
-    """shape.getElement that survives a reference FreeCAD marked missing ('?Vertex2'): the plain
-    index name is used then, the way SolidWorks keeps a curve's point while it still exists."""
-    try:
-        return shape.getElement(sub)
-    except Exception:
-        return shape.getElement(sub.split(".")[-1].lstrip("?"))
+def _element(shape, sub, pick=None):
+    """shape's picked element. A pick that is lost ('?Vertex2') stops the curve: Vertex2 may be any point now. The pick
+    guard (persistrefs) then looks for it. With the guard off the number counts, as long as nothing else has it now
+    (pick: the curve, its box, the object picked on)."""
+    if "?" in sub:
+        from . import picktrail, stalepicks
+        if not picktrail.on():
+            name = sub.split(".")[-1].lstrip("?")
+            if pick is not None:
+                stalepicks.check(pick[0], pick[1], pick[2], name)
+            return shape.getElement(name)
+    return elementrefs.element(shape, sub, pick)
 
 
 class _Base:
@@ -135,20 +141,35 @@ class _Base:
 class CompositeCurve(_Base):
     """Insert > Curve > Composite: joins picked edges and sketch curves into one curve."""
 
+    FRAME_FROM = ("Entities",)
+
     def __init__(self, obj):
         super().__init__(obj)
         obj.addProperty("App::PropertyLinkSubList", "Entities", "Composite Curve", "Edges to join")
 
+    @staticmethod
+    def sketches(obj):
+        """The sketches and curves joined whole: SolidWorks takes them into the composite curve."""
+        whole = [link for link, subs in obj.Entities if not any(subs)]
+        return [link for link in whole if link.isDerivedFrom("Part::Part2DObject") or getattr(link, "SWCurve", False)]
+
+    def mustExecute(self, obj):
+        return ownframe.left_behind(obj)
+
+    @ownframe.worked
     def execute(self, obj):
         import Part
+        from . import stalepicks
         edges = []
         for link, subs in obj.Entities:
-            shape = link.Shape
+            shape = ownframe.shape(link)
             if not subs or subs == ("",):
                 edges += shape.Edges
             for sub in subs:
-                if sub.startswith("Edge"):
-                    edges.append(_element(shape, sub))
+                if "?" in sub and stalepicks.lost_in_file(obj):
+                    continue        # joined without it, as the file was saved
+                if sub.split(".")[-1].lstrip("?").startswith("Edge"):
+                    edges.append(_element(shape, sub, (obj, "Entities", link)))
         if not edges:
             obj.Shape = Part.Shape()
             return
@@ -156,12 +177,18 @@ class CompositeCurve(_Base):
             wires = [Part.Wire(group) for group in Part.sortEdges(edges)]
         except Exception:
             wires = [Part.Wire(edges)]
-        obj.Shape = wires[0] if len(wires) == 1 else Part.Compound(wires)
+        ownframe.put(obj, wires[0] if len(wires) == 1 else Part.Compound(wires))
+
+
+SAME_POINT = 1e-7       # mm
 
 
 class CurveThroughPoints(_Base):
     """Insert > Curve > Curve Through XYZ Points (a table of points) and Curve Through Reference
     Points (picked vertices and points, kept as links)."""
+
+    def FRAME_FROM(self, obj):
+        return ("References",) if obj.References else ("CoordSystem", "FwPart")
 
     def __init__(self, obj):
         super().__init__(obj)
@@ -169,50 +196,56 @@ class CurveThroughPoints(_Base):
         obj.addProperty("App::PropertyLinkSubList", "References", "Curve", "Picked points, used instead of the table")
         obj.addProperty("App::PropertyBool", "Closed", "Curve", "Closed curve")
 
+    def mustExecute(self, obj):
+        return ownframe.left_behind(obj)
+
+    @ownframe.worked
     def execute(self, obj):
         import Part
         pts = []
         if not obj.References and getattr(obj, "CoordSystem", None) is not None:
             # SolidWorks 2025: the table's X, Y, Z in the picked coordinate system
-            try:
-                frame = obj.CoordSystem.getGlobalPlacement()
-            except Exception:
-                frame = obj.CoordSystem.Placement
-            body = obj.getParentGeoFeatureGroup()
-            if body is not None:
-                frame = body.getGlobalPlacement().inverse().multiply(frame)
+            frame = ownframe.placement(obj.CoordSystem)
             pts = [frame.multVec(p) for p in obj.Points]
         elif obj.References:
             for link, subs in obj.References:
-                shape = link.Shape
+                shape = ownframe.shape(link)
                 if not subs or subs == ("",):
                     if shape.Vertexes:
                         pts.append(shape.Vertexes[0].Point)
                     continue
                 for sub in subs:
-                    el = _element(shape, sub)
+                    el = _element(shape, sub, (obj, "References", link))
                     if sub.split(".")[-1].lstrip("?").startswith("Vertex"):
                         pts.append(el.Point)
                     elif el.Vertexes:
                         pts.append(el.Vertexes[0].Point)
         if not pts and not obj.References:
             pts = list(obj.Points)
+        closed = bool(obj.Closed)
+        pts = [p for i, p in enumerate(pts) if not i or p.distanceToPoint(pts[i - 1]) > SAME_POINT]
+        if closed and len(pts) > 2 and pts[0].distanceToPoint(pts[-1]) <= SAME_POINT:
+            pts.pop()           # the first point given again at the end: Closed curve already goes back to it
         if len(pts) < 2:
             obj.Shape = Part.Shape()
             return
         if len(pts) == 2:
-            obj.Shape = Part.LineSegment(pts[0], pts[1]).toShape()
+            ownframe.put(obj, Part.LineSegment(pts[0], pts[1]).toShape())
             return
         curve = Part.BSplineCurve()
-        curve.interpolate(pts, PeriodicFlag=bool(obj.Closed))
-        obj.Shape = curve.toShape()
+        curve.interpolate(pts, PeriodicFlag=closed)
+        ownframe.put(obj, curve.toShape())
+
+
+TOO_FAR = "The offset does not fit on the face. Enter a smaller distance."
 
 
 def offset_on_face(face, edges, distance, reverse=False, euclidean=False):
     """Edges of a face moved across the face by distance, staying on it (SolidWorks' Offset On
     Surface): into the face, or out of it when reverse. Geodesic measures the distance along the
     surface, Euclidean in a straight line from the edge (the same on a plane). A planar face gets an
-    exact 2D offset; a curved one is walked in small steps along the surface, square to each edge."""
+    exact 2D offset; a curved one is walked in small steps along the surface, square to each edge.
+    An offset into the face that has no point on it is an error."""
     import Part
     if distance <= 0 or not edges:
         return Part.Shape()
@@ -225,7 +258,7 @@ def offset_on_face(face, edges, distance, reverse=False, euclidean=False):
     # a closed loop on a plane gets the exact 2D offset; an open chain has no plane of its own
     # for makeOffset2D (a single line), so it is walked like a curved face, which is exact there
     if wire is not None and wire.isClosed():
-        best = None
+        made = []
         for d in (distance, -distance):
             try:
                 off = wire.makeOffset2D(d, 0, False, False, False)
@@ -234,13 +267,24 @@ def offset_on_face(face, edges, distance, reverse=False, euclidean=False):
             mid = off.Edges[0].valueAt(off.Edges[0].FirstParameter + 0.5 * (off.Edges[0].LastParameter - off.Edges[0].FirstParameter))
             inside = face.isInside(mid, 1e-6, True)
             if inside != reverse:
-                best = off
-                break
-            best = best or off
-        return best if best is not None else Part.Shape()
+                return off
+            made.append(off)
+        # that point can lie beside the face where the rest of the curve runs across it
+        found = made[0] if reverse and made else next((o for o in made if any(_touches(face, e) for e in o.Edges)), None)
+        if found is None:
+            raise RuntimeError(TOO_FAR)
+        return found
     out = [_march(face, e, distance, reverse, euclidean=euclidean) for e in edges]
     out = [e for e in out if e is not None]
+    if not reverse and out and not any(_touches(face, e) for e in out):
+        raise RuntimeError(TOO_FAR)
     return Part.Compound(out) if out else Part.Shape()
+
+
+def _touches(face, edge, count=24):
+    """Whether edge, a curve on face's surface, has a point on face itself."""
+    first, last = edge.FirstParameter, edge.LastParameter
+    return any(face.isInside(edge.valueAt(first + (last - first) * i / count), 1e-4, True) for i in range(count + 1))
 
 
 def _march(face, edge, distance, reverse, steps=24, euclidean=False):
@@ -308,25 +352,25 @@ def _march(face, edge, distance, reverse, steps=24, euclidean=False):
 OFFSET_MODES = ("Euclidean", "Geodesic")
 
 
-def offset_groups(sources, reverse):
+def offset_groups(sources, reverse, obj=None):
     """[(face, edges, reverse)] from picked faces and edges: a face offsets all its edges into it (out of it
     when reverse); an edge goes onto the picked face it bounds, else onto its first face (its other face
     when reverse)."""
     import Part
     out = []
     for link, subs in sources:
-        shape = link.Shape
+        shape = ownframe.shape(link)
         names = [s for s in subs if s]
         faces = [s for s in names if s.split(".")[-1].lstrip("?").startswith("Face")]
         picked_faces = []
         for name in faces:
-            f = _element(shape, name)
+            f = _element(shape, name, obj and (obj, "Sources", link))
             picked_faces.append(f)
             out.append((f, f.Edges, reverse))
         for name in names:
             if not name.split(".")[-1].lstrip("?").startswith("Edge"):
                 continue
-            e = _element(shape, name)
+            e = _element(shape, name, obj and (obj, "Sources", link))
             home = next((f for f in picked_faces if any(e.isSame(x) for x in f.Edges)), None)
             if home is not None:
                 continue            # the face's own offset has it
@@ -346,6 +390,8 @@ def offset_groups(sources, reverse):
 class OffsetOnSurface(_Base):
     """Offset On Surface: edges and faces offset across their faces by a distance, kept on the faces, in a
     3D sketch (3DSketch1), as SolidWorks makes them."""
+
+    FRAME_FROM = ("Sources", "Face")
 
     def __init__(self, obj):
         super().__init__(obj)
@@ -370,29 +416,35 @@ class OffsetOnSurface(_Base):
     def onDocumentRestored(self, obj):
         self.upgrade(obj)
 
+    def mustExecute(self, obj):
+        return ownframe.left_behind(obj)
+
+    @ownframe.worked
     def execute(self, obj):
         import Part
         d = obj.Distance.Value
         sources = list(getattr(obj, "Sources", []) or [])
         euclidean = getattr(obj, "Mode", "Geodesic") == "Euclidean"
-        groups = offset_groups(sources, bool(obj.Reverse))
+        groups = offset_groups(sources, bool(obj.Reverse), obj)
         if not sources and obj.Face is not None and obj.Face[1]:
             src, subs = obj.Face          # made before Sources: one face, its picked or outer edges
-            face = _element(src.Shape, subs[0])
-            edges = [_element(src.Shape, e) for e in obj.EdgeNames] or face.OuterWire.Edges
+            shape = ownframe.shape(src)
+            face = _element(shape, subs[0], (obj, "Face", src))
+            edges = [_element(shape, e) for e in obj.EdgeNames] or face.OuterWire.Edges
             groups = [(face, edges, bool(obj.Reverse))]
         shapes = []
         for face, edges, rev in groups:
             try:
                 sh = offset_on_face(face, edges, d, rev, euclidean)
             except Exception:
-                continue
+                obj.Shape = Part.Shape()
+                raise
             if not sh.isNull():
                 shapes.append(sh)
         if not shapes:
             obj.Shape = Part.Shape()
         else:
-            obj.Shape = shapes[0] if len(shapes) == 1 else Part.Compound(shapes)
+            ownframe.put(obj, shapes[0] if len(shapes) == 1 else Part.Compound(shapes))
 
 
 class CenterOfMass(_Base):
@@ -415,6 +467,8 @@ class CenterOfMass(_Base):
         if not bodies:
             from .evaluate import visible_bodies
             bodies = [b for b in visible_bodies(obj.Document) if b != obj]
+        from . import asmevaluate, evaluate
+        bodies = asmevaluate.weighed(evaluate.placed(bodies))
         # rgdeep: SolidWorks' point is Mass Properties' centre of mass: a body with its own material weighs with its
         # density (it sat at the volume centre), and a part's Override Mass Properties centre of mass moves it
         own = {}
@@ -436,10 +490,11 @@ class CenterOfMass(_Base):
                 part = float(material.density(obj.Document) or 1000.0)
             except Exception:
                 part = 1000.0
+        from . import exactmass
         total, c = 0.0, App.Vector()
         for b in bodies:
             weight = own.get(b.Name) or part
-            for s in _solids(b):
+            for s in map(exactmass.of, _solids(b)):
                 total += s.Volume * weight
                 c += s.CenterOfMass * (s.Volume * weight)
         if total <= 0:
@@ -872,6 +927,18 @@ class BoundingBox(_Base):
 EDITORS = {}
 
 
+def taken_in(obj):
+    """The sketches (and curves) a curve feature was made from: they are its children in the tree."""
+    proxy = getattr(obj, "Proxy", None)
+    if type(proxy).__name__ == "Helix":
+        found = [obj.Sketch]
+    elif hasattr(proxy, "sketches"):
+        found = proxy.sketches(obj)
+    else:
+        found = []
+    return [source for source in found if source is not None]
+
+
 class _CurveView:
     def __init__(self, vobj):
         vobj.Proxy = self
@@ -890,6 +957,23 @@ class _CurveView:
         if type(getattr(self.Object, "Proxy", None)).__name__ == "OffsetOnSurface":
             return ":/icons/Sketcher_Sketch.svg"        # it is SolidWorks' 3D sketch
         return ""
+
+    def claimChildren(self):
+        return taken_in(getattr(self, "Object", None))
+
+    def onDelete(self, vobj, subelements):
+        """The sketches the curve was made from show again (SolidWorks)."""
+        try:
+            from . import surfacefeatures
+            obj = vobj.Object
+            if hasattr(obj, "FwTaken"):
+                surfacefeatures.give_back(obj)
+            elif type(obj.Proxy).__name__ != "CompositeCurve":      # an older version left a composite's in view
+                for sketch in taken_in(obj):
+                    surfacefeatures.let_go(obj, sketch.Name)
+        except Exception as _fw_err:
+            _fw_log("curves.onDelete", _fw_err)
+        return True
 
     def setEdit(self, vobj, mode=0):
         kind = type(getattr(vobj.Object, "Proxy", None)).__name__
@@ -1164,6 +1248,7 @@ def make_xyz_curve(points, closed=False):
     doc.openTransaction("Curve Through XYZ Points")
     try:
         obj = _add_feature("CurveThroughXYZ", CurveThroughPoints, "Curve")
+        start_at_part(obj)
         obj.Points = points
         obj.Closed = closed
         doc.recompute()
@@ -1180,6 +1265,19 @@ def make_xyz_curve(points, closed=False):
 def ensure_xyz_props(obj):
     if "CoordSystem" not in obj.PropertiesList:
         obj.addProperty("App::PropertyLinkGlobal", "CoordSystem", "Curve", "The points' coordinate system (empty: the part's origin)")
+
+
+def start_at_part(obj):
+    """Typed points are measured from the origin of the part being worked on. A hidden link to one of its origin
+    planes says which part that is. (A link to the body itself would be a loop once the body uses the curve.)"""
+    from . import simplefeature
+    body = simplefeature.body_of(obj.Document)
+    planes = [o for o in body.Origin.OriginFeatures if o.TypeId == "App::Plane"] if body is not None and body.Origin else []
+    if not planes:
+        return
+    obj.addProperty("App::PropertyLinkGlobal", "FwPart", "Curve", "The part whose origin the typed points start from")
+    obj.setPropertyStatus("FwPart", "Hidden")
+    obj.FwPart = planes[0]
 
 
 def curve_through_xyz_points():
@@ -1268,6 +1366,11 @@ class OffsetPanel:
         pmboxes.mark(self.list, True)
         self.list.installEventFilter(self._keys())
         lay.addWidget(self.list)
+        self.message = QtWidgets.QLabel()
+        self.message.setObjectName("SWOOSMessage")
+        self.message.setWordWrap(True)
+        self.message.hide()
+        lay.addWidget(self.message)
         lay.addStretch(1)
         self.reverse.toggled.connect(self._changed)
         self.distance.valueChanged.connect(self._changed)
@@ -1324,6 +1427,15 @@ class OffsetPanel:
             return
         self.obj.touch()
         doc.recompute()
+        self._tell()
+
+    def _tell(self, asked=False):
+        """Why there is no curve; asked: OK was clicked."""
+        text = self.obj.getStatusString() if "Invalid" in self.obj.State else ""
+        if asked and not text:
+            text = "Select the edges or faces to offset." if not self.items() else "The picked edges cannot be offset."
+        self.message.setText(text)
+        self.message.setVisible(bool(text))
 
     def toggle(self, obj, sub):
         items = self.items()
@@ -1376,7 +1488,8 @@ class OffsetPanel:
             _fw_log("curves.py:1093", _fw_err)
 
     def accept(self):
-        if self.obj.Shape.isNull() or not self.obj.Shape.Edges:
+        if "Invalid" in self.obj.State or self.obj.Shape.isNull() or not self.obj.Shape.Edges:
+            self._tell(True)
             return False
         App.ParamGet(OFFSET_PARAMS).SetFloat("Distance", self.obj.Distance.Value)
         App.ParamGet(OFFSET_PARAMS).SetString("Mode", self.obj.Mode)
@@ -1386,6 +1499,8 @@ class OffsetPanel:
 
     def reject(self):
         doc = self.obj.Document
+        if not self.new:
+            doc.abortTransaction()      # FreeCAD closes the step with the edit, so Undo offered the cancelled one
         self._close()
         doc.abortTransaction()
         try:
@@ -1480,10 +1595,11 @@ def center_of_mass():
     doc.openTransaction("Center of Mass")
     try:
         obj = _add_feature("CenterOfMass", CenterOfMass, "Center of Mass")
-        from .evaluate import visible_bodies
-        # linked so the point follows the part when it changes (an assembly's: its components)
+        from .evaluate import part_containers, visible_bodies
+        # linked so the point follows the part when it changes (an assembly's: its components), and its Part containers when they move
         asm = _put_in_assembly(obj)
-        obj.Bodies = assembly_components(asm, hidden=False) if asm is not None else [b for b in visible_bodies(doc) if b != obj]
+        bodies = assembly_components(asm, hidden=False) if asm is not None else [b for b in visible_bodies(doc) if b != obj]
+        obj.Bodies = bodies + list({box.Name: box for b in bodies for box in part_containers(b)}.values())
         doc.recompute()
     except BaseException:
         try:

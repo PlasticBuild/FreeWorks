@@ -55,13 +55,13 @@ def assembly(doc):
 
 
 def components(doc):
-    """The assembly's shown components."""
+    """The assembly's shown components, without the suppressed ones."""
     asm = assembly(doc)
     if asm is None:
         return []
     try:
-        from . import asmcore
-        comps = list(asmcore.components(asm))
+        from . import asmcore, asmevaluate
+        comps = [c for c in asmcore.components(asm) if not asmevaluate._suppressed(c)]
     except Exception as error:
         _fw_log("sensorasm components", error)
         comps = [o for o in asm.OutList if o.TypeId == "App::Link"]
@@ -93,17 +93,6 @@ def shape_of(comp):
         return None
 
 
-def density_of(comp, fallback):
-    """kg/mm^3 of the component's own part (its material)."""
-    base = getattr(comp, "LinkedObject", None) or comp
-    try:
-        from . import material
-        d = material.density(base.Document)
-        return float(d) * 1e-9 if d else fallback
-    except Exception:
-        return fallback
-
-
 def watched_components(obj):
     """The sensor's components: those picked (that still exist) or every shown one."""
     doc = obj.Document
@@ -118,39 +107,29 @@ def is_assembly_sensor(obj):
 # --------------------------------------------------------------------------- values
 def mass_value(obj, prop):
     """A mass property over the components (mm, mm^2, mm^3, kg, kg/mm^3)."""
-    fallback = float(getattr(obj, "Density", 7.85e-6) or 7.85e-6)
-    rows = []
-    for c in watched_components(obj):
-        s = shape_of(c)
-        if s is not None:
-            rows.append((s, density_of(c, fallback)))
+    comps = watched_components(obj)
+    if not prop.startswith("Bounding Box"):         # as Mass Properties: each part, and each body, with its material
+        from . import massprops, material
+        r = massprops.compute(comps, material.density(obj.Document))
+        if r is None:
+            return 0.0
+        if prop == "Density":
+            return r["mass"] / r["volume"] / 1000.0
+        if prop.startswith("Center of Mass"):
+            return r["center"]["XYZ".index(prop[-1])]
+        return {"Volume": r["volume"], "Mass": r["mass"] / 1000.0, "Surface Area": r["area"]}.get(prop, 0.0)
+    rows = [s for s in map(shape_of, comps) if s is not None]
     if not rows:
         return 0.0
-    vol = sum(s.Volume for s, _d in rows)
-    mass = sum(s.Volume * d for s, d in rows)
-    if prop == "Volume":
-        return vol
-    if prop == "Mass":
-        return mass
-    if prop == "Density":
-        return mass / vol if vol else 0.0
-    if prop == "Surface Area":
-        return sum(s.Area for s, _d in rows)
-    if prop.startswith("Center of Mass"):
-        c = App.Vector()
-        for s, d in rows:
-            for so in s.Solids:
-                c += so.CenterOfMass * (so.Volume * d)
-        c = c * (1.0 / mass) if mass else c
-        return getattr(c, prop[-1].lower())
-    box = rows[0][0].BoundBox
-    for s, _d in rows[1:]:
+    box = rows[0].BoundBox
+    for s in rows[1:]:
         box.add(s.BoundBox)
     return {"Length": box.XLength, "Width": box.YLength, "Height": box.ZLength}.get(prop.split()[-1], 0.0)
 
 
 def interference_value(obj):
     """mm^3 where two different components overlap."""
+    from . import commonvolume
     shapes = [s for s in (shape_of(c) for c in watched_components(obj)) if s is not None]
     vol = 0.0
     for i in range(len(shapes)):
@@ -158,7 +137,7 @@ def interference_value(obj):
             a, b = shapes[i], shapes[j]
             try:
                 if a.BoundBox.intersect(b.BoundBox):
-                    vol += a.common(b).Volume
+                    vol += commonvolume.volume(a, b)
             except Exception as error:
                 _fw_log("sensorasm common", error)
     return vol
@@ -171,6 +150,7 @@ def proximity_value(obj):
     picked = [b for b in (getattr(obj, "Bodies", None) or []) if b is not None and b.Document == doc]
     if not picked:
         return None
+    from . import commonvolume
     first = shape_of(picked[0])
     others = picked[1:] or [c for c in components(doc) if c != picked[0]]
     best = None
@@ -179,9 +159,11 @@ def proximity_value(obj):
         if first is None or s is None:
             continue
         try:
-            if first.BoundBox.intersect(s.BoundBox) and first.common(s).Volume > 1e-9:
+            if first.BoundBox.intersect(s.BoundBox) and commonvolume.common(first, s) is not None:
                 return 0.0
             d = first.distToShape(s)[0]
+        except commonvolume.NotFound:       # they overlap, FreeCAD just can't tell where
+            return 0.0
         except Exception as error:
             _fw_log("sensorasm distance", error)
             continue

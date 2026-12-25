@@ -28,7 +28,7 @@ from pathlib import Path
 import FreeCAD as App
 from PySide import QtCore, QtGui, QtWidgets
 
-from . import slicer, slicerembed
+from . import exportguard, slicer, slicerembed
 
 Qt = QtCore.Qt
 WATCH_MS = 2000
@@ -82,6 +82,7 @@ def write_3mf(objects, path, linear=0.003, angular=0.5, together=False):
     from xml.sax.saxutils import quoteattr
     import Mesh
     import MeshPart
+    exportguard.require(objects)
     out, build, total = [], [], 0
     for i, obj in enumerate(objects, 1):
         m = slicer.object_mesh(obj, linear, angular)
@@ -152,7 +153,8 @@ class SlicerTab(QtWidgets.QWidget):
         self.host.ended.connect(lambda: self.status.setText("%s was closed." % title))
         self.timer = QtCore.QTimer(self)
         self.timer.setInterval(WATCH_MS)
-        self.timer.timeout.connect(self.watch)
+        from . import safetimer
+        self.timer.timeout.connect(safetimer.calm(self.watch))
         self.timer.start()
         try:                                       # once a day: look at the release pages, show how many are newer
             from . import slicerupdate
@@ -215,6 +217,10 @@ class SlicerTab(QtWidgets.QWidget):
         objects = slicer.printable()
         if not objects:
             self.status.setText("Nothing to send: pick a body or solid.")
+            return
+        why = exportguard.reason(objects)
+        if why:
+            self.status.setText(why)
             return
         doc = App.ActiveDocument
         name = slicer.safe_name("%s-%s" % (doc.Name, "+".join(o.Label for o in objects)[:40]))
@@ -303,6 +309,10 @@ class SlicerTab(QtWidgets.QWidget):
             # a whole project (names, colours, plates): sent again, and the slicer asks what to do with the open one
             self._asked.discard(path)
             return self.send_print3d()
+        why = exportguard.reason(objects)
+        if why:
+            self.status.setText("%s Then use Reload Part." % why)
+            return False
         export_part(objects, path)                      # same file, same name: Reload from Disk finds it
         if not self.host.reload_from_disk():
             self.status.setText("Could not reload %s in %s. Use Reload Part to retry."

@@ -30,7 +30,15 @@ def convert(sketch):
     import Part
     from .. import sketch3d
     from .. import sketch3dsolve as S
-    pl = sketch.getGlobalPlacement()
+    body = None
+    try:
+        body = sketch.getParentGeoFeatureGroup()
+        if body is not None and body.TypeId != "PartDesign::Body":
+            body = None
+    except Exception:
+        body = None
+    # the 3D sketch goes into the same body, and its points are in the body's coordinates
+    pl = sketch.Placement if body is not None else sketch.getGlobalPlacement()
     n = pl.Rotation.multVec(App.Vector(0, 0, 1))
     normal = [n.x, n.y, n.z]
     pts, ents, rels, index = [], [], [], {}
@@ -90,13 +98,6 @@ def convert(sketch):
     if not ents:
         return None
     doc = sketch.Document
-    body = None
-    try:
-        body = sketch.getParentGeoFeatureGroup()
-        if body is not None and body.TypeId != "PartDesign::Body":
-            body = None
-    except Exception:
-        body = None
     obj = sketch3d.make(doc, body)
     sketch3d.store(obj, pts, ents, rels)
     try:

@@ -14,7 +14,7 @@ opens nothing, as before.
 
 Before this a placed revision symbol or stacked balloon could not be changed: a pick opened nothing.
 
-Off by default until the PC check passes: Preferences parameter "AnnotationSymbolEdit" (Mod/FreeWorks/Drawings)
+On by default. Switch: Preferences parameter "AnnotationSymbolEdit" (Mod/FreeWorks/Drawings)
 = True, with drawannotedit's "SymbolPickPM" (its pick path). install() (drawannot calls it when it loads) adds
 the two kinds to drawannotedit (KINDS, PANELS, editable, edit_symbol) and has their PMs keep their settings
 (drawannotedit.install for RevisionSymbolPanel; StackedBalloonPanel.rebuild wrapped). Neither drawannotedit.py
@@ -50,7 +50,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -156,8 +156,18 @@ def edit_stack(obj, page=None):
     for _k, w in controls:
         for sig in AE._changed_signals(w):
             sig.connect(later)
+    add = pn.sheet_click
+
+    def sheet_click(p):
+        """A click on a component adds its balloon; on another annotation or beside the views it goes on to the sheet."""
+        from . import drawselfilter as F, drawviews as DV
+        if DV.view_at(page, p) is None or any(
+                o.TypeId == "TechDraw::DrawViewSymbol" and F.drawn_at(o, p, 1.0) for o in page.Views):
+            return False
+        return add(p)
+    pn.sheet_click = sheet_click
     pn.say(message)
-    D._show(pn)
+    D.show_picked(pn, obj)
     AE.EDIT[:] = [pn]
     return pn
 

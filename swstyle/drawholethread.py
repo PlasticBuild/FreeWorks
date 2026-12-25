@@ -15,12 +15,10 @@ Document Properties' Show hole depth off, as the drill's does). <THREAD> then ha
 "nX" count tells threaded from plain holes. When a cosmetic thread is changed, its holes' placed callouts are
 looked at again (refresh_hole_callouts; a callout typed over stays as typed).
 
-Off by default until the PC check passes: Preferences parameter "HoleCalloutCosmeticThread"
+On by default. Switch: Preferences parameter "HoleCalloutCosmeticThread"
 (Mod/FreeWorks/Drawings) = True, read live. install() (drawannot calls it when it loads) wraps drawannot.hole_text,
 SideHole.text and refresh_hole_callouts.
 """
-
-import json
 
 import FreeCAD as App
 
@@ -44,25 +42,14 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
 
 def _threads(DA, view):
     """[(object, thread info)] of the internal cosmetic threads of the view's model."""
-    out = []
-    for o in DA._model_objects(view):
-        info = getattr(o, "ThreadInfo", "") if "ThreadInfo" in getattr(o, "PropertiesList", ()) else ""
-        if not info:
-            continue
-        try:
-            t = json.loads(info)
-        except ValueError:
-            continue
-        if t.get("internal"):
-            out.append((o, t))
-    return out
+    return [(o, t) for o, t in DA.shown_threads(view) if t.get("internal")]
 
 
 def find(DA, view, point, axis, radius):
@@ -131,11 +118,10 @@ def add_thread(DA, view, text, point, axis, radius):
 def sig(DA, doc):
     """What the doc's cosmetic threads look like (a change re-reads the placed callouts)."""
     out = []
-    for o in doc.Objects:
-        if "ThreadInfo" in getattr(o, "PropertiesList", ()):
-            out.append((o.Name, getattr(o, "ThreadInfo", ""), str(getattr(o, "Size", "")),
-                        str(getattr(o, "ThreadClass", "")), str(getattr(o, "EndCondition", "")),
-                        str(getattr(o, "Standard", ""))))
+    from . import holethreads
+    for o in holethreads.every(doc.Objects):
+        out.append((o.Name, o.ThreadInfo, str(getattr(o, "Size", "")), str(getattr(o, "ThreadClass", "")),
+                    str(getattr(o, "EndCondition", "")), str(getattr(o, "Standard", ""))))
     return tuple(out)
 
 
@@ -149,9 +135,7 @@ def install(DA):
         if not enabled() or not text or DA.wizard_callout(view, centre, radius):
             return text
         try:
-            from . import drawings as D, drawviews as DV
-            d, x, y = D.view_frame(view)
-            c3 = DV.model_centre(view) + x * centre.x + y * centre.y
+            c3, d = DA._hole_axis(view, centre)
             return add_thread(DA, view, text, c3, d, radius)
         except Exception as error:
             _fw_log("drawholethread hole_text", error)

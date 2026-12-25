@@ -168,7 +168,7 @@ def show(panel):
         view = Gui.ActiveDocument.ActiveView if Gui.ActiveDocument else None
         if not objs or view is None:
             return None
-        box = objs[0].Shape.BoundBox
+        box = evaluate.in_place(objs[0]).Shape.BoundBox
         win = panel.win
         shown = win.pull * (-1.0 if win.reverse.isChecked() else 1.0)
         return Triad(view, App.Vector(box.Center), (box.DiagonalLength * 0.5) or 10.0, shown,

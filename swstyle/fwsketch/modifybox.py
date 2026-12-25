@@ -19,6 +19,7 @@ def _fw_log(site, err):
         return
 
 
+from .. import viewpixel
 import math
 import re
 
@@ -69,29 +70,35 @@ FLAT_ERROR = "the value leaves a line with no length or a circle with no radius"
 def set_datum(sketch, index, quantity, kind=None):
     from ..ordinatealign import keep_outside_rows
     with keep_outside_rows(sketch):
+        if kind in (None, "DistanceX"):
+            from . import holdstill
+            if holdstill.resize_floating_rectangle(sketch, index, quantity):
+                return
         if kind in (None, "Radius", "Diameter", "Distance"):
             from . import holdstill
             if kind in (None, "Distance") and holdstill.resize_free_gap(sketch, index, quantity):
                 return
             if kind != "Distance" and holdstill.resize_free_arc(sketch, index, quantity):
                 return
-        _set_datum(sketch, index, quantity)
+        set_value(sketch, index, quantity)
 
 
-def _set_datum(sketch, index, quantity):
+def set_value(sketch, index, quantity, hold=None):
     """A new value for dimension index. With Mod/FreeWorks NativeSketchDimHold on (swfiles.sw_dim_hold, off by
     default), the end SOLIDWORKS keeps stays put and the other end moves (featcap-08/09); otherwise, or without
-    that module, FreeCAD's plain setDatum (its solver spreads the change over both ends)."""
+    that module, FreeCAD's plain setDatum (its solver spreads the change over both ends).
+    hold: what to keep still instead (holdstill.set_datum)."""
     try:
         native = App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("NativeSketchDimHold", False)
     except Exception:
         native = False
     if not native:
-        # holdstill050: Sketcher/General FwSolveMoveLeast (off by default) holds the start and the line's direction
+        # holdstill050: Sketcher/General FwSolveMoveLeast (on by default) holds the start and the line's direction
         # (featcapr5 107). NativeSketchDimHold, when on, wins: it was there first.
         from . import holdstill
-        if holdstill.enabled():
-            holdstill.set_datum(sketch, index, quantity)
+        # a feature's own dimension comes here too, dressed as a sketch (featuredimshow._Adapter): it has no lines to hold
+        if holdstill.enabled() and getattr(sketch, "TypeId", "") == "Sketcher::SketchObject":
+            holdstill.set_datum(sketch, index, quantity, hold)
             return
     try:
         from swfiles import sw_dim_hold
@@ -178,7 +185,9 @@ def _configs():
 
 def unique_dimension_name(sketch, index=None):
     """SolidWorks' D1, D2, ... for a dimension with no name."""
+    from .. import configs
     used = {c.Name for c in sketch.Constraints if c.Name}
+    used |= configs.names_in_table(sketch)      # a deleted D1 that has sizes per configuration: not used again
     n = 1
     # Reserve names for the unnamed dimensions that came before this one.
     # These are display names only. Leave model constraints untouched.
@@ -237,9 +246,9 @@ def _frame_scaled_sketch(sketch, factor=None):
             for x in (box.XMin, box.XMax):
                 for y in (box.YMin, box.YMax):
                     point = placement.multVec(App.Vector(x, y, 0))
-                    px, py = view.getPointOnViewport(point)[:2]
+                    px, py = viewpixel.on_screen(view, point)[:2]
                     if not (0 <= px <= width and 0 <= py <= height):
-                        view.fitAll()
+                        viewpixel.fit(view)
                         return
     except Exception as error:
         _fw_log("modifybox.py:scaled sketch", error)
@@ -326,7 +335,7 @@ def clear_of_dimension(w, text=""):
 
 def kind_of(constraint):
     t = constraint.Type
-    return {"Angle": "Angle", "Radius": "Radius", "Diameter": "Diameter"}.get(t, "Distance")
+    return {"Angle": "Angle", "Radius": "Radius", "Diameter": "Diameter", "Count": "Number of instances"}.get(t, "Distance")
 
 
 # --- Make Dimension Driven? (12b) ----------------------------------------------------------------
@@ -515,6 +524,7 @@ class UnitSuggest(QtCore.QObject):
         self.list.setCurrentRow(-1)
         row = self.list.sizeHintForRow(0) if self.list.count() else 16
         from ..pmvalues import place_suggestions
+        _with_box(self.list, self.edit)
         place_suggestions(self.edit, self.list, max(self.edit.width(), 80), row * self.list.count() + 4,
                           panel=self.edit.window())
         self.list.show()
@@ -580,6 +590,14 @@ def _green_check():
     return QtGui.QIcon(pix)
 
 
+def _with_box(popup, edit):
+    """The Modify box is modal, and a modal window keeps the mouse from every window that is not its
+    child: the Units row and the "=" list showed under it but no click on them did anything."""
+    top = edit.window()
+    if top is not popup.parentWidget():
+        popup.setParent(top, popup.windowFlags())
+
+
 def _empty_rows_on():
     """recentvals r2: Mod/FreeWorks RecentValuesSW also gives the Modify box its emptied-box rows."""
     try:
@@ -610,8 +628,8 @@ class UnitRow(QtCore.QObject):
         if _empty_rows_on():
             # recentvals: a side list opens on hover; with RecentValuesSW off the row opens on a click only,
             # as unitrow r3 (review N1)
-            self.row.setMouseTracking(True)
-            self.row.itemEntered.connect(self._clicked)
+            from ..pmvalues import RowRest
+            self._rest = RowRest(self.row, lambda item: True, self._clicked, lambda: None)
         self.row.destroyed.connect(self._row_gone)
         self.menu = None
         self.check = None
@@ -644,6 +662,8 @@ class UnitRow(QtCore.QObject):
 
     def typed(self, text):
         from .. import pmunits
+        if self.menu is not None and self.menu.isVisible():
+            self.menu.close()       # the row is made again for the new text
         text = text or ""
         if getattr(self, "_linkblue", False) and not text.lstrip().startswith('"'):
             self._linkblue = False
@@ -688,7 +708,7 @@ class UnitRow(QtCore.QObject):
                 return
             self.menu.close()
         from .. import equations, pmvalues
-        menu = QtWidgets.QMenu(self.edit)
+        menu = pmvalues.SideMenu(self.edit, self.row)
         menu.setObjectName(name)
         if name == "SWUnitRowFunctions":
             for f in pmvalues.FUNCTIONS:
@@ -734,6 +754,7 @@ class UnitRow(QtCore.QObject):
         except Exception as _fw_err:
             _fw_log("fwsketch/modifybox.py:row-style", _fw_err)
         from ..pmvalues import place_suggestions
+        _with_box(self.row, self.edit)
         h = (self.row.sizeHintForRow(0) or 18) * self.row.count() + 2 * self.row.frameWidth() + 2
         w = max(110, self.row.sizeHintForColumn(0) + 16)
         place_suggestions(self.edit, self.row, w, h, panel=self.edit.window())
@@ -753,7 +774,10 @@ class UnitRow(QtCore.QObject):
     def open_menu(self):
         if self.row is None:
             return None
-        menu = QtWidgets.QMenu(self.edit)
+        if self.menu is not None and self.menu.isVisible():
+            self.menu.close()
+        from ..pmvalues import SideMenu
+        menu = SideMenu(self.edit, self.row)
         menu.setObjectName("SWUnitRowUnits")
         for unit in self.units:
             menu.addAction(unit, lambda u=unit: self.pick(u))
@@ -811,9 +835,7 @@ class UnitRow(QtCore.QObject):
             return False
         t = event.type()
         if t in (QtCore.QEvent.FocusOut, QtCore.QEvent.Hide):
-            if not (self.menu is not None and self.menu.isVisible()):
-                if self.row is not None:
-                    self.row.hide()
+            self.hide_row()
             return False
         if t == QtCore.QEvent.KeyPress and event.key() in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter):
             self.hide_row()
@@ -919,6 +941,7 @@ class EquationList(QtCore.QObject):
         self.list.setCurrentRow(-1)
         row = self.list.sizeHintForRow(0) or 16
         from ..pmvalues import place_suggestions
+        _with_box(self.list, self.edit)
         place_suggestions(self.edit, self.list, max(self.edit.width(), 150), row * min(self.list.count(), 12) + 4,
                           panel=self.edit.window())
         self.list.show()
@@ -1162,6 +1185,7 @@ class ModifyBox(QtWidgets.QDialog):
         # SolidWorks' configurations button: only in a part with more than one configuration
         self.config_scope = None
         self.config_button = None
+        self.config_column = None
         cfg = _configs()
         try:
             several = cfg is not None and cfg.several(sketch.Document)
@@ -1169,6 +1193,7 @@ class ModifyBox(QtWidgets.QDialog):
             several = False
         if several:
             self.config_scope = THIS_CONFIG
+            self.config_column = self._column_now(cfg)
             b = self.button(CONFIG_SVG, "This Configuration", self.show_config_menu)
             b.setObjectName("SketcherModifyConfigurations")
             m = QtWidgets.QMenu(b)
@@ -1195,13 +1220,14 @@ class ModifyBox(QtWidgets.QDialog):
         self.value = self.make_value_widget()
         self._full_value_text()
         self.value.setToolTip("%s (Enter a value or start with = to create an equation)" % kind_of(self.constraint))
-        self.unit_suggest = (UnitRow if unit_row_on() else UnitSuggest)(self.line_edit(), self.angle)
+        self.unit_suggest = self.unit_helper()
         self.equation_list = EquationList(self)
         # SolidWorks: a dimension an equation drives opens with its equation (="Width" * 2); one on
         # a linked value opens with its value, and a new value changes every dimension on it
         self.expr_path, self.expr0 = self._expression_now()
         self.link_name = None
-        if self.expr0:
+        self.table_link = self._table_link()
+        if self.expr0 and not self.table_link:      # a value of the configuration table shows as a value
             try:
                 from .. import equations
                 self.link_name = equations.linked_name(sketch, self.expr_path)
@@ -1267,6 +1293,10 @@ class ModifyBox(QtWidgets.QDialog):
         from .. import optionsextras as options
         self.set_increment(options.increment(_step_units(self)[0]))
 
+    def unit_helper(self):
+        """What offers units while a value is typed; None for a value without a unit."""
+        return (UnitRow if unit_row_on() else UnitSuggest)(self.line_edit(), self.angle)
+
     def increment(self):
         # QuantitySpinBox steps in display units, rawValue is always mm or degrees.
         return float(self.value.property("singleStep")) * self._step_factor
@@ -1293,6 +1323,22 @@ class ModifyBox(QtWidgets.QDialog):
             if p == "Constraints[%d]" % self.index or (name and p == "Constraints." + name):
                 return path, expr
         return None, None
+
+    def _table_link(self):
+        try:
+            from .. import configmanager
+            return bool(self.expr0) and configmanager.is_link(self.sketch.Document, self.expr0)
+        except Exception as _fw_err:
+            _fw_log("fwsketch/modifybox.py:table link", _fw_err)
+            return False
+
+    def _table_untouched(self):
+        """The value of this configuration as it was: nothing to write."""
+        edit = self.line_edit()
+        return (self.table_link and self.config_scope in (None, THIS_CONFIG) and edit is not None
+                and not self.linked and not getattr(self, "_expr_cleared", False)
+                and (self._as_opened(edit.text().strip()) or not self.expression()
+                     and abs(float(self.current_value()) - float(self.initial)) <= 1e-12 * (1.0 + abs(float(self.initial)))))
 
     def _as_opened(self, text):
         """The text the box opened with: the full value it shows, or the quantity box's own
@@ -1492,6 +1538,8 @@ class ModifyBox(QtWidgets.QDialog):
     def apply_value(self, first=False):
         if self.linked:
             return          # Link Value tied the value to the shared one
+        if self._table_untouched():
+            return
         expr = self.expression()
         extra = 0.0 if self.angle else getattr(self, "extra", 0.0)
         edit = self.line_edit()
@@ -1518,12 +1566,12 @@ class ModifyBox(QtWidgets.QDialog):
             path = self.expr_path or ("Constraints[%d]" % self.index)
             fc = freecad_expression(self.sketch.Document, expr, target=(self.sketch, "." + path.lstrip(".")))
             try:
-                name = self.constraint.Name or "the dimension"
+                from .. import equations
+                name = equations.sw_name(*equations._own_dimension(self.sketch, path))
                 if extra or limit is not None:
                     from .. import dimensionpm
                     dimensionpm._accept_dimension_expression(self.sketch, self.index, path, fc, name)
                 else:
-                    from .. import equations
                     equations.accept_expression(self.sketch.Document, self.sketch, path, fc, name)
             except ValueError:
                 if self.expr0 and self.expr_path:
@@ -1753,6 +1801,18 @@ class ModifyBox(QtWidgets.QDialog):
         except Exception as e:
             status("Specify Configurations: %s" % e)
 
+    def _column_now(self, cfg):
+        """The configuration table's column the dimension follows as the box opens: a new value takes its formula off,
+        and with a new name in the same box its sizes in the other configurations were not found again."""
+        name = self.sketch.Constraints[self.index].Name
+        if not name or getattr(self.sketch, "TypeId", "") != "Sketcher::SketchObject":
+            return None
+        try:
+            return cfg.bound(cfg.table(self.sketch.Document, create=False), self.sketch, "Constraints.%s" % name)
+        except Exception as _fw_err:
+            _fw_log("fwsketch/modifybox.py:column", _fw_err)
+            return None
+
     def apply_to_configurations(self):
         """The kept value through the ConfigurationManager, for the scope picked on the button."""
         if not self.sketch.Constraints[self.index].Name:
@@ -1761,7 +1821,8 @@ class ModifyBox(QtWidgets.QDialog):
         name = self.sketch.Constraints[self.index].Name
         unit = "deg" if self.angle else "mm"
         _configs().set_value(self.sketch, "Constraints.%s" % name, App.Units.Quantity(self.quantity_text()),
-                             self.config_scope, old=App.Units.Quantity("%.8g %s" % (self.initial, unit)))
+                             self.config_scope or THIS_CONFIG, old=App.Units.Quantity("%.8g %s" % (self.initial, unit)),
+                             column=self.config_column)
 
     def show_in_unit(self, unit, factor):
         edit = self.line_edit()
@@ -1833,7 +1894,8 @@ class ModifyBox(QtWidgets.QDialog):
             self.select_number()
             return
         typed = self._typed_name()
-        pending = typed and not typed.isidentifier() and self.expression()
+        from .. import formulanames
+        pending = typed and not formulanames.fits(self.sketch, typed) and self.expression()
         if invalid.unsafe_linked_name(self.sketch, self.index, typed, pending):
             invalid._box(QtWidgets.QMessageBox.Warning, "Dimension Name", invalid.LINKED_NAME_TEXT,
                          "LinkedDimensionName", self)
@@ -1866,7 +1928,8 @@ class ModifyBox(QtWidgets.QDialog):
                     self.sketch.renameConstraint(self.index, name)
                 except Exception as _fw_err:
                     _fw_log("fwsketch/modifybox.py:866", _fw_err)
-            if self.config_scope is not None and not self.expression():
+            if (self.config_scope is not None or self.table_link and not self.linked) and not self.expression() \
+                    and not self._table_untouched():
                 self.apply_to_configurations()
             if self.own_transaction and self._untouched(name or (self.constraint.Name or "")):
                 self._drop_own_step()     # nothing changed: no empty undo step
@@ -1880,6 +1943,11 @@ class ModifyBox(QtWidgets.QDialog):
                 QtCore.QTimer.singleShot(0, lambda: _frame_scaled_sketch(sketch, factor))
         except Exception as e:
             from . import invalid
+            if self.expression() and type(e).__name__ == "Refused":
+                # nothing was written: the reason is shown and the equation can be put right
+                invalid._box(QtWidgets.QMessageBox.Warning, "Modify", str(e), "InvalidEquation", self)
+                self.select_number()
+                return
             self.sketch.Document.abortTransaction()
             if invalid.value_error(e) or FLAT_ERROR in str(e):
                 invalid.value_box()
@@ -1897,7 +1965,7 @@ class ModifyBox(QtWidgets.QDialog):
             return False
         return (abs(v - v0) <= 1e-12 * (1.0 + abs(v0)) and not self.expression() and not self.linked
                 and name == (self.constraint.Name or "") and self.mark_button.isChecked() == self._mark0
-                and self.config_scope is None and not self.scaled_by)
+                and (self.config_scope is None or self._table_untouched()) and not self.scaled_by)
 
     def _drop_own_step(self):
         """Abort the box's step. A step that recorded nothing yet stays armed in FreeCAD after

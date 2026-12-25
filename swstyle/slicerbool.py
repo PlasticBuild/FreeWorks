@@ -70,7 +70,7 @@ def apply(bed, obj, tool, op, delete_input=True):
         return "The Object and the Tool are on different plates."
     a, b = _world(bed, oit, _solid(oit, ok)), _world(bed, tit, _solid(tit, tk))
     try:
-        r = {"union": a.fuse, "difference": a.cut, "intersection": a.common}[op](b)
+        r = a.fuse(b) if op == "union" else a.cut(b) if op == "difference" else a.common(b)
         r = r.removeSplitter()
     except Exception as error:
         return "The boolean failed: %s" % error

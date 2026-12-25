@@ -33,6 +33,8 @@ import zipfile
 
 import FreeCAD as App
 
+from . import viewpixel
+
 try:
     import FreeCADGui as Gui
 except Exception:   # pragma: no cover
@@ -233,7 +235,7 @@ def open_review(path, items=None):
     if Gui is not None and App.GuiUp:
         try:
             Gui.getDocument(doc.Name).ActiveView.viewIsometric()
-            Gui.SendMsgToActiveView("ViewFit")
+            viewpixel.fit_active()
         except Exception as _fw_err:
             _fw_log("asmreview.py:233", _fw_err)
     return doc

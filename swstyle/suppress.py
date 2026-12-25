@@ -37,7 +37,9 @@ def _fw_log(site, err):
 import FreeCAD as App
 import FreeCADGui as Gui
 
-ORDER_ONLY = ("BaseFeature", "Group", "Tip", "Origin", "_Body")
+from . import refpattern
+
+ORDER_ONLY = ("BaseFeature", "Group", "Tip", "Origin", "_Body", refpattern.COPIES)
 COMMANDS = {
     "SWStyle_Suppress": ("Suppress", "Turns off the selected features and the features that depend on them."),
     "SWStyle_Unsuppress": ("Unsuppress", "Turns the selected features back on."),
@@ -47,8 +49,12 @@ COMMANDS = {
 
 
 def _suppressible(obj):
-    return obj is not None and "Suppressed" in obj.PropertiesList and obj.TypeId.startswith("PartDesign::") \
-        and obj.TypeId != "PartDesign::Body"
+    if obj is None or "Suppressed" not in obj.PropertiesList:
+        return False
+    if not obj.TypeId.startswith("PartDesign::"):
+        from . import wesuppress
+        return wesuppress.can(obj)
+    return obj.TypeId != "PartDesign::Body"
 
 
 TOL = 1e-5
@@ -99,7 +105,8 @@ def _raw_links(obj):
         except Exception as _fw_err:
             _fw_log("suppress.py:100", _fw_err)
             continue
-    return out
+    made_by = refpattern.pattern_of(obj)        # a patterned plane, axis or point is built from its pattern
+    return out + [(made_by, [])] if made_by is not None else out
 
 
 def _short(sub):
@@ -361,35 +368,76 @@ def _children(obj, users=None):
     return list(users.get(obj.Name, ()))
 
 
-def dependents(obj):
-    """Every feature below obj in SolidWorks' parent/child sense (sketches included on the way)."""
+def _used_bodies(obj):
+    """The bodies (or features of another body) whose solid obj is made from: those a Combine takes, the one a
+    derived body starts from, and any that it picks as a whole or by a face."""
+    used = [o for o, _subs in _raw_links(obj) if o.TypeId == "PartDesign::Body"]
+    if obj.TypeId == "PartDesign::Boolean":
+        used += [o for o in obj.Group if o.TypeId == "PartDesign::Body"]
+    elif obj.TypeId == "PartDesign::FeatureBase" and obj.BaseFeature is not None:
+        used.append(obj.BaseFeature)
+    return [o for o in used if o.TypeId != "PartDesign::Body" or obj.Name not in {g.Name for g in o.Group}]
+
+
+def below(objs):
+    """Every feature below objs in SolidWorks' parent/child sense (sketches included on the way). What uses a body is
+    below its features together: it goes when objs, with what is off already, leave nothing of that body."""
+    from . import emptybody, wesuppress
+    if not objs:
+        return []
     try:
-        users = _users(obj.Document)
-        seen, stack, out = set(), list(_children(obj, users)), []
-        while stack:
-            item = stack.pop()
-            if item.Name in seen:
-                continue
-            seen.add(item.Name)
-            out.append(item)
-            stack.extend(_children(item, users))
+        doc = objs[0].Document
+        weld = wesuppress.concerned(doc)
+        users = None if weld else _users(doc)
+        uses = [(o, used) for o in doc.Objects for used in _used_bodies(o)]
+        off, seen, out = {o.Name for o in objs}, set(), []
+
+        def add(stack, deeper):
+            while stack:
+                item = stack.pop()
+                if item.Name in seen:
+                    continue
+                seen.add(item.Name)
+                out.append(item)
+                stack.extend(deeper(item))
+
+        def under(obj):
+            return wesuppress.dependents(obj) if weld else _children(obj, users)
+        add([child for obj in objs for child in under(obj)], (lambda _item: ()) if weld else under)
+        while True:
+            off |= seen
+            more = [o for o, used in uses if o.Name not in off and emptybody.all_off(used, off)
+                    and any(f.Name in off for f in emptybody.chain(used))]
+            if not more:
+                break
+            add(more, under)
         return [o for o in out if _suppressible(o)]
     finally:
         _elements.clear()
 
 
+def dependents(obj):
+    return below([obj])
+
+
 def parents(obj):
-    """Every feature obj needs (through sketches too)."""
+    """Every feature obj needs (through sketches too). Of a body with nothing left it needs all features."""
+    from . import emptybody, wesuppress
+    weld = wesuppress.parents(obj) if wesuppress.concerned(obj.Document) else []
+
+    def above(item):
+        bodies = [f for used in _used_bodies(item) if emptybody.all_off(used) for f in emptybody.chain(used)]
+        return list(_links(item)) + bodies
     try:
-        seen, stack, out = set(), list(_links(obj)), []
+        seen, stack, out = set(), above(obj), []
         while stack:
             item = stack.pop()
             if item.Name in seen or item.TypeId in ("PartDesign::Body", "App::Origin", "App::Plane", "App::Line"):
                 continue
             seen.add(item.Name)
             out.append(item)
-            stack.extend(_links(item))
-        return [o for o in out if _suppressible(o)]
+            stack.extend(above(item))
+        return [o for o in out + [w for w in weld if w.Name not in seen] if _suppressible(o)]
     finally:
         _elements.clear()
 
@@ -580,37 +628,70 @@ def _repair(saved):
     return fixed
 
 
-def _set(objs, value, title):
-    objs = [o for o in objs if _suppressible(o) and bool(o.Suppressed) != value]
-    if not objs:
-        return []
-    doc = objs[0].Document
+def _picks_now(doc):
+    """The picks of doc's features as they are, for _picks_again after the rebuild."""
     try:
         remember(doc)
         saved = _snapshot([o for o in doc.Objects if _pick_prop(o)])
         _keep(saved)
+        return saved
     finally:
         _elements.clear()
+
+
+def _picks_again(doc, saved):
+    from . import picksteps
+    picksteps.repairing.add(doc.Name)       # what is written here is not the user's new pick
+    try:
+        for _round in range(4):
+            if not _repair(saved):
+                break
+            doc.recompute()
+    finally:
+        picksteps.repairing.discard(doc.Name)
+
+
+def in_table(objs, value, scope):
+    """Suppress or unsuppress objs in the part's configurations: "this", "all" or a list of names."""
+    from . import configs
+    if not objs:
+        return []
+    doc = objs[0].Document
+    saved = _picks_now(doc)
+    configs.drive(objs, value, scope)
+    _picks_again(doc, saved)
+    return objs
+
+
+def _set(objs, value, title):
+    objs = [o for o in objs if _suppressible(o) and bool(o.Suppressed) != value]
+    if not objs:
+        return []
+    from . import wesuppress
+    doc = objs[0].Document
+    weld = wesuppress.concerned(doc)            # it is built again in the same Undo step
+    saved = _picks_now(doc)
     table_driven = [o for o in objs if configured(o)]
     plain = [o for o in objs if o not in table_driven]
     if plain:
         doc.openTransaction(title)
         try:
+            wesuppress.note(plain, value)
             for obj in plain:
                 obj.Suppressed = value
+            if weld and not table_driven:
+                _sketches_follow(doc)
+                doc.recompute()
+                _sketches_follow(doc)
         finally:
             doc.commitTransaction()
     if table_driven:
         # the configuration table drives these: SolidWorks' default, This configuration
         from . import configs
-        for obj in table_driven:
-            configs.set_suppressed(obj, value, "this")
+        configs.drive(table_driven, value, "this")
     _sketches_follow(doc)
     doc.recompute()
-    for _round in range(4):
-        if not _repair(saved):
-            break
-        doc.recompute()
+    _picks_again(doc, saved)
     return objs
 
 
@@ -640,10 +721,14 @@ def _sketches_follow(doc):
     suppressed feature stays where it is (attachment paused, hidden) instead of failing to find the
     face, and goes back on the face when the feature comes back. The feature it sits on is the one
     that made the face, not a later one the face only passes through."""
+    from . import emptybody, wesuppress
+    weld = wesuppress.concerned(doc)
     for sk in doc.Objects:
         if sk.TypeId != "Sketcher::SketchObject":
             continue
-        held = any(getattr(o, "Suppressed", False) for o in _face_makers(sk))
+        held = any(emptybody.all_off(o) if o.TypeId == "PartDesign::Body"
+                   else getattr(refpattern.pattern_of(o) or o, "Suppressed", False) for o in _face_makers(sk)) or \
+            weld and wesuppress.holds(sk)
         try:
             if held and QUIET not in sk.PropertiesList and sk.MapMode != "Deactivated":
                 sk.addProperty("App::PropertyString", QUIET, "FreeCAD", "attachment while its face is suppressed")
@@ -681,10 +766,7 @@ def _unique(objs):
 
 
 def suppress(objs):
-    every = []
-    for obj in objs:
-        every += [obj] + dependents(obj)
-    return _set(_unique(every), True, "Suppress")
+    return _set(_unique(list(objs) + below(objs)), True, "Suppress")
 
 
 def unsuppress(objs, with_dependents=False):
@@ -693,6 +775,9 @@ def unsuppress(objs, with_dependents=False):
         every += parents(obj) + [obj]
         if with_dependents:
             every += dependents(obj)
+    if with_dependents:
+        from . import wesuppress
+        every = wesuppress.whole(every, [p for obj in objs for p in parents(obj) + [obj]])
     return _set(_unique(every), False, "Unsuppress with Dependents" if with_dependents else "Unsuppress")
 
 
@@ -782,10 +867,35 @@ class _KeepPlace:
     """FreeCAD 1.1 puts a suppressed primitive at its base's placement and remembers its own one
     only in memory: saved and opened again, Unsuppress brought it back at the origin (a hole or a
     boss in the wrong place). The place is kept in the file while it is suppressed and put back
-    when it is unsuppressed, however that happens (Suppress, a configuration, the property)."""
+    when it is unsuppressed, however that happens (Suppress, a configuration, the property).
+
+    Undo, Redo and Cancel put the kept place back with the step, in no fixed order: on Windows it can go before the
+    feature comes back. The hole then stood on the feature before it, without a mark. So the place that was kept when
+    such a step began counts there, and is never taken from the feature's Placement, which the step may have changed."""
+
+    def __init__(self):
+        self.kept = {}      # (document, feature) -> the place kept for it as the running Undo, Redo or Cancel began
+
+    def _note(self, obj, prop):
+        if prop == PLACE and obj.Document.Transacting:
+            self.kept.setdefault((obj.Document.Name, obj.Name), App.Placement(getattr(obj, PLACE)))
+
+    def slotRemoveDynamicProperty(self, obj, prop):
+        try:
+            self._note(obj, prop)
+        except Exception as error:
+            _fw_log("suppress.py:note place", error)
+
+    def _step_done(self, doc):
+        for key in [k for k in self.kept if k[0] == doc.Name]:
+            del self.kept[key]
+
+    slotUndoDocument = slotRedoDocument = slotAbortTransaction = slotDeletedDocument = _step_done
 
     def slotBeforeChangeObject(self, obj, prop):
-        if prop != "Suppressed" or _restoring(obj) or not _own_place(obj):
+        if prop == PLACE:
+            return self.slotRemoveDynamicProperty(obj, prop)
+        if prop != "Suppressed" or _restoring(obj) or not _own_place(obj) or obj.Document.Transacting:
             return
         try:
             if not obj.Suppressed:          # about to be suppressed: its place now is its own
@@ -797,10 +907,14 @@ class _KeepPlace:
             _fw_log("suppress.py:keep place", error)
 
     def slotChangedObject(self, obj, prop):
-        if prop != "Suppressed" or _restoring(obj) or obj.Suppressed or PLACE not in obj.PropertiesList:
+        if prop != "Suppressed" or _restoring(obj) or obj.Suppressed:
             return
         try:
-            place = App.Placement(getattr(obj, PLACE))
+            place = self.kept.get((obj.Document.Name, obj.Name)) if obj.Document.Transacting else None
+            if place is None:
+                if PLACE not in obj.PropertiesList:
+                    return
+                place = App.Placement(getattr(obj, PLACE))
             if _own_place(obj) and not obj.Placement.isSame(place, 1e-12):
                 obj.Placement = place
         except Exception as error:
@@ -908,6 +1022,8 @@ def register():
         return
     _registered = True
     install_keep_place()
+    from . import emptybody
+    emptybody.install()
     for name in COMMANDS:
         Gui.addCommand(name, _Command(name))
     try:

@@ -139,20 +139,14 @@ class Path:
 
 
 def path_of(wire):
-    """A Path along a FreeCAD wire (several edges are approximated as one curve, as the Curve Driven Pattern
-    does)."""
-    import Part
-    edge = Part.Edge(wire.approximate(1e-4, 1e-4, 200, 3)) if len(wire.Edges) > 1 else wire.Edges[0]
-    length = edge.Length
+    """A Path along a FreeCAD wire, walked as the Curve Driven Pattern walks its curve."""
+    length, at = _patterns().along(wire)
 
-    def at(s):
-        try:
-            u = edge.getParameterByLength(min(max(s, 0.0), length * (1 - 1e-9)))
-        except Exception:
-            u = edge.FirstParameter if s < length / 2 else edge.LastParameter
-        return V(edge.valueAt(u)), V(edge.tangentAt(u)).normalize()
+    def unit(s):
+        point, tangent = at(s)
+        return point, tangent.normalize()
 
-    return Path(length, wire.isClosed(), at)
+    return Path(length, wire.isClosed(), unit)
 
 
 # ---------------------------------------------------------------- the moves
@@ -374,13 +368,15 @@ def _route(obj, active, holder, element):
 
 
 def _make_spec():
-    from . import simplefeature as sf
+    from . import copynames, simplefeature as sf
     pt = _patterns()
     spec = sf.Spec(COMMAND, "Chain Pattern", "Chain-Pattern", TIP, ICON, "PartDesign_LinearPattern",
-                   fields(), compute, first_pick="Path")
+                   fields(), copynames.settling(compute), first_pick="Path")
     spec.skip_sites, spec.skip_seed = pt.skip_sites, pt.skip_seed      # Instances to Skip: the pink dots
     spec.need = pt._need_something
+    spec.relisted = pt.relisted
     spec.route = _route
+    spec.take = pt.whole_curve("Path")
     return spec
 
 

@@ -1,4 +1,4 @@
-# FreeWorks 0.5.4
+# FreeWorks 0.6.0
 
 FreeWorks adds a ribbon, feature tree, sketch tools and property panels to FreeCAD 26.3. This Windows evaluation build is for testing on copies.
 
@@ -6,7 +6,7 @@ FreeWorks adds a ribbon, feature tree, sketch tools and property panels to FreeC
 
 **If FreeCAD exits before you can open Options**, wait until FreeCAD is closed. In the installed `Mod/FreeWorks` folder, create an empty file named `ADDON_DISABLED` next to `InitGui.py`. Use uppercase letters and no extension. Check for a hidden `.txt` suffix. Restart FreeCAD. [Find the folder and turn FreeWorks back on](docs/INSTALL.md#disable-freeworks).
 
-Read the [release notes and limitations](RELEASE-NOTES-0.5.3.md) first. Native parts, assemblies and drawings have experimental support. Keep original files and use FCStd for editable work.
+Read the [release notes and limitations](RELEASE-NOTES-0.6.0.md) first. Native parts, assemblies and drawings have experimental support. Keep original files and use FCStd for editable work.
 
 ## Install from source
 

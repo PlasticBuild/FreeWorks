@@ -37,6 +37,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+from . import viewpixel
 import hashlib
 import json
 import os
@@ -496,7 +497,8 @@ def extent(plane, along):
     axis = u if along == "u" else v
     vals = [(p.Point - c).dot(axis) for p in face.Vertexes] or [0.0]
     for e in face.Edges:
-        vals += [(p - c).dot(axis) for p in e.discretize(12)]
+        if not e.Degenerated:       # the pole of a ball has no length and no points to give
+            vals += [(p - c).dot(axis) for p in e.discretize(12)]
     return max(vals) - min(vals)
 
 
@@ -790,6 +792,8 @@ class _Wrap:
     def extent(self, along):
         vals = []
         for e in self.face.Edges:
+            if e.Degenerated:       # the pole of a ball has no length and no points to give
+                continue
             for q in e.discretize(48):
                 got = self.decal(q)
                 if got is not None:
@@ -1461,7 +1465,7 @@ class DecalHandle:
         """Where a handle is on the screen (view pixels, from the bottom left), for clicks and checks."""
         _w, _h, at = self.corners()
         p = self.panel.plane.Placement.multVec(App.Vector(at[kind][0], at[kind][1], 0))
-        return self.view.getPointOnScreen(p) if self.view is not None else None
+        return viewpixel.on_screen(self.view, p) if self.view is not None else None
 
     def _start(self, kind):
         p = self.panel.plane

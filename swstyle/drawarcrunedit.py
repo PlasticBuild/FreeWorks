@@ -14,7 +14,7 @@ model afterwards: an angular running dimension keeps its settings through drawdi
 (it reads SWAngularStyle); an arc length's tolerance and text are put back after drawdimtools.refresh_arc_lengths
 redraws it (install() wraps it).
 
-Off by default until the PC check passes: Preferences parameter "ArcAngularDimensionEdit"
+On by default. Switch: Preferences parameter "ArcAngularDimensionEdit"
 (Mod/FreeWorks/Drawings) = True, with drawannotedit's "SymbolPickPM" (its pick path). install() (drawannot calls
 it when it loads) adds the kinds to drawannotedit (KINDS, editable, edit_symbol). Neither drawannotedit.py nor
 drawdimtools.py is changed.
@@ -45,7 +45,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -312,7 +312,7 @@ def edit(obj, page=None):
     for sig in pn.signals():
         sig.connect(later)
     pn.say(message)
-    D._show(pn)
+    D.show_picked(pn, obj)
     AE.EDIT[:] = [pn]
     return pn
 

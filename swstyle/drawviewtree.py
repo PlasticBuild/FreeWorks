@@ -7,19 +7,24 @@ as SolidWorks does), never its model, which lives in another file.
 The model rows are read only: they show the model's tree as it is (expand and collapse); a right-click on the
 model's row offers Open Part / Open Assembly (the model's window brought forward, drawviewcmds.open_model).
 
-Off by default until the PC check passes: Preferences parameter "DrawingViewModelTree" (Mod/FreeWorks/Drawings) =
+After the model come the view's Broken-out Sections; a right-click offers Edit Definition and Delete.
+
+On by default. Switch: Preferences parameter "DrawingViewModelTree" (Mod/FreeWorks/Drawings) =
 True. The rows are made again when the drawing's tree is rebuilt.
 """
 
 import weakref
 
 import FreeCAD as App
+import FreeCADGui as Gui
+from PySide import QtWidgets
 
 PARAM_GROUP = "User parameter:BaseApp/Preferences/Mod/FreeWorks/Drawings"
 PARAM = "DrawingViewModelTree"
 MAX_ROWS = 400                    # per view: a big assembly's tree is cut there (a "..." row says so)
 MAX_DEPTH = 8
 _rows = weakref.WeakKeyDictionary()     # model row node -> (drawing doc name, view name)
+_cuts = weakref.WeakKeyDictionary()     # Broken-out Section's row node -> (drawing doc name, view name, its name)
 
 _FW_SEEN = set()
 
@@ -35,7 +40,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -48,12 +53,22 @@ def _is_view(o):
 
 
 def sources(v):
-    """The objects the view shows (XSource: another file's; Source: this file's)."""
+    """The models the view shows. The drawing itself has the shape of a cut, mirrored or shortened model and the parts
+    an assembly is drawn from; those stand for their model."""
+    from . import asmdrawing, drawviews as DV
     out = []
-    for name in ("XSource", "Source"):
-        for o in list(getattr(v, name, []) or []):
-            if o is not None and o not in out:
-                out.append(o)
+    todo = [o for name in ("XSource", "Source") for o in getattr(v, name, []) or []]
+    while todo:
+        o = todo.pop(0)
+        if o is None:
+            continue
+        if DV.is_drawing_shape(o):
+            todo[:0] = asmdrawing.shown_by(o.Base)
+            continue
+        if DV.is_model_part(o):
+            o = o.SWModel
+        if o is not None and o not in out:
+            out.append(o)
     return out
 
 
@@ -136,6 +151,11 @@ def add_rows(model, node, node_class):
         else:
             put(row, tops, 1, set())
         made.append(row)
+    from . import drawviews as DV
+    for cut in reversed(DV.broken_outs_of(v)):
+        row = node.add(node_class(text=cut.Label, icon=Gui.getIcon("actions/TechDraw_SectionView"), tip=cut.Label))
+        _cuts[row] = (v.Document.Name, v.Name, cut.Name)
+        made.append(row)
     if made:        # SolidWorks: the model comes first under the view
         rest = [c for c in node.children if c not in made]
         node.children[:] = made + rest
@@ -147,12 +167,28 @@ def is_model_row(node):
     return node in _rows
 
 
+def _cut_menu(entry, pos, parent):
+    from . import drawviews as DV
+    doc = App.listDocuments().get(entry[0])
+    v, cut = (doc.getObject(entry[1]), doc.getObject(entry[2])) if doc is not None else (None, None)
+    if v is None or cut is None:
+        return
+    m = QtWidgets.QMenu(parent)
+    m.setObjectName("SWBrokenOutRowMenu")
+    m.addAction("Edit Definition...").triggered.connect(lambda: DV.edit_broken_out(v, cut))
+    m.addAction("Delete").triggered.connect(lambda: DV.delete_broken_out_cmd(v, cut))
+    _LAST[:] = [m]
+    m.popup(pos)
+
+
 def menu(node, pos, parent=None):
-    """The model row's shortcut menu: Open Part / Open Assembly. True when node is a model row."""
+    """The shortcut menu of a model's row (Open Part / Open Assembly) or a Broken-out Section's. True when node is one."""
+    if node in _cuts:
+        _cut_menu(_cuts[node], pos, parent)
+        return True
     entry = _rows.get(node)
     if entry is None:
         return False
-    from PySide import QtWidgets
     from . import drawviewcmds
     try:
         v = App.getDocument(entry[0]).getObject(entry[1])

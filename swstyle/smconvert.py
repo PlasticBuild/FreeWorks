@@ -47,7 +47,7 @@ import FreeCADGui as Gui
 import Part
 from PySide import QtCore, QtWidgets
 
-from . import naming, smflatten
+from . import naming, smflatten, smlive, smrelief
 
 
 def _pickable(obj, on):
@@ -66,6 +66,7 @@ from .smbaseflange import ALLOWANCES, NOT_YET, RELIEFS, _add_sw_props, _box, _pa
 from .smedgeflange import _radio, error_label
 from .smrip import DIRECTIONS, across, edge_at, rip
 from .smunfold import _DeleteKey, _icon, _list, inside_point
+from .facemerge import tidy
 
 CONVERT_COMMAND = "SWStyle_SMConvert"
 INSERT_COMMAND = "SWStyle_SMInsertBends"
@@ -344,7 +345,7 @@ def make_sheet(skin, seams, radius, thickness, inward, corner="Open butt", gap=0
     if solid is None or solid.isNull():
         raise ValueError("The sheet could not be made")
     solids = solid.Solids
-    return (solids[0] if len(solids) == 1 else Part.makeCompound(solids)).removeSplitter()
+    return tidy(solids[0] if len(solids) == 1 else Part.makeCompound(solids))
 
 
 def closed_corners(shape, faces):
@@ -379,6 +380,7 @@ def _common(obj, radius):
     obj.SWAutoRelief = p.GetString("AutoRelief", "Rectangular")
     obj.SWUseReliefRatio = p.GetBool("UseReliefRatio", True)
     obj.SWReliefRatio = p.GetFloat("ReliefRatio", 0.5)
+    smrelief.load(obj, p)
 
 
 def _fixed(shape, obj):
@@ -386,6 +388,18 @@ def _fixed(shape, obj):
     if i is None:
         raise ValueError("The fixed face is gone; edit the feature and pick it again")
     return i
+
+
+def _follow(obj):
+    """The picked faces and edges follow an edit before the feature."""
+    from . import pointrefs
+    base = obj.BaseFeature
+    if obj.FixedFace:
+        pointrefs.follow(obj, base, "FixedPoint", "face", None, "FixedFace")
+    for prop, kind, labels in (("BendPoints", "anyedge", "BendEdges"), ("RoundPoints", "face", None),
+                               ("RipPoints", "anyedge", "RipEdges")):
+        if prop in obj.PropertiesList:
+            pointrefs.follow(obj, base, prop, kind, None, labels)
 
 
 class SWConvertSolid:
@@ -417,15 +431,19 @@ class SWConvertSolid:
             obj.removeProperty("KeptBody")
             obj.addProperty("App::PropertyLinkGlobal", "KeptBody", GROUP, "The solid kept as a second body (outside the Body)")
             obj.KeptBody = kept
+        from . import pointrefs
+        pointrefs.restored(obj, _follow)
 
     def execute(self, obj):
         base = obj.BaseFeature
         if base is None:
             raise ValueError("Convert to Sheet Metal: needs a solid")
+        from . import simplefeature        # take: a part begun on the Front Plane has a Placement, the step gets it too
         shape = base.Shape
         if not obj.FixedFace:
-            obj.Shape = shape.copy()
+            simplefeature.take(obj, shape.copy())
             return
+        _follow(obj)
         fixed = _fixed(shape, obj)
         bends = [edge_index(shape, p) for p in obj.BendPoints]
         if None in bends:
@@ -448,7 +466,7 @@ class SWConvertSolid:
                               not obj.ReverseThickness)
         if holes:
             sheet = _cut_holes(sheet, holes, float(obj.Thickness))
-        obj.Shape = sheet
+        simplefeature.take(obj, sheet)
 
     def dumps(self):
         return None
@@ -469,6 +487,8 @@ def _without_holes(faces):
                 if not outer.isValid():
                     outer.fix(1e-7, 1e-7, 1e-7)
                 n = f.normalAt(0, 0)
+                if outer.normalAt(0, 0).dot(n) < 0:
+                    outer.reverse()         # the engine tells inside from outside corners by the way a face looks
                 holes += [(w.copy(), n) for w in f.Wires if not w.isSame(f.OuterWire)]
                 out.append(outer)
                 continue
@@ -493,7 +513,7 @@ def _cut_holes(sheet, holes, thickness):
     solids = cut.Solids
     if not solids:
         return sheet
-    return (solids[0] if len(solids) == 1 else Part.makeCompound(solids)).removeSplitter()
+    return tidy(solids[0] if len(solids) == 1 else Part.makeCompound(solids))
 
 
 def _convert_props(obj):
@@ -541,7 +561,7 @@ def rip_lines(sheet, solid, lines, gap, thickness, inward):
         cuts.append(Part.Face(Part.makePolygon(pts + pts[:1])).extrude(n * -(depth + 1.0)))
     out = sheet.cut(Part.makeCompound(cuts) if len(cuts) > 1 else cuts[0])
     solids = out.Solids
-    return (solids[0] if len(solids) == 1 else Part.makeCompound(solids)).removeSplitter()
+    return tidy(solids[0] if len(solids) == 1 else Part.makeCompound(solids))
 
 
 def bevels(shape, faces):
@@ -574,9 +594,12 @@ def keep_bevels(sheet, shape, bevel_faces, thickness):
         box = shape.Faces[i].BoundBox
         box.enlarge(thickness)
         local = Part.makeBox(box.XLength, box.YLength, box.ZLength, V(box.XMin, box.YMin, box.ZMin))
-        sheet = sheet.fuse(shape.common(local))
+        more = sheet.fuse(shape.common(local))
+        if more.Volume < sheet.Volume * 0.999:       # OpenCASCADE lost the sheet
+            raise ValueError("The sheet could not be made")
+        sheet = more
     solids = sheet.Solids
-    return (solids[0] if len(solids) == 1 else Part.makeCompound(solids)).removeSplitter()
+    return tidy(solids[0] if len(solids) == 1 else Part.makeCompound(solids))
 
 
 def _same_edge(a, b):
@@ -603,10 +626,12 @@ class SWInsertBends:
         base = obj.BaseFeature
         if base is None:
             raise ValueError("Insert Bends: needs a thin-walled part")
+        from . import simplefeature        # take: a part begun on the Front Plane has a Placement, the step gets it too
         shape = base.Shape
         if not obj.FixedFace:
-            obj.Shape = shape.copy()
+            simplefeature.take(obj, shape.copy())
             return
+        _follow(obj)
         if obj.RipPoints:
             edges = []
             for p in obj.RipPoints:
@@ -626,6 +651,8 @@ class SWInsertBends:
         skin_faces, holes = _without_holes([shape.Faces[i] for i in faces])
         skin = Part.makeShell(skin_faces)
         sheet = make_sheet(skin, [], float(obj.Radius), t, True)
+        if holes:
+            sheet = _cut_holes(sheet, holes, t)
         added = Part.Shape()
         if obj.IgnoreBeveledFaces:
             square = sheet
@@ -637,7 +664,11 @@ class SWInsertBends:
                             "the flat pattern: the unfolder cannot lay them flat)")
             obj.setEditorMode("BevelShape", 2)
         obj.BevelShape = added
-        obj.Shape = sheet
+        simplefeature.take(obj, sheet)
+
+    def onDocumentRestored(self, obj):
+        from . import pointrefs
+        pointrefs.restored(obj, _follow)
 
     def dumps(self):
         return None
@@ -750,7 +781,7 @@ def _allowance_box(obj, title, changed):
     combo = QtWidgets.QComboBox()
     combo.setObjectName("SWSMAllowance")
     combo.addItems(ALLOWANCES)
-    k = _spin("SWSMKFactor", obj.SWKFactor, 0.0, 1.0, suffix="", decimals=4, step=0.05)
+    k = _spin("SWSMKFactor", obj.SWKFactor, 0.0, 1.0, suffix="", step=0.05)
     k.setToolTip("K-Factor")
     f.addRow(combo)
     f.addRow("K", k)
@@ -765,12 +796,29 @@ def _relief_box(obj, title):
     combo.addItems(RELIEFS)
     combo.setCurrentText(obj.SWAutoRelief)
     on = _check("SWSMReliefRatioOn", "Use relief ratio", bool(obj.SWUseReliefRatio))
-    ratio = _spin("SWSMReliefRatio", obj.SWReliefRatio, 0.05, 2.0, suffix="", decimals=2, step=0.05)
+    ratio = _spin("SWSMReliefRatio", obj.SWReliefRatio, 0.05, 2.0, suffix="", step=0.05)
     ratio.setToolTip("Relief ratio")
     f.addRow(combo)
     f.addRow(on)
     f.addRow("Ratio", ratio)
-    return box, combo, on, ratio
+    smrelief.ensure(obj)
+    width = _spin("SWSMReliefWidth", float(obj.SWReliefWidth), 0.01, 1000.0)
+    width.setToolTip("Relief width")
+    deep = _spin("SWSMReliefDepth", float(obj.SWReliefDepth), 0.0, 1000.0)
+    deep.setToolTip("Relief depth")
+    f.addRow("Width", width)
+    f.addRow("Depth", deep)
+    return box, combo, on, ratio, width, deep
+
+
+def _relief_rows(p, on=True):
+    """The relief rows that apply now: a ratio, or a width and depth; a tear has no size."""
+    ratio, sized = p.ratio_on.isChecked(), on and p.relief.currentText() != "Tear"
+    p.relief.setVisible(on)
+    p.ratio_on.setVisible(sized)
+    smlive.row(p.relief_ratio, sized and ratio)
+    smlive.row(p.relief_w, sized and not ratio)
+    smlive.row(p.relief_d, sized and not ratio)
 
 
 class _Panel:
@@ -782,6 +830,8 @@ class _Panel:
         global _LAST
         _LAST = self
         self.obj, self.new, self.lists = obj, new, lists
+        # the flanges on the part's default radius and relief follow a change made here
+        self.followers = None if new else smrelief.Followers(obj)
         self.pick_error = ""
         self.form = boxes
         self.keys = _DeleteKey(self)
@@ -842,6 +892,8 @@ class _Panel:
             QtCore.QTimer.singleShot(0, lambda: self._picked(doc, name, sub, at))
 
     def _picked(self, doc_name, name, sub, at):
+        from . import smedgegeom
+        at = smedgegeom.click(doc_name, name, sub, at)
         try:
             Gui.Selection.clearSelection()
         except Exception as _fw_err:
@@ -897,7 +949,7 @@ class _Panel:
             text = self.hint()
         self.error.setText(text)
         self.error.setVisible(bool(text))
-        return "Invalid" not in self.obj.State and bool(self.obj.FixedFace)
+        return "Invalid" not in self.obj.State and bool(self.obj.FixedFace) and not getattr(self, "value_problem", "")
 
     def hint(self):
         return ""
@@ -936,6 +988,7 @@ class _Panel:
         p.SetString("AutoRelief", self.obj.SWAutoRelief)
         p.SetBool("UseReliefRatio", bool(self.obj.SWUseReliefRatio))
         p.SetFloat("ReliefRatio", float(self.obj.SWReliefRatio))
+        smrelief.keep(self.obj, p)
 
     def accept(self):
         self._sync()
@@ -985,7 +1038,7 @@ class ConvertPanel(_Panel):
         f = params.layout()
         self.fixed = _list("SWSMConvertFixed", "#d6ecff", "Fixed face: the face that stays where it is in the flat pattern")
         f.addRow(self.fixed)
-        self.thickness = _spin("SWSMThickness", float(obj.Thickness), 0.01, 1000.0, decimals=3)
+        self.thickness = _spin("SWSMThickness", float(obj.Thickness), 0.01, 1000.0)
         self.thickness.setToolTip("Sheet thickness")
         f.addRow("T1", self.thickness)
         self.reverse = _check("SWSMThicknessReverse", "Reverse thickness", bool(obj.ReverseThickness))
@@ -994,7 +1047,7 @@ class ConvertPanel(_Panel):
         self.keep = _check("SWSMKeepBody", "Keep body", bool(obj.KeepBody))
         self.keep.setToolTip("Keeps the solid as a second body")
         f.addRow(self.keep)
-        self.radius = _spin("SWSMRadius", float(obj.Radius), 0.0, 10000.0, decimals=3)
+        self.radius = _spin("SWSMRadius", float(obj.Radius), 0.0, 10000.0)
         self.radius.setToolTip("Default radius for bends")
         f.addRow("R1", self.radius)
         self.error = error_label()
@@ -1037,19 +1090,21 @@ class ConvertPanel(_Panel):
         self.gap = _spin("SWSMGap", float(obj.Gap), 0.0, 100.0, step=0.1)
         self.gap.setToolTip("Default gap")
         f.addRow("Gap", self.gap)
-        self.ratio = _spin("SWSMOverlapRatio", float(obj.OverlapRatio), 0.0, 1.0, suffix="", decimals=2, step=0.1)
+        self.ratio = _spin("SWSMOverlapRatio", float(obj.OverlapRatio), 0.0, 1.0, suffix="", step=0.1)
         self.ratio.setToolTip("Default overlap ratio")
         f.addRow("Ratio", self.ratio)
 
         allowance, self.kfactor, self.custom = _allowance_box(obj, "Custom Bend Allowance", self._changed)
-        relief, self.relief, self.ratio_on, self.relief_ratio = _relief_box(obj, "Custom Relief Type")
+        relief, self.relief, self.ratio_on, self.relief_ratio, self.relief_w, self.relief_d = \
+            _relief_box(obj, "Custom Relief Type")
         from . import smgauge
         self.gauges = smgauge.GaugeRows(obj, None, self.gauge, gauges.layout(), self.params_layout, self.thickness,
                                         self.radius, self.kfactor, self._changed)
 
         gauges.setProperty("swstyle_pm_title", CONVERT_TITLE)
         gauges.setProperty("swstyle_pm_icon", "SheetMetal_FromSolid")
-        for w in (self.thickness, self.radius, self.gap, self.ratio, self.kfactor, self.relief_ratio):
+        for w in (self.thickness, self.radius, self.gap, self.ratio, self.kfactor, self.relief_ratio, self.relief_w,
+                  self.relief_d):
             w.valueChanged.connect(self._changed)
         for w in [self.reverse, self.keep, self.ratio_on, self.callouts_on] + self.kinds:
             w.toggled.connect(self._changed)
@@ -1065,6 +1120,7 @@ class ConvertPanel(_Panel):
 
     def _fill(self):
         obj = self.obj
+        _relief_rows(self)
         self.fixed.clear()
         if obj.FixedFace:
             self.fixed.addItem(obj.FixedFace)
@@ -1238,6 +1294,9 @@ class ConvertPanel(_Panel):
         obj.SWAutoRelief = self.relief.currentText()
         obj.SWUseReliefRatio = self.ratio_on.isChecked()
         obj.SWReliefRatio = self.relief_ratio.value()
+        obj.SWReliefWidth, obj.SWReliefDepth = self.relief_w.value(), self.relief_d.value()
+        if self.followers is not None:
+            self.followers.apply()
 
     def _changed(self, *_a):
         if self.busy:
@@ -1290,7 +1349,8 @@ class InsertPanel(_Panel):
         f.addRow(self.error)
 
         allowance, self.kfactor, self.custom = _allowance_box(obj, "Bend Allowance", self._changed)
-        relief, self.relief, self.ratio_on, self.relief_ratio = _relief_box(obj, "Auto Relief")
+        relief, self.relief, self.ratio_on, self.relief_ratio, self.relief_w, self.relief_d = \
+            _relief_box(obj, "Auto Relief")
         self.auto = _check("SWSMAutoRelief", "Auto Relief", bool(obj.AutoRelief))
         relief.layout().insertRow(0, self.auto)
 
@@ -1309,7 +1369,7 @@ class InsertPanel(_Panel):
 
         bend.setProperty("swstyle_pm_title", INSERT_TITLE)
         bend.setProperty("swstyle_pm_icon", "SheetMetal_AddBend")
-        for w in (self.radius, self.kfactor, self.relief_ratio, self.gap):
+        for w in (self.radius, self.kfactor, self.relief_ratio, self.relief_w, self.relief_d, self.gap):
             w.valueChanged.connect(self._changed)
         for w in (self.auto, self.ratio_on, self.beveled):
             w.toggled.connect(self._changed)
@@ -1331,9 +1391,7 @@ class InsertPanel(_Panel):
             self.rip_edges.addItem(n if d == 0 else "%s (%s)" % (n, DIRECTIONS[d]))
         if 0 <= row < self.rip_edges.count():
             self.rip_edges.setCurrentRow(row)
-        on = self.auto.isChecked()
-        for w in (self.relief, self.ratio_on, self.relief_ratio):
-            w.setEnabled(on)
+        _relief_rows(self, self.auto.isChecked())
         self.custom.show(True)
 
     def remove_current(self, w):
@@ -1409,6 +1467,9 @@ class InsertPanel(_Panel):
         obj.SWAutoRelief = self.relief.currentText()
         obj.SWUseReliefRatio = self.ratio_on.isChecked()
         obj.SWReliefRatio = self.relief_ratio.value()
+        obj.SWReliefWidth, obj.SWReliefDepth = self.relief_w.value(), self.relief_d.value()
+        if self.followers is not None:
+            self.followers.apply()
 
     def _changed(self, *_a):
         if self.busy:

@@ -265,7 +265,8 @@ def free_ports(asm):
 
 def _rotation(a, b):
     """The rotation taking direction a onto direction b."""
-    return App.Rotation(V(a), V(b))
+    from . import leastturn
+    return leastturn.onto(a, b)
 
 
 def insert_fitting(asm, family, kind, size, attach=None, folder=None):

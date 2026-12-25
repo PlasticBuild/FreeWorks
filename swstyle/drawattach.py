@@ -24,11 +24,16 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import re
+
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
+from . import drawcrop
 from . import drawings as D
+from . import drawleaderstay
+from . import userstep
 
 FREE = ("Note", "GeometricTolerance", "DatumFeature", "DatumTarget", "SurfaceFinish", "WeldSymbol", "Caterpillar",
         "EndTreatment", "RevisionCloud", "RevisionSymbol", "StackedBalloon", "HoleTag", "PunchTag", "BendNote",
@@ -69,7 +74,7 @@ def attach(o, view):
         for p in ("SWAttachedTo", "SWAttachAt"):
             o.setPropertyStatus(p, ["Hidden"])
     o.SWAttachedTo = view.Name if view is not None else ""
-    o.SWAttachAt = App.Vector(float(view.X), float(view.Y), 0) if view is not None else App.Vector()
+    o.SWAttachAt = App.Vector(*D.view_position(view), 0) if view is not None else App.Vector()
     return o
 
 
@@ -79,14 +84,48 @@ def attach_new(o):
     page = page_of(o)
     if page is None or not attachable(o) or "SWAttachedTo" in o.PropertiesList:
         return None
-    view = DV.focus_view(page, (float(o.X), float(o.Y)), margin=0.0)
+    points_into = o.Document.getObject(getattr(o, "SWView", "") or "-") if "Balloon" in o.SWAnnotation else None
+    view = points_into or DV.focus_view(page, (float(o.X), float(o.Y)), margin=0.0)
     tip = getattr(o, "SWTip", None)
     if view is None and tip is not None and tip.z >= 0 and not getattr(page, "FWLockSheetFocus", False):
         # SolidWorks: a note (datum, GTol...) placed on the sheet with its leader on a view's edge belongs to
         # that view and moves with it
-        view = DV.view_at(page, (float(tip.x), float(tip.y)), 3.0)     # an edge on the view's outline counts
+        view = DV.any_view_at(page, (float(tip.x), float(tip.y)), 3.0)     # an edge on the view's outline counts
+    elif view is None and not getattr(page, "FWLockSheetFocus", False):
+        kept = drawleaderstay.kept_tip(o)          # a symbol or stacked balloon: its PropertyManager keeps the end
+        if kept is not None:
+            view = DV.any_view_at(page, kept, 3.0)
+    if view is None and not getattr(page, "FWLockSheetFocus", False):
+        view = DV.any_view_at(page, (float(o.X), float(o.Y)), margin=0.0)       # a detail view, which focus_view leaves out
     attach(o, view)
     return view
+
+
+NAMES = ("SWParent", "SWAlignedTo", "SWAttachedTo", "SWRevTable", "SWFlagBank", "SWBrokenSection", "SWInspectionFrame",
+         "SWViewLabelAbove", "SWGtolDim", "SWCutOn")
+
+
+def own_names(pairs, foreign=False):
+    """Copies made together go with each other, not with the originals: views, labels and annotations keep the names of the
+    things they belong to. pairs: (the original's name, its copy). foreign: from another drawing, where the same name is
+    something else."""
+    names = {name: c.Name for name, c in pairs}
+
+    def new(name):
+        return names.get(name, "" if foreign else name)
+    for _name, c in pairs:
+        for p in [p for p in c.PropertiesList if p.startswith("SW")]:
+            value = getattr(c, p)
+            if p == "SWMembers":
+                now = [new(n) for n in value]
+            elif not isinstance(value, str):
+                continue
+            elif p in NAMES or p.endswith(("Of", "View")):
+                now = new(value)
+            else:
+                now = re.sub(r'"view": "(\w+)"', lambda m: '"view": "%s"' % new(m.group(1)), value)
+            if now != value:
+                setattr(c, p, now)
 
 
 def follow(doc):
@@ -102,18 +141,57 @@ def follow(doc):
             continue
         try:
             _same_sheet(o, v)                     # the view went to another sheet: the annotation goes with it
-            at = o.SWAttachAt
-            dx, dy = float(v.X) - at.x, float(v.Y) - at.y
+            if "SWTagAt" in o.PropertiesList:
+                continue                          # a table's tag goes with its hole or bend (drawtabletags)
+            at, (x, y) = o.SWAttachAt, D.view_position(v)
+            dx, dy = x - at.x, y - at.y
+            if abs(float(v.X) - at.x) < 1e-6 and abs(float(v.Y) - at.y) < 1e-6 and (abs(dx) > 1e-6 or abs(dy) > 1e-6):
+                o.SWAttachAt = App.Vector(x, y, 0)      # noted before 0.5.5 as the place in its group: nothing moved
+                continue
+            twice = [q for q in v.InList if q.TypeId == "TechDraw::DrawProjGroup"][1:]
+            if twice and abs(dx + float(twice[0].X)) < 1e-6 and abs(dy + float(twice[0].Y)) < 1e-6:
+                o.SWAttachAt = App.Vector(x, y, 0)      # noted before 0.5.5, with the group's place twice: nothing moved
+                continue
             if abs(dx) > 1e-6 or abs(dy) > 1e-6:
                 o.X, o.Y = float(o.X) + dx, float(o.Y) + dy
-                o.SWAttachAt = App.Vector(float(v.X), float(v.Y), 0)
+                o.SWAttachAt = App.Vector(x, y, 0)
                 tip = getattr(o, "SWTip", None)
                 if tip is not None and tip.z >= 0:      # its leader point went with it (drawn in its symbol)
                     o.SWTip = App.Vector(tip.x + dx, tip.y + dy, 0)
+                drawleaderstay.carry(o, dx, dy)         # and the one its PropertyManager keeps
                 moved.append(o)
         except Exception as _fw_err:
             _fw_log("drawattach.py:106", _fw_err)
+    moved += follow_ties(doc)
     moved += follow_scale(doc)
+    return moved
+
+
+TIES = {"Ordinate": "SWOrdinateView", "ChamferDimension": "SWChamferView", "AngularRunning": "SWAngularView",
+        "ArcLength": "SWArcLengthView"}
+
+
+def follow_ties(doc):
+    """Ordinate, chamfer, angular running and arc length dimensions hang on their view by an expression (drawings.tie).
+    When the view goes into a crop or a projection group, or out of it, its X and Y count from another place, and a group
+    that is moved does not make them follow: they are tied again. Returns the ones moved."""
+    moved = []
+    for o in doc.Objects:
+        key = TIES.get(getattr(o, "SWAnnotation", "")) if o.TypeId == "TechDraw::DrawViewSymbol" else None
+        v = doc.getObject(getattr(o, key, "") or "-") if key else None
+        tied = dict(o.ExpressionEngine) if v is not None else {}
+        if "X" not in tied or "Y" not in tied:
+            continue
+        try:
+            by = [float(m.group(1).replace(" ", "")) if m else 0.0
+                  for m in (re.search(r"([+-]? ?[\d.]+(?:e[+-]?\d+)?) ?mm$", tied[p]) for p in ("X", "Y"))]
+            x, y = D.view_position(v)
+            if abs(float(o.X) - x - by[0]) > 1e-3 or abs(float(o.Y) - y - by[1]) > 1e-3:
+                D.tie(o, v, *by)
+                o.recompute()
+                moved.append(o)
+        except Exception as _fw_err:
+            _fw_log("drawattach.py:ties", _fw_err)
     return moved
 
 
@@ -148,10 +226,11 @@ def follow_scale(doc):
                 o.ScaleType = "Custom"
             o.Scale = float(o.Scale or 1.0) * k / k0
             o.SWHatchK = k
+            from .drawannot import on_sheet
             x0, y0 = D.view_position(v)
-            o.X, o.Y = x0 + c.x * k, y0 + c.y * k
+            o.X, o.Y = on_sheet(v, (c.x * k, c.y * k))
             if "SWAttachAt" in o.PropertiesList:
-                o.SWAttachAt = App.Vector(float(v.X), float(v.Y), 0)
+                o.SWAttachAt = App.Vector(x0, y0, 0)
             changed.append(o)
         except Exception as _fw_err:
             _fw_log("drawattach.py:follow_scale", _fw_err)
@@ -159,13 +238,8 @@ def follow_scale(doc):
 
 
 def _page(o):
-    try:
-        p = o.findParentPage()
-        if p is not None:
-            return p
-    except Exception as _fw_err:
-        _fw_log("drawattach.py:116", _fw_err)
-    return next((p for p in o.InList if p.TypeId == "TechDraw::DrawPage"), None)
+    from . import drawings as D
+    return D.page_of(o)
 
 
 def _same_sheet(o, v):
@@ -193,9 +267,12 @@ def move_to_sheet(views, page):
             if o not in deps and o.isDerivedFrom("TechDraw::DrawView") and _page(o) is old and \
                     (o.isDerivedFrom("TechDraw::DrawViewDimension") or o.isDerivedFrom("TechDraw::DrawViewBalloon")):
                 deps.append(o)
-        for o in [v] + deps:
+        for o in drawcrop.whole([v]) + deps:            # a cropped view with its crop
             old.removeView(o)
+            at = o.X, o.Y
             page.addView(o)
+            if (o.X, o.Y) != at:                        # FreeCAD puts a view in a crop on the middle of the sheet
+                o.X, o.Y = at
             moved.append(o)
         for o in doc.Objects:
             if getattr(o, "SWAttachedTo", "") == v.Name and _same_sheet(o, v):
@@ -210,7 +287,7 @@ def drag_done(page, p, copy):
         return []
     from . import drawviews as DV
     out = []
-    target = DV.view_at(page, p, margin=0.0)
+    target = DV.any_view_at(page, p, margin=0.0)
     for o in Gui.Selection.getSelection():
         if attachable(o) and attached_to(o) is not target:
             attach(o, target)
@@ -361,7 +438,16 @@ def _status(text):
 
 
 # --------------------------------------------------------------------------- install
+# An attached annotation's place and what the follow writes with it, after the user's step is closed
+TOGETHER = ("X", "Y", "Rotation", "Scale", "Symbol", "SWTip", "SWAttachAt", "SWAttachRot", "SWTagAt", "SWHatchK",
+            "SWEdgeLink") + drawleaderstay.SETTINGS
+
+
 class _Observer:
+    def __init__(self):
+        self.together = set()           # the annotations this step has all of
+        self.gone = userstep.Follow(_views_gone)
+
     def slotCreatedObject(self, obj):
         try:
             if obj.TypeId != "TechDraw::DrawViewSymbol":
@@ -369,7 +455,35 @@ class _Observer:
             dn, n = obj.Document.Name, obj.Name
         except Exception:
             return
+        self.together.add((dn, n))      # made in this step: Undo takes the whole of it
         QtCore.QTimer.singleShot(0, lambda: _new(dn, n, 0))
+
+    def slotDeletedObject(self, obj):
+        if obj.isDerivedFrom("TechDraw::DrawView"):
+            self.gone.add(obj.Document, obj.Name)
+
+    def slotChangedObject(self, obj, prop):
+        """An annotation dragged or edited, then its view moved: two quick Undos, before the sheet refreshes, gave back its
+        place from before the view moved and left what the follow compares it with. A step that changes one has all."""
+        if prop not in TOGETHER or obj.TypeId != "TechDraw::DrawViewSymbol":
+            return
+        doc, key = obj.Document, (obj.Document.Name, obj.Name)
+        if key in self.together or not doc.HasPendingTransaction or doc.Transacting or doc.Restoring:
+            return
+        if getattr(obj, "SWAttachedTo", "") or "SWTagAt" in obj.PropertiesList:
+            self.together.add(key)
+            userstep.keep_together(obj, TOGETHER)
+
+    def slotOpenTransaction(self, doc, _name):
+        self.together = {k for k in self.together if k[0] != doc.Name}
+
+
+def _views_gone(doc, names):
+    """Views deleted: what was attached to them goes to the sheet in the same step, so Undo attaches it again."""
+    for o in doc.Objects:
+        name = getattr(o, "SWAttachedTo", "")
+        if name in names and doc.getObject(name) is None:
+            attach(o, None)
 
 
 def _new(dn, n, tries):

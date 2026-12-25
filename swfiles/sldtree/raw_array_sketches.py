@@ -17,6 +17,7 @@ from typing import Any
 from .legacy_markers import _arc, _line
 from .model import NameRecord, ScalarRecord, SketchRecord
 from .slots import assemble_slots
+from .unused_segments import mark_unused
 
 __all__ = ["read_raw_array_sketches"]
 
@@ -179,6 +180,8 @@ def read_raw_array_sketches(
                 segment = _segment(payload, offset, roster)
                 if segment is not None:
                     segment["index"] = len(sketch.segments)
+                    segment["native_id"] = int.from_bytes(payload[offset - 8:offset - 4], "little")
+                    mark_unused(segment, payload, offset)
                     sketch.segments.append(segment)
                 slots.append(segment)
             if slots:

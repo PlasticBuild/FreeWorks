@@ -100,7 +100,7 @@ class SMCutListFolder:
 class SMCutListItem:
     def __init__(self, obj):
         add = obj.addProperty
-        add("App::PropertyLink", "Body", GROUP, "The sheet metal body")
+        add("App::PropertyLinkGlobal", "Body", GROUP, "The sheet metal body")
         for p in PROPS:
             kind = "App::PropertyString" if p in ("Surface Treatment", "Bend Allowance", "Material") else (
                 "App::PropertyInteger" if p in ("Bends", "Cut Outs") else "App::PropertyFloat")
@@ -166,13 +166,18 @@ class ViewProviderSMCutList:
 
 
 # ---------------------------------------------------------------- the values
+def _plain(fp):
+    """The flat pattern without the punches of its forming tools."""
+    return getattr(fp.Proxy, "plain", None)
+
+
 def _flat(body):
     """The Flat-Pattern of body, computed (the part stays as it is shown)."""
     from . import smflatten
     fp = smflatten.flat_pattern(body)
     if fp is None:
         return None
-    if not fp.SWFlattened or fp.Shape.isNull():
+    if not fp.SWFlattened or fp.Shape.isNull() or (_plain(fp) is None and smflatten.has_forms(fp)):
         was = fp.SWFlattened
         fp.SWFlattened = True
         try:
@@ -215,7 +220,7 @@ def values(body):
     fp = _flat(body)
     if root is None or fp is None:
         return None
-    flat = fp.Shape
+    flat = _plain(fp) or fp.Shape
     box = fp.BoundingBox.Shape if fp.BoundingBox is not None else None
     lengths = sorted((e.Length for e in box.Edges), reverse=True) if box is not None and not box.isNull() else [0, 0]
     t = float(getattr(root, "Thickness", 0) or 0)

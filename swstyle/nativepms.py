@@ -30,6 +30,7 @@ def _fw_log(site, err):
         return
 
 import math
+import re
 
 import FreeCAD as App
 import FreeCADGui as Gui
@@ -192,7 +193,8 @@ class _ToolOptionsPage(sketchtoolpm.ToolPage):
         self.idle = 0
         self.watch = QtCore.QTimer(self)
         self.watch.setInterval(150)
-        self.watch.timeout.connect(self._poll)
+        from . import safetimer
+        self.watch.timeout.connect(safetimer.calm(self._poll))
         self.watch.start()
         # each new entity gets the page's settings as soon as the tool adds it
         self.observer = _GeometryObserver(self)
@@ -918,7 +920,6 @@ class TrimPage(_ToolOptionsPage):
             local = self._local(picked)
         except Exception:
             return
-        deleted = None
         try:
             if mode == "Corner":
                 if not self.picks or self.picks[0][0] == geo:
@@ -936,8 +937,9 @@ class TrimPage(_ToolOptionsPage):
                 if geo in self.picks:
                     return
                 trim = trimmodes.trim_inside if mode == "Trim away inside" else trimmodes.trim_outside
-                deleted = trim(sketch, geo, self.picks, local, self.keep.isChecked())
-                self.picks = [g for g in trimmodes.shift(self.picks, deleted or []) if g is not None]
+                lasting = [sketch.getGeometryId(g) for g in self.picks]       # the trim renumbers the sketch
+                trim(sketch, geo, self.picks, local, self.keep.isChecked())
+                self.picks = [g for g in (trimmodes._at(sketch, i) for i in lasting) if g is not None]
             else:
                 trimmodes.trim(sketch, geo, local, construction=self.keep.isChecked(),
                                skip_construction=self.ignore.isChecked())
@@ -1008,6 +1010,7 @@ class MirrorPage(sketchtoolpm.ToolPage):
     ICON = "SKETCH_MIRROR_ENTITIES"
     PIXMAP = "Sketcher_Symmetry"
     TRANSACTION = "Mirror Entities"
+    LOOK_PICKED = LOOK_NEW = True
 
     def build(self):
         self.setProperty("swstyle_pm_title", self.TITLE)
@@ -1142,8 +1145,13 @@ class MirrorPage(sketchtoolpm.ToolPage):
             return
         if not edges:
             return
-        for i in edges:
-            self.picked("Edge%d" % (i + 1), clear=False)
+        self._together = True       # one preview of the whole loop, not one after each line
+        try:
+            for i in edges:
+                self.picked("Edge%d" % (i + 1), clear=False)
+        finally:
+            self._together = False
+        self.changed()
         try:
             Gui.Selection.clearSelection()
         except Exception as _fw_err:
@@ -1169,57 +1177,81 @@ class MirrorPage(sketchtoolpm.ToolPage):
             if not (mirror_own_kept() and self.target == "entities" and item.geo >= 0
                     and dimtools._kind(self.sketch.Geometry[item.geo]) == "point"):
                 return          # from here on only item.geo is used
-        names = relationspm._entity_names(self.sketch.Geometry)
         axis = item.geo in (dimtools.H_AXIS, dimtools.V_AXIS)
         line = axis or (item.geo >= 0 and dimtools._kind(self.sketch.Geometry[item.geo]) == "line")
+        geo, names = self._before_preview(item.geo)
+        if geo is None:
+            return          # a line of the preview itself
         # fix272: SolidWorks keeps Entities to mirror active: a centerline clicked there is mirrored
         # too (Triple Clamp video 2:01); the mirror line goes in once Mirror about is the active box
-        if self.target == "about" or (axis and item.geo not in self.entities):
+        if self.target == "about" or (axis and geo not in self.entities):
             if not line:
                 self.show_note("Mirror about a line or centerline.", True)
                 return
-            self.axis = item.geo
+            self.axis = geo
             self.about.clear()
-            self.about.addItem({dimtools.H_AXIS: "X axis", dimtools.V_AXIS: "Y axis"}.get(item.geo)
-                               or names[item.geo])
+            self.about.addItem({dimtools.H_AXIS: "X axis", dimtools.V_AXIS: "Y axis"}.get(geo)
+                               or names[geo])
             self.target = "entities"
             self._show_target()
-        elif item.geo >= 0 and item.geo not in self.entities:
-            self.entities.append(item.geo)
-            self.list.addItem(names[item.geo])
+        elif geo >= 0:
+            from . import dimcommands
+            # a spline's point or an ellipse's axis: the spline, the ellipse
+            geo, names = self._before_preview(dimcommands.whole_curves(self.sketch, [item.geo])[0])
+            if geo not in self.entities:
+                self.entities.append(geo)
+                self.list.addItem(names[geo])
         self.changed()
+
+    def _before_preview(self, geo):
+        """(number of geometry geo in the sketch as it is without the preview, None when the preview made it; the
+        entities' names there). With Copy off the preview has taken the picked ones out, and all after them moved up."""
+        if geo < 0 or not self._open or not getattr(self, "_look_ids", None):
+            return geo, relationspm._entity_names(self.sketch.Geometry)
+        number = self.sketch.getGeometryId(geo)
+        return (self._look_ids.index(number) if number in self._look_ids else None), self._names
 
     def selection_changed(self):
         pass
 
     def changed(self, *args):
-        self.undo_work()
+        if getattr(self, "_together", False):
+            return
         geos = [g for g in self.entities if g != self.axis]
+        self.undo_work(refresh=not geos or self.axis is None)       # else the new preview draws it
         if not geos or self.axis is None:
             return
+        self._names = relationspm._entity_names(self.sketch.Geometry)
         self.begin()
+        note = ""
         try:
             from . import dimcommands
             own = on_mirror_line(self.sketch, geos, self.axis) if mirror_own_kept() else []
             if own:
                 # SolidWorks: a point or line lying on the mirror line is its own mirror image; it is not
-                # doubled (nor removed with Copy cleared): it stays one, held on the line
+                # doubled (nor removed with Copy cleared): it stays one, and gets no relation to the line
                 geos = [g for g in geos if g not in own]
-                hold_on_line(self.sketch, own, self.axis)
             if not geos:
                 sketchtoolpm._refresh(self.sketch)
                 self.show_note("")
                 return
-            keep = [] if self.copy.isChecked() else _own_relations(self.sketch, geos, self.axis)
-            copies = dimcommands.mirror_entities(self.sketch, geos, self.axis)
             if not self.copy.isChecked():
-                self.sketch.delGeometries(sorted(geos))
-                _carry_relations(self.sketch, keep, geos, copies)
+                from .fwsketch import helpers
+                geos = helpers.with_corners(self.sketch, geos)      # rounded corners keep their sizes
+            pairs = {}
+            dimcommands.mirror_entities(self.sketch, geos, self.axis, pairs, move=not self.copy.isChecked())
+            if not self.copy.isChecked():
+                keep = _own_relations(self.sketch, pairs, self.axis)
+                _delete_originals(self.sketch, geos, pairs)
+                left = _carry_relations(self.sketch, keep, pairs)
+                if left:
+                    note = "The equation of %s is left out, the size keeps its value: it uses one that has no mirror image." % ", ".join(left)
         except Exception as error:
+            sketchtoolpm._refresh(self.sketch)
             self.show_note("Could not mirror: %s" % error, True)
             return
-        sketchtoolpm._refresh(self.sketch)
-        self.show_note("")
+        sketchtoolpm.settle(self.sketch)
+        self.show_note(note)
 
     def source_of(self, sub):
         return None
@@ -1249,6 +1281,12 @@ class MirrorPage(sketchtoolpm.ToolPage):
         self.target = "entities"
         self._show_target()
         self.changed()
+
+    def accept(self):
+        if self.entities and self.axis is None:
+            self.show_note("Select a line or centerline to mirror about.", True)
+            return False
+        return super().accept()
 
     def finish(self):
         _params().SetBool("MirrorCopy", self.copy.isChecked())
@@ -1288,82 +1326,146 @@ def on_mirror_line(sketch, geos, axis):
     return [g for g in geos if g >= 0 and dimcommands._on_axis(sketch, g, a, b)]
 
 
-def hold_on_line(sketch, geos, axis):
-    """SolidWorks' Symmetric of an entity with itself: its points stay on the mirror line (only where that
-    takes away freedom; a point already held there is left alone)."""
-    C = dimtools._constraint
-    for g in geos:
-        positions = (1,) if dimtools._kind(sketch.Geometry[g]) == "point" else (1, 2)
-        for pos in positions:
-            dimtools.attempt(sketch, C("PointOnObject", g, pos, axis))
-
-
 # fix261: Copy cleared moves the entities across (the originals go). FreeCAD's mirror copies only
 # the Coincident relations among them, so the moved lines lost their Horizontal, Vertical, Equal,
 # Parallel ... and their dimensions to each other (Video walk F15c). SolidWorks keeps them.
-_CARRY = ("Horizontal", "Vertical", "Parallel", "Perpendicular", "Equal", "Tangent", "Distance",
-          "Radius", "Diameter")
+_CARRY = ("Horizontal", "Vertical", "Parallel", "Perpendicular", "Equal", "Tangent", "Distance", "DistanceX", "DistanceY",
+          "Angle", "Radius", "Diameter", "Weight")
 
 
-def _own_relations(sketch, geos, axis):
-    """The relations and dimensions among the given entities only (not to other geometry).
-    Horizontal and Vertical stay what they are only across a horizontal or vertical line."""
+def _own_relations(sketch, pairs, axis):
+    """The relations and dimensions among the given entities only (not to other geometry), with the ends as they are on
+    the copies (pairs = {original: copy}): a mirrored arc starts where its original ends.
+    Horizontal and Vertical, and sizes along them, stay what they are only across a horizontal or vertical line. Across a
+    slanting one a size along them is kept as the plain distance where it is that too."""
     from . import dimcommands
+    a = b = None
     try:
         a, b = dimcommands._axis_ends(sketch, axis)
         dx, dy = abs(b.x - a.x), abs(b.y - a.y)
         square = dx <= 1e-9 * max(1.0, dy) or dy <= 1e-9 * max(1.0, dx)
     except Exception:
         square = False
-    inside = set(geos)
+    geometry = sketch.Geometry
+    equations = {path.lstrip("."): text for path, text in sketch.ExpressionEngine}
+
+    def end(g, pos):
+        if pos not in (1, 2) or not type(geometry[g]).__name__.startswith("ArcOf") or a is None:
+            return pos
+        image = dimcommands._mirror(sketch.getPoint(g, pos), a, b)
+        return min((1, 2), key=lambda k: (sketch.getPoint(pairs[g], k) - image).Length)
     out = []
-    for c in sketch.Constraints:
+    for i, c in enumerate(sketch.Constraints):
         if c.Type not in _CARRY or (c.Type in ("Horizontal", "Vertical") and not square):
             continue
         refs = [g for g in (c.First, c.Second, c.Third) if g is not None and g != -2000]
-        if refs and all(g in inside for g in refs):
-            out.append((c.Type, c.First, c.FirstPos, c.Second, c.SecondPos, c.Value))
+        if refs and all(g in pairs for g in refs):
+            named = (c.Name, equations.get("Constraints.%s" % c.Name if c.Name else "Constraints[%d]" % i))
+            if c.Type == "Angle":
+                # it counts from the first to the second, and the mirror turns that round
+                if c.Second in (None, -2000) and type(geometry[c.First]).__name__ == "LineSegment":
+                    if square:                  # to the horizontal, whose image is level only here
+                        out.append(("Angle", c.First, 1, dimtools.H_AXIS, 1 if dx > dy else 2, c.Value, c.Driving, c.InVirtualSpace, named))
+                    continue
+                if c.Second not in (None, -2000) and c.Third in (None, -2000):
+                    out.append(("Angle", c.Second, end(c.Second, c.SecondPos), c.First, end(c.First, c.FirstPos), c.Value, c.Driving,
+                                c.InVirtualSpace, named))
+                    continue
+            if c.Type in ("DistanceX", "DistanceY"):
+                if c.Second in (None, -2000) and c.FirstPos:
+                    continue                    # from the origin
+                p, q = (c.First, c.FirstPos or 1), (c.First, 2) if c.Second in (None, -2000) else (c.Second, c.SecondPos)
+                kind = c.Type
+                if not square:
+                    if abs((sketch.getPoint(*q) - sketch.getPoint(*p)).Length - abs(c.Value)) > 1e-6:
+                        continue
+                    kind = "Distance"
+                elif (kind == "DistanceX") == (dx < dy):
+                    p, q = q, p                 # it counts from left to right (or up), and the mirror turned that round
+                out.append((kind, p[0], end(*p), q[0], end(*q), abs(c.Value) if kind == "Distance" else c.Value,
+                            c.Driving, c.InVirtualSpace, named))
+                continue
+            out.append((c.Type, c.First, end(c.First, c.FirstPos), c.Second,
+                        c.SecondPos if c.Second in (None, -2000) else end(c.Second, c.SecondPos),
+                        c.Value, c.Driving, c.InVirtualSpace, named))
     return out
 
 
-def _carry_relations(sketch, keep, geos, copies):
-    """keep (relations of the deleted originals) put back on their mirrored entities."""
+def _delete_originals(sketch, geos, pairs):
+    """Deletes geos and puts in pairs (original: copy) where the copies are now. A curve takes its points, axes
+    and hidden helpers along, so the copies move up by more than the number of geos."""
+    ids = {g: sketch.getGeometryId(c) for g, c in pairs.items()}
+    sketch.delGeometries(sorted(geos))
+    now = {sketch.getGeometryId(i): i for i in range(sketch.GeometryCount)}
+    for g, number in ids.items():
+        pairs[g] = now.get(number)
+
+
+def _carry_relations(sketch, keep, to):
+    """keep (relations of the deleted originals) put back on their mirrored entities, to = {original: copy}, with their
+    names and equations: features and other sizes go by the name. The sizes whose equation could not come along."""
     import Sketcher
     if not keep:
-        return
-    geos = list(geos)
-    expanded = list(geos)
-    try:
-        from .fwsketch import helpers as _helpers
-        expanded = list(_helpers.with_helpers(sketch, geos))
-    except Exception as _fw_err:
-        _fw_log("nativepms.py:carry helpers", _fw_err)
-    gone = sorted(geos)
-    to = {}
-    for g, c in zip(expanded, copies):
-        if g in geos:
-            to[g] = c - sum(1 for d in gone if d < c)
-    for kind, first, fpos, second, spos, value in keep:
+        return []
+    there = {(c.Type, c.First, c.FirstPos, c.Second, c.SecondPos): i for i, c in enumerate(sketch.Constraints)}
+    names, new = [], []
+    for kind, first, fpos, second, spos, value, driving, hidden, named in keep:
         try:
             one = second in (None, -2000)
-            f = to[first]
+            f, t = to[first], second if one or second == dimtools.H_AXIS else to[second]
+            index = there.get((kind, f, fpos, t, spos))
+            if index is not None:
+                names.append((index, named))
+                continue        # FreeCAD's mirror brought it along
             if kind in ("Horizontal", "Vertical") and one:
                 made = Sketcher.Constraint(kind, f)
-            elif kind in ("Radius", "Diameter", "Distance") and one and fpos == 0:
+            elif kind in ("Radius", "Diameter", "Distance", "Weight") and one and fpos == 0:
                 made = Sketcher.Constraint(kind, f, value)
             elif one:
                 made = None
-            elif kind == "Distance":
-                made = (Sketcher.Constraint(kind, f, to[second], value) if fpos == 0 and spos == 0
-                        else Sketcher.Constraint(kind, f, fpos, to[second], spos, value))
+            elif kind in ("Distance", "DistanceX", "DistanceY", "Angle"):
+                made = (Sketcher.Constraint(kind, f, t, value) if fpos == 0 and spos == 0
+                        else Sketcher.Constraint(kind, f, fpos, t, spos, value))
             elif fpos == 0 and spos == 0:
-                made = Sketcher.Constraint(kind, f, to[second])
+                made = Sketcher.Constraint(kind, f, t)
             else:
-                made = Sketcher.Constraint(kind, f, fpos, to[second], spos)
+                made = Sketcher.Constraint(kind, f, fpos, t, spos)
         except Exception:
             made = None
         if made is not None:
-            dimtools.attempt(sketch, made)
+            new.append((made, driving, hidden, named))
+    # all at once, as they held on the originals: one after the other took two solves each (30 rectangles: 5 s a click)
+    firm, first, together = [n[0] for n in new if n[1]], sketch.ConstraintCount, False
+    if firm:
+        sketch.addConstraint(firm)
+        together = not dimtools.state(sketch)[1]
+        if not together:
+            dimtools._drop(sketch, range(first, first + len(firm)))
+            sketch.solve()
+    at = iter(range(first, first + len(firm)))
+    for made, driving, hidden, named in new:
+        index = sketch.addConstraint(made) if not driving else next(at) if together else dimtools.attempt(sketch, made)
+        if index is not None:
+            if not driving:
+                sketch.setDriving(index, False)
+            if hidden:
+                sketch.setVirtualSpace(index, True)
+            names.append((index, named))
+    for index, (name, _) in names:
+        if name:
+            sketch.renameConstraint(index, name)
+    left = []
+    for index, (name, equation) in names:
+        if not equation:
+            continue
+        try:
+            if re.search(r"(?<![\w\]>]\.)Constraints\s*\[", equation):
+                raise ValueError("by number")       # which size that is has changed
+            sketch.setExpression("Constraints.%s" % name if name else "Constraints[%d]" % index, equation)
+        except Exception as _fw_err:                # it uses a size that is left out
+            _fw_log("nativepms.py:_carry_relations", _fw_err)
+            left.append(name or sketch.Constraints[index].Type)
+    return left
 
 
 class MirrorCommand:
@@ -1788,7 +1890,7 @@ POLYGON_TOOLS = ("Sketcher_CreateRegularPolygon", "Sketcher_CreateTriangle", "Sk
                  "Sketcher_CreatePentagon", "Sketcher_CreateHexagon", "Sketcher_CreateHeptagon",
                  "Sketcher_CreateOctagon")
 POLYGON_PARAM = "PolygonInscribedCircle"      # relations package 31; true = Inscribed circle
-POLYGON_EDIT_PLACED = "FwPolygonEditPlaced"   # Sketcher/General, off by default
+POLYGON_EDIT_PLACED = "FwPolygonEditPlaced"   # Sketcher/General, on by default
 
 
 class PolygonPage(_ToolOptionsPage):
@@ -2049,7 +2151,7 @@ class FwPolygonPage(_FwToolPage, PolygonPage):
             return None
 
     def _edit_placed(self, *args):
-        """Option FwPolygonEditPlaced (off by default): as in SolidWorks, until New Polygon (or the
+        """Option FwPolygonEditPlaced (on by default): as in SolidWorks, until New Polygon (or the
         next polygon's first click) Sides and Inscribed/Circumscribed redraw the polygon just placed."""
         if not App.ParamGet(NUMERIC).GetBool(POLYGON_EDIT_PLACED, False):
             return
@@ -2979,8 +3081,8 @@ def _run_feature_command(original, name, args, kw):
     _active_body_from_picks()
     _breadcrumb("start %s %s" % (name, _state()))
     try:
-        from . import quickrebuild      # speed-053u: no event loop inside the new feature's own rebuilds
-        with quickrebuild.quiet(name):
+        from . import quickfirst, quickrebuild      # speed-053u: no event loop inside the new feature's own rebuilds
+        with quickrebuild.quiet(name), quickfirst.once(name):
             result = original(name, *args, **kw)
     except Exception as e:
         _breadcrumb("failed %s: %s" % (name, e))

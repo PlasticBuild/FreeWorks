@@ -31,7 +31,7 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
-from . import refplane
+from . import datumkeep, refplane
 
 TITLE = "Axis"
 
@@ -77,23 +77,75 @@ def guess(kinds):
     return None
 
 
+def _own_axis(obj, sub):
+    """The axis of a round face as a placement: on it beside the middle of the face, its Z along it. None for a
+    face that has none."""
+    face = refplane.shape_of(obj, sub).Faces[0]
+    surface = face.Surface
+    if type(surface).__name__ not in ("Cylinder", "Cone", "Toroid"):
+        return None
+    way, centre = App.Vector(surface.Axis), App.Vector(surface.Center)
+    return App.Placement(centre + way * (face.CenterOfMass - centre).dot(way), App.Rotation(refplane.Z, way))
+
+
 def _round_edge(obj, sub):
-    """A circular (or elliptic) edge of a cylinder or cone face, for FreeCAD's axis of curvature."""
-    # one shape for the face and the edge list: an assembly component (App::Link) makes a new shape on
-    # each .Shape read, and isSame never matches across two of them (asmax-fix01)
-    whole = obj.Shape
-    face = whole.getElement(sub) if sub else None
-    edges = [e for e in face.Edges if type(e.Curve).__name__ in ("Circle", "Ellipse")] if face is not None else []
-    if not edges or not sub:
-        raise AxisError("The face has no round edge to take its axis from.")
+    """An edge of a round face for FreeCAD's axis of curvature: a circle about the face's own axis, else AxisError
+    (a cylinder cut off at a slant ends in ellipses, which stand askew)."""
+    own = _own_axis(obj, sub)
+    whole, name, before = refplane.counted_in(obj, sub)
+    face = whole.getElement(name) if name else None
+    if face is not None and type(getattr(face, "Surface", None)).__name__ == "Sphere":
+        raise AxisError("Select one cylindrical or conical face.")
+    edges = [e for e in face.Edges if not e.Degenerated and type(e.Curve).__name__ == "Circle" and
+             (own is None or _about(e.Curve, own))] if face is not None else []
     for i, e in enumerate(whole.Edges):
         if any(e.isSame(x) for x in edges):
-            return "Edge%d" % (i + 1)
+            return "%sEdge%d" % (before, i + 1)
     raise AxisError("The face has no round edge to take its axis from.")
 
 
+def _about(circle, own):
+    way = own.Rotation.multVec(refplane.Z)
+    return way.cross(circle.Axis).Length < 1e-7 and way.cross(circle.Center - own.Base).Length < 1e-6
+
+
+def _round_face(obj, sub):
+    """The round face an axis of an older version was made on, from the edge it is attached to."""
+    whole, name, before = refplane.counted_in(obj, sub)
+    edge = whole.getElement(name)
+    for i, face in enumerate(whole.Faces, 1):
+        if type(face.Surface).__name__ in ("Cylinder", "Cone", "Toroid") and any(e.isSame(edge) for e in face.Edges):
+            return obj, "%sFace%d" % (before, i)
+    return obj, sub
+
+
+def edit_picks(line):
+    """The axis's picks for its own page."""
+    kept = datumkeep.picks(line)
+    if kept:
+        return [pick for pick in kept if pick is not None]
+    picks = [(obj, sub) for obj, subs in line.AttachmentSupport or [] for sub in subs or ("",)]
+    if line.MapMode == "AxisOfCurvature" and picks:
+        return [_round_face(*picks[0])]
+    return picks[:2]
+
+
+def settle(line):
+    """An axis that has no round edge to be attached to follows its face; True when it moved."""
+    if line.MapMode != "Deactivated" or datumkeep.data(line).get("way") != "Cylinder":
+        return False
+    own = _own_axis(*datumkeep.picks(line)[0])
+    if own is None:
+        raise AxisError("The face it was made on has no axis any more. Edit it and select a round face.")
+    if own.isSame(line.Placement, 1e-7):
+        return False
+    line.Placement = own
+    return True
+
+
 def recipe(picks, way=None):
-    """(support, FreeCAD mode) for the picks [(obj, sub, kind)], else AxisError with what is missing."""
+    """(support, FreeCAD mode, placement for a mode of Deactivated) for the picks [(obj, sub, kind)], else
+    AxisError with what is missing."""
     if not picks:
         raise AxisError("Select references to define the axis.")
     kinds = [p[2] for p in picks]
@@ -109,34 +161,42 @@ def recipe(picks, way=None):
         if sorted(kinds) != need:
             raise AxisError(message)
         if way == "Line":
-            return [picks[0][:2]], "TwoPointLine"
+            return [picks[0][:2]], "TwoPointLine", None
         if way == "Planes":
             a, b = (refplane._plane_of(*p[:2]) for p in picks)
             if abs(abs(a[1].dot(b[1])) - 1.0) < 1e-9:
                 raise AxisError("The two planes are parallel and do not meet.")
-            return [p[:2] for p in picks], "IntersectionLine"
+            return [p[:2] for p in picks], "IntersectionLine", None
         if way == "Points":
             a, b = (refplane._point_of(*p[:2]) for p in picks)
             if (a - b).Length < 1e-7:
                 raise AxisError("The two points are the same point.")
-            return [p[:2] for p in picks], "TwoPointLine"
+            return [p[:2] for p in picks], "TwoPointLine", None
         obj, sub = picks[0][:2]
-        return [(obj, _round_edge(obj, sub))], "AxisOfCurvature"
+        try:
+            return [(obj, _round_edge(obj, sub))], "AxisOfCurvature", None
+        except AxisError:
+            own = _own_axis(obj, sub)
+            if own is None:
+                raise
+            return [], "Deactivated", own
     if way == "PointFace":
         if sorted(kinds) not in (["plane", "point"], ["cylinder", "point"]):
             raise AxisError("Select one point and one face or plane.")
         point = next(p for p in picks if p[2] == "point")
         face = next(p for p in picks if p[2] != "point")
-        return [face[:2], point[:2]], "FaceNormal"
+        return [face[:2], point[:2]], "FaceNormal", None
     raise AxisError("These selections do not define an axis. Select an edge, two planes, two points, "
                     "a cylindrical face, or a point and a face.")
 
 
-def place(line, support, mode):
+def place(line, support, mode, at=None):
     try:
         line.MapMode = "Deactivated"        # a new support may not suit the last mode
-        line.AttachmentSupport = support
+        line.AttachmentSupport = support or None
         line.MapMode = mode
+        if at is not None:
+            line.Placement = at
     except Exception as error:
         raise AxisError(str(error))
     line.Document.recompute()
@@ -174,10 +234,11 @@ def current():
 class AxisPanel:
     """The task dialog, dressed as SolidWorks' Axis PropertyManager."""
 
-    def __init__(self, doc, body, picks=()):
+    def __init__(self, doc, body, picks=(), editing=None):
         global _current
         _current = self
         self.doc, self.body = doc, body
+        self.editing = editing  # the axis this page edits, None for a new one
         self.picks = []         # [(obj, sub, kind)]
         self.way = None         # a button pressed by hand, else the guess
         self.line = None
@@ -222,11 +283,13 @@ class AxisPanel:
         self.message.setWordWrap(True)
         lay.addWidget(self.message)
         self.form = box
-        for obj, sub in picks:
+        for obj, sub in picks if editing is None else edit_picks(editing):
             self._add(obj, sub)
+        if editing is not None:
+            self.way = datumkeep.data(editing).get("way")
         self.update()
         Gui.Selection.clearSelection()
-        Gui.Selection.addObserver(self)
+        refplane.listen(self)
         self._views = []
         self._esc = _Escape(self)
         try:
@@ -239,12 +302,14 @@ class AxisPanel:
 
     # --- picks
     def addSelection(self, doc, name, sub, pnt):
-        if doc != self.doc.Name:
+        from . import asmincontext
+        found = asmincontext.own_pick(self.doc, doc, name, sub)
+        if found is None:
             return
-        obj = self.doc.getObject(name)
+        obj, sub = found
         if obj is None:
             return
-        obj, sub = refplane.resolve(obj, sub)
+        obj, sub = refplane.resolve(obj, sub, self.body)
         if obj is self.line:
             return
         QtCore.QTimer.singleShot(0, lambda: self._picked(obj, sub))
@@ -258,8 +323,10 @@ class AxisPanel:
         self.update()
 
     def _add(self, obj, sub):
-        obj, sub = refplane.resolve(obj, sub or "")
-        obj, sub = refplane.datum_ref(obj, sub, self.body)
+        obj, sub = refplane.resolve(obj, sub or "", self.body)
+        obj, sub = refplane.datum_ref(obj, sub, self.body, self)
+        if obj is None:
+            return
         kind = refplane.kind_of(obj, sub)
         if kind not in ("line", "plane", "point", "cylinder"):
             return
@@ -289,11 +356,29 @@ class AxisPanel:
         self.update()
 
     # --- the axis
+    def begin(self):
+        """The page's undo step, opened with the first thing the page makes."""
+        if not self.opened:
+            self.doc.openTransaction(TITLE)
+            self.opened = True
+
+    def state(self):
+        """What the user can change on the page."""
+        return [(obj.Name, sub) for obj, sub, _kind in self.picks], self.kind()
+
+    def kind(self):
+        return self.way or guess([p[2] for p in self.picks])
+
+    def result(self):
+        return self.line
+
+    def adopt(self, line):
+        """The page's result is this axis (the edited one)."""
+        self.line = line
+
     def _line(self, on):
         if on and self.line is None:
-            if not self.opened:
-                self.doc.openTransaction(TITLE)
-                self.opened = True
+            self.begin()
             from . import refgeom2
             self.line = refgeom2.new_datum(self.doc, self.body, "PartDesign::Line", "Axis")
         elif not on and self.line is not None:
@@ -302,11 +387,11 @@ class AxisPanel:
             self.line = None
 
     def update(self):
-        way = self.way or guess([p[2] for p in self.picks])
+        way = self.kind()
         try:
-            support, mode = recipe(self.picks, way)
+            support, mode, at = recipe(self.picks, way)
             self._line(True)
-            place(self.line, support, mode)
+            place(self.line, support, mode, at)
             self.message.setText("")
             self.message.setStyleSheet("")
             self.message.setVisible(False)
@@ -326,7 +411,7 @@ class AxisPanel:
             texts = refplanelook.sw_labels([(obj, sub) for obj, sub, kind in self.picks])
         except Exception as _fw_err:
             _fw_log("refaxis.py:sw_labels", _fw_err)
-            texts = ["%s@%s" % (sub, obj.Label) if sub else obj.Label for obj, sub, kind in self.picks]
+            texts = [refplane.name_of(obj, sub) for obj, sub, kind in self.picks]
         for text in texts:
             self.list.addItem(text)
         refplane._mark(self.list, True, need=not self.picks)   # SolidWorks: the box takes the picks
@@ -355,13 +440,17 @@ class AxisPanel:
     def accept(self):
         if not self.ok:
             return False
+        datumkeep.remember(self.line, [p[:2] for p in self.picks], way=self.kind())
+        refplane.tidy(self.doc, self.body)
+        self.doc.recompute()
         self.doc.commitTransaction()
         self._close()
         return True
 
     def reject(self):
         if self.opened:
-            self.doc.abortTransaction()
+            from . import asmincontext
+            asmincontext.cancel(self.doc)
         self.doc.recompute()
         self._close()
         return True
@@ -376,10 +465,11 @@ class AxisCommand:
         return App.ActiveDocument is not None and not Gui.Control.activeDialog()
 
     def Activated(self):
-        doc = App.ActiveDocument
+        from . import asmincontext
+        doc = asmincontext.begin(App.ActiveDocument)
         body = refplane.body_of(doc)
         # no body: the axis goes in the document (Part::DatumLine), as SolidWorks adds one to any part
-        picks = refplane._picks_before(doc)[:2]
+        picks = refplane._picks_before(doc, body)[:2]
         QtCore.QTimer.singleShot(0, lambda: Gui.Control.showDialog(AxisPanel(doc, body, picks)))
 
 

@@ -2950,6 +2950,8 @@ def sew_Shape(obj):
     if hasattr(obj, "Shape"):
         sh = obj.Shape.copy()
         sh.sewShape()
+        if not sh.Shells:                       # Part.Solid ends FreeCAD then, past every except
+            raise ValueError("The faces do not join up")
         sl = Part.Solid(sh)
         return sl
     return None
@@ -3001,6 +3003,8 @@ def getUnfold(k_factor_lookup, solid, facename, kFactorStandard):
                     #     Part.show(newFace)
                 else:
                     try:
+                        if not newShell.Shells:         # Part.Solid ends FreeCAD then, past every except
+                            raise ValueError("The faces do not join up")
                         TheSolid = Part.Solid(newShell)
                         solidTime = time.process_time()
                         debug_print("Time to make the solid: " + str(solidTime - unfoldTime))
@@ -3204,7 +3208,7 @@ def generateSketch(edges, name, color, existingSketches=None):
         existingSketch.deleteAllGeometry()
 
     try:
-        sk = Draft.makeSketch(p.Edges, autoconstraints=True, addTo=existingSketch, delete=False,
+        sk = Draft.make_sketch(p.Edges, autoconstraints=True, addTo=existingSketch, delete=False,
                               name=name)
         if existingSketch is None:
             sk.Label = name

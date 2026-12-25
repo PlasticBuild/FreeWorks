@@ -675,10 +675,60 @@ def _front_doc(doc):
         designlib._front(doc)
 
 
+class NotSaved(RuntimeError):
+    """The Toolbox could not write a part's file. The text says which one and why, for the user."""
+
+
+def _why_not(path, error):
+    import errno
+    folder, number = os.path.dirname(path), getattr(error, "errno", None)
+    if number is None and os.path.isdir(folder) and not os.path.exists(path):   # FreeCAD's own error has no number, the system's has
+        try:
+            open(path, "xb").close()
+            os.remove(path)
+        except OSError as err:
+            number = err.errno
+    if number == errno.ENAMETOOLONG or os.name == "nt" and len(path) > 222:     # 259, and FreeCAD first saves under a name 37 longer
+        return "The path of its file is too long (%d characters):\n%s" % (len(path), path)
+    if number == errno.ENOSPC:
+        return "The drive of the Toolbox folder is full:\n%s" % folder
+    if not os.path.isdir(folder):
+        return "Its folder can't be made:\n%s" % folder
+    if number in (errno.EACCES, errno.EPERM, errno.EROFS) or not os.access(folder, os.W_OK):
+        return "FreeCAD may not write in its folder:\n%s" % folder
+    return "Its file can't be written:\n%s\n(%s)" % (path, error)
+
+
+def save_part(doc, path, name):
+    """Saves doc as the library file of the part called name. NotSaved when that isn't possible: a warning in the Report view
+    was all that told why no fastener came."""
+    new, error = not os.path.exists(path), None
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        doc.saveAs(path)
+    except Exception as err:
+        error = err
+    if os.path.isfile(path) and (error is None or "Save complete" in str(error)):   # (only the backup of an older file failed)
+        return
+    if new and os.path.isfile(path):
+        try:
+            os.remove(path)             # half a file would be taken for the part the next time
+        except OSError as err:
+            _fw_log("toolbox.py:save_part", err)
+    raise NotSaved("The Toolbox could not save %s.\n\n%s\n\nYou can choose another folder in Tools > Options > System Options > "
+                   "Hole Wizard/Toolbox." % (name, _why_not(path, error)))
+
+
+def not_placed(error, holes=0):
+    """Tells that parts were not put in, and why."""
+    from . import designlib
+    what = "%d holes got no fastener." % holes if holes > 1 else "One hole got no fastener." if holes else "The part was not put in."
+    designlib._tell("Toolbox", "%s %s" % (what, error))
+
+
 def part_file(kind, size, length=None, folder=None):
     """The fastener's part file, made the first time it is asked for."""
     folder = folder or os.path.join(library_folder(standard_of(kind, size)), TYPES[kind][0])
-    os.makedirs(folder, exist_ok=True)
     name = label(kind, size, length)
     path = os.path.join(folder, name.replace(" ", "_").replace("/", "_").replace("#", "No") + ".FCStd")
     if os.path.isfile(path):
@@ -714,7 +764,7 @@ def _build_part_file(kind, size, length, name, path, doc, own, keep):
             obj.addProperty("App::PropertyString", prop, "Toolbox", tip)
             setattr(obj, prop, value)
         doc.recompute()
-        doc.saveAs(path)
+        save_part(doc, path, name)
     finally:
         if own:
             App.closeDocument(doc.Name)
@@ -809,16 +859,60 @@ def _same_line(c1, a1, c2, a2, tol=1e-3):
 
 
 def global_shape(comp):
+    """A component's shape where it stands in the assembly. A subassembly's: its parts one after the other (_inside)."""
+    from . import asmcore
+    if asmcore.is_subassembly(comp):
+        import Part
+        return Part.Compound([shape for _part, shape in _inside(comp)])
     shp = comp.getLinkedObject(True).Shape.copy()
     shp.Placement = comp.Placement.multiply(shp.Placement)
     return shp
 
 
-def hole_faces(comp):
+# A subassembly's own Shape stands at its placement already and is one rebuild behind, and its faces have no name that a mate
+# could keep. So here it is made of its parts, its faces are counted over all of them, and each face belongs to a part.
+def _inside(comp):
+    """[(part, its shape in the assembly)] of a subassembly, also of those in it. Not of one whose file is missing."""
+    from . import asmsubcut
+    return [(part, global_shape(part)) for part in asmsubcut.shown_parts(comp)
+            if hasattr(part.getLinkedObject(True), "Shape")]
+
+
+def _of_part(comp, face_name):
+    """(part, the face's name in it): what a face counted over a subassembly's shape is. As it is for any other component."""
+    from . import asmcore
+    if asmcore.is_subassembly(comp) and face_name.startswith("Face"):
+        n = int(face_name[4:])
+        for part, shape in _inside(comp):
+            count = len(shape.Faces)
+            if n <= count:
+                return part, "Face%d" % n
+            n -= count
+    return comp, face_name
+
+
+def _of_whole(comp, face_name):
+    """The other way round: a pick on a part of a subassembly ("Component001.Face3") by its number in the whole shape."""
+    from . import asmcore, asmsubcut
+    if not asmcore.is_subassembly(comp):
+        return asmcore.whole_name(comp, face_name)      # holes and seats are counted over the whole shape here
+    part, names = asmsubcut.seen(comp, [face_name])
+    word = names[0].split(".")[-1]
+    if part is comp or not word.startswith("Face"):
+        return "" if part is comp and "." in face_name else face_name      # a path that leads to none of its parts: no face
+    before = 0
+    for one, shape in _inside(comp):
+        if one == part:
+            return "Face%d" % (before + int(word[4:]))
+        before += len(shape.Faces)
+    return face_name
+
+
+def hole_faces(comp, shp=None):
     """The holes of a component: [(face name, radius, centre, axis)] for its inner cylinders, in
-    the assembly's frame. An inner cylinder's normal points at its axis."""
+    the assembly's frame. An inner cylinder's normal points at its axis. shp: its shape there, when it is known."""
     out = []
-    shp = global_shape(comp)
+    shp = shp or global_shape(comp)
     for i, f in enumerate(shp.Faces, 1):
         if f.Surface.TypeId != "Part::GeomCylinder":
             continue
@@ -848,14 +942,14 @@ def _feature_pieces(feat, asm, comp):
     """The cut solids (in the assembly) of a Hole, Hole Wizard or Hole Series assembly feature that reach `comp`; kept until the feature changes."""
     from . import asmfeature
     kind = getattr(feat, asmfeature.FEATURE_PROP)
-    key = (feat.Document.Name, feat.Name, kind, comp.Name,
+    key = (feat.Document.Name, str(feat.Document.Uid), feat.Name, kind, comp.Document.Name, comp.Name, str(comp.Placement),
            "|".join(str(getattr(feat, p, "")) for p in ("Spec", "Points", "Point", "Normal", "Diameter", "Reversed", "EndCondition", "Depth",
-                                                         "SeriesMiddle", "SeriesLast", "Tapped")))
+                                                         "SeriesMiddle", "SeriesLast", "Tapped", "Scope")))
     if key not in _FEAT_TOOLS:
         if len(_FEAT_TOOLS) > 200:
             _FEAT_TOOLS.clear()
         if kind == "Series":
-            _FEAT_TOOLS[key] = [sol for cc, sol in asmfeature.series_tools(feat, asm) if cc is comp]
+            _FEAT_TOOLS[key] = [sol for cc, sol in asmfeature.series_tools(feat, asm) if cc == comp]
         else:
             t = asmfeature.tool(feat, asm)
             _FEAT_TOOLS[key] = [t] if t is not None and not t.isNull() else []
@@ -866,8 +960,8 @@ def asm_hole_feature(comp, face_name):
     """extapps105: the assembly feature (Simple Hole, Hole Wizard or Hole Series) that made a component's hole face, or None: the one whose
     cut has a round face on the same axis and radius. Smart Fasteners and Autosize read the hole's type and size from it."""
     try:
-        from . import asmfeature, asmcore
-        asm = asmcore.assembly_of(comp.Document)
+        from . import asmfeature, asmcore, asmsubcut
+        asm = asmcore.assembly_of(asmsubcut.top(comp).Document)     # a part in a subassembly: the assembly that is worked in
         if asm is None:
             return None
         c, a, r = _axis_frame(global_shape(comp).getElement(face_name))
@@ -890,6 +984,7 @@ def asm_hole_feature(comp, face_name):
 def hole_hosts(comp, face_name):
     """Hole wizard data of a component's hole face: the PartDesign Hole feature it came from,
     or None."""
+    comp, face_name = _of_part(comp, face_name)
     part = comp.getLinkedObject(True)
     body = part if part.TypeId == "PartDesign::Body" else None
     if body is None:
@@ -1016,6 +1111,7 @@ def stack(asm, comp, face_name):
     level), the exit (component, face, level) for through holes, its size and whether it is
     threaded at the far end."""
     shp = global_shape(comp)
+    face_name = _of_whole(comp, face_name)
     face = shp.getElement(face_name)
     c, a, r = _axis_frame(face)
     size, threaded = hole_spec(comp, face_name)
@@ -1082,12 +1178,15 @@ def stack(asm, comp, face_name):
                 seat_level, seat = floor, (w[2], fname)
     exit_ = next((e for e in ends if e[1].dot(top_end[1]) < 0), None)
     host = hole_hosts(comp, face_name)
+    if exit_ is not None and getattr(host, "FwAsmFeature", "") != "Series":     # a series that goes on from a hole of the part
+        host = next((h for h in (hole_hosts(p[2], p[3]) for p in group if p[2] is exit_[2])
+                     if getattr(h, "FwAsmFeature", "") == "Series"), host)
     if exit_ is not None and host is not None and getattr(host, "FwAsmFeature", "") == "Series":
         try:        # extapps105: a Hole Series whose last part is tapped: the screw goes into it, no nut at the far end
-            from . import asmfeature
+            from . import asmfeature, asmsubcut
             _mid, last = asmfeature.series_parts(host)
             parts = asmfeature.series_components(host, asm)
-            if last.get("kind") == "Straight Tap" and parts and parts[-1] is exit_[2]:
+            if last.get("kind") == "Straight Tap" and parts and asmsubcut.top(parts[-1]) == exit_[2]:
                 exit_ = None
         except Exception as _fw_err:
             _fw_log("toolbox.py:series", _fw_err)
@@ -1107,6 +1206,7 @@ def stack(asm, comp, face_name):
 
 def _entry(comp, face_name):
     """Where a Hole Wizard hole was drilled from (its sketch's origin, in the assembly frame)."""
+    comp, face_name = _of_part(comp, face_name)
     hole = hole_hosts(comp, face_name)
     if hole is not None and hasattr(hole, "FwAsmFeature"):       # extapps105: where the assembly feature's hole starts (its picked face)
         pts = [App.Vector(p) for p in (list(getattr(hole, "Points", None) or []) or [hole.Point])]
@@ -1135,9 +1235,11 @@ def _mate(asm, kind, ref1, ref2):
     """A mate that keeps the fastener where it was put: FreeCAD's solve can take a free part to
     the other alignment (a washer turned over into the plate), so when the new part moved, it goes
     back, and the mate is flipped when it does not hold there."""
-    from . import asmcore
+    from . import asmcore, asmsubcut
     comp = ref2[0]
     pose = App.Placement(comp.Placement)
+    on, name = asmsubcut.pick(*(lambda part, face: (part, [asmcore.own_name(part, face)]))(*_of_part(*ref1)))
+    ref1 = (on, name[0])
     try:
         from . import asmrefopts       # Lock rotation of new concentric mates to Toolbox components
         joint = asmcore.add_mate(asm, kind, ref1, ref2,
@@ -1314,17 +1416,34 @@ def autosize(asm, comp):
     return size, length
 
 
+def plan(hole, kind="socket-head-cap-screw", size=None, length=None, top_stack=None, bottom_stack=(), auto_length=True):
+    """What put_in puts in: (kind, size, length, washer on top or None, bottom stack). The files of all of them are there then, or
+    it raises NotSaved, before anything in the assembly has changed."""
+    size = size or hole["size"]
+    if kind in EXTRA_TABLES and size not in sizes(standard_of(kind, size), kind):
+        kind = "socket-head-cap-screw"        # extapps99: no pan, cheese, low or flat head screw of this size (M12 and up): a socket head
+    if isinstance(top_stack, (tuple, list)):     # Toolbox Settings' stacks come as lists: one washer on top
+        top_stack = top_stack[0] if top_stack else None
+    bottom = list(bottom_stack or ()) if hole.get("exit") else []
+    if length is None or auto_length:
+        length = auto_length_for(hole, kind, size, height(top_stack, size) if top_stack else 0.0,
+                                 sum(height(k, size) for k in bottom), bool(bottom))
+    length = max(length, min_length(kind, size))
+    if TYPES[kind][3]:
+        length = min(length, max(lengths_for(standard_of(kind, size), kind, size)))     # extapps97: no longer than the standard lists for the size
+    part_file(kind, size, length)
+    for k in ([top_stack] if top_stack else []) + bottom:
+        part_file(k, size)
+    return kind, size, length, top_stack, bottom
+
+
 def put_in(asm, hole, kind="socket-head-cap-screw", size=None, length=None, top_stack=None,
            bottom_stack=(), auto_length=True, mates=True):
     """A fastener in a hole stack, SolidWorks' way: an optional washer under the head, the screw,
     and on through holes the bottom stack (washer, nut). Returns [components]."""
-    size = size or hole["size"]
-    if kind in EXTRA_TABLES and size not in sizes(standard_of(kind, size), kind):
-        kind = "socket-head-cap-screw"        # extapps99: no pan, cheese, low or flat head screw of this size (M12 and up): a socket head
+    kind, size, length, top_stack, bottom = plan(hole, kind, size, length, top_stack, bottom_stack, auto_length)
     out = []
     head_shift = 0.0
-    if isinstance(top_stack, (tuple, list)):     # Toolbox Settings' stacks come as lists: one washer on top
-        top_stack = top_stack[0] if top_stack else None
     if top_stack:
         w = place(asm, top_stack, size, None, hole, mates=False)
         out.append(w)
@@ -1332,14 +1451,6 @@ def put_in(asm, hole, kind="socket-head-cap-screw", size=None, length=None, top_
         if mates:
             _mate(asm, "Concentric", hole["axis"], (w, _prop(w, AXIS_PROP)))
             _mate(asm, "Coincident", hole["seat"], (w, _prop(w, SEAT_PROP)))
-    bottom = list(bottom_stack or ()) if hole.get("exit") else []
-    under = sum(height(k, size) for k in bottom)
-    std = standard_of(kind, size)
-    if length is None or auto_length:
-        length = auto_length_for(hole, kind, size, head_shift, under, bool(bottom))
-    length = max(length, min_length(kind, size))
-    if TYPES[kind][3]:
-        length = min(length, max(lengths_for(std, kind, size)))        # extapps97: no longer than the standard lists for the size
     screw_hole = dict(hole)
     screw_hole["centre"] = hole["centre"] - hole["into"] * head_shift
     screw = place(asm, kind, size, length, screw_hole, mates=False)
@@ -1384,7 +1495,7 @@ def drop(url, asm, pick, point=None):
     if kind is None or pick is None:
         return None
     comp, sub = pick
-    face_name = str(sub).split(".")[-1]
+    face_name = _of_whole(comp, str(sub)).split(".")[-1]
     if not face_name.startswith(("Face", "Edge")):
         return None
     holes = dict((n, (r, c, a)) for n, r, c, a in hole_faces(comp))
@@ -1467,7 +1578,7 @@ def all_holes(asm, comps=None, filled=False):
         for name, r, c, a in hole_faces(comp):
             if any(_same_line(c, a, c2, a2) for c2, a2 in seen):
                 continue
-            if hole_hosts(comp, name) is None and _has_hole_features(comp):
+            if hole_hosts(comp, name) is None and _has_hole_features(_of_part(comp, name)[0]):
                 continue
             h = stack(asm, comp, name)
             if h is None:
@@ -1536,7 +1647,7 @@ def fastener_entries(asm, fasteners=None):
 def smart_fasteners(asm, comps=None, kind=None, top_stack=None,
                     bottom_stack=("plain-washer", "hex-nut"), auto_length=True):
     """Populate: a fastener in each hole found. Returns {group: [components]}."""
-    groups = {}
+    groups, without = {}, []
     doc = asm.Document
     scratch_ready()
     doc.openTransaction("Smart Fasteners")
@@ -1546,11 +1657,17 @@ def smart_fasteners(asm, comps=None, kind=None, top_stack=None,
             k = kind_for(spec) if (spec and kind is None) else (kind or "socket-head-cap-screw")
             if k in PINS:
                 k = "socket-head-cap-screw"
-            made = put_in(asm, hole, k, top_stack=top_stack, bottom_stack=bottom_stack,
-                          auto_length=auto_length)
+            try:
+                made = put_in(asm, hole, k, top_stack=top_stack, bottom_stack=bottom_stack,
+                              auto_length=auto_length)
+            except NotSaved as error:
+                without.append(error)
+                continue
             groups.setdefault(made[0].FwFastenerGroup, []).extend(made)
     finally:
         doc.commitTransaction()
+    if without:
+        not_placed(without[0], len(without))
     return groups
 
 
@@ -2053,6 +2170,8 @@ if Gui is not None:
             except Exception as error:
                 doc.abortTransaction()
                 App.Console.PrintWarning("FreeCAD: Toolbox change type: %s\n" % error)
+                if isinstance(error, NotSaved):
+                    _smart_notice("The fastener stays as it is. %s" % error, "Toolbox")
                 return
             doc.commitTransaction()
             kind, size, length = info(self.comps[0])
@@ -2139,6 +2258,9 @@ if Gui is not None:
             try:
                 for c in self.comps:
                     change(self.asm, c, size, length)
+            except NotSaved as error:
+                _smart_notice("The fastener stays as it is. %s" % error, "Toolbox")
+                return False
             finally:
                 doc.commitTransaction()
             part = self.comps[0].getLinkedObject(True)
@@ -2333,11 +2455,17 @@ if Gui is not None:
             return put_in(self.asm, hole, kind, size=size, length=length, top_stack=o["top_stack"],
                           bottom_stack=o["bottom_stack"], auto_length=o["auto_length"] or length is None)
 
+        def _ready(self, hole, kind, size=None, length=None):
+            """The files of what _put puts in are there; NotSaved when one can't be saved."""
+            o = self.options()
+            plan(hole, kind, size=size, length=length, top_stack=o["top_stack"], bottom_stack=o["bottom_stack"],
+                 auto_length=o["auto_length"] or length is None)
+
         def run(self, comps):
             doc = self.asm.Document
             scratch_ready()      # extapps142: before the step opens
             doc.openTransaction("Smart Fasteners")
-            groups = {}
+            groups, without = {}, []
             try:
                 holes = all_holes(self.asm, comps)
                 if not holes:       # extapps105: as SolidWorks, a message and the PM closes
@@ -2353,7 +2481,11 @@ if Gui is not None:
                     if default in PINS:
                         default = "socket-head-cap-screw"
                     kind = self.kind.currentData() or default
-                    made = self._put(hole, kind)
+                    try:
+                        made = self._put(hole, kind)
+                    except NotSaved as error:
+                        without.append(error)
+                        continue
                     self.entries.append({"hole": hole, "comps": made, "kind": kind, "default": default})
                     groups.setdefault(made[0].FwFastenerGroup, []).extend(made)
             finally:
@@ -2362,6 +2494,8 @@ if Gui is not None:
             for g, cs in groups.items():
                 self.made.setdefault(g, []).extend(cs)
             self.show_results()
+            if without:
+                not_placed(without[0], len(without))
             return groups
 
         def redo(self, entries, kind=None, size=None, length=None):
@@ -2370,16 +2504,22 @@ if Gui is not None:
             doc = self.asm.Document
             scratch_ready()      # extapps142: before the step opens
             doc.openTransaction("Smart Fasteners")
+            without = []
             try:
                 for e in entries:
                     old_kind, old_size, old_len = info(e["comps"][0])
+                    keep_size = size or (old_size if e.get("size") else None)
+                    try:
+                        self._ready(e["hole"], kind or e["kind"], size=keep_size, length=length)
+                    except NotSaved as error:       # the old ones stay
+                        without.append(error)
+                        continue
                     for c in e["comps"]:
                         try:
                             _remove(self.asm, c)
                         except Exception as _fw_err:
                             _fw_log("toolbox.py:1495", _fw_err)
                     e["kind"] = kind or e["kind"]
-                    keep_size = size or (old_size if e.get("size") else None)
                     e["comps"] = self._put(e["hole"], e["kind"], size=keep_size, length=length)
                     if size:
                         e["size"] = size
@@ -2387,6 +2527,9 @@ if Gui is not None:
                 doc.commitTransaction()
             doc.recompute()
             self._regroup()
+            if without:
+                _smart_notice("%s as before. %s" % ("%d fasteners stay" % len(without) if len(without) > 1 else "The fastener stays",
+                                                    without[0]))
             return entries
 
         def _regroup(self):
@@ -2624,10 +2767,10 @@ if Gui is not None:
                    "that need to be resolved or the assembly components contain many holes. Click OK to continue, "
                    "or click Cancel to terminate the operation.")
 
-    def _smart_notice(text):
+    def _smart_notice(text, title="Smart Fasteners"):
         """SolidWorks' message box with an OK (tests replace this one)."""
         box = QtWidgets.QMessageBox(Gui.getMainWindow())
-        box.setWindowTitle("Smart Fasteners")
+        box.setWindowTitle(title)
         box.setIcon(QtWidgets.QMessageBox.Information)
         box.setText(text)
         box.setStandardButtons(QtWidgets.QMessageBox.Ok)

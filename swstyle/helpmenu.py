@@ -742,9 +742,12 @@ def capture(description, include_document=False, include_settings=False, folder=
         doc = App.ActiveDocument
         if include_document and doc is not None:
             name = os.path.basename(doc.FileName) if doc.FileName else (doc.Name + ".FCStd")
-            tmp = os.path.join(tempfile.mkdtemp(prefix="fwrx"), name)
-            doc.saveCopy(tmp)
-            z.write(tmp, "Document/" + name)
+            from . import saveas
+            with tempfile.TemporaryDirectory(prefix="fwrx", ignore_cleanup_errors=True) as copies:
+                tmp = os.path.join(copies, name)
+                with saveas._NoEdit():
+                    doc.saveCopy(tmp)
+                z.write(tmp, "Document/" + name)
         if include_settings:
             cfg = os.path.join(App.getUserConfigDir(), "user.cfg")
             if os.path.isfile(cfg):
@@ -1076,6 +1079,16 @@ class RxDialog(QtWidgets.QDialog):
 
 
 # --------------------------------------------------------------------------- About
+def _update_lines():
+    """What a FreeCAD update has changed under the add-on (fcupdate.py); nothing on a FreeCAD version we tested."""
+    try:
+        from . import fcnew, fcupdate
+        told = fcupdate.report()
+        return "".join("<p>%s</p>" % line for line in told[:1] + (fcnew.lines() or told[1:]))
+    except Exception:
+        return ""
+
+
 class AboutDialog(QtWidgets.QDialog):
     def __init__(self, parent=None):
         super().__init__(parent or Gui.getMainWindow())
@@ -1084,7 +1097,7 @@ class AboutDialog(QtWidgets.QDialog):
         lay = QtWidgets.QVBoxLayout(self)
         t = QtWidgets.QLabel("<h2>FreeCAD interface %s</h2><p>A feature-based CAD look and workflow for FreeCAD %s.</p>"
                              "<p>Licensed under the LGPL 2.1 or later. It runs on FreeCAD, which is "
-                             "made by the FreeCAD contributors.</p>" % (version(), freecad_version()))
+                             "made by the FreeCAD contributors.</p>" % (version(), freecad_version()) + _update_lines())
         t.setWordWrap(True)
         lay.addWidget(t)
         row = QtWidgets.QHBoxLayout()

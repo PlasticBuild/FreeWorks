@@ -16,7 +16,7 @@ dimension (SWArcTangent), so:
 - Center puts the original reference back (the cosmetic point stays in the view, unreferenced: taking it away
   would renumber the cosmetic points after it).
 
-Off by default until the PC check passes: Preferences parameter "ArcConditionTangentLine" (Mod/FreeWorks/Drawings)
+On by default. Switch: Preferences parameter "ArcConditionTangentLine" (Mod/FreeWorks/Drawings)
 = True. install() (drawannot calls it when it loads) wraps drawdimpm.set_arc_condition, arc_radii and
 refresh_dimensions.
 """
@@ -25,6 +25,8 @@ import json
 import math
 
 import FreeCAD as App
+
+from . import cosmeticsafe
 
 PARAM_GROUP = "User parameter:BaseApp/Preferences/Mod/FreeWorks/Drawings"
 PARAM = "ArcConditionTangentLine"
@@ -44,7 +46,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -156,11 +158,13 @@ def _place_vertex(view, t, tag=None):
         except Exception:
             cv = None
         if cv is not None:
-            for x, y in ((t[0], t[1]), (t[0], -t[1])):      # as stored: TechDraw keeps some with y turned over
+            q = cosmeticsafe.flat(view, App.Vector(t[0], t[1], 0))
+            for x, y in ((q.x, q.y), (q.x, -q.y)):          # as stored: TechDraw keeps some with y turned over
                 try:
-                    cv.Point = App.Vector(x, y, 0)
+                    with cosmeticsafe.editing(view):        # Undo and Cancel move it back
+                        cv.Point = App.Vector(x, y, 0)
                     view.touch()
-                    view.Document.recompute([view])
+                    cosmeticsafe.redrawn(view)
                     sub = _vertex_sub(view, tag)
                     if sub is not None and _at(view, sub, t):
                         return tag, sub
@@ -181,6 +185,7 @@ def apply(dim, conds):
     (a distance to at least one circle), False to leave them to drawdimpm's worked-out value."""
     if dim.Type not in ("DistanceX", "DistanceY", "Distance") or not dim.References2D:
         return False
+    from . import drawmaint
     view = dim.References2D[0][0]
     st = state(dim)
     orig = st.get("orig") or _subs(dim)
@@ -207,6 +212,7 @@ def apply(dim, conds):
     if all(c in ("Center", "") for c in list(conds)[:2]):
         if st:                                      # back to the original references; drawdimpm does the rest
             dim.References2D = [(view, orig[:2])]
+            drawmaint.measured_anew(dim)
             _set_state(dim, {})
         return False
     from . import drawdimpm as DP
@@ -217,6 +223,7 @@ def apply(dim, conds):
         DP._sprop(dim, "SWArcText", "", "")
     if subs != _subs(dim):
         dim.References2D = [(view, subs)]
+        drawmaint.measured_anew(dim)
     _set_state(dim, {"orig": orig[:2], "tags": tags,
                      "radii": [c[1] if c else None for c in circles]})
     return True

@@ -51,9 +51,10 @@ def settings(body):
 
 
 def store(body, values):
+    from .appearance import look_only
     if PROP not in body.PropertiesList:
         body.addProperty("App::PropertyMap", PROP, "FreeCAD", "Appearance image, mapping and surface finish")
-        body.setEditorMode(PROP, 2)
+    look_only(body, PROP)
     kept = {k: str(v) for k, v in values.items() if str(v) != DEFAULTS.get(k, "")}
     setattr(body, PROP, kept)
 
@@ -93,6 +94,7 @@ def store_for(body, key, values):
     """Keeps a target's image settings: on the body for the body or part, in KEYED for a face or feature
     (an empty or default set takes the face's or feature's own away)."""
     import json
+    from .appearance import look_only
     if not (key and key.startswith(("face:", "feature:"))):
         store(body, values)
         return
@@ -106,7 +108,7 @@ def store_for(body, key, values):
         return
     if KEYED not in body.PropertiesList:
         body.addProperty("App::PropertyMap", KEYED, "FreeCAD", "Appearance images of faces and features")
-        body.setEditorMode(KEYED, 2)
+    look_only(body, KEYED)
     setattr(body, KEYED, current)
 
 

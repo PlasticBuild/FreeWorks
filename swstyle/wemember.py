@@ -32,6 +32,7 @@ def _fw_log(site, err):
         return
 
 import json
+import math
 import os
 
 import FreeCAD as App
@@ -39,7 +40,7 @@ import FreeCADGui as Gui
 import Part
 from PySide import QtCore, QtWidgets
 
-from . import naming, paths
+from . import naming, paths, weplace, werebuild
 from . import pmboxes
 
 COMMAND = "SWStyle_WEStructuralMember"
@@ -325,7 +326,7 @@ def custom_profile(path):
             wires = [w for w in sk.Shape.Wires if w.isClosed()]
             if not wires:
                 continue
-            local = sk.getGlobalPlacement().inverse()
+            local = sk.Placement.inverse()
             wires = [w.copy() for w in wires]
             for w in wires:
                 w.transformShape(local.toMatrix())
@@ -373,6 +374,11 @@ def _spec(material, family, size):
     return table["sizes"][size], table.get("fillet", False)
 
 
+# iso sizes whose text was wrong in older versions: a member saved with one finds the size it was meant to be
+RENAMED = {("80", "x", "90", "x", "3"): ("90", "x", "90", "x", "3"), ("92", "x", "8"): ("90", "x", "8"),
+           ("250", "x", "150", "x", "15"): ("200", "x", "150", "x", "15")}
+
+
 def find_size(standard, kind, label):
     rows = catalog().get(standard, {}).get(kind, []) or _legacy.get((standard, kind), [])
     for row in rows:
@@ -381,13 +387,22 @@ def find_size(standard, kind, label):
     for row in rows:        # extapps117: a member made with an older size text (20x2.0, C3 x 4.1) finds its row
         if row[3] == label or _plain(row[3]) == _plain(label):
             return row
-    return None
+    new = RENAMED.get(_plain(label)) if standard == "iso" else None
+    return next((row for row in rows if new and _plain(row[0]) == new), None)
 
 
 # ---------------------------------------------------------------- geometry
 def _ends(sketch, edge):
-    e = sketch.Shape.getElement(edge)
+    """The ends of a path segment, in the document's coordinates."""
+    e = weplace.shape_of(sketch, edge)
     return e.Vertexes[0].Point, e.Vertexes[-1].Point
+
+
+def _there(sketch, edge):
+    try:
+        return sketch.Shape.getElement(edge) is not None
+    except Exception:
+        return False            # the line was deleted from the sketch
 
 
 def corners(segments, tol=1e-6):
@@ -403,24 +418,86 @@ def corners(segments, tol=1e-6):
     return out
 
 
-def _outer_face(shape, point, outward):
-    """The planar face of shape across outward, farthest along it from point. At a corner that is not
-    square (SolidWorks butts members at any angle) no face is exactly across: the side faces that
-    face that way (normal within 60 degrees of it) count, the most square first."""
-    best, best_d = None, None
-    for strict in (True, False):
-        for i, f in enumerate(shape.Faces, 1):
-            if f.Surface.TypeId != "Part::GeomPlane":
+ARC_CORNER = "Where an arc meets another segment at an angle, the members aren't trimmed: the bodies run into each other. " \
+             "Trim one at the other with Trim/Extend, End Trim."
+
+
+def arc_corner(obj):
+    """ARC_CORNER when an arc meets another segment at an angle: in a group with corner treatment, or with one of another
+    group (those are trimmed without it), else ""."""
+    row = find_size(obj.Standard, obj.Type, obj.Size)
+    if row is None:
+        return ""
+    found = []              # (group, whether it has corner treatment, edge, whether it is an arc)
+    for g, group in enumerate(groups(obj)):
+        treated = group.get("kind", "Planar") != "Parallel" and bool(group.get("corner", "End Miter"))
+        for name, e in group["segments"]:
+            sketch = obj.Document.getObject(name)
+            if sketch is not None and _there(sketch, e):
+                found.append((g, treated, weplace.shape_of(sketch, e), is_arc(sketch, e)))
+    for i, (g, treated, one, arc) in enumerate(found):
+        for h, _treated, other, bent in found[i + 1:]:
+            if (arc or bent) and (treated if g == h else True):
+                p = _at_an_angle(one, other, 1e-6 if g == h else _size_of(row) / 2)
+                if p is not None and _overlap(obj, p, _size_of(row)):
+                    return ARC_CORNER
+    return ""
+
+
+def _at_an_angle(one, other, reach):
+    """Where one of two edges ends within reach of the other and doesn't go on smoothly there, or None."""
+    def ends(e):
+        if e.isClosed():
+            return []
+        return [(e.valueAt(e.FirstParameter), -e.tangentAt(e.FirstParameter)), (e.valueAt(e.LastParameter), e.tangentAt(e.LastParameter))]
+    for a, b in ((one, other), (other, one)):
+        for p, way in ends(a):
+            if b.distToShape(Part.Vertex(p))[0] > reach:
                 continue
-            c = abs(f.normalAt(0, 0).dot(outward))
-            if (abs(c - 1) > 1e-6) if strict else (c < 0.5):
-                continue
-            d = (f.CenterOfMass - point).dot(outward)
-            if best_d is None or d > best_d:
-                best, best_d = "Face%d" % i, d
-        if best is not None:
-            return best
+            if not any((p - q).Length <= reach and way.getAngle(-out) < math.radians(1.0) for q, out in ends(b)):
+                return p
+    return None
+
+
+def _overlap(obj, p, reach):
+    """Whether two of a Structural Member's bodies run into each other near p, as Trim/Extend left them."""
+    from . import wetrim
+    near = Part.Vertex(p)
+    shapes = [t.Shape for t in (wetrim.current_tip(obj.Document, ref) for ref in wetrim.refs_of(obj)) if t is not None]
+    shapes = [x for x in shapes if not x.isNull() and x.distToShape(near)[0] <= reach]
+    return any(a.common(b).Volume > 1e-3 for i, a in enumerate(shapes) for b in shapes[i + 1:])
+
+
+def _outer_face(shape, point, outward, axis=None):
+    """The planar face of shape across outward: the side face that looks that way most, the farthest of those
+    side by side. At a corner that is not square (SolidWorks butts members at any angle) no face is exactly
+    across. axis is the member's own path: its end faces are not sides. Taking them for sides left a stub past
+    a corner of 120 degrees and more."""
+    best, best_key = None, None
+    for i, f in enumerate(shape.Faces, 1):
+        if f.Surface.TypeId != "Part::GeomPlane":
+            continue
+        n = f.normalAt(0, 0)
+        if axis is not None and abs(n.dot(axis)) > (1 - 1e-6) * axis.Length:
+            continue
+        c = n.dot(outward)
+        n = n if c > 0 else n * -1
+        if abs(c) < 0.05:
+            continue
+        key = (round(abs(c), 5), (f.CenterOfMass - point).dot(n))
+        if best_key is None or key > best_key:
+            best, best_key = "Face%d" % i, key
     return best
+
+
+def corner_reach(theta, own, other, butt=False):
+    """How far a member must go on past the corner to be cut there. theta is the angle between the two members,
+    own and other are their sizes (a profile may lie wholly on one side of its path)."""
+    import math
+    s = max(math.sin(theta), 0.02)
+    if butt:                    # to the outer face of the other member
+        return (other + own * abs(math.cos(theta))) / s
+    return max(own, other) / max(math.tan(theta / 2), 0.02)
 
 
 _GLOBAL = {"App::PropertyLink": "App::PropertyLinkGlobal", "App::PropertyLinkSub": "App::PropertyLinkSubGlobal",
@@ -457,21 +534,23 @@ def globalize_links(obj):
 def _filled(doc, member, axis):
     """The member's outline solid along axis (a tube with its hollow filled): what a coped end is fitted to, so
     nothing of the coped member is left inside the other's hollow."""
-    doc.recompute([member])
+    werebuild.recompute(doc, [member])
     shape = member.Shape
     axis = App.Vector(axis).normalize()
     ends = [f for f in shape.Faces if f.Surface.TypeId == "Part::GeomPlane" and abs(abs(f.normalAt(0, 0).dot(axis)) - 1) < 1e-6]
-    proj = [v.Point.dot(axis) for v in shape.Vertexes]
     out = member
-    if ends and proj:
+    if ends:
+        # measured on the shape, not on its corners: an angled end of a pipe has one corner only
+        zero = App.Vector()
+        low, high = -farthest(shape, zero, axis * -1), farthest(shape, zero, axis)
         # the whole end face (a coped end leaves small flat wall pieces across the axis too: in a closed
         # frame of End Butt corners the fill was one wall strip, so a butting member was not cut at all)
         start = max(ends, key=lambda f: (round(f.Area, 6), -f.CenterOfMass.dot(axis)))
         at = start.CenterOfMass.dot(axis)
-        length = max(proj) - min(proj)
+        length = high - low
         try:
             outline = Part.Face(start.OuterWire)
-            outline.translate(axis * (min(proj) - at))
+            outline.translate(axis * (low - at))
             solid = outline.extrude(axis * length)
             out = doc.addObject("Part::Feature", "MemberFill")
             out.Shape = solid
@@ -482,14 +561,30 @@ def _filled(doc, member, axis):
     return out
 
 
-def _flat_end(doc, member, point, direction, gap=0.0):
-    """A flat face across direction where member reaches farthest that way from point (plus gap): the
-    flat cut against a member with no flat face across (a pipe, or a round bar)."""
-    doc.recompute([member])
-    far = 10.0 * (member.Shape.BoundBox.DiagonalLength + (member.Shape.BoundBox.Center - point).Length + 1.0)
+def farthest(shape, point, direction):
+    """How far shape reaches from point along direction, exactly (a round one too)."""
+    far = 10.0 * (shape.BoundBox.DiagonalLength + (shape.BoundBox.Center - point).Length + 1.0)
     probe = Part.makePlane(4 * far, 4 * far, App.Vector(-2 * far, -2 * far, 0))
     probe.Placement = App.Placement(point + direction * far, App.Rotation(App.Vector(0, 0, 1), direction))
-    reach = far - member.Shape.distToShape(probe)[0] + gap      # its farthest point that way, exactly
+    return far - shape.distToShape(probe)[0]
+
+
+def square_to(direction, axis):
+    """direction without its part along axis: the way a round member's side faces, seen from direction.
+    Measured along direction itself, a pipe that leans that way reaches as far as its other end."""
+    if axis is None or axis.Length < 1e-9:
+        return direction
+    a = App.Vector(axis).normalize()
+    d = direction - a * direction.dot(a)
+    return d.normalize() if d.Length > 1e-6 else direction
+
+
+def _flat_end(doc, member, point, direction, axis, gap=0.0):
+    """A flat face on the side of member that looks along direction (plus gap): the flat cut against a
+    member with no flat face there (a pipe, or a round bar). axis is that member's path."""
+    werebuild.recompute(doc, [member])
+    direction = square_to(direction, axis)
+    reach = farthest(member.Shape, point, direction) + gap
     face = doc.addObject("Part::Feature", "MemberEnd")
     face.Shape = Part.makePlane(1000, 1000)
     face.Placement = App.Placement(point + direction * reach, App.Rotation(App.Vector(0, 0, 1), direction)) \
@@ -523,6 +618,24 @@ def _profile(doc, sketch, edge, row, group, off_start, off_end):
     if App.GuiUp:
         ViewProviderProfile(obj.ViewObject)
     return obj
+
+
+def corrected(obj, shown):
+    """True when a size of the table was put right since obj's members were made: they still have
+    the old section, or its old text. shown = the size on the page."""
+    row = find_size(obj.Standard, obj.Type, obj.Size)
+    if row is None or row[1] == CUSTOM or row[0] != shown:
+        return False
+    if obj.Size != shown:
+        return True
+    dims, _fillet = _spec(*row[1:])
+    want = [float(dims.get(k, 0) or 0) for k in ("Width", "Height", "Thickness", "Flange Thickness", "Radius1")]
+    for m in obj.Members:
+        if hasattr(m, "ProfileWidth") and hasattr(m, "ThicknessFlange") and hasattr(m, "RadiusLarge"):
+            have = (m.ProfileWidth, m.ProfileHeight, m.Thickness, m.ThicknessFlange, m.RadiusLarge)
+            if any(abs(float(a) - b) > 1e-6 for a, b in zip(have, want)):
+                return True
+    return False
 
 
 def _custom_member(doc, obj, sketch, edge, row, group, off_start, off_end):
@@ -617,15 +730,17 @@ class ArcMember:
     Source is the FrameForge profile placed at the arc's start; its end face there is swept."""
 
     def __init__(self, obj):
-        obj.addProperty("App::PropertyLink", "Source", GROUP, "The profile at the arc's start")
-        obj.addProperty("App::PropertyLinkSub", "Path", GROUP, "The arc")
+        obj.addProperty("App::PropertyLinkGlobal", "Source", GROUP, "The profile at the arc's start")
+        obj.addProperty("App::PropertyLinkSubGlobal", "Path", GROUP, "The arc")
         obj.Proxy = self
 
-    def execute(self, obj):
+    @staticmethod
+    def start(obj):
+        """(the profile's end face that is swept, the arc from that end on, the arc's end there); None without a profile."""
         src, path = obj.Source, obj.Path
         if src is None or src.Shape.isNull() or not path:
-            return
-        edge = path[0].Shape.getElement(path[1][0])
+            return None
+        edge = weplace.placed(path[0].Shape.getElement(path[1][0]), weplace.path_place(src))
         # FrameForge stands the profile at one end of the arc (pointing along its tangent there): sweep that
         # end face along the arc from that end
         best = None
@@ -637,11 +752,19 @@ class ArcMember:
                     continue
                 d = abs((f.CenterOfMass - p).dot(t)) + (f.CenterOfMass - p).Length * 1e-3
                 if best is None or d < best[0]:
-                    best = (d, f, spine_edge)
+                    best = (d, f, spine_edge, p)
         if best is None:
             raise RuntimeError("Arc member: the profile has no end face across the arc")
-        _d, face, spine_edge = best
-        edge = spine_edge
+        return best[1:]
+
+    def execute(self, obj):
+        found = self.start(obj)
+        if found is None:
+            return
+        face, edge, p = found
+        tight = too_tight(face, edge, p)
+        if tight and not _ON_PAGE[0]:       # the page says it and refuses OK
+            raise ValueError(tight)
         spine = Part.Wire([edge])
         try:
             solid = spine.makePipe(face)
@@ -653,6 +776,11 @@ class ArcMember:
             solid = shells[0]
             for inner in shells[1:]:
                 solid = solid.cut(inner)
+        if edge.isClosed() and not solid.isValid():
+            # a swept full circle isn't joined where it closes; the same ring turned about its axis is
+            ring = face.revolve(edge.Curve.Center, edge.Curve.Axis, 360)
+            if ring.isValid() and abs(ring.Volume - solid.Volume) <= 1e-6 * abs(solid.Volume):
+                solid = ring
         obj.Shape = solid
 
     def dumps(self):
@@ -668,6 +796,48 @@ def is_arc(sketch, edge):
     except Exception as _fw_err:
         _fw_log("wemember.py:557", _fw_err)
         return False
+
+
+def is_path_curve(sketch, edge):
+    """True for a line or an arc: the segments a member can follow."""
+    try:
+        e = sketch.Shape.getElement(edge)
+        return e.Curve.TypeId in ("Part::GeomLine", "Part::GeomCircle") or \
+            e.Length - (e.Vertexes[0].Point - e.Vertexes[-1].Point).Length < 1e-6      # drawn as a spline, but straight
+    except Exception:
+        return True             # not there: said elsewhere
+
+
+NOT_A_PATH = "A structural member follows lines and arcs only, not a spline or an ellipse. Draw that part of the path with arcs."
+
+
+_ON_PAGE = [False]          # Structural Member's own page is rebuilding
+
+
+def tight_arc(obj):
+    """too_tight of the first of a Structural Member's arcs that has it, else ""."""
+    for m in obj.Members:
+        if isinstance(getattr(m, "Proxy", None), ArcMember):
+            found = ArcMember.start(m)
+            text = too_tight(*found) if found else ""
+            if text:
+                return text
+    return ""
+
+
+def too_tight(face, edge, start):
+    """Why a profile can't be swept along an arc: it reaches the arc's centre, so the member would run into itself, else ""."""
+    centre, radius = edge.Curve.Center, edge.Curve.Radius
+    out = (start - centre).normalize()
+    points = [v.Point for v in face.OuterWire.Vertexes]
+    for e in face.OuterWire.Edges:
+        if e.Curve.TypeId != "Part::GeomLine":
+            points += e.discretize(33)
+    reach = radius - min((p - centre).dot(out) for p in points)
+    if reach < radius - 1e-4:
+        return ""
+    return ("The arc of radius %.6g mm is too tight for this size: the member would run into itself. Use a radius of more than "
+            "%.6g mm, or a smaller size." % (radius, reach))
 
 
 def _arc_member(doc, profile, sketch, edge):
@@ -736,7 +906,8 @@ def rebuild(obj):
 
 
 def structural_members(doc):
-    return [o for o in doc.Objects if is_structural_member(o)]
+    from . import wetrim
+    return sorted((o for o in doc.Objects if is_structural_member(o) and o not in wetrim._LEAVING), key=lambda o: o.ID)
 
 
 _REFRESHING = [0]
@@ -757,38 +928,72 @@ def refresh(doc):
         _refresh(doc)
     finally:
         _REFRESHING[0] -= 1
+    if not _REFRESHING[0]:
+        werebuild.settle(doc)
+        werebuild.solids(doc)
+        werebuild.flag(doc)
+
+
+def after_cancel(doc):
+    """After a weldment page's Cancel. The abort put the members back as they were: rebuilding them anyway
+    removed and remade the trim objects outside any step, which FreeCAD kept as a "Delete" Undo step.
+    SolidWorks: Cancel leaves no Undo step. Only the error marks are put right."""
+    werebuild.flag(doc)
 
 
 def _refresh(doc):
-    from . import wetrim
+    from . import weattach, wecopies, wecut, wecutlist, wesuppress, wetrim
+    wecopies.remember(doc)
+    wecutlist.remember(doc)
+    weplace.adopt(doc)
+    weattach.hold(doc)
+    weattach.tidy(doc)
     wetrim.clear_all(doc)
+    on_faces = weattach.stays(doc)
     for sm in structural_members(doc):
+        if on_faces and wetrim.order(sm) > weattach._at(on_faces[0]):       # its paths can be sketched on a member's face
+            werebuild.recompute(doc)
+            weattach.follow(doc, on_faces, sm)
+        before = werebuild.members_on(sm)
         _rebuild_members(sm)
+        werebuild.renumber(sm, before)
     _sweep_profiles(doc)
-    doc.recompute()
-    wetrim.build_all(doc)
+    weattach.quiet(doc)
+    wecopies.relink(doc)
+    werebuild.recompute(doc)
+    wecut.keep_tools(True)
+    try:
+        wetrim.build_all(doc)
+    finally:
+        wecut.keep_tools(False)
+    wecopies.relink(doc)
+    wesuppress.settle(doc)
     finish(doc)
+    werebuild.built(doc)
 
 
 def finish(doc):
     """Names and shows each body's newest shape (Structural Member1[1]...); the shapes it was made
     from are hidden and left out of the tree."""
-    from . import wetrim
+    from . import weplates, wetrim
     made = []
     final = []
     for sm in structural_members(doc):
         made.extend(sm.Members)
-        for k in range(len(sm.Bodies)):
-            final.append((sm, k, wetrim.current_tip(doc, "%s:%d" % (sm.Name, k))))
+        final += [(sm, ref, wetrim.current_tip(doc, ref)) for ref in wetrim.refs_of(sm)]
     for te in wetrim.chain(doc):
         made.extend(te.Created)
-    tips = [t for _sm, _k, t in final]
+    plates = weplates.show(doc)
+    tips = [t for _sm, _k, t in final] + plates
     for m in made:
         if m not in tips:
             m.Label = "%s (%s)" % (LABEL, m.Name)
-    for sm, k, t in final:
+    pieces = {}
+    for sm, ref, t in final:
         if t is not None:
-            t.Label = "%s[%d]" % (sm.Label, k + 1)
+            k = wetrim.member_of(ref)[1]
+            pieces[sm.Name, k] = n = pieces.get((sm.Name, k), 0) + 1
+            t.Label = "%s[%d]" % (sm.Label, k + 1) + ("[%d]" % n if n > 1 else "")
             _transfer(sm, t)
     for m in made:
         try:
@@ -796,7 +1001,8 @@ def finish(doc):
             vo.Visibility = m in tips
             if "ShowInTree" in vo.PropertiesList:
                 vo.ShowInTree = m in tips
-            if m.TypeId != "Part::FeaturePython" or hasattr(m, "TrimmedBody") or hasattr(m, "Target"):
+            if m not in plates and (
+                    m.TypeId != "Part::FeaturePython" or hasattr(m, "TrimmedBody") or hasattr(m, "Target")):
                 vo.Transparency = 0
                 vo.ShapeColor = (0.62, 0.65, 0.70)
                 _grey_later(m)
@@ -914,18 +1120,21 @@ def _rebuild_members(obj):
     if row is None:
         obj.Members = obj.Bodies = []
         return
-    extend = 2 * _size_of(row)
     from .wetrim import _trim_plane
     built = []          # per group: (group, segments, profiles, tip, miter pairs)
     for group in groups(obj):
         segments = [(doc.getObject(s), e) for s, e in group["segments"]]
-        segments = [(s, e) for s, e in segments if s is not None]
+        segments = [(s, e) for s, e in segments if s is not None and _there(s, e)]
         corner = group.get("corner", "End Miter") if group.get("kind", "Planar") != "Parallel" else ""
         arcs = {k for k, (s, e) in enumerate(segments) if is_arc(s, e)}
         touching = corners(segments)
         pairs = [p for p in touching if p[0] not in arcs and p[1] not in arcs] if corner else []
         off = {}
         for i, j, a, b, _p in pairs:
+            # a sharp or a shallow corner needs more than twice the size
+            ways = [(q1 - q0) * (1 if end == 0 else -1) for (q0, q1), end in ((_ends(*segments[i]), a), (_ends(*segments[j]), b))]
+            extend = max(2 * _size_of(row), corner_reach(ways[0].getAngle(ways[1]), _size_of(row), _size_of(row),
+                                                         corner != "End Miter") + 1.0)
             if corner == "End Miter":
                 off[(i, a)] = off[(j, b)] = extend
             else:
@@ -937,29 +1146,30 @@ def _rebuild_members(obj):
         profiles = [_profile(doc, s, e, row, group, off.get((k, 0), 0.0), off.get((k, 1), 0.0))
                     for k, (s, e) in enumerate(segments)]
         members.extend(profiles)
+        direction = _align_direction(doc, group.get("align"))
+        if direction is not None:           # Alignment: the profile's axis lines up with the pick; before an arc is swept
+            from .westructure import _align
+            werebuild.recompute(doc, profiles)
+            _align(profiles, direction, "VerticalAxis" if group.get("align_axis") == "Vertical" else "HorizontalAxis",
+                   float(group.get("rotation", 0.0)))
+            werebuild.recompute(doc, profiles)
         if arcs:
-            doc.recompute([profiles[k] for k in arcs])
+            werebuild.recompute(doc, [profiles[k] for k in arcs])
             for k in sorted(arcs):
                 a = _arc_member(doc, profiles[k], *segments[k])
                 members.append(a)
                 profiles[k] = a
         tip = list(profiles)
         gap_in = float(group.get("gap_in", 0.0) or 0.0)
-        direction = _align_direction(doc, group.get("align"))
-        if pairs or direction is not None:
-            doc.recompute(profiles)
-        if direction is not None:           # Alignment: the profile's axis lines up with the pick
-            from .westructure import _align
-            _align(profiles, direction, "VerticalAxis" if group.get("align_axis") == "Vertical" else "HorizontalAxis",
-                   float(group.get("rotation", 0.0)))
-            doc.recompute(profiles)
+        if pairs:
+            werebuild.recompute(doc, profiles)
         miters = []
         for i, j, a, b, point in pairs:
             if corner == "End Miter":
                 if gap_in > TOL:            # Gap within group: each mitered end stands back half the gap
                     pi = _trim_plane(doc, "miter", A=profiles[i], B=profiles[j], Gap=gap_in / 2, Keep=profiles[i])
                     pj = _trim_plane(doc, "miter", A=profiles[i], B=profiles[j], Gap=gap_in / 2, Keep=profiles[j])
-                    doc.recompute([pi, pj])
+                    werebuild.recompute(doc, [pi, pj])
                     ti = _trim(doc, tip[i], [(pi, ["Face1"])], "End Trim", "Simple fit")
                     tj = _trim(doc, tip[j], [(pj, ["Face1"])], "End Trim", "Simple fit")
                     members.extend((pi, pj))
@@ -976,11 +1186,12 @@ def _rebuild_members(obj):
             p0, p1 = _ends(s, e)
             outward = (p1 - p0).normalize() if end == 1 else (p0 - p1).normalize()
             if _protrude(group):
-                face = _outer_face(profiles[butt].Shape, point, outward)
+                q0, q1 = _ends(*segments[butt])
+                face = _outer_face(profiles[butt].Shape, point, outward, q1 - q0)
                 if face is not None:
                     tt = _trim(doc, tip[through], [(profiles[butt], [face])], "End Trim", "Simple fit")
                 else:                       # a round member has no flat face across: stop at its far side
-                    far = _flat_end(doc, profiles[butt], point, outward)
+                    far = _flat_end(doc, profiles[butt], point, outward, q1 - q0)
                     tt = _trim(doc, tip[through], [(far, ["Face1"])], "End Trim", "Simple fit")
                     members.append(far)
                 members.append(tt)
@@ -996,13 +1207,13 @@ def _rebuild_members(obj):
             s2, e2 = segments[butt]
             q0, q1 = _ends(s2, e2)
             away = (q1 - q0).normalize() if (q0 - point).Length < (q1 - point).Length else (q0 - q1).normalize()
-            if _outer_face(profiles[through].Shape, point, away) is None:
+            if _outer_face(profiles[through].Shape, point, away, p1 - p0) is None:
                 # a round member has no flat face: the flat cut touches its side (less the gap)
-                plane = _flat_end(doc, profiles[through], point, away, gap_in)
+                plane = _flat_end(doc, profiles[through], point, away, p1 - p0, gap_in)
             else:
                 plane = _trim_plane(doc, "near", Body=profiles[through], Trimmed=profiles[butt],
                                     End=b if through == i else a, Unbounded=True, Gap=gap_in, Keep=profiles[butt])
-                doc.recompute([plane])
+                werebuild.recompute(doc, [plane])
             tb = _trim(doc, tip[butt], [(plane, ["Face1"])], "End Trim", "Simple fit")
             tip[through], tip[butt] = tt, tb
             members.extend((plane, tb))
@@ -1024,7 +1235,7 @@ def _rebuild_members(obj):
                 hit = None
                 mate = _corner_mitre(obj, built, gi, ends[end], reach)
                 if mate is not None:        # wetrimorder-050: same trim order, both end here: mitred together
-                    doc.recompute([tip[k], mate])
+                    werebuild.recompute(doc, [tip[k], mate])
                     t = _trim(doc, tip[k], [(mate, ["Edge1"])], "End Miter")
                     tip[k] = t
                     members.append(t)       # then trimmed on the lower trim orders, as any other end
@@ -1041,19 +1252,19 @@ def _rebuild_members(obj):
                     continue
                 if _coped(group) and gap_out <= TOL:
                     # coped: the member's end is fitted to the shape of the member it ends on
-                    doc.recompute([tip[k]])
+                    werebuild.recompute(doc, [tip[k]])
                     fill = _filled(doc, hit, hit_axis)
                     t = _trim(doc, tip[k], [(fill, ["Face1"])], "End Trim", "Perfect fit")
                     tip[k] = t
                     members.extend((fill, t) if fill is not hit else (t,))
                     continue
                 away = (ends[1 - end] - ends[end]).normalize()
-                if _outer_face(hit.Shape, ends[end], away) is None:
-                    plane = _flat_end(doc, hit, ends[end], away, gap_out)     # a round member: flat on its side
+                if _outer_face(hit.Shape, ends[end], away, hit_axis) is None:
+                    plane = _flat_end(doc, hit, ends[end], away, hit_axis, gap_out)     # a round member: flat on its side
                 else:
                     plane = _trim_plane(doc, "near", Body=hit, Trimmed=profiles[k], End=end, Unbounded=True,
                                         Gap=gap_out, Keep=profiles[k])
-                    doc.recompute([plane])
+                    werebuild.recompute(doc, [plane])
                 t = _trim(doc, tip[k], [(plane, ["Face1"])], "End Trim", "Simple fit")
                 tip[k] = t
                 members.extend((plane, t))
@@ -1079,7 +1290,7 @@ def _rebuild_members(obj):
                 if len(chain) == 1:
                     out.append(tip[k])
                 elif k == chain[0]:
-                    doc.recompute([tip[c] for c in chain])
+                    werebuild.recompute(doc, [tip[c] for c in chain])
                     merged = _merge(doc, [tip[c] for c in chain])
                     members.append(merged)
                     out.append(merged)
@@ -1180,7 +1391,7 @@ class StructuralMember:
         obj.Proxy = self
 
     def execute(self, obj):
-        pass
+        werebuild.check_path(obj)
 
     def dumps(self):
         return None
@@ -1212,7 +1423,7 @@ class ViewProviderStructuralMember:
     def tips(self):
         from . import wetrim
         obj = self.Object
-        tips = [wetrim.current_tip(obj.Document, "%s:%d" % (obj.Name, k)) for k in range(len(obj.Bodies))]
+        tips = [wetrim.current_tip(obj.Document, ref) for ref in wetrim.refs_of(obj)]
         return [t for t in tips if t is not None]
 
     def claimChildren(self):
@@ -1258,15 +1469,7 @@ class ViewProviderStructuralMember:
 
     def onDelete(self, vobj, subelements):
         from . import wetrim
-        doc = vobj.Object.Document
-        wetrim.clear_all(doc)
-        for m in reversed(list(vobj.Object.Members)):
-            try:
-                doc.removeObject(m.Name)
-            except Exception as _fw_err:
-                _fw_log("wemember.py:1017", _fw_err)
-        if wetrim.chain(doc):        # the other bodies' trims come back once it is gone
-            QtCore.QTimer.singleShot(0, lambda: wetrim._refresh_later(doc))
+        wetrim.delete(vobj.Object)
         return True
 
     def dumps(self):
@@ -1351,6 +1554,7 @@ class Panel:
     def __init__(self, obj, new):
         self.obj = obj
         self.new = new
+        self.tight = ""
         self.busy = True
         _ensure(obj)
         self.groups = groups(obj) or [new_group()]
@@ -1480,7 +1684,7 @@ class Panel:
             w.setKeyboardTracking(False)     # rebuilt on Enter / Tab, so "0.5in" is read whole
             w.setSuffix(" mm")
             w.setRange(0.0, 1000.0)
-            w.setDecimals(2)
+            w.setDecimals(10)        # the value keeps its own digits (3.175 mm); the page shows the part's decimals (pmlength)
         self.gap_in.setToolTip("Gap within group: the gap left at the corners between this group's members")
         self.gap_out.setToolTip("Gap with other groups: the gap left where this group's members end on another group's")
         f.addRow(self.cut_row)
@@ -1508,6 +1712,7 @@ class Panel:
             f.addRow(b)
         self.rotation = QtWidgets.QDoubleSpinBox()
         self.rotation.setObjectName("SWWERotation")
+        self.rotation.setDecimals(10)       # the value keeps its own digits; the page shows the part's decimals (pmlength)
         self.rotation.setRange(-360.0, 360.0)
         self.rotation.setKeyboardTracking(False)
         self.rotation.setSuffix(" deg")
@@ -1537,7 +1742,7 @@ class Panel:
         from . import pickprompt
         pickprompt.style(self.error)     # look audit AI1: the start prompt in the yellow box
         self.error.hide()
-        f.addRow(self.error)
+        groups_box.layout().addRow(self.error)      # Settings is hidden until there is a path, and would hide it too
 
         message.setProperty("swstyle_pm_title", TITLE)
         message.setProperty("swstyle_pm_icon", "SWStyle_WEStructuralMember")
@@ -1574,6 +1779,11 @@ class Panel:
         self.gap_out.valueChanged.connect(self._settings_changed)
         self.align_axes.buttonClicked.connect(self._settings_changed)
         self.busy = False
+        if not new:
+            try:
+                self._say()
+            except Exception as _fw_err:
+                _fw_log("wemember.py:say", _fw_err)
         Gui.Selection.clearSelection()
         Gui.Selection.addObserver(self)
 
@@ -1613,6 +1823,17 @@ class Panel:
         self.__dict__.setdefault("_focus", []).append(f)
         return f
 
+    def _say(self):
+        """What is wrong with the members as they stand, in the page's message box."""
+        self.tight = tight_arc(self.obj)
+        picked = [(self.obj.Document.getObject(n), e) for g in self.groups for n, e in g["segments"]]
+        if not picked:
+            return                      # why nothing could be picked stays to be read
+        curved = any(not is_path_curve(sketch, e) for sketch, e in picked)       # in a file from before
+        said = self.tight or (NOT_A_PATH if curved else "") or arc_corner(self.obj)
+        self.error.setText(said)
+        self.error.setVisible(bool(said))
+
     def set_active(self, which):
         """The box picks go to (pink-blue as SolidWorks shows the active box)."""
         self.active = which
@@ -1634,8 +1855,9 @@ class Panel:
         rows = catalog().get(self.standard.currentText(), {}).get(self.kind.currentText(), [])
         self.size.clear()
         self.size.addItems([r[0] for r in rows])
-        if size in [r[0] for r in rows]:
-            self.size.setCurrentText(size)
+        row = find_size(self.standard.currentText(), self.kind.currentText(), size) if size else None
+        if row is not None:         # an older size text too: the list must show the member's own size
+            self.size.setCurrentText(row[0])
         self.busy = busy
 
     def _show_groups(self):
@@ -1804,8 +2026,12 @@ class Panel:
                     sketches.append(sk)
         obj.PathSketches = sketches
         try:
-            rebuild(obj)
-            self.error.hide()
+            _ON_PAGE[0] = True
+            try:
+                rebuild(obj)
+            finally:
+                _ON_PAGE[0] = False
+            self._say()
         except Exception as error:
             self.error.setText(str(error))
             self.error.show()
@@ -1925,6 +2151,12 @@ class Panel:
     def add_segments(self, sketch, edges):
         g = self.groups[self.current]
         known = {(s, e) for s, e in (tuple(x) for gg in self.groups for x in gg["segments"])}
+        curves = [e for e in edges if not is_path_curve(sketch, e)]
+        edges = [e for e in edges if e not in curves]
+        if curves and not edges:
+            self.error.setText(NOT_A_PATH)
+            self.error.show()
+            return
         new = [e for e in edges if (sketch.Name, e) not in known]
         problem = self._check_kind(g["segments"] + [[sketch.Name, e] for e in new], g.get("kind") == "Parallel")
         if problem:
@@ -1939,6 +2171,9 @@ class Panel:
         if added:
             self._show_group()
             self._changed()
+        if curves:
+            self.error.setText(NOT_A_PATH)
+            self.error.show()
 
     def _picked(self, doc_name, name, sub):
         try:        # wetrimorder-050: a click on a corner node is not a pick of a path segment
@@ -1996,10 +2231,18 @@ class Panel:
             self.error.setText("Select sketch segments for the path of the member.")
             self.error.show()
             return False
+        if not self.new and corrected(self.obj, self.size.currentText()):
+            self._changed()
+        if self.tight:
+            self.error.setText(self.tight)
+            self.error.show()
+            return False
         p = App.ParamGet(PARAMS)
         p.SetString("Standard", self.standard.currentText())
         p.SetString("Type", self.kind.currentText())
         p.SetString("Size", self.size.currentText())
+        werebuild.path_known(self.obj)
+        weplace.settle(self.obj.Document)
         # SolidWorks leaves the path sketch shown: its other segments are still to be picked for the next member
         self.obj.Document.commitTransaction()
         self._close()
@@ -2100,12 +2343,12 @@ def show_tips_only(doc):
         return
     if not sms:
         return
-    from . import wetrim
-    made, tips = [], set()
+    from . import weplates, wetrim
+    made, tips = [], {t.Name for t in weplates.shown(doc)}
     for sm in sms:
         made.extend(sm.Members)
-        for k in range(len(sm.Bodies)):
-            t = wetrim.current_tip(doc, "%s:%d" % (sm.Name, k))
+        for ref in wetrim.refs_of(sm):
+            t = wetrim.current_tip(doc, ref)
             if t is not None:
                 tips.add(t.Name)
     for te in wetrim.chain(doc):
@@ -2133,7 +2376,11 @@ def _reopened(doc, tries=8):
                     _reopened(d, tries - 1)
             QtCore.QTimer.singleShot(250, again)
         return
-    show_tips_only(doc)
+    from . import cleanopen, wecopies
+    with cleanopen.unchanged(doc):          # none of this is an edit of the file: no "Save changes?" for it
+        show_tips_only(doc)
+        werebuild.restored(doc)
+        wecopies.opened(doc)
 
 
 def register():

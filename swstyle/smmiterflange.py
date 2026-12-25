@@ -37,10 +37,10 @@ import FreeCADGui as Gui
 import Part
 from PySide import QtCore, QtWidgets
 
-from . import naming, smallowance, smbaseflange, smedgegeom, smflatten, smtear
-from . import smlive
+from . import naming, smallowance, smbaseflange, smbuild, smedgegeom, smflatten, smtear
+from . import smlive, smrelief
 from .smbaseflange import ALLOWANCES, RELIEFS, _active_body, _box, _spin
-from .smedgeflange import RELIEF_TYPES, EdgePicks, _radio, _root, edge_list, error_label
+from .smedgeflange import EdgePicks, _radio, _root, edge_list, error_label
 
 COMMAND = "SWStyle_SMMiterFlange"
 TITLE = "Miter Flange"
@@ -90,8 +90,22 @@ def _profile_points(sketch, ends):
     return pts
 
 
-def walls(shape, edge, sketch, radius, thk, outer_first):
-    """[(length, angle, length type)] for the SheetMetal wall, one per profile line.
+DRAWN = "SWAsDrawn"     # built to the drawn sizes with every bend
+
+
+def mark_drawn(obj):
+    """This flange has the drawn sizes also where it goes down from the picked edge, and past a bend that is not 90 degrees.
+    One saved without the mark keeps its shape until it is edited."""
+    if DRAWN not in obj.PropertiesList:
+        obj.addProperty("App::PropertyBool", DRAWN, GROUP, "Has the drawn sizes with every bend")
+        obj.setEditorMode(DRAWN, 2)
+    if not getattr(obj, DRAWN):
+        setattr(obj, DRAWN, True)
+
+
+def walls(shape, edge, sketch, radius, thk, outer_first, drawn=False):
+    """[(length, angle, length type, start of the bend)] for the SheetMetal wall, one per profile line; the start, from the
+    edge the wall is put on, is None for the first one (the position gives it).
 
     The profile is the face F of the flange (outside at the first bend when outer_first); its corners
     are F's virtual sharps. The first wall is measured from its bend's outer virtual sharp, the
@@ -122,12 +136,24 @@ def walls(shape, edge, sketch, radius, thk, outer_first):
     for i, (length, d) in enumerate(lines):
         if i == 0:
             start = -thk / abs(d.dot(n)) if outer_first else -shift[0]
+            if drawn and not up:                # the picked edge is on the bend's outside then
+                start = 0.0 if outer_first else thk / abs(d.dot(n)) - shift[0]
         else:
             start = (0.0 if outer[i] else -shift[i]) + (radius + thk) * math.tan(math.radians(abs(turns[i - 1])) / 2)
         end = length + (shift[i + 1] if i + 1 < len(lines) and not outer[i + 1] else 0.0)
         if end - start <= 1e-6:
             raise ValueError("A profile line is too short for its bends")
-        out.append((end - start, a0 if i == 0 else -turns[i - 1], "Outer Sharp" if i == 0 else "Leg"))
+        angle, spec, at = a0 if i == 0 else -turns[i - 1], "Outer Sharp" if i == 0 else "Leg", None
+        length = end - start
+        if drawn:
+            tangent = (radius + thk) * math.tan(math.radians(abs(angle)) / 2)
+            if i:
+                at = -tangent
+            elif not up:                        # SheetMetal counts a bend down the wrong way
+                length, spec = length - tangent, "Leg"
+                if length <= 1e-6:
+                    raise ValueError("A profile line is too short for its bends")
+        out.append((length, angle, spec, at))
     return out
 
 
@@ -176,18 +202,37 @@ class SWMiterFlange:
         thk = engine.sheet_thk(main, edges[0])[0]
         bend_type = dict(POSITIONS)[obj.Position]
         plan = walls(main, main.getElement(edges[0]), obj.Profile, obj.Radius.Value, thk,
-                     obj.Position == "Material Inside")
-        face = list(edges)
-        for i, (length, angle, spec) in enumerate(plan):
-            s, f = engine.smBend(
-                thk, bendR=obj.Radius.Value, bendA=angle, BendType=bend_type if i == 0 else "Material Inside",
-                flipped=False, unfold=False, extLen=length, LengthSpec=spec,
-                gap1=obj.StartOffset.Value if i == 0 else 0.0, gap2=obj.EndOffset.Value if i == 0 else 0.0,
-                reliefType=obj.ReliefType, reliefW=obj.ReliefWidth.Value, reliefD=obj.ReliefDepth.Value,
-                ReliefFactor=obj.ReliefRatio, UseReliefFactor=obj.UseReliefRatio, kfactor=obj.KFactor,
-                automiter=True, mingap=obj.Gap.Value, selFaceNames=face, MainObject=main)
-            face = engine.smGetFace(f, s)
-            main = s
+                     obj.Position == "Material Inside", getattr(obj, DRAWN, False))
+        def build(shape, face):
+            for i, (length, angle, spec, at) in enumerate(plan):
+                s, f = engine.smBend(
+                    thk, bendR=obj.Radius.Value, bendA=angle, BendType=bend_type if i == 0 else "Material Inside" if at is None else "Offset",
+                    offset=at or 0.0,
+                    flipped=False, unfold=False, extLen=length, LengthSpec=spec,
+                    gap1=obj.StartOffset.Value if i == 0 else 0.0, gap2=obj.EndOffset.Value if i == 0 else 0.0,
+                    reliefType=obj.ReliefType, reliefW=obj.ReliefWidth.Value, reliefD=obj.ReliefDepth.Value,
+                    ReliefFactor=obj.ReliefRatio, UseReliefFactor=obj.UseReliefRatio, kfactor=obj.KFactor,
+                    automiter=True, mingap=obj.Gap.Value, selFaceNames=face, MainObject=shape)
+                face = engine.smGetFace(f, s)
+                shape = s
+            return shape
+
+        def wall(shape, face):
+            with smedgegeom.sheet_sides(obj):
+                return build(shape, face)
+
+        start, names = main, list(edges)
+        main = wall(start, names)
+        for _i in range(3):             # a hem's leg in the way is cut back with its bend (see smedgegeom.clear_way)
+            if not getattr(obj, smedgegeom.CLEARS, False):
+                break
+            lines = [e for e in (start.getElement(n) for n in names) if e.Curve.TypeId == "Part::GeomLine"]
+            free = smedgegeom.clear_way(start, main, lines, thk, obj.Radius.Value)
+            again = free and smedgegeom.remap(start, free, names)
+            if not again:
+                break
+            start, names = free, again
+            main = wall(start, names)
         base_shape = smedgegeom.trimmed_shape(base) if kept else base.Shape
         wall = main
         if getattr(obj, smedgegeom.LIVE, False) and not obj.TrimSideBends:
@@ -260,7 +305,8 @@ def is_miter_flange(obj):
     return type(getattr(obj, "Proxy", None)).__name__ == "SWMiterFlange"
 
 
-def make(base, edges, sketch):
+def make(base, edges, sketch, build=True):
+    """A new Miter Flange. The page builds it itself, with its own settings."""
     doc = base.Document
     body = next((p for p in base.InList if p.TypeId == "PartDesign::Body"), None) or _active_body(doc)
     doc.openTransaction(TITLE)
@@ -276,18 +322,18 @@ def make(base, edges, sketch):
             if hasattr(root, "Radius"):
                 obj.Radius = root.Radius.Value
             obj.KFactor = float(getattr(root, "SWKFactor", 0.5))
-            if hasattr(root, "SWReliefRatio"):
-                obj.UseReliefRatio = bool(root.SWUseReliefRatio)
-                obj.ReliefRatio = root.SWReliefRatio
-                obj.ReliefType = RELIEF_TYPES.get(root.SWAutoRelief) or "Rectangle"
+            smrelief.put(obj, smrelief.default(root), float(obj.Radius), smallowance.thickness_of(root, doc))
         obj.Label = naming.next_label(doc, LABEL)
         smedgegeom.mark_live(obj, "TrimSideBends")
+        smedgegeom.mark_clears(obj)
+        mark_drawn(obj)
         for o in (base, sketch):
             try:
                 o.ViewObject.Visibility = False
             except Exception as _fw_err:
                 _fw_log("smmiterflange.py:276", _fw_err)
-        doc.recompute()
+        if build:
+            doc.recompute()
         return obj
     except BaseException:
         try:
@@ -388,17 +434,18 @@ class Panel(EdgePicks):
         self.allowance.addItems(ALLOWANCES)
         k = float(obj.KFactor) if obj is not None else self.root_k
         self.custom_k.setChecked(abs(k - self.root_k) > 1e-9)
-        self.kfactor = _spin("SWSMKFactor", k, 0.0, 1.0, suffix="", decimals=4, step=0.05)
+        self.kfactor = _spin("SWSMKFactor", k, 0.0, 1.0, suffix="", step=0.05)
         f.addRow(self.custom_k)
         f.addRow(self.allowance)
         f.addRow("K", self.kfactor)
         self.custom = smallowance.CustomAllowance(self.allowance, self.kfactor, f, obj, self._changed)
-        self.custom_k.setChecked(self.custom_k.isChecked() or self.custom.kind() != "K-Factor")
+        self.custom_k.setChecked(self.custom.was_on(self.custom_k.isChecked()))
 
         relief = _box("Custom Relief Type")
         f = relief.layout()
         self.custom_relief = QtWidgets.QCheckBox("Custom Relief Type")
         self.custom_relief.setObjectName("SWSMCustomRelief")
+        smrelief.show_custom(self, obj, root)
         self.relief = QtWidgets.QComboBox()
         self.relief.setObjectName("SWSMRelief")
         self.relief.addItems(RELIEFS)
@@ -409,7 +456,7 @@ class Panel(EdgePicks):
         self.ratio_on.setObjectName("SWSMReliefRatioOn")
         self.ratio_on.setChecked(bool(obj.UseReliefRatio) if obj is not None else True)
         self.ratio = _spin("SWSMReliefRatio", obj.ReliefRatio if obj is not None else 0.5, 0.05, 2.0, suffix="",
-                           decimals=2, step=0.05)
+                           step=0.05)
         self.relief_w = _spin("SWSMReliefWidth", obj.ReliefWidth.Value if obj is not None else 1.0, 0.0, 1000.0)
         self.relief_w.setToolTip("Relief width")
         self.relief_d = _spin("SWSMReliefDepth", obj.ReliefDepth.Value if obj is not None else 1.0, 0.0, 1000.0)
@@ -439,6 +486,7 @@ class Panel(EdgePicks):
         self.relief.currentIndexChanged.connect(self._changed)
         self._show()
         self.busy = False
+        self.opened_as = smedgegeom.settings(obj)
         Gui.Selection.clearSelection()
         Gui.Selection.addObserver(self)
         if obj is None and edge is not None:
@@ -447,8 +495,8 @@ class Panel(EdgePicks):
         elif obj is None:
             self._report()
 
-    def make(self, base, subs):
-        return make(base, subs, self.sketch)
+    def make(self, base, subs, build=True):
+        return make(base, subs, self.sketch, build)
 
     def propagate_edges(self):
         """SolidWorks' Propagate: the straight edges reached from the listed ones through tangent edges."""
@@ -483,16 +531,14 @@ class Panel(EdgePicks):
         obj.StartOffset = self.start_offset.value()
         obj.EndOffset = self.end_offset.value()
         obj.KFactor = smallowance.k_for(self, obj, 90.0) if self.custom_k.isChecked() else self.root_k
-        self.custom.save(obj)
-        if self.custom_relief.isChecked():
-            obj.ReliefType = RELIEF_TYPES.get(self.relief.currentText()) or "Rectangle"
-            obj.UseReliefRatio = self.ratio_on.isChecked()
-            obj.ReliefRatio = self.ratio.value()
-            obj.ReliefWidth = self.relief_w.value()
-            obj.ReliefDepth = self.relief_d.value()
-            self.tear.apply(obj, float(obj.Radius), smallowance.thickness_of(_root(obj.BaseFeature), obj.Document),
-                            width="ReliefWidth", deep="ReliefDepth", ratio="UseReliefRatio", kind="ReliefType")
-        obj.Document.recompute()
+        self.custom.save(obj, self.custom_k.isChecked())
+        root = _root(self.base)
+        smrelief.apply(self, obj, root, smallowance.thickness_of(root, obj.Document),
+                       "ReliefWidth", "ReliefDepth", "UseReliefRatio", "ReliefType")
+        if smedgegeom.page_changed(self, obj):
+            smedgegeom.mark_clears(obj)
+            mark_drawn(obj)
+        smbuild.rebuild(self, obj)
         self._report()
         smallowance.report(self)
 
@@ -543,6 +589,8 @@ class EdgePicker:
             QtCore.QTimer.singleShot(0, lambda: self._picked(doc, name, sub, at))
 
     def _picked(self, doc_name, name, sub, at):
+        from . import smedgegeom
+        at = smedgegeom.click(doc_name, name, sub, at)
         obj = App.getDocument(doc_name).getObject(name)
         if obj is None:
             return
@@ -578,6 +626,8 @@ def tangent_chain(shape, subs, tol=1e-6):
     found = []
 
     def tangent(e, p):
+        if e.Degenerated:       # the pole of a ball-shaped corner: no length and no curve
+            return None
         u = e.Curve.parameter(p)
         t = e.tangentAt(u)
         return t.normalize() if t.Length > tol else None
@@ -649,7 +699,8 @@ def start():
     for s in picked:
         for sub, p in zip(s.SubElementNames, s.PickedPoints or [None] * len(s.SubElementNames)):
             if sub.startswith("Edge") and s.Object.Shape.getElement(sub).Curve.TypeId == "Part::GeomLine":
-                start_sketch(s.Object, sub, p)
+                from . import smedgegeom
+                start_sketch(s.Object, sub, smedgegeom.click(s.Object.Document.Name, s.Object.Name, sub, p))
                 return
     Gui.Control.showDialog(EdgePicker(doc))
 

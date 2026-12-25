@@ -19,7 +19,7 @@ a horizontal edge (or vertex) as the vertical datum. Each hole or slot clicked i
 location: a horizontal dimension from the datum to its centre above the view and a vertical one right of the view,
 stacked outward. A centre on the datum gets none; a hole located once is not located again.
 
-Off by default until the PC check passes: Preferences parameter "DrawingDimXpert" (Mod/FreeWorks/Drawings) =
+On by default. Switch: Preferences parameter "DrawingDimXpert" (Mod/FreeWorks/Drawings) =
 True, read live (off: DimXpert opens Autodimension, as before). install() (drawannot calls it when it loads)
 wraps drawdimtools.SmartPickPanel.autodimension (what both DimXpert controls called) and adds the PM.
 """
@@ -48,14 +48,14 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
 
 def location_enabled():
     try:
-        return enabled() and App.ParamGet(PARAM_GROUP).GetBool(PARAM_LOCATION, False)
+        return enabled() and App.ParamGet(PARAM_GROUP).GetBool(PARAM_LOCATION, True)
     except Exception:
         return False
 
@@ -117,7 +117,8 @@ def _make(DA, page, view, kind, refs, at, n=1):
     except Exception as error:
         _fw_log("drawdimxpert docprops", error)
     if kind in ("Diameter", "Radius"):
-        dim.FormatSpec = count_spec(dim.FormatSpec, n, kind)
+        from . import drawdimpm
+        drawdimpm.retext(dim, lambda text: count_spec(text, n, kind))
     dim.X, dim.Y = at[0] - x0, at[1] - y0
     if "SWDimXpert" not in dim.PropertiesList:
         dim.addProperty("App::PropertyString", "SWDimXpert", "FreeCAD", "the feature DimXpert dimensioned")
@@ -348,12 +349,12 @@ def panel_class(DA):
 
 
 def install(DA):
-    if getattr(DA, "_fw_dimxpert", False):
+    if hasattr(DA, "DimXpertPanel"):          # not _fw_dimxpert: drawannot has this module itself by that name
         return
     from . import drawdimtools as DT
     from PySide import QtCore
     P = DT.SmartPickPanel
-    auto0, init0 = P.autodimension, P.__init__
+    init0 = P.__init__
     cls = panel_class(DA)
     DA.DimXpertPanel = cls
 
@@ -383,4 +384,3 @@ def install(DA):
         except Exception as error:
             _fw_log("drawdimxpert wire", error)
     P.__init__ = __init__
-    DA._fw_dimxpert = True

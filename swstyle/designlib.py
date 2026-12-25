@@ -319,7 +319,10 @@ def add_to_library(doc, folder, name=None):
         return None
     base = name or (os.path.splitext(os.path.basename(doc.FileName))[0] if doc.FileName else doc.Label)
     path = os.path.join(folder, base + ".FCStd")
-    doc.saveCopy(path)
+    from . import asmpackgo, saveas
+    with saveas._NoEdit():
+        saveas.save_copy(doc, path)
+    asmpackgo.rebase_copy(doc, path)
     return path
 
 
@@ -625,6 +628,9 @@ def insert(path, doc=None, pick=None, point=None, pm=True):
         if body is None:
             _tell("Insert Library Feature", "A library feature goes on a face of a part's body.")
             return None
+        if point is not None:
+            # the drop point is the view's, the sketches are placed in the body, which may be moved or turned
+            point = body.getGlobalPlacement().inverse().multVec(point)
         if pm and App.GuiUp:
             # SolidWorks' Library Feature PropertyManager: references, locating dimensions, options
             from . import libfeature
@@ -898,9 +904,12 @@ def _component_of(asm, pick):
     if obj in comps:
         return obj, name
     raw, sub = (pick[2], pick[3]) if len(pick) > 3 else (obj, "")
-    for part in str(sub).split("."):
+    way = str(sub).split(".")
+    for i, part in enumerate(way):
         c = asm.Document.getObject(part)
         if c in comps:
+            if asmcore.is_subassembly(c):       # the part in it that was hit: Component001.Face7
+                name = ".".join(way[i + 1:-1] + [str(name)])
             return c, name
     return None, None
 
@@ -923,6 +932,9 @@ def _toolbox_drop(url, doc, pick, point):
             made = toolbox.drop(url, asm, (comp, name), point)
             if not made:
                 made = toolbox.drop_free(url, asm, point)
+    except toolbox.NotSaved as error:
+        toolbox.not_placed(error)
+        return None
     finally:
         doc.commitTransaction()
     if not made:
@@ -981,7 +993,8 @@ def _saved(doc):
                                 QtWidgets.QMessageBox.Save | QtWidgets.QMessageBox.Cancel, Gui.getMainWindow())
     if box.exec() != QtWidgets.QMessageBox.Save:
         return False
-    return bool(Gui.getDocument(doc.Name).saveAs()) and bool(doc.FileName)
+    from . import savefirst
+    return savefirst.save(doc)
 
 
 class _Dropper(QtCore.QObject):

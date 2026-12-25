@@ -104,7 +104,8 @@ def render_image(w, h, factor, background):
     if view is None:
         raise RuntimeError("there is no 3D view to render")
     tmp = os.path.join(tempfile.gettempdir(), "fw_render_%d.png" % int(time.time() * 1000))
-    view.saveImage(tmp, int(w * factor), int(h * factor), background)
+    from . import viewpicture
+    viewpicture.save(view, tmp, int(w * factor), int(h * factor), background)
     img = QtGui.QImage(tmp)
     try:
         os.remove(tmp)

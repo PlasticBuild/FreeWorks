@@ -39,6 +39,7 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
+from . import asmfeature
 from . import evaluate
 from .evaluate import ReportWindow, _f
 from . import linkmat     # FreeCAD 26.3: a link's ShapeMaterial is ShapeAppearance
@@ -53,9 +54,14 @@ def _asm():
 
 
 def _suppressed(c):
-    """The component suppressed, or the subassembly's own component its copy here links."""
+    """The component suppressed, or for the copy of a subassembly's component the one it stands for: in the configuration
+    this instance shows, and in the files between."""
     if getattr(c, "FwComponentSuppressed", False):
         return True
+    sub = next((o for o in c.InList if o.TypeId == "Assembly::AssemblyLink" and c in o.Group), None)
+    if sub is not None:
+        from . import asmcomp
+        return asmcomp._suppressed_inside(c, sub)
     src = getattr(c, "LinkedObject", None)
     return src is not None and src is not c and bool(getattr(src, "FwComponentSuppressed", False))
 
@@ -120,9 +126,29 @@ def _pick(comps):
 
 
 # ============================================================================= Clearance Verification
-def clearances(asm, picked=None, minimum=1.0, mode="all", ignore_equal=False, subassemblies=True):
+def left_out(skipped):
+    """What a result has to say about the pairs it can't list: "" or a sentence."""
+    if not skipped:
+        return ""
+    touch = [s for s in skipped if s[2]]
+    text = ""
+    if touch:
+        text = " %d pair%s or overlap%s (see Interference Detection)%s" % (
+            len(touch), " touches" if len(touch) == 1 else "s touch", "s" if len(touch) == 1 else "",
+            ": " + " and ".join(_label(u) for u in touch[0][:2]) + "." if len(touch) == 1 else ".")
+    failed = [s for s in skipped if not s[2]]
+    if failed:
+        text += " %d pair%s could not be measured: %s." % (
+            len(failed), "" if len(failed) == 1 else "s", ", ".join(
+                "%s and %s" % (_label(a), _label(b)) for a, b, _t in failed[:3]) + (", ..." if len(failed) > 3 else ""))
+    return text
+
+
+def clearances(asm, picked=None, minimum=1.0, mode="all", ignore_equal=False, subassemblies=True, skipped=None):
     """[(a, b, clearance)] under minimum, smallest first. mode: 'all' (every pair of the
-    selection, or of the assembly), 'rest' (each picked against the rest of the assembly)."""
+    selection, or of the assembly), 'rest' (each picked against the rest of the assembly).
+    skipped: a list that gets (a, b, True) for a pair that touches or overlaps, (a, b, False) for one that failed."""
+    skipped = [] if skipped is None else skipped
     units = _comps(asm, subassemblies)
     picked = [u for u in (picked or []) if u in units] or None
     if picked and mode == "rest":
@@ -153,8 +179,10 @@ def clearances(asm, picked=None, minimum=1.0, mode="all", ignore_equal=False, su
                 continue
             d = sa.distToShape(sb)[0]
         except Exception:
+            skipped.append((a, b, False))
             continue
         if d < 1e-7:
+            skipped.append((a, b, True))
             continue        # touching or overlapping: Interference Detection's business
         if d < minimum - 1e-9 or (not ignore_equal and abs(d - minimum) <= 1e-9):
             out.append((a, b, d))
@@ -162,11 +190,12 @@ def clearances(asm, picked=None, minimum=1.0, mode="all", ignore_equal=False, su
     return out
 
 
-def face_clearances(asm, picks, minimum=1.0, mode="all", ignore_equal=False, subassemblies=True):
+def face_clearances(asm, picks, minimum=1.0, mode="all", ignore_equal=False, subassemblies=True, skipped=None):
     """Clearance Verification with Selection type Faces: [(a, face_a, b, face_b, clearance, p, q)] under minimum,
     smallest first. picks: [(component, "FaceN")]. mode 'all': each pair of picked faces on different components;
     'rest': each picked face against every component not picked (face_b None: the whole component)."""
     units = _comps(asm, subassemblies)
+    skipped = [] if skipped is None else skipped
     faces = []
     for comp, name in picks or []:
         try:
@@ -187,8 +216,10 @@ def face_clearances(asm, picks, minimum=1.0, mode="all", ignore_equal=False, sub
                 continue
             d, pts, _info = sa.distToShape(sb)
         except Exception:
+            skipped.append((a, b, False))
             continue
         if d < 1e-7:
+            skipped.append((a, b, True))
             continue
         if d < minimum - 1e-9 or (not ignore_equal and abs(d - minimum) <= 1e-9):
             out.append((a, na, b, nb, d, pts[0][0], pts[0][1]))
@@ -236,13 +267,15 @@ class ClearanceWindow(ReportWindow):
         from . import asmcore
         comps = asmcore.components(asm)
         picked = [o for o in self.picked if o in comps]
+        skipped = []
         self.found = clearances(asm, picked, self.minimum.value(), self.mode.currentData(),
-                                self.ignore.isChecked(), self.subs.isChecked())
+                                self.ignore.isChecked(), self.subs.isChecked(), skipped)
         self.set_rows([(("%s - %s" % (_label(a), _label(b)), _f(d, 3) + " mm"), _pick([a, b]))
                        for a, b, d in self.found])
-        self.summary.setText("%d clearance%s under %s mm" % (
+        more = left_out(skipped)
+        self.summary.setText(("%d clearance%s under %s mm" % (
             len(self.found), "" if len(self.found) == 1 else "s", _f(self.minimum.value(), 2))
-            if self.found else "No clearances under %s mm" % _f(self.minimum.value(), 2))
+            if self.found else "No clearances under %s mm" % _f(self.minimum.value(), 2)) + ("." + more if more else ""))
 
 
 def clearance_verification():
@@ -256,7 +289,7 @@ def clearance_verification():
 def _holes(comp):
     from . import toolbox
     try:
-        return [(n, r, c, a) for n, r, c, a in toolbox.hole_faces(comp)]
+        return [(n, r, c, a) for n, r, c, a in toolbox.hole_faces(comp, _shape(comp))]
     except Exception:
         return []
 
@@ -351,7 +384,7 @@ def part_open_time(comp):
     """SolidWorks' SW-Open Time: seconds the component's file took to read when it was opened in this
     session (asmloadprogress times every document read). A part kept inside the assembly file has no
     file of its own: 0. A file opened before FreeCAD started timing: 0."""
-    part = comp.getLinkedObject(True)
+    part = asmfeature.linked(comp)
     doc = getattr(part, "Document", None)
     if doc is None or doc is comp.Document:
         return 0.0
@@ -368,7 +401,7 @@ def slowest_opens(asm):
     from . import asmcore as ac
     seen, out = set(), []
     for c in ac.components(asm) + [k for s in ac.components(asm) if ac.is_subassembly(s) for k in ac.sub_components(s)]:
-        part = c.getLinkedObject(True)
+        part = asmfeature.linked(c)
         doc = getattr(part, "Document", None)
         if doc is None or doc.Name in seen:
             continue
@@ -385,15 +418,23 @@ def _value(comp, prop, density=1000.0):
         return part_open_time(comp)
     if shp.isNull() and prop not in TIMED:
         return 0 if prop in ("Bodies", "Faces", "Triangles") else 0.0
+    from . import exactmass
     if prop == "Volume":
-        return shp.Volume
+        return exactmass.total(shp)[0]
     if prop == "Mass":
         over = part_mass_override(comp)
         if over:
             return over                                           # the part's Override Mass Properties
-        return shp.Volume * _density(comp, density) * 1e-6       # g with kg/m^3
+        from . import asmcore
+        if asmcore.is_subassembly(comp):
+            return sum(_value(c, "Mass", density) for c in _sub_parts(comp))
+        from . import massprops
+        own = _density(comp, density)                                       # g with kg/m^3
+        pieces = _by_material(comp, list(shp.Solids), shp.Placement, {})     # bodies with their own material
+        return sum(exactmass.total(p.Shape)[0] * (massprops.body_material(p)[1] or own) for p in pieces) * 1e-6 \
+            if pieces else exactmass.total(shp)[0] * own * 1e-6
     if prop == "Surface Area":
-        return shp.Area
+        return exactmass.total(shp)[1]
     if prop == "Bodies":
         return len(shp.Solids)
     if prop == "Faces":
@@ -401,7 +442,7 @@ def _value(comp, prop, density=1000.0):
     if prop == "Triangles":
         return _triangles(comp, shp)
     if prop == "Rebuild Time":
-        part = comp.getLinkedObject(True)
+        part = asmfeature.linked(comp)
         doc = getattr(part, "Document", None)
         if doc is None:
             return 0.0
@@ -418,7 +459,7 @@ def part_mass_override(comp):
     """The mass (g) the component's part overrides (its Override Mass Properties), or None."""
     try:
         from . import massprops
-        part = comp.getLinkedObject(True)
+        part = asmfeature.linked(comp)
         doc = getattr(part, "Document", None)
         if doc is None or doc is comp.Document:
             return None
@@ -428,13 +469,164 @@ def part_mass_override(comp):
         return None
 
 
-def _density(comp, default):
-    """kg/m^3 from the part's material (its Material row, Shape material, or a Material card)."""
+def weighed(objs):
+    """What Mass Properties weighs: an assembly or a subassembly as the parts in it, each with its own material (its
+    solids were all taken as one material, 1000 kg/m^3), and a part with a body of its own material as its bodies. A
+    part or subassembly with an Override Mass stays one. With Include hidden bodies/components on, what is hidden in a
+    subassembly or in a part counts too; what is suppressed never does."""
+    from . import asmcore, asminsert, massprops
+    if not any(getattr(o, "TypeId", "") in ("Assembly::AssemblyLink", "Assembly::AssemblyObject", "App::Link")
+               for o in objs):
+        return objs
+    import Part
+    from .massprops import _solids_of
+    out, known = [], {}
+    for obj in objs:
+        kind = "" if getattr(obj, "IsWeighed", False) else getattr(obj, "TypeId", "")
+        if kind == "Assembly::AssemblyObject":
+            comps = asmcore.components(obj)
+        elif kind == "Assembly::AssemblyLink" and not part_mass_override(obj):
+            comps = asmcore.sub_components(obj)
+        elif kind == "App::Link":
+            shape = getattr(obj, "Shape", None)     # none at all when every body of the part is hidden
+            place = _place(obj) if shape is None else shape.Placement
+            out += _by_material(obj, _solids_of(obj), place, known) or [obj]
+            continue
+        else:
+            out.append(obj)
+            continue
+        rest = _solids_of(obj)      # as it is shown: without what is hidden or suppressed in it
+        found = []
+        for comp, shown in sorted(_leaves(comps), key=lambda leaf: not leaf[1]):
+            mine = []
+            for own in _solids_of(comp):        # the same solid somewhere else: a part's copies all weigh the same
+                i = next((i for i, s in enumerate(rest) if s.isPartner(own)), None)
+                if i is not None:
+                    mine.append(rest.pop(i))
+            found.append((comp, mine, shown))
+        if rest:        # a part rebuilt since the assembly was: its old solid still shows, where the part stands
+            places = [(_shape(comp).BoundBox.Center, mine) for comp, mine, shown in found if shown and not mine]
+            for solid in rest if places else ():
+                min(places, key=lambda p: (p[0] - solid.BoundBox.Center).Length)[1].append(solid)
+            rest = [] if places else rest
+        for comp, mine, shown in found:
+            if not mine and not shown and massprops.INCLUDE_HIDDEN:
+                mine = _solids_of(massprops._Placed(comp, _shape(comp)))
+            if not asminsert.is_envelope(comp) and (mine or massprops.INCLUDE_HIDDEN):
+                out += _by_material(comp, mine, _place(comp), known) or \
+                    ([massprops._Placed(comp, Part.makeCompound(mine))] if mine else [])
+        if rest:
+            out.append(massprops._Placed(obj, Part.makeCompound(rest)))
+    known_objs = {id(o) for o in objs}
+    for piece in out:       # one by one already: weighed again, a body hidden since would weigh as its neighbour does
+        if isinstance(piece, massprops._Placed) and id(piece) not in known_objs:
+            piece.IsWeighed = True
+    return out
+
+
+def _place(comp):
+    """Where the assembly has the component, in a subassembly too."""
+    from . import asmexplode
+    return asmexplode._frame(comp).multiply(comp.Placement)
+
+
+def _by_material(comp, solids, place, known):
+    """[the component's bodies with a material of their own, one by one, and the rest of it] with their solids where they
+    are, or [] when the whole component weighs with the part's material. Hidden bodies too with Include hidden bodies on.
+    known: {part: its bodies} of those looked at."""
+    from . import massprops
+    import Part
     part = comp.getLinkedObject(True)
+    if part is None or part.Document is None or part is comp or part_mass_override(comp):
+        return []
+    if part.TypeId == "App::Part":
+        if part not in known:
+            known[part] = _bodies_in(part)
+        bodies = known[part]
+    else:
+        bodies = [(part, App.Placement(), True)]
+    late = [b for b in bodies if not b[2]] if massprops.INCLUDE_HIDDEN else []
+    if not late and not any(massprops.body_material(b)[1] for b, _p, _s in bodies):
+        return []
+
+    def placed(body, inside):
+        shape = body.Shape.copy()
+        shape.Placement = place.multiply(inside).multiply(shape.Placement)
+        return shape
+    shown = [(b, b.Shape.Solids, placed(b, p).BoundBox.Center if part is not b else None) for b, p, on in bodies if on]
+    lots = {}
+    for solid in solids:
+        body = next((b for b, own, _c in shown if any(solid.isPartner(s) for s in own)), None)
+        if body is None and shown:      # cut in the assembly, or rebuilt since: the body that stands there
+            body = min(shown, key=lambda b: (b[2] - solid.BoundBox.Center).Length if b[2] else 0.0)[0]
+        lots.setdefault(body, []).append(solid)
+    for body, inside, _on in late:
+        lots.setdefault(body, []).extend(placed(body, inside).Solids)
+    out, rest = [], []
+    for body, lot in lots.items():
+        if body is None or not massprops.body_material(body)[1]:
+            rest += lot
+            continue
+        piece = massprops._Placed(body, Part.makeCompound(lot))
+        piece.Name = "%s.%s" % (comp.Name, body.Name)
+        piece.Label = comp.Label if len(bodies) == 1 else "%s / %s" % (comp.Label, body.Label)
+        out.append(piece)
+    return ([massprops._Placed(comp, Part.makeCompound(rest))] if rest else []) + out
+
+
+def _bodies_in(part):
+    """[(body, its place in the part, shown)] of a part whose bodies are in a Part container."""
+    from . import evaluate, massprops, wesuppress
+    out, kept = [], wesuppress.bodies(part.Document)
+    for o in part.Document.Objects:
+        if o.TypeId == "App::Part" or o.Name in kept or not massprops._solids_of(o):
+            continue
+        boxes = evaluate.part_containers(o)
+        if part not in boxes or evaluate.made_of(o):
+            continue
+        boxes = boxes[:boxes.index(part)]
+        shown = o.Visibility and all(box.Visibility for box in boxes)
+        if not shown and massprops._helper_copy(o) or getattr(o, "FwWeldBead", "") or \
+                type(getattr(o, "Proxy", None)).__name__ == "WeldBead":
+            continue
+        place = App.Placement()
+        for box in boxes:
+            place = box.Placement.multiply(place)
+        out.append((o, place, shown))
+    return out
+
+
+def _leaves(comps, shown=True):
+    """[(part, shown)] of the components, those in subassemblies too, without the suppressed ones."""
+    from . import asmcore
+    out = []
+    for c in comps:
+        if _suppressed(c):
+            continue
+        on = shown and bool(c.Visibility)
+        if asmcore.is_subassembly(c) and not part_mass_override(c):
+            out += _leaves(asmcore.sub_components(c), on)
+        else:
+            out.append((c, on))
+    return out
+
+
+def _density(comp, default):
+    """kg/m^3 from the part's material (its Material row, Shape material, or a Material card). A subassembly: its mass
+    over its volume."""
+    from . import asmcore
+    if asmcore.is_subassembly(comp):
+        parts = [(_value(c, "Volume"), _value(c, "Mass", default)) for c in _sub_parts(comp)]
+        volume = sum(v for v, _mass in parts)
+        return sum(mass for _v, mass in parts) * 1e6 / volume if volume > 0 else default
+    part = asmfeature.linked(comp)
     try:
         from . import material
         doc = getattr(part, "Document", None)
-        if doc is not None and doc is not comp.Document:
+        own = material.density_of(part) if doc is not None else None
+        if own:
+            return float(own)
+        if doc is not None and not material._holds_parts(doc):
             # a part in its own file weighs as SolidWorks weighs it: its material, else the density
             # typed in its Document Properties, else 1000 kg/m^3 (never FreeCAD's 1 kg/m^3 "Default")  (asmpkg356)
             return float(material.density(doc))
@@ -459,7 +651,7 @@ def visualization(asm, prop="Mass"):
     from . import asmcore
     rows = {}
     for c in _comps(asm, subassemblies=False):
-        target = c.getLinkedObject(True)
+        target = asmfeature.linked(c)
         doc = getattr(target, "Document", None)
         key = doc.Label if doc is not None and doc is not asm.Document else target.Label     # the file, as SolidWorks lists
         row = rows.setdefault(key, [key, 0, None, []])
@@ -703,8 +895,7 @@ def statistics(asm):
     walk(comps)
     parts = [c for c, _ in allc if not asmcore.is_subassembly(c)]
     subs = [c for c, _ in allc if asmcore.is_subassembly(c)]
-    unique = {getattr(c.getLinkedObject(True), "Document", None) and c.getLinkedObject(True).Document.Name + c.getLinkedObject(True).Name
-              for c in parts}
+    unique = {part and (part.Document.Name, part.Name) for part in map(asmfeature.linked, parts)}
     tris = 0
     for c in parts:
         try:
@@ -765,7 +956,7 @@ def more_statistics(asm):
     try:
         from . import toolbox
         for c, _d in allc:
-            t = c.getLinkedObject(True)
+            t = asmfeature.linked(c)
             if t is not None and any(hasattr(o, toolbox.PROP) for o in t.Document.Objects):
                 tb += 1
     except Exception as _fw_err:

@@ -119,14 +119,9 @@ def small_features(doc, kinds, limit):
 
 
 def set_suppressed(doc, features, on):
-    doc.openTransaction("Suppress" if on else "Unsuppress")
-    try:
-        for f in features:
-            if "Suppressed" in f.PropertiesList:
-                f.Suppressed = on
-        doc.recompute()
-    finally:
-        doc.commitTransaction()
+    """As Edit > Suppress: a pattern of a suppressed feature goes too, in one Undo step."""
+    from . import editextras
+    editextras.suppress_in([f for f in features if "Suppressed" in f.PropertiesList], on, "this")
 
 
 class SimplifyDialog(QtWidgets.QDialog):
@@ -691,12 +686,18 @@ def _prune(root, keep, macro_only=False):
             break
 
 
-def save_settings(path, keep=CATEGORIES, macro_only=False):
+def _settings():
+    """All settings as they are now, as a parameter file's tree."""
     import tempfile
     import xml.etree.ElementTree as ET
-    tmp = os.path.join(tempfile.mkdtemp(prefix="freeworks-settings-"), "all.FCParam")
-    App.ParamGet(BASE).Export(tmp)
-    tree = ET.parse(tmp)
+    with tempfile.TemporaryDirectory(prefix="freeworks-settings-", ignore_cleanup_errors=True) as folder:
+        path = os.path.join(folder, "now.FCParam")
+        App.ParamGet(BASE).Export(path)
+        return ET.parse(path)
+
+
+def save_settings(path, keep=CATEGORIES, macro_only=False):
+    tree = _settings()
     _prune(tree.getroot(), set(keep), macro_only)
     tree.write(path, encoding="UTF-8", xml_declaration=True)
 
@@ -733,11 +734,7 @@ def _entries(root):
 def _drop_missing(root, keep, macro_only=False):
     """Restore puts the kept rows back as they were saved: an entry set since then that the file
     does not have (a setting changed away from its default) goes, so the default comes back."""
-    import tempfile
-    import xml.etree.ElementTree as ET
-    tmp = os.path.join(tempfile.mkdtemp(prefix="freeworks-settings-"), "now.FCParam")
-    App.ParamGet(BASE).Export(tmp)
-    now = ET.parse(tmp).getroot()
+    now = _settings().getroot()
     _prune(now, keep, macro_only)
     _remove(_entries(now) - _entries(root))
 
@@ -779,13 +776,9 @@ def _remove(entries):
 def reset_settings(keep=CATEGORIES, backup=None, macro_only=False):
     """SolidWorks' Reset Settings: the kept rows go back to their defaults (each setting is removed, so
     its owner's default applies), after a backup file when one is given."""
-    import tempfile
-    import xml.etree.ElementTree as ET
     if backup:
         save_settings(backup, keep, macro_only)
-    tmp = os.path.join(tempfile.mkdtemp(prefix="freeworks-settings-"), "now.FCParam")
-    App.ParamGet(BASE).Export(tmp)
-    now = ET.parse(tmp).getroot()
+    now = _settings().getroot()
     _prune(now, set(keep), macro_only)
     _remove(_entries(now))
 

@@ -229,6 +229,12 @@ class AsmBody:
     def Tip(self):
         return tip(self.asm)
 
+    @Tip.setter
+    def Tip(self, item):
+        """Within the caller's Undo step (Delete Features Below Rollback failed here and deleted nothing)."""
+        _prop(self.asm)
+        setattr(self.asm, TIP_PROP, "" if item is None or item.Name == rollable(self.asm)[-1].Name else item.Name)
+
     def hasObject(self, obj):
         return obj in rollable(self.asm)
 
@@ -292,6 +298,12 @@ def _asm_rows(tree, every):
     return out
 
 
+def _assembly_only(gdoc):
+    """The document's edited object is its assembly, so no sketch or feature is."""
+    edited = gdoc.getInEdit() if gdoc is not None else None
+    return edited is not None and type(edited).__name__ == "ViewProviderAssembly"
+
+
 def install():
     from . import rollbackbar as rb
     if getattr(rb, "_fw_asm", False):
@@ -340,9 +352,56 @@ def install():
             return AsmBody(obj)
         return body0(key)
 
+    editing0 = rb.editing
+
+    def editing():
+        """An active assembly is FreeCAD's edited object the whole time. That is no feature being edited: the bar and
+        Rollback were dead in it."""
+        from . import asmtools
+        if asmtools.editing():      # Edit Part shows the part whole and cuts it again at its end, outside any step: Undo
+            return True             # of a Rollback made in between gave the features back and left the part as it was
+        if not editing0():
+            return False
+        return bool(Gui.Control.activeDialog()) or not _assembly_only(Gui.ActiveDocument)
+
+    rb.editing = editing
     rb.body_rows, rb.solid_features, rb.body_of = body_rows, solid_features, body_of
     rb.ROLLS.roll = roll_
     rb.RollbackBar._body = staticmethod(_body)
+    below0 = rb.Rolls.below
+
+    def below(body):
+        """With the sketches of the cuts under the bar: they have no place of their own in the assembly's order."""
+        out = below0(body)
+        if isinstance(body, AsmBody):
+            names = {o.Name for o in out}
+            for feat in [o for o in out if _af().is_feature(o)]:
+                s = getattr(feat, "Profile", None)
+                if s is None or s.Name in names:
+                    continue
+                others = [o for o in s.InList if o.Name not in names and o != body.asm]
+                if all(hasattr(o, "ObjectToGround") for o in others):       # (nothing above the bar uses it)
+                    names.add(s.Name)
+                    out.append(s)
+        return out
+    rb.Rolls.below = staticmethod(below)
+    inactive0 = rb.RollbackBar._inactive_key
+
+    def _inactive_key(self, pos):
+        """A row under the bar gets the bar's menu in an assembly too (it had Edit Feature and Delete)."""
+        key = inactive0(self, pos)
+        if key is not None or not hasattr(self.tree, "_row_obj"):
+            return key
+        index = self.tree.indexAt(pos)
+        if not index.isValid() or pos.x() < self.tree.visualRect(index).left():
+            return None
+        obj = self.tree._row_obj(index)
+        if obj is None or not hasattr(obj, "InList"):
+            return None
+        from . import fmmenu
+        obj = fmmenu.sketch_owner(obj) or obj       # the sketch under its cut
+        return rb.Rolls.key(AsmBody(assembly_of(obj))) if is_rolled(obj) else None
+    rb.RollbackBar._inactive_key = _inactive_key
     object0 = rb._object
 
     def _object(key):

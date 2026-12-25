@@ -11,7 +11,7 @@ model afterwards (drawdimtools.refresh_chamfers reads the stored format, precisi
 Before this a placed chamfer dimension could not be changed: a pick opened nothing, so a wrong format or
 tolerance meant deleting it and making it again.
 
-Off by default until the PC check passes: Preferences parameter "ChamferDimensionEdit" (Mod/FreeWorks/Drawings)
+On by default. Switch: Preferences parameter "ChamferDimensionEdit" (Mod/FreeWorks/Drawings)
 = True, with drawannotedit's "SymbolPickPM" (its pick path). install() (drawannot calls it when it loads) adds the
 kind to drawannotedit (KINDS, editable, edit_symbol). Neither drawannotedit.py nor drawdimtools.py is changed.
 """
@@ -36,7 +36,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -171,7 +171,7 @@ def edit_chamfer(obj, page=None):
     for sig in sigs:
         sig.connect(later)
     pn.say(message)
-    D._show(pn)
+    D.show_picked(pn, obj)
     AE.EDIT[:] = [pn]
     return pn
 

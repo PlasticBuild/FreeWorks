@@ -16,7 +16,7 @@ On:
 Limit: an Insert / Delete Row or Column does not move the links; a cell whose shown value no longer matches (moved,
 typed over) drops its link, its last value left as text.
 
-Off by default until the PC check passes: Preferences parameter "TablePropertyLinks" (Mod/FreeWorks/Drawings) =
+On by default. Switch: Preferences parameter "TablePropertyLinks" (Mod/FreeWorks/Drawings) =
 True, read live (off: no button, link text stays text; linked cells keep their last values). install() (drawannot
 calls it when it loads) wraps drawtableedit.edit_cell and the cell editor's load (when they are loaded, else on
 the first sheet tick), and drawattach.follow_scale.
@@ -49,7 +49,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 

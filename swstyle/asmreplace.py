@@ -30,7 +30,8 @@ def can_replace(joint):
 
 
 def refs_of(joint):
-    return [(r[0], r[1][0]) for r in (joint.Reference1, joint.Reference2)]
+    from . import asmpose
+    return asmpose.picked(joint)
 
 
 def replace_entity(asm, joint, index, new_ref):
@@ -66,12 +67,23 @@ def _apply(asm, joint, kind, refs, before):
         joint.Reference1 = (refs[0][0], [refs[0][1]])
         joint.Reference2 = (refs[1][0], [refs[1][1]])
         mode, value = ac.slot_values(joint)
+        from . import asmhold
+        asmhold.new_slot(joint)
         made, problem = ac.make_slot(asm, refs, mode, value, joint=joint)
         return problem if made is not None else (problem or ac.OVER_MESSAGE)
     if kind in ac.LIMITS:
         data = ac.limit_values(joint)
         made, problem = ac.make_limit(asm, kind, refs, data[1], data[2], joint=joint)
         return problem if made is not None else (problem or ac.OVER_MESSAGE)
+    from . import asmcopy, asmpose
+    if asmpose.covers(kind, refs):
+        value = asmcopy.full_value(joint)       # (of the picks it still has)
+        with ac._no_creation_solve():
+            asmpose.connect(joint, kind, refs)
+        UtilsAssembly.restoreAssemblyPartsPlacements(asm, before)
+        ok = ac.change_mate(asm, joint, kind, value, lock_rotation=bool(getattr(joint, ac.LOCK_PROP, False)))
+        return None if ok and ac.satisfied(joint) else ac.OVER_MESSAGE
+    asmpose.note_face(joint, None)
     offsets = (App.Placement(joint.Offset1), App.Placement(joint.Offset2))
     joint.Proxy.setJointConnectors(joint, [[c, [e, e]] for c, e in refs])
     UtilsAssembly.restoreAssemblyPartsPlacements(asm, before)     # FreeCAD's connect moves parts
@@ -202,13 +214,15 @@ class MatedEntitiesPanel:
     """SolidWorks' Mated Entities PM, after Replace Components: every mate of the replaced
     components with the entity it uses on them (a mate that could not be put back shows the error
     mark). Pick a row, then the replacement entity in the graphics area; the mate is solved on it.
-    Flip Mate Alignment turns the picked mate round. OK keeps the changes, Cancel puts them back."""
+    Flip Mate Alignment turns the picked mate round. OK keeps the changes, Cancel puts them back.
+    check: mates put on the nearest entity of another part, which may not be the one meant (warning mark)."""
 
-    def __init__(self, asm, comps, lost=()):
+    def __init__(self, asm, comps, lost=(), check=()):
         from . import asmpm, whatswrong
         self.asm, self.doc = asm, asm.Document
         self.comps = list(comps)
         self.lost = {j.Name for j in lost}
+        self.check = {j.Name for j in check} - self.lost
         self.rows = []          # (joint, index of the entity on the replaced component)
         for j in ac.mates(asm):
             for i, prop in enumerate(("Reference1", "Reference2")):
@@ -244,10 +258,13 @@ class MatedEntitiesPanel:
         rl.addWidget(self.error)
         self._ok_icon = QtGui.QIcon(":/icons/edit_OK.svg")
         self._bad_icon = whatswrong.error_icon()
+        self._check_icon = whatswrong.warning_icon()
         self.form = [box, rbox]
         self._fill()
         self.tree.currentItemChanged.connect(lambda *_a: self._picked_row())
-        first = next((k for k, (j, _i) in enumerate(self.rows) if j.Name in self.lost), 0)
+        first = next((k for k, (j, _i) in enumerate(self.rows) if j.Name in self.lost), None)
+        if first is None:
+            first = next((k for k, (j, _i) in enumerate(self.rows) if j.Name in self.check), 0)
         self.select(first)
         self.doc.openTransaction("Mated Entities")
         try:
@@ -266,13 +283,16 @@ class MatedEntitiesPanel:
         self.tree.clear()
         for k, (j, i) in enumerate(self.rows):
             it = QtWidgets.QTreeWidgetItem([j.Label.split(" (")[0]])
-            it.setIcon(0, self._bad_icon if j.Name in self.lost else self._ok_icon)
+            it.setIcon(0, self._bad_icon if j.Name in self.lost else self._check_icon if j.Name in self.check
+                       else self._ok_icon)
             it.setData(0, QtCore.Qt.UserRole, k)
             ref = refs_of(j)[i]
             text = _name(ref)
             lost_name = getattr(j, "FwLostEntity", "") or ""
             if j.Name in self.lost and lost_name.startswith("%d:" % i):
                 text = "%s (missing)" % _name((ref[0], lost_name.split(":", 1)[1]))
+            elif j.Name in self.check:
+                text = "%s (nearest match, check it)" % text
             ch = QtWidgets.QTreeWidgetItem([text])
             ch.setData(0, QtCore.Qt.UserRole, k)
             it.addChild(ch)
@@ -300,8 +320,9 @@ class MatedEntitiesPanel:
         self.flip.setVisible(ac.mate_type(j) not in ac.MECHANICAL + ac.VIRTUAL)     # not greyed: not there
 
     def status(self):
-        """[(mate label, "ok" / "error")] in the list's order (checks)."""
-        return [(j.Label.split(" (")[0], "error" if j.Name in self.lost else "ok") for j, _i in self.rows]
+        """[(mate label, "ok" / "error" / "check")] in the list's order (checks)."""
+        return [(j.Label.split(" (")[0], "error" if j.Name in self.lost else "check" if j.Name in self.check else "ok")
+                for j, _i in self.rows]
 
     def addSelection(self, doc, obj, sub, pnt):
         if doc != self.doc.Name:
@@ -338,6 +359,7 @@ class MatedEntitiesPanel:
             problem = "The mate cannot use this entity (%s)." % error
         if problem is None:
             self.lost.discard(j.Name)
+            self.check.discard(j.Name)
             if "FwLostEntity" in j.PropertiesList:
                 j.FwLostEntity = ""
             self.replacement.clear()
@@ -385,7 +407,7 @@ class MatedEntitiesPanel:
         return QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
 
 
-def mated_entities(asm, comps, lost=()):
+def mated_entities(asm, comps, lost=(), check=()):
     """The Mated Entities PM for the replaced components."""
     from . import asmui
     try:
@@ -395,7 +417,7 @@ def mated_entities(asm, comps, lost=()):
     if Gui.Control.activeDialog():
         Gui.Control.closeDialog()
     asmui.activate(asm)
-    panel = MatedEntitiesPanel(asm, comps, lost)
+    panel = MatedEntitiesPanel(asm, comps, lost, check)
     Gui.Control.showDialog(panel)
     return panel
 

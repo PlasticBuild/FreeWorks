@@ -17,7 +17,7 @@ again and follows as before. Tools > Dimensions > Dangling Annotations lists the
 kind), with Select, Delete and Reattach: Reattach puts a dangling annotation on the view edge selected with it
 (its leader end goes to the nearest point of that edge), or says to select one.
 
-Off by default until the PC check passes: Preferences parameter "EdgeLinkDangling" (Mod/FreeWorks/Drawings) =
+On by default. Switch: Preferences parameter "EdgeLinkDangling" (Mod/FreeWorks/Drawings) =
 True, read live; the links themselves come from drawedgefollow ("SymbolEdgeFollow"). install() (drawannot calls
 it when it loads, after drawedgefollow, drawdatumedge and drawnotefollow) wraps drawedgefollow.follow and the
 Dangling Annotations dialog's fill and reattach.
@@ -47,7 +47,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -66,10 +66,7 @@ def tinted(svg, colour):
 def lost(DA, EF, s):
     """True: the annotation's edge is gone (its view drawn, nothing like it there, or the view gone). False: found.
     None: cannot tell yet (the view not drawn)."""
-    try:
-        d = json.loads(getattr(s, EF.LINK, "") or "{}")
-    except ValueError:
-        return None
+    d = EF.link_of(s)
     if not d.get("kind"):
         return None
     view = s.Document.getObject(d.get("view", ""))
@@ -78,7 +75,7 @@ def lost(DA, EF, s):
     found = DA.edges(view)
     if not found:
         return None
-    return EF.match(d, found) is None
+    return EF.now_on(DA, view, d, s) is None
 
 
 def is_dangling(s):
@@ -168,6 +165,7 @@ def reattach(DA, EF, s, view, sub):
             EF._shift(s, dx, dy)
         d = EF.describe(e, (near.x, near.y))
         d.update({"view": view.Name, "k": k})
+        d.update(EF.line_of(view, sub))
         setattr(s, EF.LINK, json.dumps(d))
         if "SWHiddenDangling" in s.PropertiesList:
             from . import drawmaint as DMT

@@ -41,9 +41,15 @@ PI = math.pi
 
 
 def centre_free():
-    """Mod/Sketcher/General FwPolygonCentreFree (default on): the centre click adds no relation to the
-    sketch's own geometry (SolidWorks snap read 02 G22)."""
-    return param_bool(GENERAL_GROUP, "FwPolygonCentreFree", True)
+    """Mod/Sketcher/General FwPolygonCentreFree (default off): the centre click adds no relation to the sketch's own
+    geometry. SolidWorks snap read 02 G22 lists none, but its list never shows points that were merged."""
+    return param_bool(GENERAL_GROUP, "FwPolygonCentreFree", False)
+
+
+def sw_rows():
+    """Mod/Sketcher/General FwPolygonSwRows: a polygon is listed in two rows, as SolidWorks (GUI read 02 G21, G21b):
+    Tangent for one side on the inscribed circle (Coincident for one corner on the circumscribed one) and Patterned."""
+    return param_bool(GENERAL_GROUP, "FwPolygonSwRows", False)
 
 
 def inscribed_circle():
@@ -171,6 +177,95 @@ def name_pattern(sketch, indices):
     return k
 
 
+TOUCHES = ("Tangent", "PointOnObject")
+
+
+class PatternRows:
+    """One polygon's two rows. touches: the constraints holding its sides or corners to the construction circle,
+    listed together as the first one's Tangent or Coincident, so that deleting the row frees the circle; held: all the
+    others (the Equal sides, the hidden angle, touches on a hidden circle), listed as Patterned."""
+
+    def __init__(self, touches, held, sides):
+        self.touches, self.held, self.sides = tuple(touches), tuple(held), list(sides)
+
+
+def pattern_rows(constraints, helpers=()):
+    """[PatternRows] of the sketch's polygons. A copy of a polygon keeps the names of its relations: the members
+    of one name are told apart by the geometry they join."""
+    members = {}
+    for i, c in enumerate(constraints):
+        k = pattern_group(c.Name)
+        if k is not None:
+            members.setdefault(k, []).append(i)
+    if not members:
+        return []
+    helpers = set(helpers)
+    angles = [i for i, c in enumerate(constraints) if c.Type == "Angle" and c.InVirtualSpace and not c.Name]
+    out = []
+    for k in sorted(members):
+        parts = []                      # [geometry ids, constraint indexes], one a polygon
+        for i in members[k]:
+            ids, mine = {constraints[i].First, constraints[i].Second}, [i]
+            rest = []
+            for part in parts:
+                if part[0] & ids:
+                    ids, mine = ids | part[0], part[1] + mine
+                else:
+                    rest.append(part)
+            parts = rest + [[ids, mine]]
+        for ids, mine in parts:
+            mine.sort()
+            equal = [i for i in mine if constraints[i].Type == "Equal"]
+            on_circle = [i for i in mine if constraints[i].Type in TOUCHES]
+            circles = {constraints[i].Second if constraints[i].Type == "PointOnObject" else constraints[i].First
+                       for i in on_circle}
+            touches = [i for i in on_circle if not {constraints[i].First, constraints[i].Second} & helpers]
+            sides = sorted(ids - circles)
+            angle = [i for i in angles if constraints[i].First in sides and constraints[i].Second in sides]
+            held = equal + [i for i in on_circle if i not in touches] + angle if equal else []
+            out.append(PatternRows(touches, held, sides))
+    return out
+
+
+def loosened(sketch, indices):
+    """What hold_regular needs for the polygons that lose all their touches on the circle, but not their Equal sides,
+    when the constraints indices are deleted."""
+    if not sw_rows():
+        return []
+    from . import helpers
+    gone, out = set(indices), []
+    constraints = sketch.Constraints
+    for row in pattern_rows(constraints, helpers.helper_ids(sketch)):
+        if len(row.touches) > 1 and row.held and set(row.touches) <= gone and not set(row.held) & gone:
+            out.append([constraints[i] for i in row.touches])
+    return out
+
+
+def hold_regular(sketch, freed):
+    """SolidWorks' Patterned keeps the sides regular by itself. Here the touches on the circle do that together with
+    the Equal sides, so when they are deleted (freed, from loosened) they go on to a hidden circle of the same size:
+    the polygon stays regular and only the construction circle gets free."""
+    from . import helpers
+    C = Sketcher.Constraint
+    for touches in freed:
+        tangent = touches[0].Type == "Tangent"
+        circle = touches[0].First if tangent else touches[0].Second
+        g = sketch.Geometry[circle]
+        if type(g) is not Part.Circle:
+            continue
+        h = helpers.add_helper(sketch, Part.Circle(g.Center, App.Vector(0, 0, 1), g.Radius), "polygon", len(touches) + 1)
+        cs = [C("Coincident", h, I.MID, circle, I.MID)]
+        for t in touches:
+            c = C("Tangent", h, t.Second) if tangent else C("PointOnObject", t.First, int(t.FirstPos), h)
+            c.Name = t.Name
+            cs.append(c)
+        since = len(sketch.Constraints)
+        sketch.addConstraint(cs)
+        sketch.setVirtualSpace(list(range(since, len(sketch.Constraints))), True)
+    if freed:
+        sketch.solve()      # a drag right after works on the last solve, which must know the hidden circle
+
+
 class PolygonTool(SketchTool):
     TOOL_KEYS = SketchTool.TOOL_KEYS + (QtCore.Qt.Key_U, QtCore.Qt.Key_J)
 
@@ -201,6 +296,7 @@ class PolygonTool(SketchTool):
             _fw_log("fwsketch/polygon.py:_sw_preview", _fw_err)
 
     def on_move(self, p, px):
+        self.center_alignments = ()
         if self.state == self.FIRST:
             self.snapper.set_reference(None)
             d = self.snap(p, px)
@@ -238,6 +334,7 @@ class PolygonTool(SketchTool):
         else:
             self.readout(pos, "%d sides, R = %s" % (self.sides, fmt_length(circle_radius)))
         self.sug[1] = [] if inscribed else self.seek(pos, (0.0, 0.0))
+        self.center_alignments = self.center_level(d, self.centre)
         return self.sug[1]
 
     def on_key(self, key):
@@ -279,9 +376,8 @@ class PolygonTool(SketchTool):
             geos = make_regular_polygon(sk, sides, centre, corner, self.construction, inscribed, self.add_geometry)
             centre_sug = sug0
             if centre_free():
-                # SolidWorks 2024 (snap read 02 G22): a polygon centred on a circle's centre gets no
-                # Coincident with it ("the polygon was just placed there"). The origin and the axes keep
-                # their relation (not read; FreeCAD users count on it).
+                # not tied to the sketch's own geometry: it stays behind when that moves (the reading of snap read
+                # 02 G22 before merged points were known); the origin and the axes keep their relation
                 centre_sug = [g for g in sug0 if getattr(g, "geo", 0) in (-1, -2)]
             self.add_relations(centre_sug, geos[-1], I.MID)
             if not inscribed:

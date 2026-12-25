@@ -337,6 +337,12 @@ class ToolCommand:
                 drawscene.face_mode(interactive=True)       # FreeCAD's Dimension tool picks as it runs
         except Exception as error:
             App.Console.PrintLog("FreeCAD: Drawing Tools faces: %s\n" % error)
+        if self.key == "TDX_Eraser":        # FreeCAD's has no Undo step, and a later Undo could close FreeCAD
+            from . import drawlinedel
+            if App.ActiveDocument is not None and drawlinedel.delete(App.ActiveDocument, self.label, everything=True):
+                return
+        if self.key in CIRCLE_CL and self._center_marks():
+            return
         if self.key == "TDX_MoveView":
             self.move_task = _move_view()
             return
@@ -344,6 +350,33 @@ class ToolCommand:
             self._run_native_edit()
             return
         Gui.runCommand(self.native, 0)
+
+    def _center_marks(self):
+        """The picked circles get center marks, as the Center Mark tool draws them: FreeCAD's own lines stay behind when a hole
+        moves. False when the pick isn't circles of one view: FreeCAD's tool says so then."""
+        from . import drawannot
+        picks = [s for s in Gui.Selection.getSelectionEx() if s.SubElementNames]
+        if len(picks) != 1 or not picks[0].Object.isDerivedFrom("TechDraw::DrawViewPart") or App.getActiveTransaction() is not None:
+            return False
+        view = picks[0].Object
+        round_ones = {"Edge%d" % c[0]: c for c in drawannot.circles(view)}
+        found = [round_ones.get(sub) for sub in picks[0].SubElementNames]
+        ring = self.key == "TDX_BoltCircleCL"
+        if None in found or ring and len({(round(c.x, 6), round(c.y, 6)) for _i, c, _r in found}) < 3:
+            return False
+        if not ring and all(drawannot.has_center_mark(view, c) for _i, c, _r in found):
+            Gui.getMainWindow().statusBar().showMessage("These circles have center marks already.", 8000)
+            return True
+        view.Document.openTransaction(self.label)
+        done = False
+        try:
+            done = drawannot.mark_picked(view, found, ring)
+        finally:
+            view.Document.commitTransaction() if done else view.Document.abortTransaction()
+        if done:
+            Gui.Selection.clearSelection()
+            view.Document.recompute()
+        return done
 
     def _run_native_edit(self):
         doc = App.ActiveDocument

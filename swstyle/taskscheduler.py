@@ -102,14 +102,9 @@ def _open(path):
     return App.openDocument(path), True
 
 
-def _shapes(doc):
-    from . import asmcore as ac
-    asm = ac.assembly_of(doc)
-    if asm is not None:
-        return [asm]
-    return [o for o in doc.Objects if o.TypeId == "PartDesign::Body" or (
-        hasattr(o, "Shape") and not o.Shape.isNull() and o.Shape.Solids and not o.InList
-        and o.getParentGeoFeatureGroup() is None)]
+def _shapes(doc, fmt="STEP"):
+    from . import saveas
+    return saveas.whole(doc, {"STL": "stl", "OBJ": "mesh"}.get(fmt, "step214"))
 
 
 def _output(t, path, ext):
@@ -124,35 +119,47 @@ def run_file(t, path):
     doc, opened = _open(path)
     try:
         if kind == "Update Files":
+            from . import scratchdoc
+            if not opened and (scratchdoc.pending_save(doc) or Gui.getDocument(doc.Name).Modified):
+                raise RuntimeError("it is open and has changes that are not saved. Save it, then run the task again.")
             doc.recompute()
-            doc.save()
+            if doc.save() is False:
+                raise RuntimeError("the file could not be written.")
             return "updated"
         if kind == "Convert Files":
-            objs = _shapes(doc)
+            fmt = t.get("format", "STEP")
+            objs = _shapes(doc, fmt)
             if not objs:
                 return "nothing to convert"
-            out = _output(t, path, EXT.get(t.get("format", "STEP"), ".step"))
-            if t.get("format") in ("STL", "OBJ"):
+            from . import exportguard
+            exportguard.require(objs)       # the report says FAILED and what to repair
+            out = _output(t, path, EXT.get(fmt, ".step"))
+            if fmt in ("STL", "OBJ"):
                 import Mesh
                 Mesh.export(objs, out)
             else:
-                import Import
-                Import.export(objs, out)
+                from . import saveas
+                saveas.write_one(doc, out, "iges" if fmt == "IGES" else "step214")
             return "-> " + out
         if kind == "Print Files":
             pages = [o for o in doc.Objects if o.TypeId == "TechDraw::DrawPage"]
             if not pages:
                 return "no drawing sheets"
-            import TechDrawGui
+            from . import drawexport, drawready
+            for page in pages:
+                page.recompute(True)
+            drawready.require(doc, pages)       # the report says FAILED and what to repair
             done = []
             for i, page in enumerate(pages):
                 out = _output(t, path, ".pdf" if len(pages) == 1 else "-%s.pdf" % page.Label)
-                page.recompute(True)
-                TechDrawGui.exportPageAsPdf(page, out)
+                with drawexport.window_stays():
+                    drawexport.write_pdf(doc, out, [page])
                 done.append(out)
             return "-> " + ", ".join(done)
         if kind == "Create Drawings":
             out = _output(t, path, "-drawing.FCStd") if t.get("output") else os.path.splitext(path)[0] + "-drawing.FCStd"
+            if os.path.exists(out):         # a task runs again and again: dimensions put into the drawing since then stay
+                return "%s is there already and was left as it is" % out
             three_view_drawing(doc, out)
             return "-> " + out
         if kind == "Custom Task":
@@ -176,7 +183,12 @@ def run_file(t, path):
 
 def _template():
     p = App.ParamGet("User parameter:BaseApp/Preferences/Mod/TechDraw/Files").GetString("TemplateFile", "")
+    from swfiles import fcsheets
+    p = fcsheets.moved(p)
     if p and os.path.isfile(p):
+        return p
+    p = fcsheets.stock("ISO/A4_Landscape_ISO5457_advanced.svg")
+    if os.path.isfile(p):
         return p
     folder = os.path.join(App.getResourceDir(), "Mod", "TechDraw", "Templates")
     hits = sorted(glob.glob(os.path.join(folder, "**", "A4_Landscape*.svg"), recursive=True)) or \
@@ -315,7 +327,8 @@ def start_timer():
         return
     timer = QtCore.QTimer()
     timer.setInterval(30000)
-    timer.timeout.connect(tick)
+    from . import safetimer
+    timer.timeout.connect(safetimer.calm(tick))
     timer.start()
     STATE["timer"] = timer
 

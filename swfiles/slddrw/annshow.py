@@ -11,6 +11,7 @@ Sizes not stored in the file (text height, frame cell widths, balloon circle) us
 text 3.5 mm, balloon "2 characters" circle about 9 mm across.
 """
 
+import math
 from xml.sax.saxutils import escape
 
 TEXT_MM = 3.5
@@ -18,6 +19,9 @@ BALLOON_R_MM = 4.5
 FRAME_H_MM = 7.0
 LINE_MM = 0.25
 THIN_MM = 0.18
+CELL_MM = 1.0           # a table's text beside its cell's side
+SIDES = {0: "left", 1: "center", 2: "right"}
+NOTE_FONT = "Century Gothic"    # SOLIDWORKS' own, where a table names none
 
 # swGtolGeomCharSymbol_e (SOLIDWORKS swconst 32.5.0.48, read from its type library: log/rebuild/gtol_enum.txt of the
 # native-compat lab; 23 POSITION is the code in every captured frame). Glyphs as osifont draws them: all are in the
@@ -40,6 +44,9 @@ GTOL_SYMBOLS = {
     "25": "\u2197",      # swGcsCIRCRUNOUT
     "26": "\u2330",      # swGcsTOTALRUNOUT
 }
+# the same characteristics by their names in a text's codes (<IGTOL-PARA>), as older files keep them in frames too
+GTOL_CODES = {"SYMMETRY": "13", "STRAIGHT": "14", "FLAT": "15", "CIRC": "16", "CYL": "17", "LPROF": "18", "SPROF": "19",
+              "ANGULAR": "20", "PERP": "21", "PARA": "22", "POSI": "23", "CONC": "24", "SRUN": "25", "TRUN": "26"}
 
 
 def _mm(xy):
@@ -72,19 +79,26 @@ class _Svg:
         self._grow(c[0] + r, c[1] + r)
         self.items.append(("circle", c, r, w))
 
-    def text(self, xy, s, anchor="middle", size=TEXT_MM):
+    def fill(self, points):
+        for p in points:
+            self._grow(*p)
+        self.items.append(("fill", points))
+
+    def text(self, xy, s, anchor="middle", size=TEXT_MM, font="osifont", bold=False):
         if not s:
             return
         width = 0.6 * size * len(s)
         x0 = xy[0] - (width / 2 if anchor == "middle" else width if anchor == "end" else 0)
         self._grow(x0, xy[1])
         self._grow(x0 + width, xy[1] + size)
-        self.items.append(("text", xy, s, anchor, size))
+        self.items.append(("text", xy, s, anchor, size, font, bold))
 
     def write(self, pad=0.5):
+        """(the SVG, the middle of its box). The box is whole millimetres wide and high: FreeCAD rounds the size of any other and
+        stretches the picture to that, 5% and more in a small one."""
         x0, y0 = self.lo[0] - pad, self.lo[1] - pad
-        x1, y1 = self.hi[0] + pad, self.hi[1] + pad
-        w, h = x1 - x0, y1 - y0
+        w, h = (math.ceil(b + pad - a - 1e-6) for a, b in ((x0, self.hi[0]), (y0, self.hi[1])))
+        x1, y1 = x0 + w, y0 + h
 
         def X(x):
             return "%.4f" % (x - x0)
@@ -103,12 +117,24 @@ class _Svg:
                 _, c, r, lw = it
                 out.append('<circle cx="%s" cy="%s" r="%.4f" fill="none" stroke="#000" stroke-width="%.3f"/>'
                            % (X(c[0]), Y(c[1]), r, lw))
+            elif it[0] == "fill":
+                out.append('<polygon points="%s" fill="#000"/>' % " ".join("%s,%s" % (X(p[0]), Y(p[1])) for p in it[1]))
             else:
-                _, xy, s, anchor, size = it
-                out.append('<text x="%s" y="%s" font-family="osifont" font-size="%.3f" text-anchor="%s" '
-                           'fill="#000">%s</text>' % (X(xy[0]), Y(xy[1]), size, anchor, escape(s)))
+                _, xy, s, anchor, size, font, bold = it
+                out.append('<text x="%s" y="%s" font-family="%s" font-size="%.3f"%s text-anchor="%s" '
+                           'fill="#000">%s</text>' % (X(xy[0]), Y(xy[1]), escape(font, {'"': "&quot;"}), size,
+                                                      ' font-weight="bold"' if bold else "", anchor, escape(s)))
         out.append("</svg>")
-        return "\n".join(out), ((x0 + x1) / 2, (y0 + y1) / 2)
+        return _letters("\n".join(out)), ((x0 + x1) / 2, (y0 + y1) / 2)
+
+
+def _letters(text):
+    """The picture with its letters at their very size: Qt drops the decimals of a font-size."""
+    try:
+        from swstyle import symbolbox
+    except ImportError:
+        return text
+    return symbolbox.letters(text)
 
 
 def _arrow(svg, tip, frm, size=2.5):
@@ -185,7 +211,8 @@ def gtol_svg(a):
     svg = _Svg()
     px, py = _mm(a["position"])
     sym = GTOL_SYMBOLS.get(a.get("symbol"), a.get("symbol") or "")
-    cells = [sym, a.get("tolerance") or ""] + list(a.get("datums") or [])
+    from slddrw_dims.exact import symbols
+    cells = [sym] + [symbols(t) for t in (a.get("tolerance"), *(a.get("datums") or []))]
     x = px
     y0, y1 = py - FRAME_H_MM / 2, py + FRAME_H_MM / 2
     for c in cells:
@@ -217,6 +244,14 @@ def balloon_svg(a):
 def table_grid(t):
     """Column and row edges (sheet mm) from the anchor and the cell text positions (centred in their cells).
     Returns (column x edges, row y edges top-down, merged rows) or None."""
+    if t.get("widths"):             # read from its object (walked.py): every size is known
+        x, y = _mm(t["corner"])
+        edges, rows = [x], [y]
+        for n in t["widths"]:
+            edges.append(edges[-1] + n * 1000.0)
+        for n in t["heights"]:
+            rows.append(rows[-1] - n * 1000.0)
+        return edges, rows, set(), [(a + b) / 2 for a, b in zip(rows, rows[1:])]
     ax, ay = _mm(t["anchor"])
     pts = [_mm(c["position"]) for c in t["cells"]]
     xs = sorted({round(p[0], 3) for p in pts})
@@ -250,6 +285,31 @@ def table_grid(t):
     return edges, rows, span_rows, ys
 
 
+def _drawn_only(t):
+    """FreeCAD's table view has one line of text in a cell and one size of letters: another table is shown as a picture."""
+    if not t.get("widths"):
+        return False
+    sizes = [c["em"] for c in t["cells"] if c["em"] and c["text"].strip()]
+    return any("\n" in c["text"] for c in t["cells"]) or bool(sizes) and max(sizes) > 1.15 * min(sizes)
+
+
+def _exact_svg(t, edges, rows):
+    """The picture of a table read from its object: each cell with its own lines, letters and side."""
+    svg = _Svg()
+    for c in t["cells"]:
+        x0, x1, y0, y1 = edges[c["column"]], edges[c["last_column"] + 1], rows[c["last_row"] + 1], rows[c["row"]]
+        svg.rect(x0, y0, x1, y1)
+        size = (c["em"] or 0) * 1000.0 or TEXT_MM
+        lines = c["text"].split("\n")
+        step = c["height"] * 1000.0 / len(lines) if c["height"] else 1.2 * size
+        x, side = {0: (x0 + CELL_MM, "start"), 2: (x1 - CELL_MM, "end")}.get(c["just"], ((x0 + x1) / 2, "middle"))
+        y = (y0 + y1) / 2 + step * (len(lines) / 2 - 0.5) - size * 0.36
+        for line in lines:
+            svg.text((x, y), line, side, size, c["font"] or NOTE_FONT, c["bold"])
+            y -= step
+    return svg
+
+
 def table_svg(t):
     svg = _Svg()
     g = table_grid(t)
@@ -264,6 +324,8 @@ def table_svg(t):
         inner = [] if y in span_rows else edges[1:-1]
         for x in [x0] + inner + [x1]:
             svg.line((x, top), (x, bot), LINE_MM if x in (x0, x1) else THIN_MM)
+    if t.get("widths"):
+        return _exact_svg(t, edges, rows)
     size = min(TEXT_MM * 0.8, (rows[0] - rows[1]) * 0.6)
     for c in t["cells"]:
         x, y = _mm(c["position"])
@@ -276,7 +338,8 @@ def table_svg(t):
 
 MAKERS = {"surface_finish": surface_finish_svg, "datum": datum_svg, "gtol": gtol_svg, "balloon": balloon_svg}
 LABELS = {"surface_finish": "Surface finish", "datum": "Datum", "gtol": "Geometric tolerance", "balloon": "Balloon",
-          "bom": "BOM table", "revision": "Revision table", "table": "Table"}
+          "bom": "BOM table", "revision": "Revision table", "bend": "Bend table", "hole": "Hole table",
+          "cutlist": "Weldment cut list", "table": "Table"}
 
 
 def _view_of(doc, layout, a):
@@ -285,10 +348,13 @@ def _view_of(doc, layout, a):
     return view if view is not None and hasattr(view, "Scale") else None
 
 
-def make_leader(doc, page, view, tip, tail, label):
-    """A TechDraw leader line owned by ``view`` (it moves with the view, as SOLIDWORKS's leaders do) from an
-    arrow at ``tip`` to ``tail`` (page mm). Same set-up as TechDraw's own DrawLeaderLine::makeLeader: the
-    leader's X, Y are its first point less the view's position; way points are deltas from it, y down."""
+ARROW, DOT, NONE = 0, 3, 7
+
+
+def make_leader(doc, page, view, points, label, start=ARROW):
+    """A TechDraw leader line owned by ``view`` (it moves with the view, as SOLIDWORKS's leaders do) through ``points``
+    (page mm), with an arrow at the first one. Same set-up as TechDraw's own DrawLeaderLine::makeLeader: the
+    leader's X, Y are its first point less the view's position, unscaled; way points are deltas from it, y down."""
     import FreeCAD as App
     leader = doc.addObject("TechDraw::DrawLeaderLine", "LeaderLine")
     leader.Label = label
@@ -296,11 +362,12 @@ def make_leader(doc, page, view, tip, tail, label):
     leader.LeaderParent = view
     leader.Scalable = False
     leader.AutoHorizontal = False
-    leader.X = tip[0] - view.X.Value
-    leader.Y = tip[1] - view.Y.Value
-    leader.WayPoints = [App.Vector(0, 0, 0), App.Vector(tail[0] - tip[0], -(tail[1] - tip[1]), 0)]
-    leader.StartSymbol = 0                 # filled arrow
-    leader.EndSymbol = 7                   # none
+    (x, y), k = points[0], float(view.Scale) or 1.0         # TechDraw multiplies the leader's place by the view's scale
+    leader.X = (x - view.X.Value) / k
+    leader.Y = (y - view.Y.Value) / k
+    leader.WayPoints = [App.Vector(px - x, y - py, 0) for px, py in points]
+    leader.StartSymbol = start
+    leader.EndSymbol = NONE
     view.touch()
     return leader
 
@@ -327,12 +394,18 @@ def make_balloon(doc, page, view, a):
     b.Y = (py - vy) / s
     b.Text = a.get("text") or ""
     b.BubbleShape = "Circular"
+    b.KinkLength = 0                       # SOLIDWORKS's leader runs straight to the circle
+    if a.get("on_face"):
+        b.EndType = "Dot"
     page.addView(b)
+    if a.get("stacked") and getattr(b, "ViewObject", None) is not None:
+        b.ViewObject.LineVisible = False   # the stack has one leader, its first balloon's
     view.touch()
     return b
 
 
-TABLE_UNIT = 10        # spreadsheet column widths and row heights are whole numbers: kept in 0.1 mm, shown at 0.1
+TABLE_UNIT = 10        # spreadsheet column widths and row heights are whole numbers: kept in 0.1 mm
+PIXEL_MM = 25.4 / 96   # what TechDraw's table view makes of one of them at scale 1
 
 
 def _col(c):
@@ -352,6 +425,13 @@ def table_cells(t):
         return None
     edges, rows, span_rows, ys = g
     cells, merged = {}, []
+    if t.get("widths"):
+        for c in t["cells"]:
+            first, last = ("%s%d" % (_col(c[k]), c[r] + 1) for k, r in (("column", "row"), ("last_column", "last_row")))
+            cells[first] = c["text"]
+            if first != last:
+                merged.append("%s:%s" % (first, last))
+        return cells, merged, g
     ncol = len(edges) - 1
     for c in t["cells"]:
         x, y = _mm(c["position"])
@@ -389,6 +469,11 @@ def make_table(doc, page, t):
         if text:
             sheet.set(addr, "'" + text)
         sheet.setAlignment(addr, "center|vcenter")
+    for c in t["cells"] if t.get("widths") else ():
+        addr = "%s%d" % (_col(c["column"]), c["row"] + 1)
+        sheet.setAlignment(addr, "%s|vcenter" % SIDES.get(c["just"], "center"))
+        if c["bold"]:
+            sheet.setStyle(addr, "bold")
     for rng in merged:
         sheet.mergeCells(rng)
     sheet.recompute()
@@ -398,13 +483,27 @@ def make_table(doc, page, t):
     view.CellStart = "A1"
     view.CellEnd = "%s%d" % (_col(len(edges) - 2), len(ys))
     view.TextSize = TEXT_MM * 0.8 * TABLE_UNIT
-    view.LineWidth = THIN_MM     # tablelook r1: TechDraw draws LineWidth / Scale in the 0.1 mm table units = mm on the sheet
+    sizes = [c["em"] for c in t["cells"] if c.get("em")]
+    if t.get("widths") and sizes:
+        view.TextSize = sorted(sizes)[len(sizes) // 2] * 1000.0 * TABLE_UNIT
+        view.Font = next((c["font"] for c in t["cells"] if c["font"]), NOTE_FONT)
+    view.LineWidth = THIN_MM / PIXEL_MM     # (its lines are LineWidth pixels at any scale)
     page.addView(view)
     view.ScaleType = "Custom"
-    view.Scale = 1.0 / TABLE_UNIT
+    view.Scale = 1.0 / TABLE_UNIT / PIXEL_MM
     view.X = (edges[0] + edges[-1]) / 2
     view.Y = (rows[0] + rows[-1]) / 2
     return view, sheet, cells
+
+
+def keep_looks(doc, tables):
+    """Document Properties give every new table their own letters a moment after it is made: the drawing's tables get back
+    theirs."""
+    for t in tables:
+        view = doc.getObject(t.get("object") or "")
+        for name, value in (t.get("look") or {}).items():
+            if view is not None and getattr(view, name, value) != value:
+                setattr(view, name, value)
 
 
 def _follow_view(sym, view):
@@ -445,14 +544,15 @@ def place(doc, layout, pages, warnings):
             tail, tip = _leader_tail(a), _mm(a["attach"])
             if abs(tip[0] - tail[0]) + abs(tip[1] - tail[1]) >= 0.05:
                 try:
-                    a["leader"] = make_leader(doc, page, view, tip, tail,
-                                              "Leader %s %s" % (LABELS[a["kind"]], a["name"])).Name
+                    elbow = [(tail[0] + math.copysign(BENT_MM, tip[0] - tail[0]), tail[1])] if a.get("bent") else []
+                    a["leader"] = make_leader(doc, page, view, [tip] + elbow + [tail],
+                                              "Leader %s %s" % (LABELS[a["kind"]], a["name"]), DOT if a.get("on_face") else ARROW).Name
                 except Exception as exc:  # the SVG then draws its own leader
                     a.pop("leader", None)
                     warnings.append("%s %s: leader drawn in its symbol (%s)" % (LABELS[a["kind"]], a["name"], exc))
         if a["kind"] not in MAKERS:
             try:
-                made = make_table(doc, page, a)
+                made = None if _drawn_only(a) else make_table(doc, page, a)
             except Exception as exc:  # fall back to the drawn table below
                 made = None
                 warnings.append("%s %s is drawn as a picture (%s)" % (LABELS.get(a["kind"], "Table"), a["name"], exc))
@@ -460,6 +560,7 @@ def place(doc, layout, pages, warnings):
                 view, sheet, cells = made
                 a["object"], a["spreadsheet"], a["cell_texts"] = view.Name, sheet.Name, cells
                 a["xy"] = (view.X.Value, view.Y.Value)
+                a["look"] = {k: getattr(view, k) for k in ("TextSize", "Font", "LineWidth")}
                 continue
         maker = MAKERS.get(a["kind"], table_svg)
         try:
@@ -482,16 +583,74 @@ def place(doc, layout, pages, warnings):
         if a["kind"] == "gtol" and a.get("symbol") and a["symbol"] not in GTOL_SYMBOLS:
             warnings.append("Geometric tolerance %s: symbol code %s is shown as its number (not yet matched to "
                             "a SOLIDWORKS symbol)" % (a["name"], a["symbol"]))
+    hide(doc, layout.get("symbols", []) + layout.get("tables", []))
     # balloons replace the plain note the reader also returns for them
     gone = {a["note_record"] for a in layout.get("symbols", []) if a["kind"] == "balloon" and a.get("object")}
     return gone
 
 
+def stay(doc, layout, before):
+    """Views got their exact place after their annotations were made: balloons and leaders, which a view carries along, go back
+    to where they were on the sheet. before: {view object's name: (X, Y) it had}."""
+    for o in doc.Objects:
+        view = getattr(o, "SourceView" if o.TypeId == "TechDraw::DrawViewBalloon" else "LeaderParent", None)
+        if view is None or view.Name not in before:
+            continue
+        k = float(view.Scale) or 1.0
+        shift = [(now.Value - was) / k for now, was in zip((view.X, view.Y), before[view.Name])]
+        if not any(shift):
+            continue
+        for x, y in (("X", "Y"), ("OriginX", "OriginY")):
+            if hasattr(o, x):
+                setattr(o, x, getattr(o, x).Value - shift[0])
+                setattr(o, y, getattr(o, y).Value - shift[1])
+    for a in layout.get("symbols", []):
+        obj, view = doc.getObject(a.get("object") or ""), _view_of(doc, layout, a)
+        if obj is None or view is None:
+            continue
+        if a["kind"] == "balloon":
+            a["xy"], a["origin_xy"] = (obj.X.Value, obj.Y.Value), (obj.OriginX.Value, obj.OriginY.Value)
+        elif getattr(obj, "SWAttachedTo", ""):
+            _follow_view(obj, view)
+
+
+def hide(doc, items):
+    """What SOLIDWORKS keeps hidden is there and hidden too, with its leader."""
+    for a in items:
+        for name in [a.get("object"), a.get("leader")] + (a.get("leaders_too") or []) if a.get("hidden") else ():
+            obj = doc.getObject(name or "")
+            if obj is not None:
+                obj.Visibility = False
+
+
+BENT_MM, GAP_MM = 6.35, 1.0     # a bent leader's level piece, and its distance from the text
+
+
+def leader_tail(n, tip):
+    """Where a note's leader to ``tip`` leaves the text (page mm): at the side of the text nearer to it, by the first line on the
+    left and by the last one on the right, with a level piece if it is bent; or along the text's lower edge."""
+    if not n.get("place") or not n.get("size") or not all(n["size"]):
+        return [_mm(n["position"])]
+    (x, y), (wide, high) = _mm(n["place"]), _mm(n["size"])
+    side = 1 if tip[0] > x else -1
+    if n.get("underline"):
+        return [(x + side * wide / 2, y - high / 2), (x - side * wide / 2, y - high / 2)]
+    level = y - side * (high - high / len(n["text"].split("\n"))) / 2
+    near = x + side * (wide / 2 + GAP_MM)
+    return [(x + side * (wide / 2 + BENT_MM), level), (near, level)] if n.get("bent") else [(near, level)]
+
+
 def note_leader(doc, layout, page, note, n):
-    """The leader of a note on a model point: a TechDraw leader line of the note's view, from an arrow on the
-    attach point to the note's position. Sets n["leader"]."""
+    """The leaders of a note: TechDraw leader lines of the note's view, each from its point on the model to the text, or to the
+    place where another one leaves the text. Sets n["leader"], and n["leaders_too"] for more."""
     view = _view_of(doc, layout, n)
     if view is None or n.get("attach") is None or n.get("position") is None:
         return
-    tip, tail = _mm(n["attach"]), _mm(n["position"])
-    n["leader"] = make_leader(doc, page, view, tip, tail, "Leader " + note.Label).Name
+    made, tails = [], []
+    for x, y, on_face in n.get("leaders") or [(*n["attach"], False)]:
+        tip = _mm((x, y))
+        tail = leader_tail(n, tip)
+        points = [tip] + (tail[:1] if tail in tails else tail)
+        tails.append(tail)
+        made.append(make_leader(doc, page, view, points, "Leader " + note.Label, DOT if on_face else ARROW).Name)
+    n["leader"], n["leaders_too"] = made[0], made[1:]

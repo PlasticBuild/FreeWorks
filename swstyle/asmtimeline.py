@@ -1044,7 +1044,8 @@ def _frame_image(view, name, width, height, renderer):
         if not img.save(name, "PNG"):
             raise RuntimeError("frame %s not written" % os.path.basename(name))
         return
-    view.saveImage(name, int(width), int(height), "Current")
+    from . import viewpicture
+    viewpicture.save(view, name, int(width), int(height), "Current")
 
 
 def save_animation(pane, path, width=1280, height=720, fps=None, start=None, end=None, renderer="screen"):

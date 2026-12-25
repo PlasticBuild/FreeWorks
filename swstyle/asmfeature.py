@@ -20,10 +20,16 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import json
+import math
+import time
+import re
+
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
+from . import arcfillet
 from . import asmcore as ac
 from . import selguard
 
@@ -127,6 +133,9 @@ class Feature:
 
     def execute(self, obj):
         update(obj)
+        why = _NOTHING.get((obj.Document.Name, obj.Name))
+        if why:
+            raise ValueError(why)       # a row in What's Wrong: the cut is missing from the parts
 
     def onDocumentRestored(self, obj):
         try:
@@ -141,6 +150,41 @@ class Feature:
         return None
 
 
+_NOTHING = {}       # (document, feature) -> why it cuts nothing at the last rebuild
+
+
+def _why_no_hole(feat):
+    spec = json_spec(feat)
+    normals = [V(*n) for n in spec.get("normals") or []] or [V(feat.Normal)] * len(feat.Points)
+    try:
+        for _one in wizard_holes(ac.assembly_of(feat.Document), spec, feat.Points, normals, feat.Reversed, _keep(feat)):
+            pass
+    except ValueError as error:
+        return str(error)
+    return ""
+
+
+def _why_nothing(feat):
+    """The message for a cut from a sketch that has no solid; "" for the other kinds."""
+    kind = getattr(feat, FEATURE_PROP)
+    if kind == "Sweep":
+        if feat.Profile is None or getattr(feat, "Path", None) is None:
+            return "The profile or the path sketch is missing."
+        return sweep_why[-1] if sweep_why else "The profile cannot be swept along this path."
+    if kind == "Wizard":
+        return _why_no_hole(feat)
+    if kind not in ("Extrude", "Revolve"):
+        return ""
+    if feat.Profile is None:
+        return "The sketch is missing."
+    if kind == "Revolve" and _axis(feat.Profile) is None:
+        return "The sketch has no axis of revolution."
+    from . import asmcutends
+    if kind == "Extrude" and asmcutends.is_new(feat) and asmcutends.why(feat):
+        return asmcutends.why(feat)
+    return "The sketch has no closed contour to cut with."
+
+
 def is_suppressed(feat):
     return bool(getattr(feat, "Suppressed", False))
 
@@ -150,7 +194,7 @@ def _extra(obj):
         if not hasattr(obj, name):
             obj.addProperty(typ, name, group, tip)
     try:
-        if hasattr(obj, "EndCondition") and list(obj.getEnumerationsOfProperty("EndCondition")) != list(END):
+        if hasattr(obj, "EndCondition") and not set(END) <= set(obj.getEnumerationsOfProperty("EndCondition")):
             now = obj.EndCondition
             obj.EndCondition = list(END)           # older files: the longer SolidWorks list
             obj.EndCondition = now if now in END else END[0]
@@ -243,7 +287,11 @@ class ViewProviderFeature:
         act.triggered.connect(lambda: edit(vobj.Object))
 
     def onDelete(self, vobj, subs):
-        QtCore.QTimer.singleShot(0, lambda doc=vobj.Object.Document.Name: _after_delete(doc))
+        global _DELETED
+        if _DELETED is None:
+            from . import userstep
+            _DELETED = userstep.Follow(lambda doc, items: _after_delete(doc.Name))
+        _DELETED.add(vobj.Object.Document, "parts")
         return True
 
     def dumps(self):
@@ -300,7 +348,34 @@ def is_feature(obj):
 
 
 def is_body(obj):
-    return obj is not None and getattr(obj, BODY_PROP, None) is not None
+    """A cut body of this assembly or of another one. (A link to such a body passes its properties on, but is none.)"""
+    return obj is not None and getattr(obj, "TypeId", "") != "App::Link" and getattr(obj, BODY_PROP, None) is not None
+
+
+def cut_body(comp):
+    """The cut body a component shows, or None. A part in a subassembly can have a cut of the subassembly's own, which is in
+    the subassembly's file: with that one it counts as whole here, and the cuts of this assembly are made in it."""
+    target = getattr(comp, "LinkedObject", None)
+    return target if is_body(target) and target.Document == comp.Document else None
+
+
+def _links(asm):
+    """The components an assembly feature can cut: the assembly's own parts and those in its subassemblies."""
+    from . import asmsubcut
+    return [c for c in ac.components(asm) if c.TypeId == "App::Link"] + asmsubcut.parts(asm)
+
+
+def _shown(asm):
+    """The assembly's components, and the parts in its subassemblies that show a cut."""
+    from . import asmsubcut
+    return ac.components(asm) + asmsubcut.cut(asm)
+
+
+def _ref(joint, prop):
+    """(component, names) of a mate's pick, or None; a part in a subassembly is a component here as well."""
+    from . import asmsubcut
+    ref = getattr(joint, prop, None)
+    return asmsubcut.seen(ref[0], list(ref[1])) if ref and ref[0] is not None and ref[1] else None
 
 
 def features(asm):
@@ -314,13 +389,28 @@ def _part_stamp(comp):
     """The component's own part as it is built now: a part changed in its file (a longer plate)
     has a new shape, and the assembly's cut through it is made again, as SolidWorks rebuilds it."""
     try:
+        if ac.is_subassembly(comp):     # its own Shape is a new one each time it is asked for
+            return tuple((c.Name, _place(c), _part_stamp(c) if ac.is_subassembly(c) else
+                          _shapes((own_part(c) or c).getLinkedObject(True)))
+                         for c in ac.sub_components(comp))
         return own_part(comp).Shape.hashCode()
     except Exception:
         return None
 
 
+def _place(comp, home=None):
+    return tuple(round(x, 9) for x in (home or comp.Placement).toMatrix().A)
+
+
+def _shapes(part):
+    own = [part] if hasattr(part, "Shape") else [o for o in part.OutListRecursive if hasattr(o, "Shape")]
+    return tuple(o.Shape.hashCode() for o in own)
+
+
 def _stamp(asm):
-    return tuple((c.Name, tuple(round(x, 9) for x in c.Placement.toMatrix().A), _part_stamp(c)) for c in ac.components(asm))
+    from . import asmexplode
+    homes = asmexplode.homes(asm)       # an exploded component has not moved
+    return tuple((c.Name, _place(c, homes.get(c.Name)), _part_stamp(c)) for c in ac.components(asm))
 
 
 def follow(asm):
@@ -328,19 +418,25 @@ def follow(asm):
     an assembly cut, hole or fillet where it is in the assembly and rebuilds the weld beads and
     belts on the faces and pulleys they reference, so a moved component is cut in its new place
     and the bead or belt follows it. Nothing to do in an assembly without features."""
-    feats = [f for f in features(asm) if not is_suppressed(f)]
-    if not feats:
+    from . import asmsubcut
+    every = features(asm)
+    feats = [f for f in every if not is_suppressed(f)]
+    now, stale = _stamp(asm), _old_bodies(asm)
+    # none active: a component that was cut still shows a body of its own, and that follows its part as well
+    if not feats and not stale and not any(is_body(getattr(c, "LinkedObject", None)) for c in _shown(asm)):
         return False
-    now = _stamp(asm)
     key = (asm.Document.Name, asm.Name)
     old = _FOLLOW.get(key)
     _FOLLOW[key] = now
     if old is None:
         # the first solve after it was made or opened: as it is, unless a part it cuts is not the
-        # part the cut was made on (changed in its file, the assembly opened from a copy)
-        if not _sources_changed(asm):
+        # part the cut was made on (changed in its file, the assembly opened from a copy), or stands elsewhere (saved
+        # after a move, without a rebuild)
+        adopt(asm)
+        if not _sources_changed(asm) and not _left_over(asm) and not _moved(asm) and not asmsubcut.not_passed(asm):
             return False
-    elif old == now:
+    elif old == now and stale == _VAIN.get(key, []) and not _left_over(asm) and not _moved(asm):
+        # (stale, moved: Undo brings back an older cut)
         return False
     try:
         from . import asmgen
@@ -348,58 +444,143 @@ def follow(asm):
     except Exception:
         structure = False
     try:
-        update(feats[0], structure)     # every feature of the assembly, cuts first, then beads and belts
+        # every feature of the assembly, cuts first, then beads and belts (none active: Unsuppress needs the bodies)
+        # (no feature at all: whole parts again, or those that a subassembly has cut)
+        update((feats or every or [asm])[0], structure and bool(feats or asmsubcut.not_passed(asm)))
     except Exception as error:
         App.Console.PrintLog("FreeCAD: assembly features after a move: %s\n" % error)
+        _FOLLOW[key] = ()       # tried in vain: again at the next rebuild
         return False
+    finally:
+        _VAIN[key] = _old_bodies(asm)
     _sources_changed(asm)
     return True
 
 
 SRC_PROP = "FwAsmCutSource"
+_CHANGED = set()     # (document, cut body): its part changed and its cut is not made again yet
+_MADE = {}           # (document, cut body) -> _state_of its part when its cut was last made
+_VAIN = {}           # (document, assembly) -> _old_bodies left when follow() last tried: not again at every solve
 
 
 def _source_sig(body):
     """The cut body's own part as built: its volume and box."""
+    return _sig(source(body))
+
+
+def _sig(part):
     try:
-        sh = getattr(body, BODY_PROP).Shape
+        sh = part.Shape
         bb = sh.BoundBox
         return "%.6g %.6g %.6g %.6g %.6g %.6g %.6g" % (sh.Volume, bb.XMin, bb.YMin, bb.ZMin, bb.XMax, bb.YMax, bb.ZMax)
     except Exception:
         return ""
 
 
+_STATE = {}          # (document, cut body) -> (its part's shape, _state_of it)
+
+
+def _state_of(body):
+    """The cut body's own part as built, finer than _source_sig: a hole that moved in the part keeps volume and box,
+    and two equal holes that move against each other, or change places, keep the centre of mass too. So every face's
+    centre counts, by its number (the weights are no round numbers: a sum never sits on the edge of two roundings)."""
+    return _built(source(body), (body.Document.Name, body.Name))
+
+
+def _built(part, key):
+    try:
+        sh = part.Shape
+        kept = _STATE.get(key)
+        if kept is not None and kept[0].isSame(sh):
+            return kept[1]
+        faces = sh.Faces
+        at = [0.0, 0.0, 0.0]
+        for i, face in enumerate(faces):
+            weight = math.sqrt(i + 2.0)
+            weight -= int(weight) - 0.5
+            at = [x + weight * c for x, c in zip(at, face.CenterOfMass)]
+        state = "%s %d %d %s" % (_sig(part), len(faces), len(sh.Edges), " ".join("%.3f" % (c + 0.0) for c in at))
+        _STATE[key] = sh, state
+        return state
+    except Exception:
+        return _sig(part)
+
+
+def _src_prop(body):
+    if SRC_PROP not in body.PropertiesList:
+        body.addProperty("App::PropertyString", SRC_PROP, "FreeWorks", "The part the cut was made from")
+        body.setEditorMode(SRC_PROP, 2)
+
+
+def _note(body):
+    """What body's cut was made from, as its file says it."""
+    return getattr(body, SRC_PROP, "").partition(" #")[0]
+
+
+def _write_note(body, state):
+    """Each note ends in a number of its own. FreeCAD skips a text that is the same: Redo then keeps nothing of it for
+    the next Undo, which gave back an older cut under the newer note."""
+    setattr(body, SRC_PROP, "%s #%x" % (state, time.time_ns()))
+
+
 def _sources_changed(asm):
     """True when a cut component's part is not what its cut was last made from; each cut body then
     keeps what it is made from now."""
     changed = False
-    for c in ac.components(asm):
+    for c in _shown(asm):
         body = getattr(c, "LinkedObject", None)
         if not is_body(body):
             continue
         sig = _source_sig(body)
         if not sig:
             continue
-        if SRC_PROP not in body.PropertiesList:
-            body.addProperty("App::PropertyString", SRC_PROP, "FreeWorks", "The part the cut was made from")
-            body.setEditorMode(SRC_PROP, 2)
-        elif getattr(body, SRC_PROP) and getattr(body, SRC_PROP) != sig:
+        _src_prop(body)
+        now, was, key = _state_of(body), _note(body), (body.Document.Name, body.Name)
+        if was and was != now and (was != sig or _MADE.get(key, now) != now):       # (sig alone: a file from before 0.5.5)
             changed = True
-        if getattr(body, SRC_PROP) != sig:
-            setattr(body, SRC_PROP, sig)
+            _CHANGED.add(key)
+        if was != now and (was != sig or key in _CHANGED):
+            _write_note(body, now)
     return changed
 
 
 def source(obj):
-    """The part a component's linked object stands for (a cut body's own part)."""
+    """What a component's linked object stands for: what a cut body is made from. That can be a cut body as well, one of the
+    subassembly that the part is in."""
     if is_body(obj):
-        return getattr(obj, BODY_PROP)
+        from . import asmsubcut
+        return asmsubcut.source(obj)
+    return obj
+
+
+def linked(comp):
+    """What a component links in the end: its part, also when the component shows a cut copy of it. A subassembly: the
+    assembly in its file (getLinkedObject gives the component itself)."""
+    target = in_file(comp.getLinkedObject(True))
+    while ac.is_subassembly(target) and target.LinkedObject is not None:
+        target = target.LinkedObject
+    return target
+
+
+def in_file(obj):
+    """The part itself, in its own file, that a component's linked object stands for: through every cut body."""
+    from . import asmcutcfg
+    while is_body(obj):
+        obj = source(obj) if asmcutcfg.shown(obj) is None else getattr(obj, BODY_PROP)
     return obj
 
 
 def own_part(comp):
-    target = comp.LinkedObject if comp.TypeId == "App::Link" else comp
-    return source(target)
+    """A component's part without the cuts of this assembly."""
+    if comp.TypeId != "App::Link":
+        return comp
+    body = cut_body(comp)
+    return comp.LinkedObject if body is None else source(body)
+
+
+def _own_file(comp):
+    """The part of a component in its own file, or None: where a hole that goes to the parts is made."""
+    return in_file(own_part(comp)) if comp.TypeId == "App::Link" else None
 
 
 # ---------------------------------------------------------------- geometry
@@ -410,6 +591,11 @@ def _local(obj):
 
 
 def global_shape(comp):
+    if ac.is_subassembly(comp):
+        from . import asmsubcut
+        whole = asmsubcut.shape(comp)
+        if whole is not None:
+            return whole
     shape = _local(own_part(comp))
     return shape.transformed(comp.Placement.toMatrix())
 
@@ -501,11 +687,17 @@ def _drafted(face, direction, length, angle, outward):
     return out
 
 
+def _on_plane(face):
+    """A point in the plane of the outline. (Two outlines, or one with Flip Side to Cut, are a compound: FreeCAD
+    gives that no CenterOfMass.)"""
+    return face.Faces[0].CenterOfMass
+
+
 def _up_to_next(face, direction, asm):
     """Up To Next: as far as the far side of the first component the cut reaches."""
     big = 2.0 * _span(asm) + 1.0
     probe = face.extrude(direction * big)
-    origin = face.CenterOfMass
+    origin = _on_plane(face)
     best = None
     for comp in ac.components(asm):
         try:
@@ -537,7 +729,7 @@ def cut_length(feat, asm, face, direction):
         return _up_to_next(face, direction, asm)
     if end in UP_TO:
         p = V(feat.UpToPoint)
-        d = direction.dot(p - face.CenterOfMass)
+        d = direction.dot(p - _on_plane(face))
         if end == "Offset From Surface":
             d += _val(feat.Offset) * (1 if feat.ReverseOffset else -1)
         return max(1e-3, d)
@@ -593,6 +785,9 @@ def tool(feat, asm=None):
         return solid
     normal = sketch.getGlobalPlacement().Rotation.multVec(V(0, 0, 1))
     direction = normal * (1 if feat.Reversed else -1)     # into the material, as SolidWorks' cut
+    from . import asmcutends
+    if asmcutends.is_new(feat):
+        return asmcutends.tool(feat, asm or ac.assembly_of(feat.Document), face, direction)
     draft = _val(feat.DraftAngle) if feat.Draft and not thin else 0.0      # SolidWorks: no draft on a thin cut
     if feat.EndCondition == "Mid Plane":
         L = _val(feat.Depth)
@@ -721,6 +916,11 @@ def hole_dims(spec):
     cache_key = json.dumps(spec, sort_keys=True)
     if cache_key in _DIMS:
         return _DIMS[cache_key].copy()
+    from . import asmholekinds
+    out = asmholekinds.own_dims(spec)
+    if out is not None:
+        _DIMS[cache_key] = out
+        return out.copy()
     global _sizing
     if _sizing:
         raise RuntimeError("Another hole size is being calculated.")
@@ -732,7 +932,7 @@ def hole_dims(spec):
 
 
 def _measure_hole(spec, cache_key):
-    from . import holespec, scratchdoc
+    from . import asmholekinds, holespec, scratchdoc
     global _hole_scratch
     active = App.ActiveDocument
     # one hidden scratch document, kept: making and closing one at each call while a PropertyManager
@@ -761,13 +961,18 @@ def _measure_hole(spec, cache_key):
             origin_parts = (origin, *origin.OriginFeatures)
         require_owned()
         made.append(body.newObject("PartDesign::AdditiveBox", "Box"))
+        # (a Hole is never deeper than twice the diagonal of its part: in a box of 10 mm a blind one ended at 35 mm)
+        made[-1].Length = made[-1].Width = made[-1].Height = 1000.0 + float(spec.get("depth") or 0.0)
         require_owned()
         doc.recompute()
         require_owned()
         hole = body.newObject("PartDesign::Hole", "Hole")
         made.append(hole)
         require_owned()
-        holespec.apply(hole, spec)
+        # up to 0.6.0 a depth above the tip of the head's cone was made deeper, and a size that FreeCAD's table lacks had a
+        # made-up head whatever was typed: such a hole stays so until its page is closed with OK
+        typed = bool(spec.get("depth_typed"))
+        holespec.apply(hole, spec if typed else dict(spec, **{holespec.AS_BEFORE: True}))
         require_owned()
         kind = spec.get("kind")
         out = {"diameter": float(hole.Diameter.Value),
@@ -780,6 +985,12 @@ def _measure_hole(spec, cache_key):
         for key in ("near", "under", "far"):        # extapps106: the Options' countersinks (diameter, angle)
             out[key] = (float(spec.get(key + "_dia") or 0.0), float(spec.get(key + "_angle") or 90.0)) \
                 if spec.get(key) and float(spec.get(key + "_dia") or 0.0) > 0 else None
+        out = asmholekinds.finish(out, spec)
+        if typed and spec.get("end") == "Blind" and out["cut"]:
+            try:
+                holespec._check_depth(hole, dict(spec, depth_to=None))      # (an assembly's hole has its depth at the shoulder)
+            except ValueError as error:
+                out["refused"] = str(error)
     finally:
         try:
             # Only remove the objects created here. Native Body removal owns
@@ -837,10 +1048,15 @@ def hole_solid(dims, length, exit_depth=None):
     (exit_depth: how far down that is)."""
     import math
     import Part
+    from . import asmholekinds
     r = dims["diameter"] / 2.0
     depth = length if dims["through"] else dims["depth"]
-    solid = Part.makeCylinder(r, depth, V(0, 0, -depth))
-    if not dims["through"] and dims["point_angle"] > 0:
+    solid = asmholekinds.solid(dims, length, exit_depth)
+    if solid is not None and not dims.get("pipe"):
+        return solid                    # (its head is in it)
+    if solid is None:
+        solid = Part.makeCylinder(r, depth, V(0, 0, -depth))
+    if not dims["through"] and dims["point_angle"] > 0 and not dims.get("pipe"):
         tip = r / math.tan(math.radians(dims["point_angle"] / 2.0))
         solid = solid.fuse(Part.makeCone(r, 0, tip, V(0, 0, -depth), V(0, 0, -1)))
     rc = dims["cut_diameter"] / 2.0
@@ -862,13 +1078,20 @@ def hole_solid(dims, length, exit_depth=None):
     return solid.removeSplitter()
 
 
-def _intervals(asm, p, down):
-    """Where the line from p along down is inside the components: [(from, to)] distances, nearest first."""
+def _keep(feat):
+    """The names of the only components a feature cuts, or None: every one it reaches."""
+    return None if getattr(feat, "AutoSelect", True) else set(getattr(feat, "Scope", []) or [])
+
+
+def _intervals(asm, p, down, keep=None):
+    """Where the line from p along down is inside the components (keep: their names, None: all): [(from, to)] distances,
+    nearest first."""
     import Part
+    from . import asmsubcut
     line = Part.LineSegment(p, p + down * (2.0 * _span(asm) + 1.0)).toShape()
     out = []
-    for comp in ac.components(asm):
-        if comp.TypeId != "App::Link" or _fastener(comp):
+    for comp in _links(asm):
+        if _fastener(comp) or keep is not None and not keep & {comp.Name, asmsubcut.top(comp).Name}:
             continue
         try:
             common = line.common(global_shape(comp))
@@ -897,9 +1120,10 @@ def _end_target(asm, spec):
     return faces[0] if faces else None
 
 
-def end_depth(asm, spec, p, down):
+def end_depth(asm, spec, p, down, strict=False):
     """How deep the hole goes from p, for an end condition worked out from the parts, or None (a plain
-    Blind or Through All). Up To Next stops where the hole first comes out of its part."""
+    Blind or Through All). Up To Next stops where the hole first comes out of its part. strict: None too when the
+    picked face or vertex is not ahead of p (else a hole 0.1 mm deep, as up to 0.5.5)."""
     end = spec.get("end")
     if end == "Up To Next":
         for a, b in _intervals(asm, p, down):
@@ -930,53 +1154,62 @@ def end_depth(asm, spec, p, down):
         if end == "Offset From Surface":
             off = float(spec.get("end_offset") or 0.0)
             depth = depth + off if spec.get("end_reverse") else depth - off
-    return max(depth, 0.1)
+    return None if strict and depth < 1e-6 else max(depth, 0.1)
 
 
 def wizard_tool(feat, asm=None):
-    import json
-    try:
-        spec = json.loads(feat.Spec or "{}")
-    except ValueError:
-        return None
-    points = list(getattr(feat, "Points", None) or [])
+    spec, points = json_spec(feat), list(getattr(feat, "Points", None) or [])
     normal = V(feat.Normal)
     if not spec or not points or normal.Length < 1e-9:
         return None
-    normal.normalize()
     normals = [V(*n) for n in (spec.get("normals") or [])]      # extapps106: each hole its own way (round faces)
     if len(normals) != len(points):
         normals = [normal] * len(points)
-    asm = asm or ac.assembly_of(feat.Document)
-    dims = hole_dims(spec)
-    length = 2.0 * _span(asm) + 1.0
     out = None
+    try:
+        for one in wizard_holes(asm or ac.assembly_of(feat.Document), spec, points, normals, feat.Reversed, _keep(feat)):
+            out = one if out is None else out.fuse(one)
+    except ValueError:
+        return None                     # (_why_nothing says it)
+    return out
+
+
+def wizard_holes(asm, spec, points, normals, reverse=False, keep=None):
+    """The cavity of each of the holes, one after the other. keep: see _intervals. ValueError: one can't be made there,
+    and why."""
+    from . import asmholekinds
+    dims = hole_dims(spec)
+    if dims.get("refused"):
+        raise ValueError(dims["refused"])
+    length = 2.0 * _span(asm) + 1.0
+    worked_out = spec.get("end") in asmholekinds.WORKED_OUT
+    tip = bool(spec.get("end_tip"))             # Up To Vertex / Surface, Offset: with the drill point, as in a part
+    tapers = dims["through"] and dims.get("taper")
     base = {}
     for p, normal in zip(points, normals):
-        normal = V(normal)
-        normal.normalize()
-        if feat.Reversed:
-            normal = normal * -1
-        rot = App.Rotation(V(0, 0, 1), normal)
-        down = normal * -1
+        normal = V(normal).normalize()
+        out = normal * -1 if reverse else normal
+        down = out * -1
         p = V(p)
-        depth = end_depth(asm, spec, p, down) if spec.get("end") in ("Up To Next", "Up To Vertex", "Up To Surface", "Offset From Surface") else None
+        depth = end_depth(asm, spec, p, down, tip) if worked_out else None
+        if tip and depth is None:
+            raise ValueError("A hole does not reach the face or vertex it goes up to.")
         exit_depth = None
         d = dims
         if depth is not None:       # a depth worked out from the parts: as a hole of that depth
-            d = dict(dims, through=True)
+            d = dict(dims, through=False, depth=depth, limited=True) if tip or "slot" in dims or "legacy" in dims \
+                else dict(dims, through=True)
             if spec.get("end") == "Up To Next":
                 exit_depth = depth
-        elif dims["through"] and dims.get("far"):
-            ends = [b for _a, b in _intervals(asm, p, down)]
+        elif dims["through"] and (dims.get("far") or tapers):
+            ends = [b for _a, b in _intervals(asm, p, down, keep)]
             exit_depth = max(ends) if ends else None
         key = (depth, exit_depth)
         if key not in base:
             base[key] = hole_solid(d, depth if depth is not None else length, exit_depth)
         one = base[key].copy()
-        one.Placement = App.Placement(p, rot)
-        out = one if out is None else out.fuse(one)
-    return out
+        one.Placement = App.Placement(p, asmholekinds.turned(spec, normal, out))
+        yield one
 
 
 def _faces_at(asm, items):
@@ -1341,23 +1574,43 @@ def series_parts(feat):
     return middle, last
 
 
-def series_tools(feat, asm):
+def _series_comps(feat, asm):
+    """The components a Hole Series may go through, also the parts in subassemblies. Its pieces go into the part files: a
+    series from before it could do that (no "subs" in its Spec) leaves those parts alone until its page is closed with OK."""
+    from . import asmsubcut
+    comps = [c for c in ac.components(asm) if c.TypeId == "App::Link"]
+    if json_spec(feat).get("subs"):
+        comps += asmsubcut.parts(asm)
+    return [c for c in comps if not _fastener(c)]
+
+
+def series_spots(feat):
+    """[(point, normal, hole)] of a Hole Series: hole is the name of the component whose own hole the series goes on from
+    there (Use existing hole), or "". Up to 0.5.5 that was not kept: such a series takes its first part as a new one."""
+    holes = json_spec(feat).get("existing") or []
+    points = [V(p) for p in getattr(feat, "Points", None) or []]
+    return [(p, V(feat.Normal), holes[i] if len(holes) == len(points) else "") for i, p in enumerate(points)]
+
+
+def series_tools(feat, asm, places=None, among=None, pattern=None):
     """SolidWorks' Hole Series: one hole through a stack of components, each part getting its own
     piece: the first the First Part tab's hole (its head, counterbore or countersink), the middle
     ones the Middle Part tab's clearance (auto: the first part's), the last one the Last Part tab's
-    hole or tap drill, Through All or Blind from where it enters that part. [(component, solid)]."""
+    hole or tap drill, Through All or Blind from where it enters that part. [(component, solid)].
+    Where it goes on from a hole that is there, that hole's component is the first one and is not cut.
+    For the copies a pattern makes: places = theirs as series_spots, among = the components they may go through."""
     import json
     import Part
     try:
         spec = json.loads(feat.Spec or "{}")
     except ValueError:
         return []
-    points = list(getattr(feat, "Points", None) or [])
-    normal = V(feat.Normal)
-    if not spec or not points or normal.Length < 1e-9:
+    for key in ("existing", "subs"):
+        spec.pop(key, None)
+    if places is None:
+        places = series_spots(feat)
+    if not spec or not places or V(feat.Normal).Length < 1e-9:
         return []
-    normal.normalize()
-    down = normal * -1
     span = 2.0 * _span(asm) + 1.0
     first = hole_dims(dict(spec, end="Through All"))
     head = hole_solid(first, span)
@@ -1379,29 +1632,27 @@ def series_tools(feat, asm):
         _fw_log("asmfeature.py:992", _fw_err)
     blind = last.get("end") == "Blind"
     depth = float(last.get("depth", 10.0) or 10.0)
-    rot = App.Rotation(V(0, 0, 1), normal)
-    comps = [c for c in ac.components(asm) if c.TypeId == "App::Link" and not _fastener(c)]
+    comps = _series_comps(feat, asm)
     kept = set(getattr(feat, "Scope", []) or [])
-    if kept:        # SolidWorks keeps the parts the series was made through: a part put in the hole later is not drilled
+    if among is not None:
+        comps = list(among)
+    elif kept:      # SolidWorks keeps the parts the series was made through: a part put in the hole later is not drilled
         comps = [c for c in comps if c.Name in kept]
     out = []
-    for p in points:
-        line = Part.LineSegment(V(p) + normal * 1e-3, V(p) + down * span).toShape()
-        hits = []
-        for comp in comps:
-            try:
-                shape = _before_series(feat, comp)
-                common = line.common(shape)
-            except Exception as _fw_err:
-                _fw_log("asmfeature.py:1013", _fw_err)
-                continue
-            if common.Edges:
-                start = min((v.Point - V(p)).dot(down) for e in common.Edges for v in e.Vertexes)
-                hits.append((start, comp))
-        hits.sort(key=lambda h: h[0])
+    shapes = {}
+    for p, normal, hole in places:
+        p, normal = V(p), V(normal).normalize()
+        down = normal * -1
+        rot = App.Rotation(V(0, 0, 1), normal)
+        if hole:        # (a part that only touches the start of the hole from outside is not behind it)
+            inside = 2e-3
+            hits = [(start + inside, c) for start, c in _through(feat, comps, p + down * inside, normal, span, pattern, shapes)
+                    if c.Name != hole]
+        else:
+            hits = _through(feat, comps, p, normal, span, pattern, shapes)
         for i, (start, comp) in enumerate(hits):
             at = App.Placement(V(p), rot)
-            if i == 0:
+            if i == 0 and not hole:
                 solid = head.copy()
             elif i == len(hits) - 1:
                 if blind:
@@ -1416,6 +1667,47 @@ def series_tools(feat, asm):
     return out
 
 
+def _through(feat, comps, point, normal, span, pattern=None, shapes=None):
+    """[(how far in it starts, component)]: the components a Hole Series goes through at a place, the first one first."""
+    import Part
+    shapes = {} if shapes is None else shapes
+    line = Part.LineSegment(V(point) + normal * 1e-3, V(point) - normal * span).toShape()
+    hits = []
+    for comp in comps:
+        try:
+            if comp.Name not in shapes:
+                shapes[comp.Name] = _before_series(feat, comp, pattern)
+            common = line.common(shapes[comp.Name])
+        except Exception as _fw_err:
+            _fw_log("asmfeature.py:1013", _fw_err)
+            continue
+        if common.Edges:
+            hits.append((min((V(point) - v.Point).dot(normal) for e in common.Edges for v in e.Vertexes), comp))
+    return sorted(hits, key=lambda h: h[0])
+
+
+def copied_series_tools(feat, asm, places, pattern):
+    """series_tools for the copies a pattern makes at places. They go through the components the pattern may cut and those
+    of the series itself, not through one that was put in the series' own hole later (a bolt)."""
+    comps = _series_comps(feat, asm)
+    kept = set(getattr(feat, "Scope", []) or [])
+    if kept and V(feat.Normal).Length > 1e-9:
+        def part(comp):
+            body = own_part(comp)
+            return (body.Document.Name, body.Name) if body is not None else comp.Name
+        normal = V(feat.Normal).normalize()
+        others = [c for c in comps if c.Name not in kept]
+        span = 2.0 * _span(asm) + 1.0
+        inside = {part(c) for p in feat.Points for _start, c in _through(feat, others, p, normal, span)}
+        inside -= {part(c) for c in comps if c.Name in kept}
+        comps = [c for c in comps if c.Name in kept or part(c) not in inside]
+    if getattr(pattern, "AutoSelect", True):
+        return series_tools(feat, asm, places, comps, pattern)
+    chosen = set(getattr(pattern, "Scope", []) or [])
+    comps = [c for c in comps if _chosen(c, chosen) or not kept or c.Name in kept]
+    return [(c, s) for c, s in series_tools(feat, asm, places, comps, pattern) if _chosen(c, chosen)]
+
+
 def _fastener(comp):
     """A Toolbox fastener (a Smart Fastener in the series' own hole is never drilled)."""
     try:
@@ -1425,12 +1717,14 @@ def _fastener(comp):
         return False
 
 
-def _before_series(feat, comp):
+def _before_series(feat, comp, pattern=None):
     """The component's shape without this Hole Series' own piece in its part (the part carries it
-    as a feature, so the hole would hide where the series goes through)."""
+    as a feature, so the hole would hide where the series goes through), nor its pattern's."""
     try:
         body = own_part(comp) if comp.TypeId == "App::Link" else None
-        cut = propagated(body.Document).get("%s#%s" % (feat.Document.Name, feat.Name)) if body is not None else None
+        made = propagated(body.Document) if body is not None else {}
+        cuts = [c for c in (_cut_in(made, f) for f in (feat, pattern) if f is not None) if c is not None]
+        cut = min(cuts, key=lambda c: body.Group.index(c) if c in body.Group else -1, default=None)
         base = getattr(cut, "BaseFeature", None) if cut is not None else None
         if base is not None and not base.Shape.isNull():
             shape = base.Shape.copy()
@@ -1442,8 +1736,9 @@ def _before_series(feat, comp):
 
 
 def series_components(feat, asm):
-    """The components the series goes through, first to last, once each."""
-    out = []
+    """The components the series goes through, first to last, once each; one whose own hole it goes on from comes first."""
+    holes = {hole for _p, _n, hole in series_spots(feat)}
+    out = [c for c in _links(asm) if c.Name in holes]
     for comp, _solid in series_tools(feat, asm):
         if comp not in out:
             out.append(comp)
@@ -1463,29 +1758,20 @@ def twist_of(feat):
     return "None", None
 
 
-def _twisted(spine, outline, angle, steps=24):
-    """The outline carried along the spine (turning with it) and turned about the path by angle
-    (radians) in all, lofted through its copies: Profile Twist, Specify Twist Value."""
+def _twisted(spine, outline, angle):
+    """The outline carried along the spine (turning with it) and turned about the path by angle (radians) in all: Profile
+    Twist, Specify Twist Value. Made as a part's sweep makes it. Up to 0.5.4 it was a loft through copies: a circle could
+    not be made or came out far too small without a message, above all one beside the path."""
     import Part
-    edges = spine.OrderedEdges
-    length = spine.Length
-    start = t0 = None
-    sections = []
-    for i in range(steps + 1):
-        d = length * i / steps
-        acc = 0.0
-        for e in edges:
-            if acc + e.Length >= d - 1e-9 or e is edges[-1]:
-                u = e.getParameterByLength(min(max(d - acc, 0.0), e.Length))
-                here, tan = e.valueAt(u), e.tangentAt(u)
-                break
-            acc += e.Length
-        if t0 is None:
-            t0, start = V(tan), V(here)
-        turn = App.Rotation(V(tan), math_deg(angle * i / steps)).multiply(App.Rotation(t0, V(tan)))
-        plc = App.Placement(here, turn).multiply(App.Placement(-start, App.Rotation()))
-        sections.append(_moved(outline, plc))
-    return Part.makeLoft(sections, True, False)
+    from . import loftsweep, surfacepms
+    plane = outline.findPlane()
+    normal = V(plane.Axis) if plane is not None else V(spine.OrderedEdges[0].tangentAt(0))
+    skin = surfacepms.sections_sweep(outline, spine, None, normal, False, math_deg(angle), [])
+    ends = [Part.Wire(es) for es in Part.sortEdges(loftsweep._open_edges(skin))]
+    if spine.isClosed() and ends:
+        raise ValueError("On a closed path the twist must bring the profile round to where it started, for example by 360 "
+                         "degrees.")
+    return loftsweep._solid(skin, ends)
 
 
 def _moved(wire, plc):
@@ -1500,11 +1786,12 @@ def math_deg(rad):
 
 
 def sweep_tool(profile, path, orientation="Follow Path", twist=("None", None)):
-    """The profile's closed outline swept along the path sketch, a solid in the assembly. Options'
-    Orientation: Follow Path (the profile turns with the path) or Keep Normal Constant (it stays
+    """The profile's closed loops swept along the path sketch, solid in the assembly: a loop inside another is a hole.
+    Options' Orientation: Follow Path (the profile turns with the path) or Keep Normal Constant (it stays
     parallel to where it started). Profile Twist: Specify Twist Value turns the profile about the
     path by the value over its length; Specify Direction Vector keeps the profile's up along it."""
     import Part
+    del sweep_why[:]
     if profile is None or path is None:
         return None
     wires = [w for w in profile.Shape.Wires if w.isClosed()]
@@ -1513,40 +1800,193 @@ def sweep_tool(profile, path, orientation="Follow Path", twist=("None", None)):
         return None
     try:
         spine = Part.Wire(Part.__sortEdges__(edges))
-        outline = max(wires, key=lambda w: w.Length)
-        kind, value = twist or ("None", None)
-        if kind == "Specify Twist Value" and value:
-            pipe = _twisted(spine, outline, value)
-            if pipe.ShapeType != "Solid" and pipe.Solids:
-                pipe = pipe.Solids[0]
-            return pipe if pipe.isValid() and abs(pipe.Volume) > 1e-9 else None
-        if kind == "Specify Direction Vector" and value is not None and value.Length > 1e-9:
-            mk = Part.BRepOffsetAPI.MakePipeShell(spine)
-            mk.setBiNormalMode(value)
-            mk.add(outline, False, False)
-            mk.build()
-            mk.makeSolid()
-            pipe = mk.shape()
-            if pipe.ShapeType != "Solid" and pipe.Solids:
-                pipe = pipe.Solids[0]
-            return pipe if pipe.isValid() and abs(pipe.Volume) > 1e-9 else None
-        if orientation == "Keep Normal Constant":
-            mk = Part.BRepOffsetAPI.MakePipeShell(spine)
-            plane = Part.Face(outline)
-            n = plane.normalAt(0, 0)
-            mk.setTrihedronMode(outline.CenterOfMass, n)
-            mk.add(outline, False, False)
-            mk.build()
-            mk.makeSolid()
-            pipe = mk.shape()
-            if pipe.ShapeType != "Solid" and pipe.Solids:
-                pipe = pipe.Solids[0]
-            return pipe if pipe.isValid() and abs(pipe.Volume) > 1e-9 else None
-        pipe = spine.makePipeShell([outline], True, True)
-        return pipe if pipe.isValid() and pipe.Volume > 1e-9 else None
+        if any(a.distToShape(b)[0] < 1e-6 for i, a in enumerate(wires) for b in wires[i + 1:]):
+            raise ValueError("The loops of the profile must not touch or cross each other.")
+        faces = (Part.makeFace(wires, "Part::FaceMakerBullseye") if len(wires) > 1 else Part.Face(wires[0])).Faces
+        pieces = []
+        for face in faces:
+            outer = face.OuterWire
+            loops = [outer] + [w for w in face.Wires if not w.isSame(outer)]
+            swept = [_swept(spine, w, orientation, twist) for w in loops]
+            if None in swept:
+                return None
+            pieces.append(_hollow(swept[0], swept[1:]) if swept[1:] else swept[0])
+        return Part.makeCompound(pieces) if pieces[1:] else pieces[0]
     except Exception as error:
+        if type(error) is ValueError:       # said here in plain words
+            sweep_why.append(str(error))
         App.Console.PrintWarning("FreeCAD: Swept Cut: %s\n" % error)
         return None
+
+
+def _turns_over(spine):
+    """Whether the path bends one way and then the other within one curve, an S. A profile that turns with the path's own
+    curvature goes over by half a turn there, so it is carried along without that turn, as a part's sweep does."""
+    for e in spine.OrderedEdges:
+        if type(e.Curve).__name__ in ("Line", "LineSegment", "Circle", "ArcOfCircle"):
+            continue
+        a, b = e.ParameterRange
+        last = None
+        for i in range(401):
+            u = a + (b - a) * i / 400.0
+            try:
+                if e.curvatureAt(u) * e.Length < 1e-6:
+                    continue
+                normal = e.normalAt(u)
+            except Exception:                   # no normal where the curve is straight
+                continue
+            if last is not None and normal.dot(last) < 0.7:
+                return True
+            last = normal
+    return False
+
+
+def _hollow(outer, holes):
+    """The swept solid outer with the swept solids holes taken out. They meet at the flat ends only, so the faces are put
+    together: FreeCAD's own cut of two swept solids can come out wrong along a curve, without a message."""
+    import Part
+    flat = [[f for f in h.Faces if type(f.Surface).__name__ == "Plane"] for h in holes]
+    ends, taken, faces = 0, [], []
+    for f in outer.Faces:
+        plane, inner = f.Surface, []
+        if type(plane).__name__ == "Plane":
+            for hole in flat:
+                inner += [g for g in hole if abs(plane.Axis.dot(g.Surface.Axis)) > 1 - 1e-9
+                          and all(abs(plane.Axis.dot(v.Point - plane.Position)) < 1e-5 for v in g.Vertexes)
+                          and f.isInside(g.Vertexes[0].Point, 1e-6, True)]
+        if inner:
+            ends += 1
+            taken += inner
+            old, f = f, Part.makeFace([f.OuterWire] + [g.OuterWire for g in inner], "Part::FaceMakerBullseye").Faces[0]
+            if old.normalAt(0, 0).dot(f.normalAt(0, 0)) < 0:
+                f.reverse()
+        faces.append(f)
+    want = abs(outer.Volume) - sum(abs(h.Volume) for h in holes)
+    if ends in (0, 2) and len(taken) == ends * len(holes):
+        if ends:
+            faces += [f.reversed() for hole in holes for f in hole.Faces if not any(f.isSame(g) for g in taken)]
+            solid = Part.makeSolid(Part.makeShell(faces))
+            if solid.Volume < 0:
+                solid.reverse()
+        else:                                   # a closed path: every hole is a hollow of its own
+            solid = Part.makeSolid(Part.makeCompound([outer.Shells[0]] + [h.Shells[0].reversed() for h in holes]))
+        if solid.isValid() and abs(solid.Volume - want) < 1e-4 * abs(outer.Volume):
+            return solid
+    out = outer.cut(holes)
+    if not out.isValid() or not out.Solids or abs(out.Volume - want) > 1e-2 * abs(outer.Volume):
+        raise ValueError("The loops of the profile run into each other along the path.")
+    return out
+
+
+def without(shape, tool):
+    """shape with the tool cut out. A profile of several loops beside each other makes a tool of several solids. They go
+    in one by one: they may run into each other along the path."""
+    several = tool.ShapeType == "Compound" and len(tool.Solids) > 1
+    return shape.cut(tool.Solids if several else tool)
+
+
+def _swept(spine, outline, orientation, twist):
+    """One loop of the profile along the path."""
+    from . import surfacepms
+    kind, value = twist or ("None", None)
+    corner = surfacepms._sharp_corner(spine.OrderedEdges)
+    if kind == "Specify Twist Value" and value:
+        if corner:
+            raise ValueError("The profile cannot be twisted round a sharp corner of the path. Round that corner, or use "
+                             "another Profile Twist.")
+        pipe = _twisted(spine, outline, value)
+    elif kind == "Specify Direction Vector" and value is not None and value.Length > 1e-9:
+        pipe = _along_vector(spine, outline, V(value).normalize())
+    elif orientation == "Keep Normal Constant":
+        _no_fold(spine, outline)
+        pipe = _pipe(spine, outline)
+    else:
+        pipe = _pipe(spine, outline, follow=True) if corner or _turns_over(spine) else \
+            spine.makePipeShell([outline], True, True)
+        return _closed(pipe) if pipe.Volume > 1e-9 else None
+    if pipe.ShapeType != "Solid" and pipe.Solids:
+        pipe = pipe.Solids[0]
+    return _closed(pipe)
+
+
+sweep_why = []      # why the last sweep_tool made nothing, for the page
+
+
+def _closed(pipe):
+    """The swept solid, or None. FreeCAD can leave its corners open by millimetres and count it as valid: the cut made
+    with it is wrong, without a message."""
+    import Part
+    if not pipe.isValid() or abs(pipe.Volume) <= 1e-9:
+        return None
+    if pipe.getTolerance(1, Part.Vertex) > 0.1:
+        raise ValueError("The faces do not meet at the corners. Change the profile, the path or the Profile Twist.")
+    return pipe
+
+
+def _pipe(spine, outline, vector=None, follow=False):
+    """The outline along the path: turning about vector, or parallel to where it started without one, or with the path."""
+    import Part
+    from . import surfacepms
+    mk = Part.BRepOffsetAPI.MakePipeShell(spine)
+    if vector is None and surfacepms._sharp_corner(spine.OrderedEdges):
+        mk.setTransitionMode(1)         # a mitred corner, as in a part: without it the run after the corner is too thin
+    if follow:
+        pass
+    elif vector is None:
+        mk.setTrihedronMode(outline.CenterOfMass, Part.Face(outline).normalAt(0, 0))
+    else:
+        mk.setBiNormalMode(vector)
+    mk.add(outline, False, False)
+    mk.build()
+    mk.makeSolid()
+    return mk.shape()
+
+
+def _no_fold(spine, outline, vector=None, turns=()):
+    """The path runs in the profile's own plane for a while, or goes back through it: FreeCAD folds the faces onto each
+    other and the cut is too small, without a message."""
+    import Part
+    from . import surfacepms
+    normal = Part.Face(outline).normalAt(0, 0)
+    if surfacepms._slides(spine, normal, vector or normal, turns):
+        raise ValueError("The path runs along the profile's own plane there, and the faces fold onto each other. " +
+                         ("Pick another direction vector, or turn the profile." if vector else
+                          "Use Follow Path, or turn the profile."))
+
+
+def _along_vector(spine, outline, vector):
+    """Specify Direction Vector. Where the path runs along the vector FreeCAD turned the profile over or left the faces
+    apart by millimetres: there it is made as in a part (surfacepms.SurfaceSweep, 0.5.5)."""
+    import math
+    import Part
+    from . import loftsweep, surfacepms
+    if all(e.tangentAt(u).cross(vector).Length < 1e-6 for e in spine.Edges
+           for u in (e.FirstParameter, (e.FirstParameter + e.LastParameter) / 2, e.LastParameter)):
+        return _pipe(spine, outline)            # straight along the vector: nothing to turn about
+    turns = surfacepms._turns_about(spine, vector)
+    if turns is not None:
+        _no_fold(spine, outline, vector, turns)
+    try:
+        pipe = _pipe(spine, outline, vector)
+    except Exception:
+        if turns is None:
+            raise
+        pipe = None
+    if turns is None or (pipe is not None and pipe.getTolerance(1, Part.Vertex) <= 0.01 and
+                         surfacepms._follows(pipe, outline, spine, vector, turns)):
+        return pipe
+    if not turns:
+        return _pipe(spine, outline)
+    if surfacepms._sharp_corner(spine.OrderedEdges) or \
+            spine.isClosed() and abs(math.sin(turns[-1][-1][2] / 2)) > 1e-6:
+        raise ValueError("The path runs along the direction vector. Pick another direction vector.")
+    skin = surfacepms._turned_sweep(outline, vector, turns)
+    if spine.isClosed():
+        return loftsweep._solid(skin, [])
+    _place, point, turn = turns[-1][-1]
+    end, turned = outline.copy(), App.Rotation(vector, math.degrees(turn))
+    end.transformShape(App.Placement(point - turned.multVec(turns[0][0][1]), turned).Matrix)
+    return loftsweep._solid(skin, [outline, end])
 
 
 def _span(asm):
@@ -1564,11 +2004,14 @@ def _span(asm):
 
 
 def reaches(solid, comp):
+    """The cut takes something from the component. The copies of a pattern are tried one by one: together, those that run
+    into each other have nothing in common with any shape, and the pattern cut nothing without a word."""
     try:
         shape = global_shape(comp)
         if not solid.BoundBox.intersect(shape.BoundBox):
             return False
-        return solid.common(shape).Volume > 1e-9
+        return any(one.common(shape).Volume > 1e-9 for one in (solid.Solids if len(solid.Solids) > 1 else [solid])
+                   if one.BoundBox.intersect(shape.BoundBox))
     except Exception:
         return False
 
@@ -1591,10 +2034,17 @@ def edges_at(shape, points, tol=1e-5):
     out = []
     for p in points:
         v = Part.Vertex(p)
-        best = min(shape.Edges, key=lambda e: e.distToShape(v)[0], default=None)
-        if best is not None and best.distToShape(v)[0] < tol and not any(best.isSame(e) for e in out):
+        near = [(d, i) for i, d in enumerate(e.distToShape(v)[0] for e in shape.Edges) if d < tol]
+        if len(near) > 1:       # it is where one edge ends on another: a hole's wall has a seam that ends on the round edge
+            near = [(d, i) for d, i in near if not _ends_at(shape.Edges[i], p, tol)] or near
+        best = shape.Edges[min(near)[1]] if near else None
+        if best is not None and not any(best.isSame(e) for e in out):
             out.append(best)
     return out
+
+
+def _ends_at(edge, p, tol):
+    return not edge.isClosed() and any((v.Point - p).Length < tol for v in edge.Vertexes)
 
 
 def vertex_corner(shape, point, distances, tol=1e-5):
@@ -1634,7 +2084,7 @@ def vertex_corner(shape, point, distances, tol=1e-5):
 
 
 def scope_of(feat, asm, solid=None):
-    comps = [c for c in ac.components(asm) if c.TypeId == "App::Link"]
+    comps = _links(asm)
     if getattr(feat, FEATURE_PROP) in EDGE_KINDS:
         names = set(edge_points(feat))
         if not getattr(feat, "AutoSelect", True):
@@ -1644,20 +2094,43 @@ def scope_of(feat, asm, solid=None):
         solid = solid if solid is not None else tool(feat, asm)
         # a fastener put into the hole is not cut by it (the hole is what it sits in; extapps105)
         return [c for c in comps if solid is not None and not _fastener(c) and reaches(solid, c)]
-    names = set(feat.Scope)
-    return [c for c in comps if c.Name in names and not _fastener(c)]
+    return [c for c in comps if _chosen(c, set(feat.Scope)) and not _fastener(c)]
+
+
+def _chosen(comp, names):
+    """Is it in a Feature Scope: itself, or the subassembly it stands in?"""
+    from . import asmsubcut
+    return comp.Name in names or asmsubcut.top(comp).Name in names
 
 
 # ---------------------------------------------------------------- applying
 def _body_for(comp):
-    target = comp.LinkedObject
-    if is_body(target):
-        return target
-    doc = comp.Document
-    body = doc.addObject("Part::FeaturePython", "AsmCutBody")
+    from . import asmcfginst, asmcutcfg, asmsubcut
+    body = cut_body(comp)
+    if body is None and hasattr(comp, "way") and asmsubcut.heal(comp.Document):
+        body = cut_body(comp)       # it was there, for a link that FreeCAD has made anew
+    if body is not None:
+        return body
+    target, doc = comp.LinkedObject, comp.Document
+    body = _parked(comp, target)
+    new = body is None
+    if new:
+        body = doc.addObject("Part::FeaturePython", "AsmCutBody")
+    key = (doc.Name, body.Name)     # an earlier cut body, gone with Undo, can have had this name
+    _CHANGED.discard(key)
+    for d in (_MADE, _STATE):
+        d.pop(key, None)
+    if not new:
+        if asmcfginst.has_copy(comp):
+            asmcfginst.free(comp, _in_step(doc))
+        comp.LinkedObject = body
+        return body
+    if asmcfginst.has_copy(comp):
+        target = asmcfginst.source(comp)
     CutBody(body)
     body.addProperty("App::PropertyXLink", BODY_PROP, "FreeCAD", "The part this cut body stands for")
-    setattr(body, BODY_PROP, target)
+    setattr(body, BODY_PROP, asmsubcut.own(comp, target))
+    asmsubcut.begin(comp, body)
     body.Label = ac.part_name(comp)
     if App.GuiUp and body.ViewObject is not None:
         ViewProviderCutBody(body.ViewObject)
@@ -1666,17 +2139,62 @@ def _body_for(comp):
         except Exception as _fw_err:
             _fw_log("asmfeature.py:1277", _fw_err)
         body.ViewObject.Visibility = False
+    asmcutcfg.take(comp, body)
     comp.LinkedObject = body
     return body
 
 
+# (document, component) -> the cut body it showed before Edit Part. FreeCAD makes a step "Delete" of its own when an
+# object is removed outside a step, and that empties Redo: such a body stays, hidden and linked by nothing, until it is
+# wanted again or a step can take it away
+_PARKED = {}
+
+
+def _in_step(doc):
+    from . import asmsteps
+    return bool(doc.UndoMode == 0 or asmsteps._busy(doc))
+
+
+def _spare(doc):
+    """The cut bodies that no component shows."""
+    shown = {o.LinkedObject.Name for o in doc.findObjects("App::Link")
+             if o.LinkedObject is not None and o.LinkedObject.Document is doc}
+    from . import asmsubcut
+    return [o for o in doc.findObjects("Part::FeaturePython") if is_body(o) and o.Name not in shown and
+            not asmsubcut.is_away(o)]
+
+
+def _parked(comp, own):
+    """The cut body that comp showed before Edit Part, or one left in the file since. None: a new one is needed."""
+    from . import asmcutcfg, asmsubcut
+    doc = comp.Document
+    name = _PARKED.pop((doc.Name, comp.Name), None)
+    others = {b for (d, _comp), b in _PARKED.items() if d == doc.Name}
+    cut_of = lambda o: source(o) is own if isinstance(comp, asmsubcut.Inner) else asmcutcfg.same(o, comp)
+    spare = [o for o in _spare(doc) if cut_of(o) and o.Name not in others and asmsubcut.fits(o, comp)]
+    return next((o for o in spare if o.Name == name), spare[0] if spare else None)
+
+
+def _sweep(doc):
+    """Inside a step: the cut bodies left over from Edit Part go."""
+    from . import asmcutcfg, asmtools
+    keep = {_PARKED.get((doc.Name, c.Name)) for c in asmtools.uncut() if c.Document is doc}
+    for body in _spare(doc):
+        if body.Name not in keep and not body.InList:
+            asmcutcfg.drop(body)
+            doc.removeObject(body.Name)
+
+
 def _release(comp):
-    target = comp.LinkedObject
-    if not is_body(target):
+    target = cut_body(comp)
+    if target is None:
         return
-    own = getattr(target, BODY_PROP)
+    own, part = getattr(target, BODY_PROP), source(target)
     asm = ac.assembly_of(comp.Document)
-    plan = _plan(asm, comp, _local(target), _local(own)) if asm is not None else []
+    same = _same_part(target)
+    plan = _plan(asm, comp, _local(target), _local(part), same, True, own=part) if asm is not None else []
+    from . import asmcutcfg, asmcutsketch
+    sketches = asmcutsketch.look(comp)
     names = {j.Name for j, _p, _v in plan}
     try:
         _hush()
@@ -1685,10 +2203,18 @@ def _release(comp):
     _QUIET.update(names)
     try:
         comp.LinkedObject = own
+        asmcutcfg.give(comp, target)
     finally:
         _QUIET.difference_update(names)
-    _apply(plan)
+    _apply(plan, same)
+    asmcutsketch.settle(comp, sketches)
+    _CHANGED.discard((target.Document.Name, target.Name))
+    _MADE.pop((target.Document.Name, target.Name), None)
+    if not _in_step(comp.Document):
+        _PARKED[(comp.Document.Name, comp.Name)] = target.Name
+        return
     try:
+        asmcutcfg.drop(target)
         comp.Document.removeObject(target.Name)
     except Exception as _fw_err:
         _fw_log("asmfeature.py:1304", _fw_err)
@@ -1700,26 +2226,40 @@ def _same_surface(a, b, tol=1e-6):
         return False
     if sa.TypeId == "Part::GeomPlane":
         na, nb = a.normalAt(0, 0), b.normalAt(0, 0)
-        return na.cross(nb).Length < tol and abs((b.CenterOfMass - a.CenterOfMass).dot(na)) < 1e-5
+        return (na - nb).Length < tol and abs((b.CenterOfMass - a.CenterOfMass).dot(na)) < 1e-5
     if sa.TypeId == "Part::GeomCylinder":
         return abs(sa.Radius - sb.Radius) < tol and sa.Axis.cross(sb.Axis).Length < tol and \
             (sb.Center - sa.Center).cross(sa.Axis).Length < 1e-5
     return a.distToShape(b)[0] < 1e-6 and abs(a.Area - b.Area) < 1e-3 * max(a.Area, 1.0)
 
 
+def _covers(a, b):
+    """The two faces of one surface surely share an area: they have the same edges, or a point well inside one of them
+    lies on the other. False says nothing (common() costs 10 ms, this one a tenth of it)."""
+    if a.isPartner(b) and a.Placement.isSame(b.Placement, 1e-9):
+        return True
+    if abs(a.Area - b.Area) > 1e-9 * a.Area or len(a.Edges) != len(b.Edges):
+        return False
+    ends = sorted(tuple(round(x, 6) for x in e.CenterOfMass) + (round(e.Length, 6),) for e in a.Edges)
+    return ends == sorted(tuple(round(x, 6) for x in e.CenterOfMass) + (round(e.Length, 6),) for e in b.Edges)
+
+
 def match(old_shape, name, new_shape):
     """The name in new_shape of old_shape's element name (the same face, edge or vertex after a cut
     renumbered them), or None."""
-    kind = name.rstrip("0123456789")
     try:
-        old = old_shape.getElement(name)
+        return _match(old_shape.getElement(name), name.rstrip("0123456789"), new_shape)
     except Exception:
         return None
+
+
+def _match(old, kind, new_shape):
     if kind == "Face":
         best, area = None, 1e-9
-        for i, f in enumerate(new_shape.Faces):
-            if not _same_surface(old, f):
-                continue
+        same = [(i, f) for i, f in enumerate(new_shape.Faces) if _same_surface(old, f)]
+        if len(same) == 1 and _covers(old, same[0][1]):
+            return "Face%d" % (same[0][0] + 1)
+        for i, f in same:
             common = 0.0
             try:
                 common = old.common(f).Area
@@ -1738,23 +2278,400 @@ def match(old_shape, name, new_shape):
     return None
 
 
-def _plan(asm, comp, old_shape, new_shape):
+class _Same(tuple):
+    """A mate's reference whose every element was found again (_plan). uncut: as in _Lost. sure: found by what the
+    element is in its part, not by where it was. back: it was missing before."""
+    uncut, sure, back = None, False, False
+
+
+class _Lost(tuple):
+    """A mate's reference to an element that is not there now: a cut took it away, or the part no longer has it (_plan).
+    uncut: what it is on the part without cuts (_pick_of). made: what _keep_made keeps of an element a cut made."""
+    uncut, sure, made = None, True, None
+
+
+# on a mate with a cut component: {property: [the part's state, the elements' names on the part without its cuts,
+# what they are there (_history), the mate's own names for them]}. Written with the cut, so Undo and Redo bring it too,
+# and before a save: FreeCAD drops these references when it opens the file. A cut shape has no history. When the part
+# changes, a pick is found again by its history in the part; a hole of the assembly is never taken for it.
+PICK_PROP = "FwAsmCutPicks"
+
+
+def _picks(joint):
+    try:
+        return {p: r for p, r in json.loads(getattr(joint, PICK_PROP, "") or "{}").items() if len(r) == 4}
+    except ValueError:
+        return {}
+
+
+def _keep_picks(joint, picks):
+    if PICK_PROP not in joint.PropertiesList:
+        if not picks:
+            return
+        joint.addProperty("App::PropertyString", PICK_PROP, "FreeWorks",
+                          "What the mate's faces are on the part without the assembly's cuts")
+        joint.setPropertyStatus(PICK_PROP, ["Hidden", "Output", "NoRecompute"])
+    text = json.dumps(picks) if picks else ""
+    if getattr(joint, PICK_PROP) != text:
+        setattr(joint, PICK_PROP, text)
+
+
+# on a mate with a cut component: {property: [the mate's names, the shape of each]} of a face or edge that a cut itself
+# made (the wall of a hole) while that cut is gone, for example suppressed. The part knows nothing of it, so without this
+# the mate was lost for good once the assembly was saved, closed and opened. Written in the Undo step of the cut.
+MADE_PROP = "FwAsmCutMade"
+
+
+def _made(joint, prop, subs, new_shape):
+    """The names in new_shape of the lost elements subs, by what they were when their cut went; None: nothing is kept."""
+    import Part
+    try:
+        was = json.loads(getattr(joint, MADE_PROP, "") or "{}").get(prop)
+        if not was or [s.lstrip("?") for s in was[0]] != [s.lstrip("?") for s in subs]:
+            return None
+        out = []
+        for name, text in zip(was[0], was[1]):
+            shape, kind = Part.Shape(), name.lstrip("?").rstrip("0123456789")
+            shape.importBrepFromString(text)
+            out.append(_match({"Face": shape.Faces, "Edge": shape.Edges, "Vertex": shape.Vertexes}[kind][0], kind, new_shape))
+        return out
+    except Exception as _fw_err:
+        _fw_log("asmfeature.py:made", _fw_err)
+        return None
+
+
+def _keep_made(joint, prop, value):
+    """value: [names, BREP texts] of a lost pick, or None (it is on its element)."""
+    text = getattr(joint, MADE_PROP, "")
+    if not value and not text:
+        return
+    try:
+        every = json.loads(text or "{}")
+    except ValueError:
+        every = {}
+    if value:
+        every[prop] = value
+    else:
+        every.pop(prop, None)
+    if MADE_PROP not in joint.PropertiesList:
+        joint.addProperty("App::PropertyString", MADE_PROP, "FreeWorks", "The mate's hole while its cut is suppressed")
+        joint.setPropertyStatus(MADE_PROP, ["Hidden", "Output", "NoRecompute"])
+    now = json.dumps(every) if every else ""
+    if now != text:
+        setattr(joint, MADE_PROP, now)
+
+
+def _in_bodies(part, path="", top=None):
+    """[(path, shape)]: the bodies of a part that holds several, where they are in it; [] for any other part."""
+    out, top = [], top or part
+    if is_body(part) or not part.isDerivedFrom("App::Part"):
+        return out
+    for o in part.Group:
+        if o.isDerivedFrom("App::Part"):
+            out += _in_bodies(o, path + o.Name + ".", top)
+            continue
+        s = None if o.isDerivedFrom("App::Origin") else top.getSubObject(path + o.Name + ".")
+        if s is not None and not s.isNull() and s.Faces:
+            out.append((path + o.Name + ".", s.transformed(top.Placement.inverse().toMatrix())))
+    return out
+
+
+def _in_part(part, sub):
+    """The element that a mate names through a body of its part ("Body.Face8"), in the part's own axes, or None. Its
+    number counts in that body; in the shape of the whole part, and of a cut component, the faces of all bodies
+    count."""
+    if "." not in sub or is_body(part):
+        return None
+    try:
+        s = part.getSubObject(sub)
+        return None if s is None or s.isNull() else s.transformed(part.Placement.inverse().toMatrix())
+    except Exception:
+        return None
+
+
+def _by_body(bodies, shape, names):
+    """Elements of the whole part's shape as a pick names them: "Body.Face8" in a part that holds several bodies. All in
+    one body: a corner can belong to two that touch."""
+    for path, body in bodies:
+        found = [match(shape, name, body) for name in names]
+        if None not in found:
+            return [path + name for name in found]
+    return names
+
+
+def _uncut(part, whole, name, shape):
+    """The name in shape of an element of the uncut part ("Face8", or "Body.Face8" in a part of several bodies)."""
+    there = _in_part(part, name)
+    if there is None:
+        return match(whole, name, shape)
+    return _match(there, name.split(".")[-1].rstrip("0123456789"), shape)
+
+
+def _holder(part, names):
+    """(the object whose history tells what the elements are, their names in it): the part, or the body
+    that has them."""
+    path = names[0].rpartition(".")[0]
+    if not path or any(n.rpartition(".")[0] != path for n in names):
+        return part, names
+    return part.getSubObject(path + ".", 1), [n.rpartition(".")[2] for n in names]
+
+
+def _kind_of(shape, name):
+    el = shape.getElement(name)
+    return el.Surface.TypeId if el.ShapeType == "Face" else el.Curve.TypeId if el.ShapeType == "Edge" else el.ShapeType
+
+
+def _history(comp, own, whole, names):
+    """What elements of the uncut part are: [asmtrail's record as text, [[FreeCAD's history name, kind] of each]]."""
+    from . import asmtrail
+    text = ""
+    own, names = _holder(own, names)
+    if not own.isDerivedFrom("App::Part"):
+        whole = own.Shape
+    try:
+        if asmtrail.on():
+            text = asmtrail._text(asmtrail._learn("Reference1", comp, names, own, own.Shape), names, "Reference1")
+    except Exception as _fw_err:
+        _fw_log("asmfeature.py:history", _fw_err)
+    return [text, [[asmtrail._raw(own.Shape, n), _kind_of(whole, n)] for n in names]]
+
+
+def _pick_of(comp, shape, subs, wholes=None, was=None):
+    """What the elements subs of comp's cut shape are on its own part as it is now, or None (a face the cut made).
+    wholes: _wholes(body), for a mate."""
+    if not subs or any("." in sub or "?" in sub or not sub for sub in subs):
+        return None
+    body = comp.LinkedObject
+    for own, whole in wholes or [(source(body), _local(source(body)))]:
+        names = [match(shape, sub, whole) for sub in subs]
+        if None not in names:
+            break
+    else:
+        return None
+    names = _by_body(_in_bodies(own), whole, names)
+    state = _state_on(body, own)
+    known = was is not None and was[:2] == [state, names]
+    return [state, names, was[2] if known else _history(comp, own, whole, names), list(subs)]
+
+
+def _wholes(body):
+    """[(object, its shape in its own axes)] that a mate's pick on a cut copy can be kept on. The part in its own file
+    comes first, also when the subassembly has cut it: the next cut there gives the faces of the subassembly's copy other
+    numbers, and no history. The copy is for the walls that only the subassembly's cut has.
+    A component in a configuration of its own: only that copy of the part (asmhome knows its faces by the part's)."""
+    from . import asmcutcfg
+    near = source(body)
+    own = near if asmcutcfg.shown(body) is not None else in_file(body)
+    return [(x, _local(x)) for x in ([own] if own == near else [own, near])]
+
+
+def _state_on(body, own):
+    """_state_of(body), for a pick that is kept on own."""
+    if own == source(body):
+        return _state_of(body)
+    return "file " + _built(own, (own.Document.Name, own.Name))
+
+
+def _kept_on(body, pick, wholes):
+    """Which of _wholes(body) a mate's stored pick names the elements of. (One from before the subassembly's cut is on the
+    part, one from a file of 0.5.5 can be on the subassembly's copy.)"""
+    from . import asmtrail
+    if len(wholes) > 1 and not pick[0].startswith("file "):
+        try:
+            e = asmtrail._parse(pick[2][0]) if pick[2][0] else None
+            if e is None or list(asmtrail._part_id(_holder(wholes[0][0], pick[1])[0])) != e["part"]:
+                return wholes[1]
+        except Exception as _fw_err:
+            _fw_log("asmfeature.py:kept on", _fw_err)
+            return wholes[1]
+    return wholes[0]
+
+
+def _known_pick(joint, prop, subs):
+    """The mate's stored pick, when it is the one the mate has now (not one from before the user picked anew)."""
+    was = _picks(joint).get(prop)
+    return was if was and [s.lstrip("?") for s in was[3]] == [s.lstrip("?") for s in subs] else None
+
+
+def _on_part(comp, pick):
+    """The names a stored pick has on comp's own part as it is now, or None when the part has it no more."""
+    body = comp.LinkedObject
+    return _names_on(source(body), pick[1:], pick[0] == _state_of(body))
+
+
+def _names_on(part, pick, unchanged=False):
+    """The names that [names, _history of them] have on the part as it is now, or None. unchanged: the part is the one
+    it was."""
+    from . import asmtrail
+    text, plain = pick[1]
+    own, was = _holder(part, pick[0])
+    if own is None:
+        return None             # the body is gone
+    shape, path = own.Shape, pick[0][0][:-len(was[0])]
+    if unchanged and [asmtrail._raw(shape, n) for n in was] == [raw for raw, _kind in plain]:
+        return pick[0]
+    names = [asmtrail._named(shape, raw, old) for (raw, _kind), old in zip(plain, was)]
+    try:
+        e = asmtrail._parse(text) if text else None
+        if e is not None:
+            now = [name or old for name, old in zip(names, was)]
+            found = asmtrail._sure(e, own, shape, asmtrail._look(e, own, shape, now))
+            return None if any(x[0] == "gone" for x in found) else [path + x[1] for x in found]
+    except Exception as _fw_err:
+        _fw_log("asmfeature.py:on part", _fw_err)
+    if None in names or any(_kind_of(shape, n) != kind for n, (_raw, kind) in zip(names, plain)):
+        return None
+    return [path + n for n in names]
+
+
+def store_picks(joint):
+    """With a new pick, and before the assembly is saved: what the mate's faces on a cut component are on the part
+    without its cuts."""
+    picks, kept = {}, _picks(joint)
+    for prop in ("Reference1", "Reference2"):
+        ref = _ref(joint, prop)
+        body = cut_body(ref[0]) if ref else None
+        if body is None:
+            continue
+        subs = list(ref[1])
+        pick = _known_pick(joint, prop, subs)
+        if pick is None and _same_part(body):
+            pick = _pick_of(ref[0], _local(body), subs, _wholes(body))
+        if pick is not None:
+            picks[prop] = pick
+    if picks != kept:
+        _keep_picks(joint, picks)
+
+
+def show_part(comp, part):
+    """comp shows part, in the configuration that it showed. One with a hole or cut of the assembly shows its cut body: that
+    is made from part from now on."""
+    from . import asmcfginst, asmcutcfg
+    link = asmcutcfg.holder(comp)           # the one with the copy, when it shows another configuration than its part does
+    own = asmcfginst.configuration(comp) if link is not None and asmcfginst.has_copy(link) else None
+    if own:
+        asmcfginst.free(link)
+    for each in (comp, link):           # or the old part would come back with a configuration, or stay behind in the file
+        if getattr(each, "LinkCopyOnChangeSource", None) is not None:
+            each.LinkCopyOnChangeSource = part
+    body = cut_body(comp)
+    if body is not None:
+        setattr(body, BODY_PROP, part)
+    if link is not None:
+        link.LinkedObject = part
+    if own and own in asmcfginst.names(comp):
+        asmcfginst.set_configuration(comp, own, recompute=False)
+
+
+def part_moved(asm, comps):
+    """The part that these components show stands in another file now, just as it was (Save Part in External File, Make
+    Virtual). What the mates, holes and cuts keep of its faces is learnt from there: the names in the old one mean nothing
+    in it."""
+    from . import asmholeface, asmitemface
+    for joint in ac.mates(asm):
+        picks = _picks(joint)
+        for prop in list(picks):
+            ref = _ref(joint, prop)
+            body = cut_body(ref[0]) if ref and ref[0] in comps else None
+            new = _pick_of(ref[0], _local(body), list(ref[1]), _wholes(body)) if body is not None else None
+            if new is not None:
+                picks[prop] = new
+        _keep_picks(joint, picks)
+    names = {c.Name for c in comps}
+    for kept in (asmholeface, asmitemface):
+        kept.part_moved(asm, names)
+
+
+def _shown_as(comp, pick, shape, wholes):
+    """The names in shape (of comp's cut copy) of a mate's stored pick; None for an element that is not there."""
+    body = comp.LinkedObject
+    own, whole = _kept_on(body, pick, wholes)
+    names = _names_on(own, pick[1:], pick[0] == _state_on(body, own))
+    return [_uncut(own, whole, name, shape) for name in names] if names else [None] * len(pick[1])
+
+
+def bring_back(joint, prop):
+    """A mate's lost (or doubted) pick on a cut component: True when it is on its face again, False when that face is
+    not there now, None when nothing is known of it here."""
+    ref = _ref(joint, prop)
+    body = cut_body(ref[0]) if ref else None
+    if body is None:
+        return None
+    was = _known_pick(joint, prop, list(ref[1]))
+    if was is None:
+        return None
+    wholes, shape = _wholes(body), _local(body)
+    names = _shown_as(ref[0], was, shape, wholes)
+    if None in names:
+        return False
+    value = _Same((ref[0], names))
+    value.uncut, value.sure = _pick_of(ref[0], shape, names, wholes, was), True
+    _apply([(joint, prop, value)], True)
+    return True
+
+
+def _plan(asm, comp, old_shape, new_shape, same_part=False, cut=False, first=False, own=None):
     """[(joint, property, references)] that keep comp's mates on the same faces when its shape
     changes from old_shape to new_shape. Read before the shape changes, set after (FreeCAD's own
-    renaming on a shape change must not run on top of ours)."""
+    renaming on a shape change must not run on top of ours). cut: comp is a cut body that is made again, the names are
+    looked for by what they are in the part. A face the cuts took away, or the part no longer has, is then missing
+    (_Lost), and one missing before can be back. same_part: only the cuts changed. first: comp shows a cut body from
+    then on, which has no bodies in it; own: it shows its own part again, which can have them."""
     out = []
+    body = cut_body(comp) if cut else None
+    wholes = _wholes(body) if body is not None else None
+    bodies = _in_bodies(own) if own is not None else []
     for joint in ac.joint_items(asm):
         for prop in ("Reference1", "Reference2"):
-            ref = getattr(joint, prop, None)
-            if not ref or ref[0] is None or ref[0].Name != comp.Name:
+            ref = _ref(joint, prop)
+            if not ref or ref[0].Name != comp.Name:
                 continue
             subs = list(ref[1])
-            new = []
-            for sub in subs:
-                head, _dot, elem = sub.rpartition(".")
-                got = match(old_shape, elem, new_shape) if elem else None
-                new.append((head + "." if head else "") + got if got else sub)
-            out.append((joint, prop, (ref[0], new)))
+            pick = made = None
+            if body is not None:
+                pick = _known_pick(joint, prop, subs) or (_pick_of(comp, old_shape, subs, wholes) if same_part else None)
+                if pick is None and any(sub.startswith("?") for sub in subs):
+                    made = _made(joint, prop, subs, new_shape)
+            if pick is not None:
+                found = _shown_as(comp, pick, new_shape, wholes)
+            elif made is not None:
+                found = made
+            else:
+                found = []
+                for sub in subs:
+                    elem = sub.rpartition(".")[2]
+                    there = _in_part(comp.LinkedObject, sub) if first else None
+                    if there is not None:
+                        found.append(_match(there, elem.rstrip("0123456789"), new_shape))
+                    else:
+                        found.append(match(old_shape, elem or sub, new_shape) if elem or sub else None)
+            if len(found) == 2 and found[0] and not found[1] and \
+                    getattr(joint, "JointType", "Distance") != "Distance" and \
+                    not subs[0].lstrip("?").startswith("Vertex"):
+                # the point of the face the mate was placed by went with the cut, the face is still there
+                found = [found[0]] * 2
+                subs = [subs[0]] * 2
+            if found and None not in found:
+                heads = [sub.rpartition(".")[0] for sub in subs]
+                if first or is_body(comp.LinkedObject):     # (a cut body has no bodies in it)
+                    heads, found = [""] * len(subs), _by_body(bodies, new_shape, found)
+                value = _Same((ref[0], [(head + "." if head else "") + got for head, got in zip(heads, found)]))
+                if body is not None:
+                    value.uncut = _pick_of(comp, new_shape, value[1], wholes, pick)
+                value.sure = pick is not None
+                value.back = any(sub.startswith("?") for sub in subs)
+            elif body is not None and not any("." in sub or not sub for sub in subs):
+                value = _Lost((ref[0], ["?" + sub.lstrip("?") for sub in subs]))
+                value.uncut = pick and pick[:3] + [list(value[1])]
+                if pick is None and same_part and not any(sub.startswith("?") for sub in subs):
+                    try:
+                        value.made = [list(value[1]), [old_shape.getElement(sub).exportBrepToString() for sub in subs]]
+                    except Exception as _fw_err:
+                        _fw_log("asmfeature.py:made by the cut", _fw_err)
+            else:
+                value = (ref[0], [(sub.rpartition(".")[0] + "." if "." in sub else "") + got if got else sub
+                                  for sub, got in zip(subs, found)])
+            out.append((joint, prop, value))
     return out
 
 
@@ -1767,7 +2684,8 @@ def _hush():
     face again. A mate named in _QUIET skips that solve; ours follows once its faces are named."""
     import JointObject
     cls = JointObject.Joint
-    if getattr(cls, "_fw_hushed", False):
+    from . import fcupdate
+    if getattr(cls, "_fw_hushed", False) or not fcupdate.fits("Mates wait for a cut to be finished"):
         return
     original = cls.onChanged
 
@@ -1779,7 +2697,198 @@ def _hush():
     cls._fw_hushed = True
 
 
-def _set_shape(body, shape, plan):
+def behind(target):
+    """What a component stands for: a cut one shows its cut body. (In a subassembly: the component in its file.)"""
+    return getattr(target, BODY_PROP) if target is not None and is_body(target) else target
+
+
+def _same_part(body):
+    """True when a cut body's own part is what its cut was last made from: only the cuts change."""
+    key, was, now = (body.Document.Name, body.Name), _note(body), _state_of(body)
+    if not was:         # a file from before 0.5.5, until its cut is made anew (and after an Undo back to there)
+        return key not in _CHANGED and key not in _MADE
+    # (it starts with _source_sig's seven numbers, and is kept: the volume of a part of many faces takes long)
+    return key not in _CHANGED and was in (now, " ".join(now.split(" ")[:7])) and _MADE.get(key, now) == now
+
+
+def old_cut(asm):
+    """True when the part under one of the assembly's cuts has changed since: until the assembly is rebuilt the component
+    shows its old shape, and FreeCAD marks nothing. Only looks."""
+    return bool(_old_bodies(asm))
+
+
+def _old_bodies(asm):
+    """[(name, what its cut was made from, its part now)] of the cut bodies whose cut is not of their part as it is now,
+    and of the parts that a subassembly has cut and that have no cut body here yet."""
+    from . import asmsubcut
+    bodies = [getattr(c, "LinkedObject", None) for c in _shown(asm)]
+    return [(b.Name, getattr(b, SRC_PROP, ""), _state_of(b)) for b in bodies if is_body(b) and not _same_part(b)] + \
+        [(c.Name, "", "") for c in asmsubcut.not_passed(asm)]
+
+
+_LIFTED = []        # the components Edit Part has just given back: see recut()
+
+
+def recut(feat, comps):
+    """At the end of Edit Part: the cuts made again on the edited part. comps: the components whose cut body
+    the edit took off. Each gets one again, also when all its cuts are suppressed now (then it shows the whole
+    part): Unsuppress runs in a recompute and can't make one, so the cut stayed away until the next Rebuild."""
+    _LIFTED[:] = comps
+    try:
+        update(feat, True)
+    finally:
+        del _LIFTED[:]
+
+
+def waits(asm):
+    """The same, and when a part without a cut has changed: it can have grown into one. Only looks."""
+    from . import asmreach
+    if old_cut(asm) or _left_over(asm) or _moved(asm) or asmreach.waits(asm):
+        return True
+    was = _FOLLOW.get((asm.Document.Name, asm.Name))
+    if was is None or all(is_suppressed(f) for f in features(asm)):
+        return False
+    now = _parts(asm)       # (asked twice: a part whose shape is made anew each time tells nothing)
+    return [(name, part) for name, _at, part in was] != now and now == _parts(asm)
+
+
+PLACES_PROP = "FwAsmCutPlaces"      # where the components stood when the cuts were made
+SUBS = "#sub"       # in it: the cuts go through the parts in subassemblies (not in a file from before 0.5.5)
+
+
+def _places(asm, stamp):
+    """[(name, place)] of the components, and of the parts that are cut in a subassembly: in that, it can have moved."""
+    from . import asmsubcut
+    return [(name, at) for name, at, _part in stamp] + \
+        ([(c.Name, _place(c, c.within())) for c in asmsubcut.cut(asm)] if stamp else [])
+
+
+def _write_places(asm, stamp, structure=False):
+    """The cuts are made for the components where they stand now. It goes with the cuts through Undo, Redo and the file:
+    what we remember here does not, and took a cut from before a move, back by Undo, for the one made after it.
+    stamp: _stamp(asm), or () when a cut is still to come. A number of its own at the end, as in _write_note, and SUBS
+    when the parts in subassemblies are cut too (structure: this time)."""
+    from . import asmsubcut
+    subs = asmsubcut.on() and (structure or SUBS in getattr(asm, PLACES_PROP, ()))
+    if PLACES_PROP not in asm.PropertiesList:
+        if not stamp:
+            return
+        # (Hidden, Output and NoRecompute: writing it does not make the assembly one to recompute)
+        asm.addProperty("App::PropertyStringList", PLACES_PROP, "FreeWorks", "Where the components were cut", 4 | 8 | 16)
+    setattr(asm, PLACES_PROP, ["%s %s" % (name, " ".join("%.15g" % (x + 0.0) for x in at)) for name, at in _places(asm, stamp)]
+            + ["#%x" % time.time_ns()] + [SUBS] * subs)
+
+
+def _moved(asm):
+    """True when a component stands elsewhere than where the cuts were made for. Only looks."""
+    lines = getattr(asm, PLACES_PROP, None)
+    if not lines:
+        return False            # a file from before 0.5.5
+    if not any(getattr(f, FEATURE_PROP) not in EDGE_KINDS and not is_suppressed(f) for f in features(asm)):
+        return False            # nothing here depends on where a component stands
+    was = {line.split(" ")[0]: [float(x) for x in line.split(" ")[1:]] for line in lines if not line.startswith("#")}
+    now = dict(_places(asm, _stamp(asm)))
+    if now and not was:
+        return True             # a cut was still to come
+    # (a solve moves a part by a hair each time)
+    went = {name: at for name, at in now.items() if name in was and any(abs(a - b) > 1e-6 for a, b in zip(at, was[name]))}
+    return bool(went) and _in_the_way(asm, lines, went)
+
+
+_FREE = {}          # (document, assembly) -> the last move that _in_the_way() found to be of no account
+_WHOLE = {}         # (document, assembly) -> the parts, places and cuts for which _grown_into() last found nothing
+
+
+def _in_the_way(asm, lines, went):
+    """False when the cuts are the same with the moved components ({name: place}) where they stand: none is cut or comes
+    to be, and no feature is placed on one or ends at one. A free part that was dragged, and the file saved: the cuts
+    were made again at the next opening, and that marked the assembly as changed."""
+    from . import asmsubcut
+    key, move = (asm.Document.Name, asm.Name), (tuple(lines), tuple(sorted((n, tuple(at)) for n, at in went.items())))
+    if _FREE.get(key) == move:
+        return False
+    try:
+        comps = [c for c in _links(asm) if c.Name in went or asmsubcut.top(c).Name in went]
+        if any(is_body(getattr(c, "LinkedObject", None)) for c in comps):
+            return True
+        names = re.compile(r"(?<!\w)(%s)(?!\w)" % "|".join(re.escape(n) for n in went))
+        for feat in features(asm):
+            if is_suppressed(feat) or getattr(feat, FEATURE_PROP) in EDGE_KINDS:
+                continue
+            if _named(feat, names) or any(c in comps for c in scope_of(feat, asm)):
+                return True
+    except Exception as err:
+        _fw_log("asmfeature.py:in the way", err)
+        return True
+    _FREE[key] = move
+    return False
+
+
+def _named(feat, names):
+    """True when the feature, or its sketch, is on or up to one of these components, or up to whatever comes next."""
+    for obj in (feat, getattr(feat, "Profile", None)):
+        if obj is None:
+            continue
+        if any(names.fullmatch(o.Name) for o in obj.OutList):
+            return True
+        for prop in obj.PropertiesList:
+            if prop in ("Label", "Label2"):
+                continue
+            value = getattr(obj, prop, None)
+            texts = [value] if isinstance(value, str) else value if isinstance(value, (list, tuple)) else ()
+            if any(isinstance(t, str) and (t == "Up To Next" or names.search(t)) for t in texts):
+                return True
+    return False
+
+
+def ask(asm):
+    """Rebuild was pressed: the parts in subassemblies that a file from before 0.5.5 has uncut are cut now."""
+    from . import asmreach
+    if asmreach.waits(asm) or _grown_into(asm):
+        _FOLLOW[(asm.Document.Name, asm.Name)] = ()
+
+
+def _grown_into(asm):
+    """True when a cut now reaches a part that it hasn't cut: the part was changed in its own file while the assembly
+    was closed, and stayed whole, also after Rebuild."""
+    from . import asmexplode
+    try:
+        feats = [f for f in features(asm) if f.AutoSelect and not is_suppressed(f)
+                 and getattr(f, FEATURE_PROP) not in EDGE_KINDS]
+        whole = [c for c in _links(asm) if not is_body(getattr(c, "LinkedObject", None))]
+        if not feats or not whole:
+            return False
+        key = (asm.Document.Name, asm.Name)
+        now = (_stamp(asm), [f.Name for f in feats], [c.Name for c in whole])
+        if _WHOLE.get(key) == now:      # looked at already: in a large assembly it takes seconds
+            return False
+        with asmexplode.mated(asm):
+            if any(c in whole for f in feats for c in scope_of(f, asm)):
+                return True
+        _WHOLE[key] = now
+    except Exception as err:
+        _fw_log("asmfeature.py:grown", err)
+    return False
+
+
+def _left_over(asm):
+    """True when no feature is left and a component still shows a cut one made: Undo and Redo of a deleted hole take
+    the feature and its cut away one by one."""
+    if features(asm):
+        return False
+    for body in (getattr(c, "LinkedObject", None) for c in _shown(asm)):
+        if is_body(body):
+            cut, whole = _local(body), _local(source(body))
+            if len(cut.Faces) != len(whole.Faces) or abs(cut.Volume - whole.Volume) > 1e-9 * max(1.0, whole.Volume):
+                return True
+    return False
+
+
+def _parts(asm):
+    return [(c.Name, _part_stamp(c)) for c in ac.components(asm)]
+
+
+def _set_shape(body, shape, plan, same_part=False):
     """body gets shape; the mates in plan are named again without FreeCAD solving them half way."""
     try:
         _hush()
@@ -1791,13 +2900,65 @@ def _set_shape(body, shape, plan):
         body.Shape = shape
     finally:
         _QUIET.difference_update(names)
-    _apply(plan)
+    if is_body(body):
+        from . import asmcutlook
+        try:
+            asmcutlook.paint(body)
+        except Exception as _fw_err:
+            _fw_log("asmfeature.py:colours", _fw_err)
+    _apply(plan, same_part)
+    _CHANGED.discard((body.Document.Name, body.Name))
+    now = _MADE[(body.Document.Name, body.Name)] = _state_of(body)
+    _src_prop(body)             # the file says what the cut was made from
+    _write_note(body, now)
 
 
-def _apply(plan):
+def _apply(plan, same_part=False):
+    """The mates' references as planned. same_part: the part itself did not change, so an element found again is the
+    one that was picked (also when value.sure). asmpersist still knows the shape before the cut, which has another
+    history: it took the face for another one and dropped the mate, so it is told to learn the face anew."""
+    from . import asmpersist, asmsubcut
+    found, back = [], []
     for joint, prop, value in plan:
-        if list(getattr(joint, prop)[1]) != value[1]:
-            setattr(joint, prop, value)
+        ours = isinstance(value, (_Lost, _Same)) and (same_part or value.sure)
+        if ours:
+            asmpersist._setting.append(1)       # not a new pick
+        try:
+            now = asmsubcut.pick(*value)
+            if list(getattr(joint, prop)[1]) != now[1]:
+                setattr(joint, prop, now)
+        finally:
+            if ours:
+                asmpersist._setting.pop()
+        if not ours:
+            continue
+        try:
+            picks = _picks(joint)
+            if value.uncut and cut_body(value[0]) is not None:
+                picks[prop] = value.uncut
+            elif not isinstance(value, _Lost):
+                picks.pop(prop, None)
+            if not isinstance(value, _Lost):
+                _keep_made(joint, prop, None)
+                asmpersist.matched(joint, prop)
+                if joint not in found:
+                    found.append(joint)
+                if value.back:
+                    back.append(joint)
+            elif value.made:
+                _keep_made(joint, prop, value.made)
+            _keep_picks(joint, picks)
+        except Exception as _fw_err:
+            _fw_log("asmfeature.py:matched", _fw_err)
+    # learned now, not when the assembly is next solved: a hole of the assembly is known only by the mate's own memory,
+    # and its copies can be gone or somewhere else before that (Suppress, another spacing)
+    for joint in found:
+        try:
+            if not asmpersist.keep_joint(joint) and joint in back:
+                joint.touch()           # it still has the error of the missing face
+                joint.recompute()
+        except Exception as _fw_err:
+            _fw_log("asmfeature.py:learned", _fw_err)
 
 
 def update(feat, structure=False):
@@ -1807,11 +2968,29 @@ def update(feat, structure=False):
     asm = ac.assembly_of(feat.Document)
     if asm is None:
         return
-    cuts = {}       # component name -> [("cut", tool in the assembly) or (kind, size, local points)]
+    from . import asmcutsketch, asmexplode, asmholeface, asmitemface, asmthreads
+    with asmexplode.mated(asm):         # (an exploded view: the cuts missed the parts and were gone)
+        asmcutsketch.place(asm)
+        for follow_ in (asmholeface, asmitemface):
+            follow_.place(asm)
+            follow_.store(asm, structure)   # before the parts get a new hole of their own (Hole Series, Propagate)
+        try:
+            _update(asm, structure)
+        finally:
+            asmcutsketch.settle_left()
+        asmthreads.keep(asm)
+
+
+def _update(asm, structure):
+    from . import asmcutsketch, asmitemface, asmreach, asmsubcut
+    cuts = {}       # component name -> [("cut", tool in the assembly) or (kind, size, local points, other size, feature)]
+    lost = asmitemface.Lost(asm)
+    asmreach.start(asm)
     welds = []      # weld beads go on after the cuts, on the faces the cuts leave
     for f in features(asm):
         kind = getattr(f, FEATURE_PROP)
         if is_suppressed(f):
+            _NOTHING.pop((f.Document.Name, f.Name), None)
             # SolidWorks' Suppress: the feature does nothing (its bead or belt not shown)
             bead = getattr(f, "Bead", None)
             if bead is not None and not bead.Shape.isNull():
@@ -1820,6 +2999,7 @@ def update(feat, structure=False):
             continue
         if kind in EDGE_KINDS:
             _extra(f)
+            lost.expect(f)
             size = float(getattr(f.Radius, "Value", f.Radius))
             other = size
             if kind == "Chamfer":
@@ -1838,13 +3018,13 @@ def update(feat, structure=False):
                 keep = None if getattr(f, "AutoSelect", True) else set(getattr(f, "Scope", []) or [])
                 for name, pts in edge_points(f).items():
                     if keep is None or name in keep:
-                        cuts.setdefault(name, []).append(("Vertex", d1, pts, ds))
+                        cuts.setdefault(name, []).append(("Vertex", d1, pts, ds, f))
                 continue
             keep = None if getattr(f, "AutoSelect", True) else set(getattr(f, "Scope", []) or [])
             for name, pts in edge_points(f).items():
                 if keep is not None and name not in keep:
                     continue        # Feature Scope: not one of the selected components
-                cuts.setdefault(name, []).append((kind, size, pts, other))
+                cuts.setdefault(name, []).append((kind, size, pts, other, f))
             continue
         if kind in ("Weld", "Belt"):
             welds.append(f)
@@ -1856,44 +3036,88 @@ def update(feat, structure=False):
             for comp, solid in series_tools(f, asm):
                 cuts.setdefault(comp.Name, []).append(("cut", solid))
                 pieces.setdefault(comp.Name, (comp, []))[1].append(solid)
-            for comp, solids in pieces.values():
-                # one feature per part holds every position's piece (it held only the last one)
-                propagate(f, comp, solids[0] if len(solids) == 1 else solids[0].fuse(solids[1:]))
-            continue
-        solid = tool(f, asm)
-        if solid is None:
-            continue
-        for comp in scope_of(f, asm, solid):
-            cuts.setdefault(comp.Name, []).append(("cut", solid))
-            if getattr(f, "Propagate", False):
+            # one feature per part holds every position's piece (it held only the last one)
+            for comp, solid in _by_part([(comp, solids[0] if len(solids) == 1 else solids[0].fuse(solids[1:]))
+                                         for comp, solids in pieces.values()]):
                 propagate(f, comp, solid)
+            asmreach.look(f, asm, None, (), pieces)
+            continue
+        from . import asmfpattern
+        own = []        # a pattern of a Hole Series: the pieces of each component
+        if asmfpattern.has_series(f):
+            own, solid = asmfpattern.series_pieces(f, asm), asmfpattern.pattern_tool(f, asm, False)
+        else:
+            solid = tool(f, asm)
+        _NOTHING.pop((f.Document.Name, f.Name), None)
+        if solid is None and not own:
+            _NOTHING[(f.Document.Name, f.Name)] = _why_nothing(f)
+            asmreach.quiet(f)
+            if getattr(f, "Propagate", False) and asmfpattern.has_series(f):
+                _into_parts(f, asm, [], None)       # its copies missed every part: the ones it had go
+            continue
+        reached = scope_of(f, asm, solid) if solid is not None else []
+        asmreach.look(f, asm, solid, reached, own)
+        for comp, piece in [(c, solid) for c in reached] + own:
+            cuts.setdefault(comp.Name, []).append(("cut", piece))
+        if getattr(f, "Propagate", False):
+            _into_parts(f, asm, reached, solid, own)
     _clear_stale_propagated(asm)
-    for comp in [c for c in ac.components(asm) if c.TypeId == "App::Link"]:
+    if structure and _in_step(asm.Document):
+        _sweep(asm.Document)
+    off = any(is_suppressed(f) and getattr(f, FEATURE_PROP) not in ("Weld", "Belt") for f in features(asm))
+    late = ask_first = False
+    from . import asmtools
+    edited = (asmtools.editing() or (None, None))[1]
+    if edited is not None and not asmtools.there(edited):
+        edited = None
+    for comp in _links(asm):
         solids = cuts.get(comp.Name)
-        if not solids:
-            if structure:
+        if not solids and comp in _LIFTED and cut_body(comp) is None and \
+                (off or (asm.Document.Name, comp.Name) in _PARKED) or not solids and asmsubcut.passed(comp) is not None:
+            solids = []         # a body of its own, still whole (or as a subassembly has cut it)
+        elif not solids:
+            # (its cut can be a suppressed one: Unsuppress needs the body. Outside a step the body shows the whole part)
+            if structure and not off and _in_step(asm.Document):
                 _release(comp)
-            elif is_body(comp.LinkedObject):
+            elif cut_body(comp) is not None:
                 # nothing cuts it now (a cut suppressed while recomputing): its part's own shape
-                body = comp.LinkedObject
+                body = cut_body(comp)
                 old = _local(body)
                 whole = _local(source(body))
-                if abs(old.Volume - whole.Volume) > 1e-9 or len(old.Faces) != len(whole.Faces):
-                    _set_shape(body, whole, _plan(asm, comp, old, whole))
+                same = _same_part(body)
+                plan = _plan(asm, comp, old, whole, same, True)
+                # (two equal bores or bosses that changed places leave the same solid: only the names of the faces that
+                # mates and sketches are on tell it)
+                if abs(old.Volume - whole.Volume) > 1e-9 or len(old.Faces) != len(whole.Faces) or not same or \
+                        any(list(getattr(joint, prop)[1]) != asmsubcut.pick(*value)[1] for joint, prop, value in plan) or \
+                        asmcutsketch.renamed(comp):
+                    sketches = asmcutsketch.look(comp)
+                    _set_shape(body, whole, plan, same)
+                    asmcutsketch.settle(comp, sketches)
                     _redraw(body)
             continue
-        if not structure and not is_body(comp.LinkedObject):
+        if edited is not None and comp == asmsubcut.part(edited) and cut_body(comp) is None:
+            if comp not in asmtools._UNCUT:     # a cut that reaches the part only since it is edited
+                asmtools._UNCUT.append(comp)
+            continue            # Edit Part shows the whole part until it ends: asmtools._recut makes the cut then
+        if not structure and cut_body(comp) is None:
+            if solids and isinstance(comp, asmsubcut.Inner) and SUBS not in getattr(asm, PLACES_PROP, ()):
+                ask_first = True    # a file from before 0.5.5: as it was, until Rebuild is pressed or something changes
+            else:
+                late = True     # it gets its body after the recompute: follow(), at the latest at the next Rebuild
             continue
         old = _local(comp.LinkedObject)
-        plan0 = _plan(asm, comp, old, old)      # the references as they stand
+        sketches = asmcutsketch.look(comp)
+        plan0 = _plan(asm, comp, old, old, first=True)      # the references as they stand
         body = _body_for(comp)
         _apply(plan0)
         shape = _local(source(body))
         inv = comp.Placement.inverse().toMatrix()
         for op in solids:
             if op[0] == "cut":
-                shape = shape.cut(op[1].transformed(inv))
+                shape = without(shape, op[1].transformed(inv))
                 continue
+            lost.found(op[4], shape, op[2])
             if op[0] == "Vertex":
                 for pt in op[2]:
                     corner = vertex_corner(shape, pt, op[3])
@@ -1905,17 +3129,19 @@ def update(feat, structure=False):
                 continue
             try:
                 if op[0] == "Fillet" and abs(op[3] - op[1]) > 1e-9:
-                    shape = shape.makeFillet(op[1], op[3], edges)      # Variable Size: start to end
+                    shape = arcfillet.make(shape, op[1], edges, op[3])      # Variable Size: start to end
                 elif op[0] == "Fillet":
-                    shape = shape.makeFillet(op[1], edges)
+                    shape = arcfillet.make(shape, op[1], edges)
                 elif abs(op[3] - op[1]) < 1e-9:
-                    shape = shape.makeChamfer(op[1], edges)
+                    shape = arcfillet.fitting_chamfer(shape, op[1], edges)
                 else:
-                    shape = shape.makeChamfer(op[1], op[3], edges)
+                    shape = arcfillet.fitting_chamfer(shape, op[1], op[3], edges)
             except Exception as error:
                 App.Console.PrintWarning("FreeCAD: %s on %s: %s\n" % (op[0], comp.Label, error))
-        plan = _plan(asm, comp, old, shape)
-        _set_shape(body, shape, plan)
+                lost.failed.add(op[4].Name)
+        same = _same_part(body)
+        _set_shape(body, shape, _plan(asm, comp, old, shape, same, True), same)
+        asmcutsketch.settle(comp, sketches)
         _redraw(body)
         try:
             body.purgeTouched()
@@ -1926,7 +3152,12 @@ def update(feat, structure=False):
             update_belt(f, asm, structure)
         else:
             update_weld(f, asm, structure)
-    _FOLLOW[(asm.Document.Name, asm.Name)] = _stamp(asm)      # what follow() compares with
+            lost.weld(f)
+    lost.tell()
+    now = _FOLLOW[(asm.Document.Name, asm.Name)] = () if late else _stamp(asm)      # what follow() compares with
+    _write_places(asm, now, structure)
+    if ask_first:
+        asmreach.forget(asm.Document)       # its warning says that a rebuild will cut them
 
 
 def _redraw(body):
@@ -1940,6 +3171,10 @@ def _redraw(body):
         vo.Visibility = False
     except Exception as _fw_err:
         _fw_log("asmfeature.py:1552", _fw_err)
+
+
+_DELETED = None     # (userstep.Follow) the parts lose their cut in the Undo step that deletes the feature. Done after that step
+                    # it was a step of its own, or in none: Undo gave the feature back, but its part stayed whole
 
 
 def _after_delete(doc_name):
@@ -1957,10 +3192,11 @@ def _after_delete(doc_name):
             doc.removeObject(o.Name)
         elif getattr(o, BELT_PROP, None) and getattr(o, BELT_PROP) not in live:
             doc.removeObject(o.Name)
-    if rest:
-        update(rest[0], True)
+    from . import asmsubcut
+    if rest or any(asmsubcut.passed(c) is not None for c in asmsubcut.parts(asm)):
+        update((rest or [asm])[0], True)
     else:
-        for comp in [c for c in ac.components(asm) if c.TypeId == "App::Link"]:
+        for comp in _links(asm):
             _release(comp)
     doc.recompute()
 
@@ -1972,6 +3208,9 @@ def make(asm, kind, sketch, end="Blind", depth=10.0, angle=360.0, reversed_=Fals
         ViewProviderFeature(feat.ViewObject)
         feat.ViewObject.Visibility = True
     feat.Label = _next_label(asm, KINDS[kind])
+    if kind == "Extrude":
+        from . import asmcutends
+        asmcutends.ready(feat)
     _set(feat, sketch, end, depth, angle, reversed_, auto, scope)
     if extras:
         set_values(feat, extras)
@@ -2018,14 +3257,173 @@ def make_feature(asm, kind, values):
 PROPAGATED_PROP = "FwPropagatedFrom"
 
 
+ASSEMBLY_KEY = "FwAssemblyKey"
+_KEYS = {}          # (document, assembly) -> its key, also after Undo took the property away
+_ADOPTED = {}       # (part document, cut) -> the key of the assembly feature it is of; written with its next change
+
+
+def forget(doc):
+    """A document was closed: another one may get its name."""
+    from . import asmcutends, asmcutsketch, asmholeface, asmitemface, asmreach, asmthreads
+    for part in (asmcutends, asmcutsketch, asmholeface, asmitemface, asmreach, asmthreads):
+        part.forget(doc)
+    for d in (_KEYS, _ADOPTED, _FOLLOW, _VAIN, _MADE, _STATE, _NOTHING, _PARKED):
+        for k in [k for k in d if k[0] == doc.Name]:
+            del d[k]
+    _CHANGED.difference_update([k for k in _CHANGED if k[0] == doc.Name])
+
+
+def assembly_key(asm, make=False, write=True):
+    """What a part's cut knows this assembly by. Up to 0.5.4 that was the document's name: it is another one once the
+    assembly has been saved under a name and opened again, and the part then got every cut a second time. make: gives
+    it one; write: and keeps it in the file."""
+    at = (asm.Document.Name, asm.Name)
+    key = getattr(asm, ASSEMBLY_KEY, "") or _KEYS.get(at, "")
+    if make and not key:
+        # a file on the disk gets the same key each time: the part can be saved with it and the assembly not
+        import os
+        import uuid
+        doc = asm.Document
+        key = (uuid.uuid5(uuid.NAMESPACE_URL, doc.Uid + os.path.normcase(doc.FileName)) if doc.FileName else uuid.uuid4()).hex
+    if make and write and not getattr(asm, ASSEMBLY_KEY, ""):
+        if ASSEMBLY_KEY not in asm.PropertiesList:
+            asm.addProperty("App::PropertyString", ASSEMBLY_KEY, "FreeCAD", "What the cuts in its parts know it by")
+            asm.setPropertyStatus(ASSEMBLY_KEY, "Hidden")
+        setattr(asm, ASSEMBLY_KEY, key)
+    if key:
+        _KEYS[at] = key
+    return key
+
+
+def _cut_key(feat, make=False, write=True):
+    asm = ac.assembly_of(feat.Document)
+    return "%s#%s" % (assembly_key(asm, make, write) if asm is not None else "", feat.Name)
+
+
 def propagated(part_doc):
     """{assembly feature key: cut feature} in a part document."""
     out = {}
     for o in part_doc.Objects:
-        key = getattr(o, PROPAGATED_PROP, "")
+        key = _ADOPTED.get((part_doc.Name, o.Name)) or getattr(o, PROPAGATED_PROP, "")
         if key:
             out[key] = o
     return out
+
+
+def _same_tool(a, b):
+    """The same cut; a Through All one is longer or shorter once the parts have another size."""
+    if a.isNull() or b.isNull():
+        return False
+    if abs(a.Volume - b.Volume) <= 1e-6 * max(1.0, abs(b.Volume)) and (a.BoundBox.Center - b.BoundBox.Center).Length <= 1e-6:
+        return True
+    return a.common(b).Volume > 0.99 * min(a.Volume, b.Volume) > 0
+
+
+def _older_cut(feat, doc, local):
+    """The cut this feature made in the part before 0.5.5, by its name: under this document's name, or the same cut
+    under a name no open document has."""
+    cuts = propagated(doc)
+    cut = cuts.get("%s#%s" % (feat.Document.Name, feat.Name))
+    if cut is not None:
+        return cut
+    for key, cut in cuts.items():
+        name, _sep, of = key.partition("#")
+        if of == feat.Name and _by_name(key) and name not in App.listDocuments() and _same_tool(cut.Tool, local):
+            return cut
+    return None
+
+
+def _cut_in(cuts, feat):
+    """The cut of feat among a part's propagated ones, also one made before 0.5.5 and not taken over yet: the hole of an
+    older Hole Series hid where the series goes, and suppressing it left the hole in the part."""
+    cut = cuts.get(_cut_key(feat)) or cuts.get("%s#%s" % (feat.Document.Name, feat.Name))
+    if cut is None:
+        cut = next((c for key, c in cuts.items() if key.partition("#")[2] == feat.Name and _by_name(key) and
+                    key.partition("#")[0] not in App.listDocuments()), None)
+    return cut
+
+
+def _pieces(f, asm):
+    """[(component, solid)]: what a feature that goes into the parts can have cut out of them. The hole is in the part
+    already: that the solid does not meet it any more says nothing."""
+    if getattr(f, FEATURE_PROP) == "Series":
+        # one feature per part holds every position's piece (it held only the last one)
+        found = {}
+        for comp, solid in series_tools(f, asm):
+            found.setdefault(comp.Name, (comp, []))[1].append(solid)
+        return [(comp, solids[0] if len(solids) == 1 else solids[0].fuse(solids[1:])) for comp, solids in found.values()]
+    solid = tool(f, asm) if getattr(f, "Propagate", False) else None
+    return [(comp, solid) for comp in ac.components(asm)] if solid is not None else []
+
+
+def _same_cut(a, b):
+    """The same cut in the same place, face by face. The volume and the box of all of it stay the same when two holes
+    move apart, or when the hole of a turned copy of the part moves the other way."""
+    if a.isNull() or b.isNull() or len(a.Faces) != len(b.Faces):
+        return False
+    return all(abs(x.Area - y.Area) <= 1e-7 * max(1.0, y.Area) and (x.CenterOfMass - y.CenterOfMass).Length <= 1e-7
+               for x, y in zip(a.Faces, b.Faces))
+
+
+def _same_place(a, b):
+    """Two solids that fill the same space, also when one is the other turned over."""
+    return abs(a.Volume - b.Volume) <= 1e-6 * max(1.0, b.Volume) and (a.CenterOfMass - b.CenterOfMass).Length <= 1e-6 \
+        and a.common(b).Volume >= (1 - 1e-6) * b.Volume
+
+
+def _by_part(pieces):
+    """[(component, solid)] with one entry for each part file, solid in the assembly. Two components of the same part (the
+    two flanges of a joint) have their pieces cut out of one file: the last piece took the place of the ones before it,
+    and their holes were missing in the part."""
+    import Part
+    found = {}
+    for comp, solid in pieces:
+        body = _own_file(comp)
+        found.setdefault((body.Document.Name, body.Name) if body is not None else comp.Name, []).append((comp, solid))
+    out = []
+    for same in found.values():
+        comp, solid = same[0]
+        if same[1:]:
+            parts = []
+            for other, piece in same:
+                moved = piece if other is comp else piece.transformed(
+                    comp.Placement.multiply(other.Placement.inverse()).toMatrix())
+                for one in moved.Solids:
+                    if not any(_same_cut(one, p) or _same_place(one, p) for p in parts):
+                        parts.append(one)
+            solid = parts[0] if len(parts) == 1 else Part.makeCompound(parts)
+        out.append((comp, solid))
+    return out
+
+
+def _by_name(key):
+    """The key of a cut made before 0.5.5: "<document name>#<feature>"."""
+    name, sep, _of = key.partition("#")
+    return bool(sep) and not re.fullmatch("[0-9a-f]{32}", name)
+
+
+def adopt(asm):
+    """An assembly just opened: which cuts its features made in the parts, before one of them changes."""
+    from . import asmcutsketch, asmholeface, asmitemface
+    asmcutsketch.store(asm, False)
+    asmholeface.store(asm, False)
+    asmitemface.store(asm, False)
+    bodies = [own_part(c) for c in ac.components(asm) if c.TypeId == "App::Link"]
+    if not any(_by_name(key) for b in bodies if b is not None for key in propagated(b.Document)):
+        return
+    for f in features(asm):
+        if is_suppressed(f) or not (getattr(f, FEATURE_PROP) == "Series" or getattr(f, "Propagate", False)):
+            continue
+        for comp, solid in _pieces(f, asm):
+            body = _own_file(comp)
+            if body is None:
+                continue
+            key = _cut_key(f, True, False)
+            if key in propagated(body.Document):
+                continue
+            cut = _older_cut(f, body.Document, solid.transformed(comp.Placement.inverse().toMatrix()))
+            if cut is not None:
+                _ADOPTED[(body.Document.Name, cut.Name)] = key
 
 
 class PropagatedCut:
@@ -2046,13 +3444,14 @@ class PropagatedCut:
         tool = obj.Tool
         if tool is not None and not tool.isNull():
             try:
-                shape = shape.cut(tool)
+                shape = without(shape, tool)
                 solids = shape.Solids
                 if len(solids) == 1:
                     shape = solids[0]
             except Exception as error:
                 App.Console.PrintWarning("FreeCAD: propagated cut %s: %s\n" % (obj.Label, error))
-        obj.Shape = shape
+        from . import simplefeature
+        simplefeature.take(obj, shape)      # with its Placement: a part begun on the Front Plane was turned
         try:
             obj.AddSubShape = tool
         except Exception as _fw_err:
@@ -2069,7 +3468,9 @@ def _clear_stale_propagated(asm):
     """A part's cut from an assembly feature that is gone (deleted, or no longer propagated): its
     tool is emptied, so the part is whole again (the feature row stays; nothing is deleted)."""
     import Part
-    prefix = asm.Document.Name + "#"
+    prefix = assembly_key(asm) + "#"
+    if prefix == "#":
+        return
     live = set()
     for f in features(asm):
         if is_suppressed(f):
@@ -2077,9 +3478,9 @@ def _clear_stale_propagated(asm):
         if getattr(f, FEATURE_PROP, "") == "Series" or getattr(f, "Propagate", False):
             live.add(prefix + f.Name)
     seen = set()
-    for comp in ac.components(asm):
+    for comp in _links(asm):
         try:
-            body = own_part(comp) if comp.TypeId == "App::Link" else None
+            body = _own_file(comp)
         except Exception:
             body = None
         if body is None or body.Document.Name in seen:
@@ -2099,13 +3500,13 @@ def propagate(feat, comp, solid):
     """Propagate feature to parts: the cut goes into the part's own body as a feature at the end
     (named after the assembly feature, marked -> as an external reference); it follows the
     assembly feature when that changes (the tool is put again on each update)."""
-    body = own_part(comp) if comp.TypeId == "App::Link" else None
+    body = _own_file(comp)
     if body is None or body.TypeId != "PartDesign::Body":
         return None
     doc = body.Document
-    key = "%s#%s" % (feat.Document.Name, feat.Name)
+    key = _cut_key(feat, True)
     local = solid.transformed(comp.Placement.inverse().toMatrix())
-    cut = propagated(doc).get(key)
+    cut = propagated(doc).get(key) or _older_cut(feat, doc, local)
     if cut is None:
         cut = body.newObject("PartDesign::FeaturePython", "PropagatedCut")
         PropagatedCut(cut)
@@ -2120,14 +3521,52 @@ def propagate(feat, comp, solid):
         doc.recompute()
         return cut
     try:
-        old = cut.Tool
-        if old.isNull() or abs(old.Volume - local.Volume) > 1e-9 or \
-                (old.BoundBox.Center - local.BoundBox.Center).Length > 1e-9:
+        if not _same_cut(cut.Tool, local):
             cut.Tool = local
+            if getattr(cut, PROPAGATED_PROP) != key:
+                setattr(cut, PROPAGATED_PROP, key)
+            _ADOPTED.pop((doc.Name, cut.Name), None)
             doc.recompute()
+        elif getattr(cut, PROPAGATED_PROP) != key:
+            _ADOPTED[(doc.Name, cut.Name)] = key        # the part is not changed for it
     except Exception as error:
         App.Console.PrintLog("FreeCAD: propagated cut: %s\n" % error)
     return cut
+
+
+def _into_parts(feat, asm, reached, solid, own=()):
+    """The cut goes into the part file of each component it reaches, for every selected copy of that part at once: the
+    file got the cut of one copy only, and the holes of the others were missing in it. A cut made earlier in the part of
+    a component that is not reached any more is moved off it too (it stayed where it was), and is empty in a part that
+    is no longer selected. own: [(component, solid)] that only that component gets."""
+    import Part
+    chosen = None if getattr(feat, "AutoSelect", True) else set(getattr(feat, "Scope", []) or [])
+    links = [c for c in _links(asm) if _own_file(c) is not None]
+    done = []
+    for comp in links:
+        body = _own_file(comp)
+        if body in done:
+            continue
+        done.append(body)
+        cut = propagated(body.Document).get(_cut_key(feat))
+        copies = [c for c in links if _own_file(c) == body]
+        if cut is None and not any(c in reached or any(c == o for o, _s in own) for c in copies):
+            continue
+        ours = [c for c in copies if chosen is None or _chosen(c, chosen)]
+        if not ours:
+            if not cut.Tool.isNull():
+                cut.Tool = Part.Shape()
+                body.Document.recompute()
+            continue
+        whole = getattr(cut, "BaseFeature", None) or body       # the part before this cut
+        pieces = [(c, s) for c in ours for s in ([solid] if solid is not None else []) + [s for o, s in own if o == c]]
+        near = [(c, s) for c, s in pieces if s.transformed(c.Placement.inverse().toMatrix()).BoundBox.intersect(
+            whole.Shape.BoundBox)]
+        for first, tool_ in _by_part(near or pieces[:1]):
+            propagate(feat, first, tool_)
+        if not pieces and cut is not None and not cut.Tool.isNull():
+            cut.Tool = Part.Shape()
+            body.Document.recompute()
 
 
 def _gplacement(comp):
@@ -2157,13 +3596,14 @@ def _next_label(asm, base):
 # ---------------------------------------------------------------- PropertyManager
 class CutPanel:
     def __init__(self, asm, kind, sketch=None, feat=None):
-        from . import asmpm
+        from . import asmcutends, asmcutpage, asmpm
         self.asm, self.kind, self.feat, self.doc = asm, kind, feat, asm.Document
         self.sketch = feat.Profile if feat is not None else sketch
         self.scope = []
         title = "Cut-Extrude" if kind == "Extrude" else "Cut-Revolve"
         icon = "FEATURES_EXTRUDE_CUT" if kind == "Extrude" else "FEATURES_REVOLVED_CUT"
-        box, lay = asmpm._box("Direction 1" if kind == "Extrude" else "Revolve Parameters", title, icon)
+        fbox, flay = asmpm._box("From", title, icon)
+        box, lay = asmpm._box("Direction 1") if kind == "Extrude" else asmpm._box("Revolve Parameters", title, icon)
         lay.addWidget(QtWidgets.QLabel("Sketch:"))
         self.sketch_box = QtWidgets.QLineEdit()
         self.sketch_box.setObjectName("FW_AsmCutSketch")
@@ -2173,7 +3613,7 @@ class CutPanel:
         form = QtWidgets.QFormLayout()
         self.end = QtWidgets.QComboBox()
         self.end.setObjectName("FW_AsmCutEnd")
-        self.end.addItems(list(END))
+        self.end.addItems(list(asmcutends.ENDS if kind == "Extrude" else END))
         self.depth = QtWidgets.QDoubleSpinBox()
         self.depth.setObjectName("FW_AsmCutDepth")
         self.depth.setRange(0.001, 1.0e6)
@@ -2195,11 +3635,27 @@ class CutPanel:
             w.setValue(val)
             return w
 
-        self.up_to = QtWidgets.QLineEdit()
-        self.up_to.setObjectName("FW_AsmCutUpTo")
-        self.up_to.setReadOnly(True)
-        self.up_to.setPlaceholderText("Pick a vertex or a face")
-        self.up_point = self.up_normal = None
+        self.auto = QtWidgets.QCheckBox("Auto-select")
+        self.auto.setObjectName("FW_AsmCutAuto")
+        self.auto.setChecked(True)
+        self.boxes = asmcutpage.Boxes(asm, self.auto)
+        self.start_box = self.boxes.add("FW_AsmCutFromRef", "Pick the face, plane or vertex to start from.")
+        self.up_box = self.boxes.add("FW_AsmCutUpTo", "Pick the vertex, face or body to cut up to.")
+        self.up_box2 = self.boxes.add("FW_AsmCutUpTo2", "Direction 2: pick the vertex, face or body to cut up to.")
+        self.up_to, self.up_to2 = self.up_box.edit, self.up_box2.edit
+        self.start = QtWidgets.QComboBox()
+        self.start.setObjectName("FW_AsmCutFrom")
+        self.start.addItems(list(asmcutends.FROM))
+        self.start_offset = spin("FW_AsmCutFromOffset", 0.0, 1.0e6, 10.0, "mm")
+        self.start_rev = QtWidgets.QCheckBox("Reverse Direction")
+        self.start_rev.setObjectName("FW_AsmCutFromReverse")
+        if kind == "Extrude":
+            sform = QtWidgets.QFormLayout()
+            sform.addRow("Start Condition:", self.start)
+            sform.addRow("Start from:", self.start_box.edit)
+            sform.addRow("Offset:", self.start_offset)
+            sform.addRow("", self.start_rev)
+            flay.addLayout(sform)
         self.offset = spin("FW_AsmCutOffset", 0.0, 1.0e6, 0.0, "mm")
         self.rev_offset = QtWidgets.QCheckBox("Reverse offset")
         self.rev_offset.setObjectName("FW_AsmCutReverseOffset")
@@ -2220,11 +3676,16 @@ class CutPanel:
             form.addRow("Revolve Type:", self.rtype)
             form.addRow("Angle:", self.angle)
         lay.addLayout(form)
-        self.flip = QtWidgets.QCheckBox("Reverse Direction" if kind == "Revolve" else "Flip side to cut")
+        self.flip = QtWidgets.QCheckBox("Reverse Direction")
         from . import pmvalues
         self.flip.setIcon(pmvalues.reverse_icon())     # SolidWorks' Reverse Direction picture (PM thread, pkg83)
         self.flip.setObjectName("FW_AsmCutFlip")
         lay.addWidget(self.flip)
+        self.side = QtWidgets.QCheckBox("Flip side to cut")
+        self.side.setObjectName("FW_AsmCutFlipSide")
+        self.side.setToolTip("Takes away what is outside the profile instead of what is inside")
+        if kind == "Extrude":
+            lay.addWidget(self.side)
         self.draft = QtWidgets.QCheckBox("Draft On/Off")
         self.draft.setObjectName("FW_AsmCutDraft")
         self.draft_angle = spin("FW_AsmCutDraftAngle", 0.0, 89.0, 1.0, "deg")
@@ -2246,12 +3707,27 @@ class CutPanel:
         f2 = QtWidgets.QFormLayout()
         self.end2 = QtWidgets.QComboBox()
         self.end2.setObjectName("FW_AsmCutEnd2")
-        self.end2.addItems(list(END2))
+        self.end2.addItems(list(asmcutends.ENDS2 if kind == "Extrude" else END2))
         self.depth2 = spin("FW_AsmCutDepth2", 0.001, 1.0e6, 10.0, "mm")
+        self.offset2 = spin("FW_AsmCutOffset2", 0.0, 1.0e6, 0.0, "mm")
+        self.rev_offset2 = QtWidgets.QCheckBox("Reverse offset")
+        self.rev_offset2.setObjectName("FW_AsmCutReverseOffset2")
         self.angle2 = spin("FW_AsmCutAngle2", 0.01, 360.0, 360.0, "deg")
+        self.draft2 = QtWidgets.QCheckBox("Draft On/Off")
+        self.draft2.setObjectName("FW_AsmCutDraft2")
+        self.draft_angle2 = spin("FW_AsmCutDraftAngle2", 0.0, 89.0, 1.0, "deg")
+        self.draft_out2 = QtWidgets.QCheckBox("Draft outward")
+        self.draft_out2.setObjectName("FW_AsmCutDraftOutward2")
+        _takes_over(self.draft_angle2, self.draft2, True)
+        _takes_over(self.draft_out2, self.draft2, True)
         if kind == "Extrude":
             f2.addRow("End Condition:", self.end2)
             f2.addRow("Depth:", self.depth2)
+            f2.addRow("Up to:", self.up_to2)
+            f2.addRow("Offset:", self.offset2)
+            f2.addRow("", self.rev_offset2)
+            f2.addRow(self.draft2, self.draft_angle2)
+            f2.addRow("", self.draft_out2)
         else:
             f2.addRow("Angle:", self.angle2)
         d2lay.addLayout(f2)
@@ -2287,9 +3763,6 @@ class CutPanel:
         self.end.currentTextChanged.connect(self._end)
         self.rtype.currentTextChanged.connect(lambda t: self._mid(t == "Mid-Plane"))
         sbox, slay = asmpm._box("Feature Scope")
-        self.auto = QtWidgets.QCheckBox("Auto-select")
-        self.auto.setObjectName("FW_AsmCutAuto")
-        self.auto.setChecked(True)
         slay.addWidget(self.auto)
         self.list = QtWidgets.QListWidget()
         self.list.setObjectName("FW_AsmCutScope")
@@ -2308,17 +3781,33 @@ class CutPanel:
         self.error.hide()
         lay.addWidget(self.error)
         self.form = [box, d2, tbox, cbox, sbox] if thin_enabled() else [box, d2, cbox, sbox]
+        if kind == "Extrude":
+            self.form.insert(0, fbox)
+        self.start.currentTextChanged.connect(self._start)
+        self._start(self.start.currentText())
         if feat is not None:
             _extra(feat)
             self.end.setCurrentText(feat.EndCondition)
             self.offset.setValue(_val(feat.Offset))
             self.rev_offset.setChecked(feat.ReverseOffset)
-            if feat.EndCondition in UP_TO:
-                self.up_point, self.up_normal = V(feat.UpToPoint), V(feat.UpToNormal)
-                self.up_to.setText("(%.1f, %.1f, %.1f)" % tuple(self.up_point))
+            if feat.EndCondition in asmcutends.TAKES:
+                self.up_box.put(getattr(feat, "UpToRef", "") or
+                                asmcutends.item_at(asm, V(feat.UpToPoint), V(feat.UpToNormal)))
+            self.side.setChecked(bool(getattr(feat, "FlipSide", False)))
+            self.draft2.setChecked(bool(getattr(feat, "Draft2", False)))
+            self.draft_angle2.setValue(_val(getattr(feat, "DraftAngle2", 0.0)) or 1.0)
+            self.draft_out2.setChecked(bool(getattr(feat, "DraftOutward2", False)))
             self.dir2.setChecked(feat.Direction2)
             self.end2.setCurrentText(feat.End2 or "Blind")
             self.depth2.setValue(_val(feat.Depth2) or 10.0)
+            if feat.End2 in asmcutends.TAKES:
+                self.up_box2.put(getattr(feat, "UpToRef2", ""))
+            self.offset2.setValue(_val(getattr(feat, "Offset2", 0.0)))
+            self.rev_offset2.setChecked(bool(getattr(feat, "ReverseOffset2", False)))
+            self.start.setCurrentText(getattr(feat, "From", "") or asmcutends.FROM[0])
+            self.start_offset.setValue(abs(getattr(feat, "FromOffset", 0.0)) or 10.0)
+            self.start_rev.setChecked(getattr(feat, "FromOffset", 0.0) < 0)
+            self.start_box.put(getattr(feat, "FromRef", "") if self.start_box.what else "")
             self.angle2.setValue(_val(feat.Angle2) or 360.0)
             self.rtype.setCurrentText(feat.RevolveType or "Blind")
             self.draft.setChecked(feat.Draft)
@@ -2345,6 +3834,7 @@ class CutPanel:
         if self.kind == "Revolve":
             self._mid(self.rtype.currentText() == "Mid-Plane")
         _takes_over(self.list, self.auto, False)        # picking scope turns Auto-select off
+        self.list.itemClicked.connect(lambda *_a: self.boxes.use(None))
         Gui.Selection.addObserver(self, 0)
 
     def _thin(self):
@@ -2359,6 +3849,7 @@ class CutPanel:
         if self.kind == "Extrude":
             for w in (self.draft, self.draft_angle, self.draft_out):
                 w.setVisible(not on)
+            self._dir2(self.dir2.isChecked())
         try:
             self.contours.parentWidget().setVisible(not on)
         except Exception as _fw_err:
@@ -2370,19 +3861,40 @@ class CutPanel:
         self._d2box.setVisible(not mid)
         self._dir2(self.dir2.isChecked())
 
+    def _start(self, text):
+        from . import asmcutends
+        self.start_box.takes(asmcutends.TAKES.get(text))
+        _row_visible(self.start_box.edit, text in asmcutends.TAKES)
+        _row_visible(self.start_offset, text == "Offset")
+        _row_visible(self.start_rev, text == "Offset")
+        self.boxes.show()
+
     def _end(self, text):
+        from . import asmcutends
+        self.up_box.takes(asmcutends.TAKES.get(text))
         _row_visible(self.depth, text in ("Blind", "Mid Plane"))
-        _row_visible(self.up_to, text in UP_TO)
+        _row_visible(self.up_to, text in asmcutends.TAKES)
         _row_visible(self.offset, text == "Offset From Surface")
         _row_visible(self.rev_offset, text == "Offset From Surface")
         if self.kind != "Revolve":
-            self._mid(text == "Mid Plane")
+            self._mid(text in ("Mid Plane", asmcutends.BOTH))
+        self.boxes.show()
 
     def _dir2(self, on):
         on = on and not getattr(self, "_no_dir2", False)
         _row_visible(self.end2, on)
-        _row_visible(self.depth2, on and self.end2.currentText() == "Blind")
+        end = self.end2.currentText()
+        _row_visible(self.depth2, on and end == "Blind")
+        if self.kind == "Extrude":
+            from . import asmcutends
+            self.up_box2.takes(asmcutends.TAKES.get(end))
+            _row_visible(self.up_to2, on and end in asmcutends.TAKES)
+            _row_visible(self.offset2, on and end == "Offset From Surface")
+            _row_visible(self.rev_offset2, on and end == "Offset From Surface")
+            self.boxes.show()
         _row_visible(self.angle2, on)
+        for w in (self.draft_angle2, self.draft_out2):
+            _row_visible(w, on and self.kind == "Extrude" and not (self.thin.isChecked() and thin_enabled()))
 
     def _show_sketch(self, chosen=None):
         self.sketch_box.setText(self.sketch.Label if self.sketch is not None else "")
@@ -2401,12 +3913,17 @@ class CutPanel:
         on = [i for i in range(self.contours.count()) if self.contours.item(i).checkState() == QtCore.Qt.Checked]
         return [] if len(on) == self.contours.count() else on
 
-    def set_up_to(self, point, normal=None):
-        self.up_point, self.up_normal = V(point), V(normal) if normal is not None else V()
-        self.up_to.setText("(%.1f, %.1f, %.1f)" % tuple(self.up_point))
-
     def extras(self):
-        return {"UpToPoint": self.up_point or V(), "UpToNormal": self.up_normal or V(), "Offset": self.offset.value(),
+        from . import asmcutends
+        offset = self.start_offset.value() * (-1 if self.start_rev.isChecked() else 1)
+        more = {"FlipSide": self.side.isChecked(), "UpToRef": self.up_box.ref, "UpToRef2": self.up_box2.ref,
+                "Offset2": self.offset2.value(), "ReverseOffset2": self.rev_offset2.isChecked(),
+                "From": self.start.currentText(), "FromRef": self.start_box.ref,
+                "FromOffset": offset if self.start.currentText() == "Offset" else 0.0,
+                "Draft2": self.draft2.isChecked(), "DraftAngle2": self.draft_angle2.value(),
+                "DraftOutward2": self.draft_out2.isChecked()} if self.kind == "Extrude" else {}
+        point, normal = asmcutends.spot(self.asm, self.up_box.ref, self.up_box.what)
+        return {**more, "UpToPoint": point, "UpToNormal": normal, "Offset": self.offset.value(),
                 "ReverseOffset": self.rev_offset.isChecked(), "Direction2": self.dir2.isChecked() and not getattr(self, "_no_dir2", False),
                 "End2": self.end2.currentText(), "Depth2": self.depth2.value(), "Angle2": self.angle2.value(),
                 "RevolveType": self.rtype.currentText(), "Draft": self.draft.isChecked(),
@@ -2439,11 +3956,10 @@ class CutPanel:
         pass
 
     def _route(self):
-        for sel in Gui.Selection.getSelectionEx("", 0):
-            obj = sel.Object
-            subs = sel.SubElementNames or [""]
-            for sub in subs:
-                target = obj.getSubObject(sub, 1) if sub else obj
+        picks = [(sel.Object, sub) for sel in Gui.Selection.getSelectionEx("", 0) for sub in sel.SubElementNames or [""]]
+        taken = False
+        for obj, sub in picks:
+            try:
                 path = obj.getSubObjectList(sub) if sub else [obj]
                 sketch = next((o for o in reversed(path) if o.isDerivedFrom("Sketcher::SketchObject")), None)
                 if sketch is not None:
@@ -2451,23 +3967,19 @@ class CutPanel:
                         self.sketch = sketch
                         self._show_sketch()
                     continue
-                el = sub.split(".")[-1] if sub else ""
-                if self.end.currentText() in UP_TO and (el.startswith("Vertex") or el.startswith("Face")):
-                    try:
-                        shp = obj.getSubObject(sub)
-                        if el.startswith("Vertex"):
-                            self.set_up_to(shp.Point)
-                        else:
-                            u0, u1, v0, v1 = shp.ParameterRange
-                            self.set_up_to(shp.CenterOfMass, shp.normalAt((u0 + u1) / 2, (v0 + v1) / 2))
-                    except Exception as _fw_err:
-                        _fw_log("asmfeature.py:2019", _fw_err)
+                if self.boxes.take(obj, sub):
+                    taken = True
                     continue
-                if not self.auto.isChecked():
-                    ref = ac.reference(self.asm, obj, sub) if sub else None
-                    comp = ref[0] if ref else (obj if obj in ac.components(self.asm) else None)
-                    if comp is not None:
-                        self._add(comp)
+            except Exception as _fw_err:
+                _fw_log("asmfeature.py:2019", _fw_err)
+                continue
+            if not self.auto.isChecked():
+                ref = ac.reference(self.asm, obj, sub) if sub else None
+                comp = ref[0] if ref else (obj if obj in ac.components(self.asm) else None)
+                if comp is not None:
+                    self._add(comp)
+        if taken:
+            Gui.Selection.clearSelection()      # the next box must not get it too
 
     def _close(self):
         try:
@@ -2488,8 +4000,8 @@ class CutPanel:
             self.error.setText("Pick the components to cut, or use Auto-select.")
             self.error.show()
             return False
-        if self.kind == "Extrude" and self.end.currentText() in UP_TO and self.up_point is None:
-            self.error.setText("Pick the vertex or face to cut up to.")
+        if self.kind == "Extrude" and self.boxes.lacking():
+            self.error.setText(self.boxes.lacking())
             self.error.show()
             return False
         if self.contours.count() and not any(self.contours.item(i).checkState() == QtCore.Qt.Checked
@@ -2497,6 +4009,16 @@ class CutPanel:
             self.error.setText("Tick at least one contour.")
             self.error.show()
             return False
+        if self.kind == "Extrude":
+            from . import asmcutends
+            why = asmcutends.trial(dict(self.extras(), Profile=self.sketch, EndCondition=self.end.currentText(),
+                                        Depth=self.depth.value(), Reversed=self.flip.isChecked(),
+                                        AutoSelect=self.auto.isChecked(), Scope=[c.Name for c in self.scope],
+                                        **{FEATURE_PROP: "Extrude"}), self.asm)
+            if why:
+                self.error.setText(why)
+                self.error.show()
+                return False
         self._close()
         args = (self.sketch, self.end.currentText(), self.depth.value(), self.angle.value(),
                 self.flip.isChecked(), self.auto.isChecked(), list(self.scope))
@@ -2504,6 +4026,8 @@ class CutPanel:
             self.doc.openTransaction(KINDS[self.kind])
             self.feat = make(self.asm, self.kind, *args, extras=self.extras())
         else:
+            if self.kind == "Extrude":
+                asmcutends.ready(self.feat)
             _set(self.feat, *args)
             set_values(self.feat, self.extras())
             update(self.feat, True)
@@ -3148,7 +4672,7 @@ class SweepPanel(_FeaturePanel):
         if self.profile is None or self.path is None:
             return self._fail("Pick a closed profile sketch and a path sketch.")
         if sweep_tool(self.profile, self.path, self.orientation.currentText(), self._twist()) is None:
-            return self._fail("The profile cannot be swept along this path.")
+            return self._fail(sweep_why[-1] if sweep_why else "The profile cannot be swept along this path.")
         if not self.auto.isChecked() and not self.scope:
             return self._fail("Pick the components to cut, or use Auto-select.")
         for sk in (self.profile, self.path):
@@ -3522,6 +5046,7 @@ class HoleSeriesPanel(WizardPositionsPanel):
         first = self.first_box.spec()
         first.pop("auto", None)
         first["end"] = "Through All"
+        first["subs"] = True        # (see _series_comps)
         middle = self.middle_box.spec()
         last = self.last_box.spec()
         keep = ("auto", "standard", "type", "size", "fit")
@@ -3559,29 +5084,38 @@ def json_spec(feat):
         return {}
 
 
+def _tell_fasteners(error):
+    from . import designlib
+    designlib._tell("Hole Series", "The holes are there, but not all fasteners were put in.\n\n%s" % error)
+
+
 def add_series_fasteners(feat, asm, kind=None, top_stack=None, bottom_stack=("plain-washer", "hex-nut"),
                          auto_length=True):
     """The Smart Fasteners tab: a fastener in each hole of the series (FreeWorks' Toolbox), its
     type, top stack, bottom stack and Auto size as the tab says."""
     try:
-        from . import toolbox
-        comps = series_components(feat, asm)
+        from . import asmsubcut, toolbox
+        comps = list(dict.fromkeys(asmsubcut.top(c) for c in series_components(feat, asm)))
         if comps:
             return toolbox.smart_fasteners(asm, comps, kind=kind, top_stack=top_stack,
                                            bottom_stack=bottom_stack, auto_length=auto_length)
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Hole Series fasteners: %s\n" % error)
+        _tell_fasteners(error)
     return {}
 
 
 def hole_series(asm, first=None):
     """SolidWorks' Hole Series PM, its own tabs (not the Hole Wizard's)."""
-    return _show(HoleSeriesPanel(asm, first=first))
+    from . import asmholepage
+    return _show((asmholepage.SeriesPage if asmholepage.enabled() else HoleSeriesPanel)(asm, first=first))
 
 
 def hole_wizard(asm, first=None, kind="Wizard"):
     """Type tab (FreeWorks' own Hole Specification), then Positions in the assembly."""
-    from . import holespec
+    from . import asmholepage, holespec
+    if kind == "Wizard" and asmholepage.enabled():
+        return asmholepage.show(asm, first)
 
     class AsmSpecPanel(holespec.HoleSpecPanel):
         def _end_pick(self, sel, sub, ref, shape):
@@ -3965,9 +5499,13 @@ def edit(feat):
     if kind == "Belt":
         return _show(BeltPanel(asm, feat=feat))
     if kind == "Series":
-        return _show(HoleSeriesPanel(asm, feat=feat))
+        from . import asmholepage
+        return _show((asmholepage.SeriesPage if asmholepage.enabled() else HoleSeriesPanel)(asm, feat=feat))
     if kind == "Wizard":
         import json
+        from . import asmholepage
+        if asmholepage.enabled():
+            return asmholepage.show(asm, feat=feat)
         return _show(WizardPositionsPanel(asm, json.loads(feat.Spec or "{}"), feat=feat))
     return _show(CutPanel(asm, kind, feat=feat))
 
@@ -3988,6 +5526,36 @@ def _picked_sketch():
     return None
 
 
+def _from_sketch(command, asm):
+    """A feature started while a sketch is open: the sketch closes first and the feature starts with it, as in
+    SOLIDWORKS. True: a sketch was open, and the command runs again once the sketch's panel is gone."""
+    from . import featureflow
+    sketch = featureflow.editing_sketch()
+    if sketch is None:
+        return False
+    doc = asm.Document
+    # an empty new sketch goes when it closes; the other features have no use for a sketch picked first
+    use = isinstance(command, _CutCommand) and sketch in asm.Group and not featureflow._is_empty(sketch)
+    name = next(n for n, kind in COMMANDS if kind is type(command))
+    Gui.runCommand("Sketcher_LeaveSketch", 0)
+    if featureflow.editing_sketch() is not None:
+        return True                 # it did not close: everything stays as it is
+    Gui.Selection.clearSelection()
+    if use:
+        Gui.Selection.addSelection(doc.Name, sketch.Name)
+
+    def go(tries=80):
+        if App.ActiveDocument is not doc or featureflow.editing_sketch() is not None:
+            return
+        if Gui.Control.activeDialog():
+            if tries:
+                QtCore.QTimer.singleShot(25, lambda: go(tries - 1))
+            return
+        Gui.runCommand(name, 0)
+    QtCore.QTimer.singleShot(0, go)
+    return True
+
+
 class _CutCommand:
     KIND = "Extrude"
     RES = {}
@@ -3998,7 +5566,7 @@ class _CutCommand:
     def Activated(self):
         from . import asmtools, asmui
         asm = asmtools._assembly()
-        if asm is None:
+        if asm is None or _from_sketch(self, asm):
             return
         sketch = _picked_sketch()
         asmui.activate(asm)
@@ -4030,7 +5598,7 @@ class _PanelCommand:
     def Activated(self):
         from . import asmtools, asmui
         asm = asmtools._assembly()
-        if asm is None:
+        if asm is None or _from_sketch(self, asm):
             return
         picks = [(s.Object, sub, V(*p) if p else None) for s in Gui.Selection.getSelectionEx("", 0)
                  for sub, p in zip(s.SubElementNames, list(s.PickedPoints) + [None] * len(s.SubElementNames))]
@@ -4054,7 +5622,7 @@ class HoleWizardCommand:
     def Activated(self):
         from . import asmtools, asmui
         asm = asmtools._assembly()
-        if asm is None:
+        if asm is None or _from_sketch(self, asm):
             return
         first = None
         for sel in Gui.Selection.getSelectionEx("", 0):
@@ -4076,7 +5644,7 @@ class HoleSeriesCommand(HoleWizardCommand):
     def Activated(self):
         from . import asmtools, asmui
         asm = asmtools._assembly()
-        if asm is None:
+        if asm is None or _from_sketch(self, asm):
             return
         first = None
         for sel in Gui.Selection.getSelectionEx("", 0):

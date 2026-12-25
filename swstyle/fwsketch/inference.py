@@ -23,7 +23,7 @@ import math
 
 import Part
 
-from .vec import add, sub, mul, dot, cross, length, dist, xy
+from .vec import add, sub, mul, dot, cross, length, dist, perp, xy, FLAT
 
 H_AXIS, V_AXIS, ROOT = -1, -2, -1   # GeoEnum: HAxis, VAxis; the origin is RtPnt = -1 at start
 GEO_UNDEF = -2000
@@ -61,12 +61,13 @@ class Filter:
 
 
 class Query:
-    def __init__(self, cursor, radius, woken=(), include_axes=True, filter=None):
+    def __init__(self, cursor, radius, woken=(), include_axes=True, filter=None, gauge=FLAT):
         self.cursor = cursor
         self.radius = radius             # sketch units
         self.woken = list(woken)         # geo ids of the curves hovered recently
         self.include_axes = include_axes
         self.filter = filter or Filter()
+        self.gauge = gauge              # distances as they look in the view
 
 
 def is_axis(geo):
@@ -281,6 +282,40 @@ def closest_point(geo_id, geometry, p):
     if s.type is None and geometry is not None and not is_axis(geo_id):
         return _projected(geometry, p)
     return None
+
+
+def nearest_seen(geo_id, geometry, p, gauge):
+    """The point of the curve that looks nearest to p in the view (closest_point when the view is square)."""
+    best = closest_point(geo_id, geometry, p)
+    if gauge.flat or best is None:
+        return best
+    s = shape_of(geo_id, geometry)
+    if s.type == "line":
+        d = sub(s.p1, s.p0)
+        if not dot(d, d) > 0.0:
+            return best
+        t = gauge.along(d, sub(p, s.p0))
+        return add(s.p0, mul(d, t if s.infinite else min(max(t, 0.0), 1.0)))
+    gap = gauge.gap(best, p)
+    at = best
+    for _k in range(6):         # along the tangent to where it looks nearest, and back onto the curve
+        if s.type == "circle":
+            d = perp(sub(at, s.center))
+        else:
+            try:
+                import FreeCAD as App
+                v = geometry.tangent(geometry.parameter(App.Vector(at[0], at[1], 0)))[0]
+                d = (v.x, v.y)
+            except Exception:
+                break
+        if not dot(d, d) > 0.0:
+            break
+        at = closest_point(geo_id, geometry, add(at, mul(d, gauge.along(d, sub(p, at)))))
+        now = gauge.gap(at, p) if at is not None else gap
+        if at is None or now >= gap - 1e-9 * (1.0 + gap):
+            break
+        best, gap = at, now
+    return best
 
 
 def _projected(g, p):
@@ -662,16 +697,24 @@ def find_point_candidate(entries, query, *, vertex_allowed=None, near_curves=Non
     within query.radius of the nearest midpoint, quadrant or intersection wins over it."""
     best = [Candidate()]
     vertex = [Candidate()]      # the nearest end point in reach (fix65)
+    on_axis = [Candidate()]     # the nearest crossing with a hidden origin axis
     if not query.radius > 0.0:
         return best[0]
     tie = 1e-6 * query.radius
 
+    gauge = query.gauge
+    around = query.radius * gauge.reach
+
     def consider(c):
-        c.distance = dist(c.position, query.cursor)
+        c.distance = gauge.gap(c.position, query.cursor)
         if c.distance > query.radius:
             return
         if c.kind == VERTEX and (not vertex[0].valid() or c.distance < vertex[0].distance - tie):
             vertex[0] = c
+        if c.kind == INTERSECTION and (is_axis(c.geo) or is_axis(c.geo2)):
+            if not on_axis[0].valid() or c.distance < on_axis[0].distance - tie:
+                on_axis[0] = c
+            return
         b = best[0]
         if (not b.valid() or c.distance < b.distance - tie
                 or (abs(c.distance - b.distance) <= tie and _rank(c.kind) < _rank(b.kind))):
@@ -682,7 +725,7 @@ def find_point_candidate(entries, query, *, vertex_allowed=None, near_curves=Non
     # Virtual points use woken IDs, and a supplied intersection list has
     # already been projected. Only the other cases need a local search.
     if f.vertices or (f.intersections and near_curves is None):
-        entries = nearby(entries, query.cursor, query.radius) if candidates is None else candidates
+        entries = nearby(entries, query.cursor, around) if candidates is None else candidates
     if f.vertices:
         if query.include_axes and (vertex_allowed is None or vertex_allowed(ROOT, None, START)):
             consider(Candidate(VERTEX, (0.0, 0.0), ROOT, START))
@@ -706,7 +749,7 @@ def find_point_candidate(entries, query, *, vertex_allowed=None, near_curves=Non
         near = []
         if query.include_axes:
             for axis in (H_AXIS, V_AXIS):
-                if distance_to_curve(axis, None, query.cursor) <= query.radius:
+                if gauge.beside((1.0, 0.0) if axis == H_AXIS else (0.0, 1.0), query.cursor) <= query.radius:
                     near.append((axis, None))
         if near_curves is not None:
             near.extend(near_curves[:MAX_NEAR_CURVES-len(near)])
@@ -714,17 +757,22 @@ def find_point_candidate(entries, query, *, vertex_allowed=None, near_curves=Non
             for e in entries:
                 if len(near) >= MAX_NEAR_CURVES:
                     break
-                if is_axis(e[0]) or beyond(e[0], e[1], query.cursor, query.radius):
+                if is_axis(e[0]) or beyond(e[0], e[1], query.cursor, around):
                     continue
-                d = distance_to_curve(e[0], e[1], query.cursor)
+                c = nearest_seen(e[0], e[1], query.cursor, gauge)
+                d = -1.0 if c is None else gauge.gap(c, query.cursor)
                 if 0.0 <= d <= query.radius:
                     near.append(e)
         for i in range(len(near)):
             for j in range(i + 1, len(near)):
                 for p in _near_crossings(every, near[i], near[j]):
                     consider(Candidate(INTERSECTION, p, near[i][0], NONE, near[j][0]))
+    if not best[0].valid():
+        # the sketch shows no axis lines: level with (or plumb over) the origin on a curve is only an
+        # inference, so any real point in reach (a midpoint, a quadrant, a crossing) comes first
+        return on_axis[0]
     b, v = best[0], vertex[0]
-    if b.valid() and b.kind != VERTEX and v.valid() and dist(v.position, b.position) <= query.radius:
+    if b.valid() and b.kind != VERTEX and v.valid() and gauge.gap(v.position, b.position) <= query.radius:
         # SolidWorks: where an end point's marker overlaps a midpoint, quadrant or intersection
         # (a short entity, or the view zoomed out on small geometry) the end point is taken
         return v
@@ -735,15 +783,17 @@ def find_curve_candidate(entries, query, *, near_curves=None, candidates=None):
     best = Candidate()
     if not query.radius > 0.0:
         return best
+    gauge = query.gauge
+    around = query.radius * gauge.reach
     if candidates is None:
-        candidates = nearby(entries, query.cursor, query.radius)
+        candidates = nearby(entries, query.cursor, around)
     for geo_id, g in candidates:
-        if g is None or is_axis(geo_id) or beyond(geo_id, g, query.cursor, query.radius):
+        if g is None or is_axis(geo_id) or beyond(geo_id, g, query.cursor, around):
             continue
-        c = closest_point(geo_id, g, query.cursor)
+        c = nearest_seen(geo_id, g, query.cursor, gauge)
         if c is None:
             continue
-        d = dist(c, query.cursor)
+        d = gauge.gap(c, query.cursor)
         if near_curves is not None and len(near_curves) < MAX_NEAR_CURVES and d <= query.radius:
             near_curves.append((geo_id, g))
         if d <= query.radius and (not best.valid() or d < best.distance):

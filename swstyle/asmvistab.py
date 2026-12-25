@@ -36,6 +36,7 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
 from . import asmevaluate as ae
+from . import asmfeature
 from . import linkmat     # FreeCAD 26.3: a link's ShapeMaterial is ShapeAppearance
 
 Qt = QtCore.Qt
@@ -96,7 +97,7 @@ def is_custom(prop):
 def custom_value(comp, name):
     """A custom property of the component's part (its configuration's own first), as text."""
     from . import fileprops
-    target = comp.getLinkedObject(True)
+    target = asmfeature.linked(comp)
     doc = getattr(target, "Document", None)
     try:
         v = fileprops.value(doc, name) if doc is not None else None
@@ -122,7 +123,7 @@ def custom_names(asm):
     out = []
     docs = []
     for c in ac.components(asm) + [x for s in ac.components(asm) if ac.is_subassembly(s) for x in ac.sub_components(s)]:
-        d = getattr(c.getLinkedObject(True), "Document", None)
+        d = getattr(asmfeature.linked(c), "Document", None)
         if d is not None and d not in docs:
             docs.append(d)
     for d in docs:
@@ -143,7 +144,7 @@ def prop_value(comp, prop):
     if prop == "Density":
         return ae._density(comp, 1000.0)
     if prop == "Material":
-        part = comp.getLinkedObject(True)
+        part = asmfeature.linked(comp)
         for obj in (part, getattr(part, "Tip", None)):
             mat = getattr(obj, "ShapeMaterial", None)
             name = getattr(mat, "Name", "") if mat is not None else ""
@@ -154,7 +155,7 @@ def prop_value(comp, prop):
 
 
 def _key_of(comp, asm):
-    target = comp.getLinkedObject(True)
+    target = asmfeature.source(comp.getLinkedObject(True))
     doc = getattr(target, "Document", None)
     return doc.Label if doc is not None and doc is not asm.Document else target.Label
 

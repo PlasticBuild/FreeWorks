@@ -87,14 +87,19 @@ def on_face(face):
         p = face.valueAt(0.5 * (u0 + u1), 0.5 * (v0 + v1))
         if face.isInside(p, 1e-6, True):
             return p
+        for n in (3, 7, 15, 31):        # (a hole in the middle: a corner belongs to other faces too)
+            for i in range(n * n):
+                p = face.valueAt(u0 + (u1 - u0) * (i % n + 0.5) / n, v0 + (v1 - v0) * (i // n + 0.5) / n)
+                if face.isInside(p, 1e-6, False):
+                    return p
     except Exception as _fw_err:
         _fw_log("asmweld.py:89", _fw_err)
     return face.Vertexes[0].Point if face.Vertexes else face.CenterOfMass
 
 
 def _shape(comp):
-    from . import asmfeature as af
-    return af.global_shape(comp)
+    from . import asmfeature as af, asmsubcut
+    return ac.is_subassembly(comp) and asmsubcut.shape(comp, True) or af.global_shape(comp)
 
 
 def faces(asm, items, tangent):

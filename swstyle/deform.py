@@ -18,11 +18,14 @@ def _fw_log(site, err):
     except Exception:
         return
 
+from . import viewpixel
 import FreeCAD as App
 import Part
 
+from . import ownframe
 from . import simplefeature as sf
 from .simplefeature import Field
+from . import bodyrefs, bodyspeed, smoothwarp
 
 V = App.Vector
 
@@ -43,13 +46,14 @@ def _refine_surface(s, spans):
         except Exception as _fw_err:
             _fw_log("deform.py:43", _fw_err)
 
-def warp(shape, fn, spans=8, tol=1e-2, only=None, face_fn=None):
+def warp(shape, fn, spans=8, tol=1e-2, only=None, face_fn=None, fit=None):
     """shape with every control point p moved by fn(p). With only (face indices), just those faces
     change, their poles moved by face_fn(index, face, p) and their edges kept (fn = no move).
     A closed face with a hole in it (a cylinder after a Wrap or a hole) does not rebuild over its
-    seam: when the result is broken, the closed faces are cut in two first and it is made again."""
+    seam: when the result is broken, the closed faces are cut in two first and it is made again.
+    With fit (a tolerance, places) the faces pass through the moved points: see smoothwarp."""
     try:
-        solid = _warp(shape, fn, spans, tol, only, face_fn)
+        solid = _warp(shape, fn, spans, tol, only, face_fn, fit)
         if solid.isValid() and len(solid.Faces) >= len(shape.Faces):
             return solid
         error = RuntimeError("The deformed faces could not be joined")
@@ -61,10 +65,10 @@ def warp(shape, fn, spans=8, tol=1e-2, only=None, face_fn=None):
     cut = split_closed(shape)
     if cut is shape or len(cut.Faces) == len(shape.Faces):
         raise error
-    return _warp(cut, fn, spans, tol, None, face_fn)
+    return _warp(cut, fn, spans, tol, None, face_fn, fit)
 
 
-def _warp(shape, fn, spans=8, tol=1e-2, only=None, face_fn=None):
+def _warp(shape, fn, spans=8, tol=1e-2, only=None, face_fn=None, fit=None):
     # a deep copy first: OCC's NURBS conversion crashed FreeCAD on a PartDesign feature's own
     # shape when one Deform/Freeform followed another
     nurbs = Part.Shape(shape).copy(True).toNurbs()
@@ -79,9 +83,12 @@ def _warp(shape, fn, spans=8, tol=1e-2, only=None, face_fn=None):
                 c = c.copy()
                 if abs(c.FirstParameter - e.FirstParameter) > 1e-9 or abs(c.LastParameter - e.LastParameter) > 1e-9:
                     c.segment(e.FirstParameter, e.LastParameter)
-            _refine_curve(c, spans)
-            for i, p in enumerate(c.getPoles()):
-                c.setPole(i + 1, p + fn(p))
+            if fit:
+                smoothwarp.curve(c, fn, spans, *fit)
+            else:
+                _refine_curve(c, spans)
+                for i, p in enumerate(c.getPoles()):
+                    c.setPole(i + 1, p + fn(p))
             edges[key] = c.toShape()
         return edges[key]
     faces = []
@@ -92,11 +99,14 @@ def _warp(shape, fn, spans=8, tol=1e-2, only=None, face_fn=None):
         move = (lambda p, k=index, ff=f: face_fn(k, ff, p)) if face_fn is not None else fn
         s = f.Surface
         s = s.copy() if isinstance(s, Part.BSplineSurface) else s.toBSpline()
-        _refine_surface(s, spans)
-        poles = s.getPoles()
-        for i, row in enumerate(poles):
-            for j, p in enumerate(row):
-                s.setPole(i + 1, j + 1, p + move(p))
+        if fit:
+            smoothwarp.surface(s, move, spans, *fit)
+        else:
+            _refine_surface(s, spans)
+            poles = s.getPoles()
+            for i, row in enumerate(poles):
+                for j, p in enumerate(row):
+                    s.setPole(i + 1, j + 1, p + move(p))
         natural = len(f.Wires) == 1 and abs(f.Surface.toShape().Area - f.Area) < 1e-6 * max(f.Area, 1.0)
         if natural:
             face = s.toShape()          # the whole patch: its own edges, sewn to the rest below
@@ -324,7 +334,7 @@ def _tool_solid(obj, target):
         tool = obj.Tool
         if tool is None:
             return None, None
-        shape = Part.getShape(tool)
+        shape = ownframe.shape(tool, obj)
         if shape.isNull() or not shape.Solids:
             raise RuntimeError("The tool body has no solid")
         solid = shape.Solids[0] if len(shape.Solids) == 1 else shape
@@ -365,20 +375,37 @@ def _push_field(obj, base):
     return field
 
 
+def _fit(obj, base):
+    """(how near the faces come to the asked shape, where the control points are needed most)."""
+    around, radius = smoothwarp.round_about, float(obj.Radius)
+    if obj.Type == "Surface push":
+        box = _tool_solid(obj, base.Solids[0] if base.Solids else base)[0].BoundBox
+        return None, around(box.Center, box.DiagonalLength / 2.0, 2 * (2 + int(obj.Accuracy)))
+    if obj.Type == "Curve to curve":
+        edges = [e for _, shape in sf.elements(obj, "Initial") for e in shape.Edges]
+        places = [s for e in edges for p in e.discretize(9) for s in around(p, radius)]
+    else:
+        shape = sf.elements(obj, "Point")[0][1]
+        places = around(shape.Point if shape.ShapeType == "Vertex" else shape.Faces[0].CenterOfMass, radius)
+    return min(0.008, 0.04 / obj.Accuracy), places if obj.Type != "Point" or obj.DeformRegion else ()
+
+
 def _deform(obj, base):
     if base is None or base.isNull():
         return None, None
+    base, back_in = bodyrefs.part_of(obj, base)
     _POWER[0] = POWERS.get(getattr(obj, "Stiffness", "Medium"), 2)
     field = {"Point": _point_field, "Curve to curve": _curve_field, "Surface push": _push_field}[obj.Type](obj, base)
     if field is None:
         return None, None
     field = _held(obj, field)
     spans = 2 + int(obj.Accuracy)
+    fit = _fit(obj, base) if getattr(obj, "Smooth", False) else None
     solids = base.Solids or [base]
     out = []
     for solid in solids:
         try:
-            out.append(warp(solid, field, spans))
+            out.append(warp(solid, field, spans, fit=fit))
         except Exception as error:
             raise RuntimeError("The deform could not be made with these settings (%s)" % error)
     if obj.Type == "Surface push" and getattr(obj, "Tool", None) is not None and \
@@ -388,7 +415,8 @@ def _deform(obj, base):
                 obj.Tool.ViewObject.Visibility = False
         except Exception as _fw_err:
             _fw_log("deform.py:366", _fw_err)
-    return (out[0] if len(out) == 1 else Part.makeCompound(out)), None
+    result = out[0] if len(out) == 1 else Part.makeCompound(out)
+    return (back_in(result) if back_in else result), None
 
 
 DEFORM = sf.Spec(
@@ -424,6 +452,8 @@ DEFORM = sf.Spec(
      Field("Radius", "length", "Deform region radius", 20.0,
            shown=lambda o: o.Type == "Curve to curve" or (o.Type == "Point" and getattr(o, "DeformRegion", True)),
            box="Deform Region"),
+     Field("Bodies", "pick", "Bodies to be deformed", tip="Pick a face of each body to deform; empty: all bodies",
+           what=("Face", "Edge", "Vertex"), many=True, optional=True, shown=bodyrefs.several, box="Deform Region"),
      Field("Fixed", "pick", "Fixed curves/edges/faces", what=("Edge", "Face"), many=True, optional=True,
            box="Deform Region", tip="Geometry that stays where it is; the deform fades out near it"),
      Field("Axis", "pick", "Deform axis", what=("Edge",), optional=True, box="Shape Options",
@@ -431,8 +461,10 @@ DEFORM = sf.Spec(
            tip="A straight edge: the deform rises along a line through the point, parallel to it"),
      Field("Stiffness", "radio", "Stiffness", "Medium", values=["Minimum", "Medium", "Maximum"], box="Shape Options",
            tip="Maximum spreads the deform wider and smoother, Minimum keeps it close to the point"),
-     Field("Accuracy", "int", "Shape accuracy", 6, low=1, high=10, tip="1 coarse .. 10 fine", box="Shape Options")],
-    _deform, refine=False, first_pick="Point")
+     Field("Accuracy", "int", "Shape accuracy", 6, low=1, high=10, tip="1 coarse .. 10 fine", box="Shape Options"),
+     Field("Smooth", "bool", "Smooth faces", bodyrefs.on("DeformSmooth"), legacy=False, shown=lambda o: False,
+           box="Shape Options")],
+    _deform, refine=False, first_pick="Point", panel=bodyspeed.QuickPanel)
 
 
 # --------------------------------------------------------------------------- Freeform
@@ -509,11 +541,16 @@ def _freeform(obj, base):
         return target.normalAt(su, sv) * (sign * total * mask)
 
     spans = 2 + int(obj.Accuracy)
+    # of several bodies only the one with the face is made again
+    bodies = base.Solids
+    which, own = next(((k, i) for k, body in enumerate(bodies) for i, f in enumerate(body.Faces) if f.isSame(target)),
+                      (None, index))
     try:
-        solid = warp(base.Solids[0] if len(base.Solids) == 1 else base, lambda p: V(), spans,
-                     only={index}, face_fn=face_fn)
+        solid = warp(base if which is None else bodies[which], lambda p: V(), spans, only={own}, face_fn=face_fn)
     except Exception as error:
         raise RuntimeError("The freeform could not be made with these settings (%s)" % error)
+    if len(bodies) > 1 and which is not None:
+        return Part.makeCompound(bodies[:which] + [solid] + bodies[which + 1:]), None
     return solid, None
 
 
@@ -604,7 +641,7 @@ if Gui is not None:
             self.transparency.setValue(self._transparency_was)
             self.transparency.valueChanged.connect(self._transparent)
             form.addRow("Face transparency", self.transparency)
-            self.curv = curvdisplay.CurvatureDisplay(lambda: self.obj.Shape)
+            self.curv = curvdisplay.CurvatureDisplay(lambda: curvdisplay.shown(self.obj))
             form.addRow(self.curv)
 
         def _transparent(self, value):
@@ -649,11 +686,13 @@ if Gui is not None:
             return _heights(obj.Offsets, max(1, int(obj.Curves1)), max(1, int(obj.Curves2)))
 
         def points(self):
-            """[(i, j, shown point, base point, normal)]."""
+            """[(i, j, shown point, base point, normal)], where the 3D view shows them."""
+            where = ownframe.own(self.obj)
             heights = self._heights()
             sign = -1.0 if self.obj.Flip else 1.0
             out = []
             for i, j, p, normal in _grid_points(self.obj):
+                p, normal = where.multVec(p), where.Rotation.multVec(normal)
                 out.append((i, j, p + normal * (sign * heights[j][i]), p, normal))
             return out
 
@@ -685,7 +724,7 @@ if Gui is not None:
         # mouse
         def _screen(self, widget, point):
             view = Gui.ActiveDocument.ActiveView
-            x, y = view.getPointOnViewport(point)
+            x, y = viewpixel.on_screen(view, point)
             ratio = widget.devicePixelRatioF() if hasattr(widget, "devicePixelRatioF") else 1.0
             return x / ratio, widget.height() - y / ratio
 
@@ -815,7 +854,7 @@ def _freeform_surface(obj, base):
     if not picked:
         return None, None
     source = picked[0][0]
-    shape = Part.getShape(source)
+    shape = ownframe.shape(source, obj)
     if shape.isNull() or not shape.Faces:
         raise RuntimeError("Pick a face of a surface body")
     return _freeform(obj, shape)

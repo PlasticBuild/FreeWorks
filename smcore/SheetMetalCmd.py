@@ -563,10 +563,9 @@ def smMakeFace(edge, dir, extLen, gap1=0.0, gap2=0.0, angle1=0.0, angle2=0.0, op
 
     e2 = Part.makeLine(p2, p3)
     e4 = Part.makeLine(p4, p1)
-    section = e4.section(e2)
+    p5 = lineMeet(e4, e2)
 
-    if section.Vertexes:
-        p5 = section.Vertexes[0].Point
+    if p5 is not None:
         w = Part.makePolygon([p1, p2, p5, p1])
     else:
         w = Part.makePolygon([p1, p2, p3, p4, p1])
@@ -648,43 +647,45 @@ def LineExtend(edge, distance1, distance2):
     return result
 
 
+def lineMeet(edge1, edge2, endless=False):
+    """The point where two edges cross, or None. endless: the whole lines they lie on.
+    Shape.section gave the same point, but in the window each call also ran FreeCAD's progress bar (about 20 ms):
+    a flange on four edges made a hundred of them, and that took longer than the flange itself."""
+    c1, c2 = edge1.Curve, edge2.Curve
+    if type(c1) is not Part.Line or type(c2) is not Part.Line:
+        found = (c1.toShape().section(c2.toShape()) if endless else edge1.section(edge2)).Vertexes
+        return found[0].Point if found else None
+    d1, d2, between = c1.Direction, c2.Direction, c2.Location - c1.Location
+    normal = d1.cross(d2)
+    size = normal.dot(normal)
+    if size < 1e-18:
+        return None
+    t1, t2 = between.cross(d2).dot(normal) / size, between.cross(d1).dot(normal) / size
+    point = c1.Location + d1 * t1
+    if (c2.Location + d2 * t2 - point).Length > 2e-7:
+        return None
+    if not endless and any(t < e.FirstParameter - 2e-7 or t > e.LastParameter + 2e-7
+                           for e, t in ((edge1, t1), (edge2, t2))):
+        return None
+    return point
+
+
 def getParallel(edge1, edge2):
-    # Get intersection between two lines.
-    e1 = edge1.Curve.toShape()
-    # Part.show(e1, "e1")
-    e2 = edge2.Curve.toShape()
-    # Part.show(e2, "e2")
-    section = e1.section(e2)
-    if section.Vertexes:
-        # Part.show(section, "section")
-        return False
-    else:
-        return True
+    """True when the lines of two edges do not cross."""
+    return lineMeet(edge1, edge2, True) is None
 
 
 def getCornerPoint(edge1, edge2):
-    # Get intersection between two lines.
-    # Part.show(edge1, "edge1")
-    # Part.show(edge2, "edge21")
-    e1 = edge1.Curve.toShape()
-    # Part.show(e1, "e1")
-    e2 = edge2.Curve.toShape()
-    # Part.show(e2, "e2")
-    section = e1.section(e2)
-    cornerPoint = None
-    if section.Vertexes:
-        # Part.show(section,'section')
-        cornerPoint = section.Vertexes[0].Point
-    return cornerPoint
+    """Where the lines of two edges cross, or None."""
+    return lineMeet(edge1, edge2, True)
 
 
 def getGap(line1, line2, maxExtendGap, mingap):
     # To find gap between two edges.
     gaps = 0.0
     extgap = 0.0
-    section = line1.section(line2)
-    if section.Vertexes:
-        cornerPoint = section.Vertexes[0].Point
+    cornerPoint = lineMeet(line1, line2)
+    if cornerPoint is not None:
         size1 = abs((cornerPoint - line2.Vertexes[0].Point).Length)
         size2 = abs((cornerPoint - line2.Vertexes[1].Point).Length)
         if size1 < size2:
@@ -699,17 +700,11 @@ def getGap(line1, line2, maxExtendGap, mingap):
         # Part.show(line1, "line1")
         line4 = LineExtend(line2, maxExtendGap, maxExtendGap)
         # Part.show(line2, "line2")
-        section = line3.section(line4)
-        if section.Vertexes:
-            # cornerPoint = section.Vertexes[0].Point
-            # p1 = Part.Vertex(cornerPoint)
-            section1 = line1.section(line4)
+        if lineMeet(line3, line4) is not None:
             size1 = abs((cornerPoint - line2.Vertexes[0].Point).Length)
             size2 = abs((cornerPoint - line2.Vertexes[1].Point).Length)
             # dist = cornerPoint.distanceToLine(line2.Curve.Location, line2.Curve.Direction)
             # print(["gap",size1, size2, dist])
-            # if section1.Vertexes:
-            #     extgap = 0.0
             if size1 < size2:
                 extgap = size1
             else:
@@ -813,6 +808,9 @@ def sheet_thk(MainObject, selFaceName):
                 if dist < thk:
                     thk = dist
                     thkDir = distVect
+        if thkDir is None:
+            raise ValueError("Another rounded or cut edge runs into the picked edge. Pick another one, or put the "
+                             "flange on before that edge is rounded.")
         thkDir.normalize()
     return thk, thkDir
 
@@ -1228,6 +1226,36 @@ def smMiter(
     # print(miterA1List, miterA2List, gap1List, gap2List, extgap1List, extgap2List)
     return miterA1List, miterA2List, gap1List, gap2List, extgap1List, extgap2List
 
+def smStandsUp(face, thkDir):
+    """A rounded corner of the sheet's outline: its axis goes through the thickness, so it is no bend."""
+    return type(face.Surface) == Part.Cylinder and abs(face.Surface.Axis.dot(thkDir)) > 1.0 - smEpsilon
+
+
+class smSheetSides:
+    """While a feature is built: whether it leaves the sheet's other sides alone (see smSheetSide). One made before that
+    was so keeps the shape it had, because later features have picked their edges on it."""
+    whole = True
+
+    def __init__(self, obj):
+        self.mine = bool(getattr(obj, "SWOwnCutsOnly", False))
+
+    def __enter__(self):
+        self.was, smSheetSides.whole = smSheetSides.whole, self.mine
+        return self
+
+    def __exit__(self, *_exc):
+        smSheetSides.whole = self.was
+
+
+def smSheetSide(face, sheetFace):
+    """Another side of the sheet, not the end of a bend beside the edge: it has an edge of the sheet's own face. Where a
+    refined shape has joined it with the end of a bend further on, it has arcs as well, and was cut off as deep as the
+    bend beside the edge would be."""
+    return smSheetSides.whole and type(face.Surface) == Part.Plane and any(
+        a.isSame(b) or a.Length > smEpsilon and abs(a.Length - b.Length) < smEpsilon
+        and (a.CenterOfMass - b.CenterOfMass).Length < smEpsilon for a in face.Edges for b in sheetFace.Edges)
+
+
 def smCalcCutGap(trimedEdge, origEdge, edgePos, bendGap, extend, reliefW, reliefD):
     if extend < SheetMetalTools.smEpsilon:
         return -min(reliefW, bendGap)
@@ -1488,7 +1516,8 @@ def smBend(
                         list1 = resultSolid.ancestorsOfType(ed, Part.Face)
                         for Rface in list1:
                             # print(type(Rface.Surface))
-                            if not (selFace.isSame(Rface)):
+                            if not (selFace.isSame(Rface)) and not smStandsUp(Rface, thkDir) \
+                                    and not smSheetSide(Rface, Cface):
                                 for edge in Rface.Edges:
                                     # print(type(edge.Curve))
                                     if issubclass(type(edge.Curve),
@@ -1504,7 +1533,8 @@ def smBend(
                         list1 = resultSolid.ancestorsOfType(ed, Part.Face)
                         for Rface in list1:
                             # print(type(Rface.Surface))
-                            if not (selFace.isSame(Rface)):
+                            if not (selFace.isSame(Rface)) and not smStandsUp(Rface, thkDir) \
+                                    and not smSheetSide(Rface, Cface):
                                 for edge in Rface.Edges:
                                     # print(type(edge.Curve))
                                     if issubclass(type(edge.Curve),

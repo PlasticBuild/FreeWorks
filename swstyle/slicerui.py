@@ -2367,6 +2367,13 @@ class SlicerPanel:
                 text += " Pick one in the Printer, Filament and Process boxes above."
             self._say_why(text)
             return
+        from . import exportguard, slicer3mf
+        if exportguard.fresh(objs):
+            self._refresh_part()        # the plate shows the rebuilt shapes
+        why = exportguard.reason([slicer3mf._source_object(it.source) for it in self.bed.items] or objs, rebuild=False)
+        if why:
+            self._say_why(why)
+            return
         self.preview_check.setChecked(False)
         self.result = None
         self.results.setText("")

@@ -42,7 +42,7 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
-from . import chrome, paths
+from . import chrome, paths, viewpixel
 from .widgets import alive
 
 Qt = QtCore.Qt
@@ -474,9 +474,9 @@ class ViewSelector(QtCore.QObject):
             units_per_px = 2.0 * half / (SIZE * min(w, h))
             if perspective:
                 tan_half = math.tan(angle / 2.0) or 1e-6
-                distance = units_per_px * h / (2.0 * tan_half)
+                distance = units_per_px * viewpixel.across(w, h) / (2.0 * tan_half)
             else:
-                cam.height.setValue(units_per_px * h)
+                cam.height.setValue(units_per_px * viewpixel.across(w, h))
             self._place_camera(cq, centre, (0.0, 0.0), distance)
         except Exception as error:
             App.Console.PrintLog("FreeCAD: view selector: zoom: %s\n" % error)
@@ -737,12 +737,13 @@ class ViewSelector(QtCore.QObject):
             centre = (pos[0] + back[0], pos[1] + back[1], pos[2] + back[2])
         cc = chrome.to_camera(cq, (centre[0] - pos[0], centre[1] - pos[1], centre[2] - pos[2]))
         distance = max(-cc[2], 1e-6)
+        across = viewpixel.across(w, h)
         if perspective:
             tan_half = math.tan(angle / 2.0) or 1e-6
-            units_per_px = 2.0 * distance * tan_half / h
+            units_per_px = 2.0 * distance * tan_half / across
         else:
             tan_half = 0.0
-            units_per_px = height / h
+            units_per_px = height / across
         if self._half:
             # around the whole model, in world units (the view was zoomed out to fit it)
             half = self._half
@@ -776,7 +777,7 @@ class ViewSelector(QtCore.QObject):
                 c = chrome.to_camera(cq, (world[0] - pos[0], world[1] - pos[1], world[2] - pos[2]))
                 if perspective:
                     d = max(-c[2], 1e-6)
-                    upp = 2.0 * d * tan_half / h
+                    upp = 2.0 * d * tan_half / across
                     screen.append((w / 2.0 + c[0] / upp, h / 2.0 - c[1] / upp))
                     points.append(world)
                 else:

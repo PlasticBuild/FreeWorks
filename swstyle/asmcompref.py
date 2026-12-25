@@ -82,6 +82,9 @@ def _open(path):
     return App.openDocument(path, hidden=True)
 
 
+check = []      # the mates the last change put on the nearest entity of another part (asmreplacecomp.guessed)
+
+
 def apply_changes(asm, changes):
     """changes: {old file: new file}. Points every component of each old file at the new one, re-attaching
     its mates, in one undo step. Returns (components changed, mates not put back)."""
@@ -103,6 +106,7 @@ def apply_changes(asm, changes):
         _fw_log("asmcompref.py:load", _fw_err)
     doc = asm.Document
     changed, lost = [], []
+    del check[:]
     doc.openTransaction(TITLE)
     try:
         for new, comps in todo:
@@ -110,11 +114,16 @@ def apply_changes(asm, changes):
             if target is None:
                 App.Console.PrintWarning("FreeCAD: %s: nothing in %s to show\n" % (TITLE, os.path.basename(new)))
                 continue
+            if asmreplacecomp.circular(asm, target):
+                continue
             done, gone = asmreplacecomp.replace(asm, comps, target, all_instances=False, reattach_mates=True)
             changed += list(done)
             lost += list(gone)
-    finally:
-        doc.commitTransaction()
+            check.extend(j for j in asmreplacecomp.guessed if j not in lost)
+    except Exception:
+        doc.abortTransaction()      # nothing half replaced
+        raise
+    doc.commitTransaction()
     try:
         from . import asmui
         asmui.refresh()
@@ -189,10 +198,11 @@ class Box(QtWidgets.QDialog if Gui is not None else object):
 
     def accept(self):
         changed, lost = apply_changes(self.asm, self.changes)
-        if lost:
+        if lost or check:
             try:
                 Gui.getMainWindow().statusBar().showMessage(
-                    "%s: %d mate%s could not be put back" % (TITLE, len(lost), "" if len(lost) == 1 else "s"), 8000)
+                    "%s: %s" % (TITLE, ", ".join("%d mate%s %s" % (len(js), "" if len(js) == 1 else "s", text) for js, text in (
+                        (lost, "could not be put back"), (check, "put on the nearest match, check them")) if js)), 8000)
             except Exception as _fw_err:
                 _fw_log("asmcompref.py:status", _fw_err)
         super().accept()

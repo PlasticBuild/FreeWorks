@@ -139,7 +139,7 @@ def virtual_sharp(sketch, a, b):
 
 
 def arcs_on():
-    """Sketcher/General FwVirtualSharpArcs (default off): a virtual sharp also between a line and an arc
+    """Sketcher/General FwVirtualSharpArcs (default on): a virtual sharp also between a line and an arc
     or two arcs (SolidWorks), not only two lines."""
     from .toolbase import param_bool, GENERAL_GROUP
     return param_bool(GENERAL_GROUP, "FwVirtualSharpArcs", False)

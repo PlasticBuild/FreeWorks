@@ -33,6 +33,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+from . import viewpixel
 import math
 
 import FreeCAD as App
@@ -132,7 +133,7 @@ class _Triad:
 
     def _arm_mm(self, view, base):
         try:
-            s = view.getPointOnScreen(base)
+            s = viewpixel.on_screen(view, base)
             a = view.getPoint(int(s[0]), int(s[1]))
             b = view.getPoint(int(s[0]) + 100, int(s[1]))
             return max((b - a).Length / 100.0 * ARM_PX, 1e-6)
@@ -223,9 +224,9 @@ class _Triad:
         shift = self.drag["shift"] if self.drag else App.Vector()
         base = self.base + shift
         try:
-            a = self.view.getPointOnScreen(base)
+            a = viewpixel.on_screen(self.view, base)
             for i, axis in enumerate(self.axes):
-                b = self.view.getPointOnScreen(base + axis * self.length)
+                b = viewpixel.on_screen(self.view, base + axis * self.length)
                 if instant3d._seg_dist(pos, a, b) <= HIT_PX:
                     return i
         except Exception as _fw_err:
@@ -278,7 +279,8 @@ class _Triad:
             return False
         if t == QE.MouseButtonPress and event.button() == QtCore.Qt.LeftButton and self.drag is None:
             arm = self._arm_under(self.coin_pos(event))
-            if arm is not None:
+            # a dimension's handle on the arrow keeps its press (a 10 mm distance from the origin sits there)
+            if arm is not None and not instant3d.DIMS.over_arrow(self.coin_pos(event)):
                 return self.press(arm, self.coin_pos(event))
         elif t == QE.MouseMove:
             pos = self.coin_pos(event)
@@ -372,10 +374,11 @@ class _Triad:
         if side.dot(other) > 0:
             side = side * -1
         mm_px = self.length / ARM_PX
-        tick = instant3d.nice_step(TICK_MIN_PX * mm_px)
+        unit = instant3d.unit_mm(self.sketch.Document)
+        tick = instant3d.nice_step(TICK_MIN_PX * mm_px / unit)
         major = 10 ** (math.floor(math.log10(tick) + 1e-9) + 1)
-        self.drag["ruler"] = {"zero": self.base + side * (RULER_GAP_PX * mm_px), "side": side, "tick": tick,
-                              "major": float(major), "mm_px": mm_px, "end": 0.0, "node": None}
+        self.drag["ruler"] = {"zero": self.base + side * (RULER_GAP_PX * mm_px), "side": side, "tick": tick * unit,
+                              "major": float(major) * unit, "mm_px": mm_px, "end": 0.0, "node": None, "unit": unit}
         self._ruler_draw(0.0)
 
     def ruler_point(self, v):
@@ -387,8 +390,8 @@ class _Triad:
         if r is None:
             return False
         try:
-            a = self.view.getPointOnScreen(self.ruler_point(-r["end"]))
-            b = self.view.getPointOnScreen(self.ruler_point(r["end"]))
+            a = viewpixel.on_screen(self.view, self.ruler_point(-r["end"]))
+            b = viewpixel.on_screen(self.view, self.ruler_point(r["end"]))
         except Exception:
             return False
         return instant3d._seg_dist(pos, a, b) <= RULER_SNAP_PX
@@ -438,7 +441,7 @@ class _Triad:
             tr.translation.setValue(q.x, q.y, q.z)
             txt = coin.SoText2()
             txt.justification.setValue(coin.SoText2.CENTER)
-            txt.string.setValue("%g" % round(v, 6))
+            txt.string.setValue("%g" % round(v / r["unit"], 6))
             lab.addChild(tr)
             lab.addChild(txt)
             node.addChild(lab)

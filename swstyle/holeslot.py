@@ -80,15 +80,17 @@ def prism(centre, u, n, down, length, width, depth, lip=0.02):
     return face.extrude(down * (depth + lip))
 
 
-def funnel(centre, u, n, down, length_top, width_top, width_bottom, angle, lip=0.02):
-    """A countersink stadium: wide at the top, narrowing at the angle to the hole's width."""
+def funnel(centre, u, n, down, length_top, width_top, width_bottom, angle, lip=0.02, up=0.0):
+    """A countersink stadium: wide at the top, narrowing at the angle to the hole's width. up: this far over the top it
+    is as wide as there."""
     slope = math.tan(math.radians(max(1.0, min(angle, 179.0))) / 2.0)
     drop = (width_top - width_bottom) / (2.0 * slope)
     # Extend the cone above the stock without changing its rim at the surface.
     extra = 2.0 * lip * slope
     top = stadium(centre - down * lip, u, n, length_top + extra, width_top + extra)
     bottom = stadium(centre + down * drop, u, n, length_top - (width_top - width_bottom), width_bottom)
-    return Part.makeLoft([top, bottom], True, True)
+    over = [stadium(centre - down * up, u, n, length_top, width_top)] if up else []
+    return Part.makeLoft(over + [top, bottom], True, True)
 
 
 def _slot(obj, base):
@@ -105,7 +107,7 @@ def _slot(obj, base):
     reach = base.BoundBox.DiagonalLength * 2
     depth = reach if obj.ThroughAll else float(obj.Depth)
     tools = []
-    from . import holeends
+    from . import holeends, holeoptions
     rows, down = holeends.custom_depths(obj, points, normal, depth)
     for centre, depth in rows:
         if getattr(obj, "WizardEnd", "") and not obj.ThroughAll and float(obj.HeadDiameter) > width:
@@ -115,12 +117,19 @@ def _slot(obj, base):
                 slope = math.tan(math.radians(max(1., min(179., float(obj.HeadAngle)))) / 2.)
                 if (float(obj.HeadDiameter) - width) / (2. * slope) >= depth:
                     raise ValueError("The countersink extends past the selected end.")
-        tools.append(prism(centre, u, normal, down, length, width, depth, lip=0.))
         head_w = float(obj.HeadDiameter)
-        if obj.Kind == "Counterbore Slot" and head_w > width:
-            tools.append(prism(centre, u, normal, down, length + head_w - width, head_w, float(obj.HeadDepth), lip=0.))
-        elif obj.Kind == "Countersink Slot" and head_w > width:
-            tools.append(funnel(centre, u, normal, down, length + head_w - width, head_w, width, float(obj.HeadAngle), lip=0.))
+        high = 0.0
+        if obj.Mouth:       # in a bore the face curves over the slot
+            wide = max(head_w, width) if obj.Kind != "Slot" else width
+            rim = [p - centre for p in stadium(centre, u, normal, length + wide - width, wide).discretize(48)]
+            high = max([up for _at, up in holeoptions.covered(sketch, base, [centre], -down, rim)] or [0.0])
+        head = obj.Kind != "Slot" and head_w > width
+        tools.append(prism(centre, u, normal, down, length, width, depth, lip=0. if head else high))
+        if head and obj.Kind == "Counterbore Slot":
+            tools.append(prism(centre, u, normal, down, length + head_w - width, head_w, float(obj.HeadDepth), lip=high))
+        elif head:
+            tools.append(funnel(centre, u, normal, down, length + head_w - width, head_w, width, float(obj.HeadAngle),
+                                *((high, 0.) if high <= holeoptions.LEAST else (0., high))))
     result = base.cut(tools, 1e-6)
     return result, Part.makeCompound(tools)
 
@@ -142,8 +151,19 @@ SLOT_HOLE = sf.Spec(
      Field("HeadAngle", "angle", "C-Sink Angle", 90.0),
      Field("ThroughAll", "bool", "Through All", False),
      Field("Depth", "length", "Depth", 10.0),
-     Field("Angle", "angle", "Slot angle", 0.0, tip="About the hole, measured from the sketch's X axis")],
+     Field("Angle", "angle", "Slot angle", 0.0, tip="About the hole, measured from the sketch's X axis"),
+     Field("Mouth", "bool", "Open at the face", True, legacy=False, shown=lambda *args: False,
+           tip="On a face that curves towards the drill: the slot is open up to the face")],
     _slot, subtractive=True)
+
+
+def _wizard_page(obj):
+    """Edit Feature on one the Hole Wizard made: its Type tab, with the end condition."""
+    from . import holespec
+    return holespec.open_edit(obj)
+
+
+SLOT_HOLE.opener = _wizard_page
 
 # Validate at acceptance so reopening older documents preserves their cuts.
 SLOT_HOLE.need = lambda obj: length_error(obj.SlotLength, obj.Diameter)
@@ -168,6 +188,7 @@ def make(sketch, kind, diameter, length, head_diameter=0.0, head_depth=0.0, head
 
 
 def configure(obj, kind, diameter, length, head_diameter, head_depth, head_angle, through, depth):
+    obj.Mouth = True
     obj.Kind = kind if kind in KINDS else "Slot"
     obj.Diameter, obj.SlotLength = float(diameter), float(length)
     obj.HeadDiameter, obj.HeadDepth, obj.HeadAngle = float(head_diameter or 0.0), float(head_depth or 0.0), float(head_angle or 90.0)

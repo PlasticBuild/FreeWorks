@@ -85,7 +85,7 @@ def record(doc, layout, source_bytes=None):
                 obj.HardHidden = style in ("hlv", "wireframe")
             except Exception:
                 pass
-        tangent = tangents.get(v.get("internal_name") or v["name"])
+        tangent = tangents.get(v.get("internal_name") or v["name"]) or v.get("tangent")
         if tangent is not None:
             try:
                 obj.SmoothVisible = tangent != "hidden"
@@ -116,6 +116,7 @@ def record(doc, layout, source_bytes=None):
     try:   # every other user-settable property of the opened items (propguard: the 12-05 sweep)
         from . import propguard
         out["props"] = propguard.record(doc, layout)
+        out["file"] = propguard.file_state(doc)
     except Exception:
         pass
     doc.Meta = {**doc.Meta, META: json.dumps(out)}
@@ -251,7 +252,7 @@ def refusals(doc, layout, display_edits, visibility_edits=None, rotation_edits=N
         out.append("%d hatch(es) were added (hatches are not saved yet)" % len(new))
     if was.get("props"):
         from . import propguard
-        out += propguard.refusals(doc, layout, was["props"])
+        out += propguard.refusals(doc, layout, was["props"]) + propguard.file_refusals(doc, was.get("file", {}))
     return out if GUARD else []
 
 

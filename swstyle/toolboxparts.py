@@ -42,6 +42,8 @@ import os
 
 import FreeCAD as App
 
+from . import viewpixel
+
 try:
     import FreeCADGui as Gui
     from PySide import QtWidgets
@@ -459,7 +461,6 @@ def part_file(spec):
     """The part file of this size, made the first time it is asked for (as Toolbox fasteners are)."""
     from . import toolbox
     folder = os.path.join(toolbox.library_folder(spec.get("std", "ISO")), KINDS[spec["kind"]][0])
-    os.makedirs(folder, exist_ok=True)
     name = title(spec)
     path = os.path.join(folder, name.replace(" ", "_").replace("/", "_").replace("(", "").replace(")", "") + ".FCStd")
     if os.path.isfile(path):
@@ -472,7 +473,7 @@ def part_file(spec):
     try:
         _feature(doc, spec)
         doc.recompute()
-        doc.saveAs(path)
+        toolbox.save_part(doc, path, name)
     finally:
         App.closeDocument(doc.Name)
         if keep is not None and keep.Name in App.listDocuments():
@@ -562,11 +563,15 @@ def place(spec, doc=None, point=None, target=None):
         new.recompute()
         if App.GuiUp:
             try:
-                Gui.SendMsgToActiveView("ViewFit")
+                viewpixel.fit_active()
             except Exception as _fw_err:
                 _fw_log("toolboxparts.py:fit", _fw_err)
         return obj
-    path = part_file(spec)
+    try:
+        path = part_file(spec)
+    except toolbox.NotSaved as error:
+        toolbox.not_placed(error)
+        return None
     pl = App.Placement(point or App.Vector(), App.Rotation())
     face = round_face(*target) if target else None
     if face is not None:
@@ -614,7 +619,7 @@ def drop(url, doc=None, pick=None, point=None):
         from . import designlib
         comp, name = designlib._component_of(asm, pick)
         if comp is not None and str(name).split(".")[-1].startswith("Face"):
-            face_name = str(name).split(".")[-1]
+            face_name = toolbox._of_whole(comp, str(name)).split(".")[-1]
             got = target_for(kind, comp, face_name)
             if got is not None:
                 spec["size"] = got[0]

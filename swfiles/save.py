@@ -235,8 +235,16 @@ def _own_write(fn):
     return run
 
 
+def _check_sketch_ownership(doc):
+    if doc is not None and doc.Meta.get("FreeWorksMixedSurfaces"):
+        raise SaveError("Native export could omit open surfaces. Save a FreeCAD document instead.")
+    if doc is not None and doc.Meta.get("FreeWorksAmbiguousSketch"):
+        raise SaveError("Uncertain sketch ownership. Save a FreeCAD document instead.")
+
+
 @_own_write
 def export_native_trial(doc, path, *, part_year=None):
+    _check_sketch_ownership(doc)
     from . import native_export
     if os.path.splitext(str(path))[1].lower() == ".sldprt":
         settings = _settings_changed(doc)
@@ -272,14 +280,29 @@ def _copy_unchanged(snapshot, path):
     msg("Saved %s: the part was not changed, so its original SOLIDWORKS file was kept as is." % path)
 
 
+def _rebuild_changes(objs):
+    """A changed part that waits for a rebuild still has its old shape: it would pass for the unchanged original."""
+    from swstyle import exportguard
+    exportguard.fresh(objs)
+
+
+def _require_rebuilt(objs):
+    """A failed feature keeps an earlier shape: the file would silently lack it (an unchanged original is copied first)."""
+    from swstyle import exportguard
+    exportguard.require(objs)
+
+
 @_own_write
 def save_part_document(doc, path, *, part_year=None):
     """Save As .SLDPRT of a whole document (the Save As dialog): see save_guard for the order tried."""
     from . import save_guard
+    _check_sketch_ownership(doc)
     objs = _solid_objects(list(doc.Objects))
+    _rebuild_changes(objs)
     source = save_guard.unchanged_source(objs, part_year, capture=True) or save_guard.unchanged_document(doc, part_year, capture=True)
     if source:
         return _copy_unchanged(source, path)
+    _require_rebuilt(objs)
     try:
         return export_native_trial(doc, path, part_year=part_year)
     except NativeRefusal as exc:
@@ -507,7 +530,18 @@ def export_part(objs, path, *, part_year=None):
     """Save As .SLDPRT / .PRTDOT of the selected objects: see save_guard for the order tried."""
     from . import save_guard
     objs = list(objs)
+    if any(getattr(getattr(obj, "Document", None), "Meta", {}).get("FreeWorksMixedSurfaces")
+           for obj in objs):
+        from . import clean_selection
+        if len(objs) == 1 and getattr(objs[0], clean_selection.TOKEN, ""):
+            return clean_selection.export_clean(objs, path, part_year)
+        raise SaveError("Native export could omit open surfaces. Save a FreeCAD document instead.")
+    if any(getattr(getattr(obj, "Document", None), "Meta", {}).get("FreeWorksAmbiguousSketch")
+           for obj in objs):
+        from . import clean_selection
+        return clean_selection.export_clean(objs, path, part_year)
     sldprt = os.path.splitext(path)[1].lower() == ".sldprt"
+    _rebuild_changes(objs)
     if sldprt:
         documents = list({id(obj.Document): obj.Document for obj in objs
                           if getattr(obj, "Document", None) is not None}.values())
@@ -515,6 +549,7 @@ def export_part(objs, path, *, part_year=None):
             save_guard.unchanged_document(documents.pop(), part_year, capture=True) if len(documents) == 1 else None)
         if source:
             return _copy_unchanged(source, path)
+    _require_rebuilt(objs)
     try:
         return _export_part(objs, path, part_year=part_year)
     except NativeRefusal as exc:
@@ -854,11 +889,8 @@ ASSEMBLY_REFUSAL = (
     "file so nothing is lost.\n\nDetails: %s")
 
 
-def export_assembly(objs, path):
-    asm = _assembly(objs)
-    if asm is None:
-        raise SaveError("The document has no assembly to save.")
-    from . import native_export
+def _own_layout(doc):
+    """Opened in one of the measured layouts that have a writer of their own."""
     from .native_bore_assembly import MARKER as BORE_MATES
     from .native_grid_assembly import MARKER as GRID_MATES
     from .native_linear_assembly import MARKER as LINEAR_PATTERN
@@ -866,9 +898,50 @@ def export_assembly(objs, path):
     from .native_named_assembly import MARKER as NAMED_ASSEMBLY
     from .native_nested_copy_save import MARKER, SAVED_MARKER
     from .native_ujoint_bundle import MARKER as NATIVE_UJOINT
+    return any(doc.Meta.get(key) for key in (BORE_MATES, GRID_MATES, LINEAR_PATTERN, MIXED_MATES, NAMED_ASSEMBLY,
+                                             MARKER, SAVED_MARKER, NATIVE_UJOINT))
+
+
+def writes_copy(doc):
+    """Save As .sldasm copies the SOLIDWORKS files this assembly was opened from and writes places, mates and states
+    into the copy: no shape is read, so what a shape export asks of every feature does not stand in the way."""
+    from .sldasm import fcbridge
+    return bool(doc.Meta.get(fcbridge.MARKER)) and not _own_layout(doc)
+
+
+def _save_copy(asm, path):
+    from swstyle import exportguard
+
+    from . import partedits
+    from .sldasm import fcbridge
+    exportguard.fresh([asm])
+    reason = partedits.reason(asm)      # the part files are copied as they were opened
+    if reason:
+        raise SaveError(reason)
+    # an assembly, a body or a component is often marked for nothing: places and shapes are compared as they are
+    waiting = [o for o in exportguard._waiting([asm])
+               if o.TypeId not in exportguard._HOLDERS and o.TypeId != "Assembly::JointGroup"]
+    if waiting:
+        raise SaveError("Cannot save %s. %s was changed and is not rebuilt yet. Rebuild it (Ctrl+B) and try again."
+                        % (asm.Document.Label, waiting[0].Label))
+    try:                        # opened from the file alone: write the changes into a copy of it
+        fcbridge.hold_again(asm.Document)
+        return fcbridge.save_native(asm.Document, path)
+    except fcbridge.Refused as exc:
+        raise SaveError("%s can't be saved as a SOLIDWORKS assembly without the other CAD program: %s."
+                        % (asm.Document.Label, str(exc).rstrip(".")))
+
+
+def export_assembly(objs, path):
+    asm = _assembly(objs)
+    if asm is None:
+        raise SaveError("The document has no assembly to save.")
+    from . import asmpicture, native_export
+    missing = asmpicture.shown(asm.Document)
+    if missing:
+        raise SaveError(asmpicture.REASON % (asm.Document.Label, ", ".join(missing)))
     extension = os.path.splitext(path)[1].lower()
-    tracked = any(asm.Document.Meta.get(key)
-                  for key in (BORE_MATES, GRID_MATES, LINEAR_PATTERN, MIXED_MATES, NAMED_ASSEMBLY, MARKER, SAVED_MARKER, NATIVE_UJOINT))
+    tracked = _own_layout(asm.Document)
     from .sldasm import fcbridge
     from . import review053
     if review053.on("assemblies"):
@@ -878,12 +951,8 @@ def export_assembly(objs, path):
             raise SaveError(str(exc)) from exc
     # an assembly opened from the SLDASM file alone is written into a copy of that file; this comes before the
     # standalone trial writer, which is on whenever SOLIDWORKS is not used and only knows its own layouts
-    if extension == ".sldasm" and asm.Document.Meta.get(fcbridge.MARKER) and not tracked:
-        try:                    # opened from the file alone: write the changes into a copy of it
-            return fcbridge.save_native(asm.Document, path)
-        except fcbridge.Refused as exc:
-            raise SaveError("%s can't be saved as a SOLIDWORKS assembly without the other CAD program: %s."
-                            % (asm.Document.Label, str(exc).rstrip(".")))
+    if extension == ".sldasm" and writes_copy(asm.Document):
+        return _save_copy(asm, path)
     if (extension == ".asmdot" or (extension == ".sldasm" and tracked)
             or native_export.use_trial("sldasm")):
         try:
@@ -992,6 +1061,8 @@ def export(objs, path):
         if ext in (".sldprt", ".prtdot"):
             export_part(objs, path)
         elif ext in (".sldasm", ".asmdot"):
+            if ext != ".sldasm" or not objs or not writes_copy(objs[0].Document):
+                _require_rebuilt(objs)
             export_assembly(objs, path)
         elif ext in (".slddrw", ".drwdot"):
             doc = objs[0].Document if objs else App.ActiveDocument
@@ -1004,6 +1075,7 @@ def export(objs, path):
             export_supporting(objs[0].Document if objs else App.ActiveDocument, path)
         else:
             from . import cadconv
+            _require_rebuilt(objs)
             cadconv.save_file(objs, path)
     except (SaveError, Exception) as exc:
         tell("Could not save %s:\n\n%s" % (os.path.basename(path), exc), icon="warning")

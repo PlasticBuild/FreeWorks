@@ -57,8 +57,23 @@ def pieces_after(feature):
     return before, len(feature.Shape.Solids) if not feature.Shape.isNull() else 0
 
 
+def watch(feature):
+    """A new Combine asks like a new cut does, once its page has closed."""
+    _known.setdefault(feature.Document.Name, set()).add(feature.Name)
+
+
+def _combined(feature):
+    """A Combine whose Subtract or Common left more than one body."""
+    proxy = getattr(feature, "Proxy", None)
+    if getattr(proxy, "Type", None) != "SWStyle::Combine" or feature.Operation == "Add":
+        return False
+    from . import bodyrefs
+    return bodyrefs.on("CombineBodiesToKeep") and proxy.made > 1
+
+
 def needs_asking(feature):
-    if feature.TypeId not in CUT_TYPES or not feature.isValid():
+    combined = _combined(feature)
+    if feature.TypeId not in CUT_TYPES and not combined or not feature.isValid():
         return False
     key = (feature.Document.Name, feature.Name)
     if key in _asked:
@@ -67,7 +82,7 @@ def needs_asking(feature):
     if body is None or body.Tip is not feature:
         return False
     before, after = pieces_after(feature)
-    return before >= 1 and after > before
+    return before >= 1 and after > before or combined
 
 
 def keep(feature, indexes):
@@ -196,9 +211,14 @@ if Gui is not None:
                 return
             QtCore.QTimer.singleShot(300, lambda name=doc.Name: _look(name))
 
+        def slotDeletedDocument(self, doc):
+            _known.pop(doc.Name, None)      # the next part may get the same name
+            for key in [k for k in _asked if k[0] == doc.Name]:
+                _asked.discard(key)
+
         def slotCreatedObject(self, obj):
             try:
-                if obj.TypeId in CUT_TYPES:
+                if obj.TypeId in CUT_TYPES and not obj.Document.Restoring:     # the cuts of a part that is opened are not new
                     _known.setdefault(obj.Document.Name, set()).add(obj.Name)
             except Exception as _fw_err:
                 _fw_log("bodycheck.py:196", _fw_err)

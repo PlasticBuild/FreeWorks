@@ -46,6 +46,8 @@ def _fw_log(site, err):
         return
 
 
+import math
+
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore
@@ -151,6 +153,43 @@ def _box_of(face):
     return (b.XMin, b.YMin, b.ZMin, b.XMax, b.YMax, b.ZMax)
 
 
+def _view_mesh():
+    """(deviation, angle) FreeCAD's view meshes a part with."""
+    prefs = App.ParamGet("User parameter:BaseApp/Preferences/Mod/Part")
+    return prefs.GetFloat("MeshDeviation", 0.2), math.radians(max(1.0, prefs.GetFloat("MeshAngularDeflection", 28.65)))
+
+
+def _bare(face):
+    """The view never meshed this face well: a part's face picked through its component can have FreeCAD's Body mesh
+    (four corners a circle, filletpm.py BODY_MESH) or none, and a round face was coloured as a square."""
+    turns = 0
+    for edge in face.Edges:
+        curve = edge.Curve
+        if type(curve).__name__ == "Circle":
+            turns += max(1, int(edge.Length / curve.Radius / 0.6))      # the view's own mesh has a corner every 0.5 rad or less
+    return face.countTriangles() < turns
+
+
+def _inside(face):
+    """The mesh of this round face is coarser than the view's: the fill would lie inside the face, and of a component
+    picked whole the round faces stayed pale."""
+    if type(face.Surface).__name__ not in ("Cylinder", "Cone", "Toroid", "Sphere"):
+        return False
+    first, last = face.ParameterRange[:2]
+    return face.countTriangles() < 3.2 * (last - first) / _view_mesh()[1]      # the view: 4, two rows of corners twice in the angle
+
+
+def _fine(face):
+    """The face's mesh as the view makes it, on a copy: with the same corners the fill lies on the face everywhere."""
+    import MeshPart
+    deviation, angle = _view_mesh()
+    box = face.BoundBox
+    points, triangles = MeshPart.meshFromShape(
+        Shape=face.copy(True, False), LinearDeflection=max(1e-4, deviation * (box.XLength + box.YLength + box.ZLength) / 100.0),
+        AngularDeflection=angle, Relative=False).Topology
+    return points, triangles
+
+
 def _mesh(face, key=None, owner=None):
     """face.tessellate(COARSE), kept per picked face: vd108 (11-20) a click on a 200-feature part re-meshed the
     picked faces on every selection poll (1000 tessellate calls, 3 s for five clicks). Part.getShape hands back a
@@ -163,7 +202,16 @@ def _mesh(face, key=None, owner=None):
                 return hit[2]
         except Exception as _fw_err:
             _fw_log("flatselect.py:meshkey", _fw_err)
-    mesh = face.tessellate(COARSE)
+    mesh = None
+    try:
+        if _inside(face):
+            mesh = _fine(face)
+        elif _bare(face):
+            face.writeInventor(Mode=2, Deviation=0.2, Angle=0.14)       # meshes it in place
+    except Exception as _fw_err:
+        _fw_log("flatselect.py:bare", _fw_err)
+    if mesh is None or not mesh[1]:
+        mesh = face.tessellate(COARSE)
     if key is not None and owner is not None:
         if len(_MESHES) > 1200:
             _MESHES.clear()
@@ -340,9 +388,17 @@ class FlatSelection(QtCore.QObject):
         self._poll.timeout.connect(self._check)
         self._poll.start()
         self._stamp = None
+        from . import scenestamp
+        scenestamp.install()
+        scenestamp.MOVED.append(self._parts_moved)
 
     def later(self):
         self._timer.start()
+
+    def _parts_moved(self):
+        """A component moved, as in a mate's preview: the blue goes with it at once, also while the poll rests."""
+        if self.nodes:
+            self.later()
 
     def _check(self):
         if not self.nodes and not self._stamp:
@@ -654,6 +710,9 @@ class FlatSelection(QtCore.QObject):
         return sep
 
     def remove(self):
+        from . import scenestamp
+        if self._parts_moved in scenestamp.MOVED:
+            scenestamp.MOVED.remove(self._parts_moved)
         self.clear()
         self._timer.stop()
         self._poll.stop()

@@ -73,11 +73,39 @@ REDUNDANT_PROP = "FwRedundant"      # a Concentric that holds and agrees with th
 MISALIGNED_PROP = "FwMisalignment"   # a misaligned Concentric: the offset between the axes (mm)
 OVER_MESSAGE = ("This mate would over define the assembly. Consider satisfying this mate without "
                 "over defining the assembly.")
+NO_FLIP_MESSAGE = "The other mates do not let the component turn over."
 
 
 def _ja():
     import JointObject
+    if not hasattr(JointObject, "_fw_undo"):
+        _undo_as_it_was(JointObject)
     return JointObject
+
+
+def _undo_as_it_was(JO):
+    """FreeCAD solves at every Distance, Angle and offset that an Undo or Redo puts back, while the other mates still
+    have their old values. Two values changed in one step then left the parts where no mate wants them. Undo and Redo
+    put the parts back themselves: no solve in the middle of them."""
+    solve_now, presolve = JO.solveIfAllowed, JO.Joint.preSolve
+
+    def solve_if_allowed(assembly, *args, **kwargs):
+        if getattr(getattr(assembly, "Document", None), "Transacting", False):
+            return
+        stand = {c.Name: (c, App.Placement(c.Placement)) for c in grounded(assembly)}
+        solve_now(assembly, *args, **kwargs)
+        _turn_back(assembly, stand)     # a value set from outside (Mate Controller, property view): nor here
+
+    def pre_solve(self, joint, *args, **kwargs):
+        if _FRAMES or getattr(joint.Document, "Transacting", False):
+            return True
+        if getattr(self.getAssembly(joint), "TypeId", "") == "Assembly::AssemblyLink":
+            return True     # a flexible subassembly's copy of a mate, being written by FreeCAD: no part moves for it
+        return presolve(self, joint, *args, **kwargs)
+
+    JO._fw_undo = True
+    JO.solveIfAllowed = solve_if_allowed
+    JO.Joint.preSolve = pre_solve
 
 
 # ----------------------------------------------------------------------------- the assembly
@@ -222,6 +250,13 @@ def _movable(asm):
     return out
 
 
+def same_place(a, b, tol=1e-9):
+    """Two placements within tol mm and tol rad (FreeCAD's Rotation.isSame with 1e-9 lets 6e-5 rad pass)."""
+    p, q = a.Rotation.Q, b.Rotation.Q
+    sign = 1.0 if sum(x * y for x, y in zip(p, q)) >= 0 else -1.0
+    return a.Base.isEqual(b.Base, tol) and max(abs(x - sign * y) for x, y in zip(p, q)) < tol / 2
+
+
 def _save_placements(asm):
     """As UtilsAssembly.saveAssemblyPartsPlacements: {name: placement} of what the solver moves."""
     return {o.Name: o.Placement for o in _movable(asm)}
@@ -232,17 +267,19 @@ def _restore_placements(asm, saved):
     placement wakes every observer)."""
     for o in _movable(asm):
         plc = saved.get(o.Name)
-        if plc is not None and not o.Placement.isSame(plc, 1e-12):
+        if plc is not None and not same_place(o.Placement, plc, 1e-12):
             o.Placement = plc
+
+
+def _is_marks(o):
+    """No component: a sketch, its centerlines (sketchcenterlines, fwsketch) or a fastener's thread marks (asmthread)."""
+    return (o.isDerivedFrom("Part::Part2DObject") or getattr(o, "SWType", "") == "SWSketchCenterlines" or hasattr(o, "FwThreadOf")
+            or getattr(getattr(o, "Proxy", None), "Type", "") == "FreeWorksCenterlines")
 
 
 def _components(asm):
     out = [o for o in asm.Group if o.TypeId in ("App::Link", "Assembly::AssemblyLink") or
-           (o.isDerivedFrom("Part::Feature") and o.TypeId != "Assembly::JointGroup"
-            and not o.isDerivedFrom("Part::Part2DObject")         # an assembly sketch is no component
-            and getattr(o, "SWType", "") != "SWSketchCenterlines"      # nor its centerlines (sketchcenterlines)
-            and getattr(getattr(o, "Proxy", None), "Type", "") != "FreeWorksCenterlines"   # (fwsketch centerlines)
-            and not hasattr(o, "FwThreadOf"))]     # nor a fastener's thread marks (asmthread)
+           (o.isDerivedFrom("Part::Feature") and o.TypeId != "Assembly::JointGroup" and not _is_marks(o))]
     if PREVIEWS:
         dn = asm.Document.Name
         out = [o for o in out if (dn, o.Name) not in PREVIEWS]
@@ -259,6 +296,39 @@ def is_flexible(comp):
     return is_subassembly(comp) and not bool(getattr(comp, "Rigid", True))
 
 
+def set_rigid(comp, rigid):
+    """FreeCAD copies a subassembly's mates when it turns flexible, one property at a time, and laid the two parts of
+    a mate on each other at the copy's offset: a loose part slid along its axis, in the subassembly's own file."""
+    with _frames_only():
+        if rigid:
+            _place_inside(comp)
+        comp.Rigid = rigid
+        comp.recompute()
+    names_from_here(comp)
+
+
+def _place_inside(comp):
+    """A flexible subassembly can have a place of its own (one opened from a SOLIDWORKS file has). FreeCAD takes the
+    rigid one's place from its first component alone and forgets the own one, and all of it jumped to the origin: it
+    goes into the components first, which stay where they are."""
+    own = App.Placement(comp.Placement)
+    if not is_flexible(comp) or same_place(own, App.Placement(), 1e-12):
+        return
+    inside = [(o, own.multiply(o.Placement)) for o in getattr(comp, "Group", []) or [] if hasattr(o, "Placement")]
+    comp.Placement = App.Placement()
+    for o, plc in inside:
+        o.Placement = plc
+
+
+def _as_in_file(comp):
+    """comp has turned rigid: FreeCAD puts its own components where its file has them, not those of a flexible
+    subassembly inside it. They followed at the next rebuild, outside the step, and Undo or Redo showed them astray."""
+    from . import asmrebuild
+    for theirs, mine in asmrebuild._pairs(comp, comp.LinkedObject):
+        if not same_place(mine.Placement, theirs.Placement, 1e-7):
+            mine.Placement = theirs.Placement
+
+
 def set_flexible(asm, comp, flexible=True):
     """SolidWorks' Solve as Flexible / Rigid: flexible, the subassembly's own components move
     with their mates in this assembly; rigid, it moves as one piece."""
@@ -266,9 +336,11 @@ def set_flexible(asm, comp, flexible=True):
         return False
     fixed = comp in grounded(asm)
     held = [j.Name for j in joint_items(asm) if getattr(j, FLEX_FIX_PROP, "") == comp.Name]
-    comp.Rigid = not flexible
+    set_rigid(comp, not flexible)
     asm.Document.recompute()
-    _flexible_refs(asm, comp, flexible)
+    if not flexible:
+        _as_in_file(comp)
+    _flexible_refs(asm)
     if flexible and fixed and comp not in _own_grounds(asm):
         _mark_fixed_flexible(comp, True)
         _hold_flexible(asm, comp)
@@ -331,12 +403,30 @@ def _keep_flexible_holds(asm):
     """After an open (FreeCAD makes a flexible subassembly's components again, and a hold on one
     is lost): every fixed flexible subassembly held again."""
     live = {getattr(j, FLEX_FIX_PROP, ""): j for j in joint_items(asm)
-            if getattr(j, FLEX_FIX_PROP, "") and getattr(j, "ObjectToGround", None) is not None}
+            if getattr(j, FLEX_FIX_PROP, "") and getattr(j, "ObjectToGround", None) is not None
+            and not is_flexible(j.ObjectToGround)}      # (one that turned flexible itself can't be held)
     for comp in components(asm):
         if getattr(comp, FIXED_FLEX_PROP, False) and is_flexible(comp) and comp.Name not in live:
             for j in [j for j in joint_items(asm) if getattr(j, FLEX_FIX_PROP, "") == comp.Name]:
                 asm.Document.removeObject(j.Name)
             _hold_flexible(asm, comp)
+
+
+def _unchanged():
+    """The open files with nothing in them to save (as FreeCAD's own Reload keeps them)."""
+    if not App.GuiUp:
+        return []
+    import FreeCADGui
+    return [n for n, d in App.listDocuments().items() if not FreeCADGui.getDocument(n).Modified and not d.isTouched()]
+
+
+def _still_unchanged(names):
+    """Loading a part linked them to it anew, which marks them as changed."""
+    if names:
+        import FreeCADGui
+        for name in names:
+            if name in App.listDocuments():
+                FreeCADGui.getDocument(name).Modified = False
 
 
 def _load_parts(asm):
@@ -360,11 +450,10 @@ def _load_parts(asm):
             continue
         seen.add(d.Name)
         try:
-            if App.GuiUp:
-                import FreeCADGui
-                FreeCADGui.reload(d.Name)
-            else:
-                App.openDocument(d.FileName)
+            # no window of its own: such a part closes with its assembly (closeprompt._riders); Open Part gives it one
+            clean = _unchanged()
+            App.openDocument(d.FileName, hidden=True)
+            _still_unchanged(clean)
         except Exception as error:
             App.Console.PrintLog("FreeCAD: %s not loaded fully: %s\n" % (d.Label, error))
     if seen and App.GuiUp:
@@ -392,6 +481,14 @@ def after_open(doc):
     again on the first recompute, and the holds on them go); in-context references whose part
     changed while it was closed read it again (asmextref.refresh_stale)."""
     opened = _opened_file(doc)
+    from . import asmsubcut
+    asmsubcut.opened(doc)
+    try:
+        from . import asmcomp, cleanopen
+        with cleanopen.unchanged(doc):
+            asmcomp.follow_inside(doc)      # suppressed in a subassembly's file while this one was closed
+    except Exception as error:
+        App.Console.PrintLog("FreeCAD: suppressed inside, on open: %s\n" % error)
     for asm in [o for o in doc.Objects if o.TypeId == "Assembly::AssemblyObject"]:
         _load_parts(asm)
         try:
@@ -400,15 +497,20 @@ def after_open(doc):
         except Exception as error:
             App.Console.PrintLog("FreeCAD: in-context references on open: %s\n" % error)
         try:
-            _refresh_mates(asm)
+            from . import cleanopen
+            with cleanopen.unchanged(doc) as changed:
+                if _refresh_mates(asm):
+                    changed.append(asm)
         except Exception as error:
             App.Console.PrintLog("mates on open: %s\n" % error)
         if not any(getattr(c, FIXED_FLEX_PROP, False) for c in components(asm)):
             continue
         try:
-            doc.recompute()
-            _keep_flexible_holds(asm)
-            doc.recompute()
+            from . import cleanopen
+            with cleanopen.unchanged(doc):
+                doc.recompute()
+                _keep_flexible_holds(asm)
+                doc.recompute()
         except Exception as error:
             App.Console.PrintLog("FreeCAD: fixed flexible subassembly on open: %s\n" % error)
     if opened:
@@ -426,16 +528,29 @@ def _opened_file(doc):
         return False
     try:
         import FreeCADGui
+        from . import cleanopen
+        cleanopen.as_saved(doc)
         return not FreeCADGui.getDocument(doc.Name).Modified
     except Exception:
         return False
+
+
+def _frames_of(j):
+    """A mate's two frames and its two offsets, copied. (A mate made of others, a Symmetric's, has none.)"""
+    return [App.Placement(getattr(j, p, App.Placement())) for p in ("Placement1", "Placement2", "Offset1", "Offset2")]
 
 
 def _refresh_mates(asm):
     """The mates read their faces again: a part changed while the assembly was closed (saved, so
     nothing is touched) leaves the mates on where its faces were, and solving keeps the old places.
     SolidWorks rebuilds the assembly onto the part as it is now."""
-    changed = False
+    from . import asmhold, asmpersist, asmrebuild, asmtrail
+    changed, was = False, {}
+    for j in joint_items(asm):
+        if hasattr(j, "Reference1"):
+            asmhold.read(j)             # before its frames are read again
+            was[j.Name] = _frames_of(j)
+    asmpersist.keep(asm)                # its picks found on the changed part, or known to be gone
     for j in joint_items(asm):
         proxy = getattr(j, "Proxy", None)
         if proxy is None or not hasattr(proxy, "findPlacement") or not hasattr(j, "Reference1"):
@@ -445,18 +560,38 @@ def _refresh_mates(asm):
         for n, ref in ((0, "Reference1"), (1, "Reference2")):
             if getattr(j, "Detach%d" % (n + 1), False) or not getattr(j, ref, None):
                 continue
+            if asmtrail._lost(getattr(j, ref)[1]):
+                # gone: FreeCAD would take the part's origin, and the part mated to it jumped there. It stays; the
+                # mate shows its error
+                if j.isValid():
+                    j.touch()
+                    j.recompute()
+                continue
             try:
                 plc = proxy.findPlacement(j, getattr(j, ref), n)
             except Exception:
                 continue
-            old = getattr(j, "Placement%d" % (n + 1))
-            if not plc.isSame(old, 1e-7):
+            if not same_place(plc, getattr(j, "Placement%d" % (n + 1)), 1e-7):
                 setattr(j, "Placement%d" % (n + 1), plc)
-                changed = True
+            changed = changed or not same_place(plc, was[j.Name][n], 1e-7)      # (finding the pick may have moved it)
+        changed = changed or any(not same_place(a, b, 1e-7) for a, b in zip(_frames_of(j)[2:], was[j.Name][2:]))
+        if not changed and _on_reference(j) and j.isValid() and not mate_error(j):
+            changed = not satisfied(j)          # its frame is the plane's own: that it was moved in the part shows here only
+    if not changed:
+        changed = asmhold.sync(asm) > 0     # a face it holds by as well (a Hinge's flat one) is somewhere else
     if changed:
-        asm.solve()
+        # as Rebuild does it: a Width, Hinge, Slot or Lock onto its faces first (FreeCAD's own solve moved a part
+        # locked to a changed one, without a word), and a mate that cannot hold any more shows its error
+        before = _save_placements(asm)
+        solve(asm, before)
         asm.Document.recompute()
+        asmrebuild.rebuilt(asm.Document, before)
     return changed
+
+
+def _on_reference(j):
+    """A mate on a reference plane, axis, point or coordinate system of a part ("Plane.")."""
+    return any(ref and ref[1] and str(ref[1][0]).endswith(".") for ref in (j.Reference1, j.Reference2))
 
 
 def _own_grounds(asm):
@@ -464,18 +599,24 @@ def _own_grounds(asm):
             if getattr(j, "ObjectToGround", None) is not None and not getattr(j, FLEX_FIX_PROP, "")}
 
 
+def _to_hold(comp):
+    """The components of a flexible subassembly that a hold on it goes on: those its own file fixes, else its first one;
+    for one that is a flexible subassembly itself, those in it."""
+    mine, src = sub_components(comp), _shown(comp)
+    twins = _twins(components(src), mine) if src is not None else {}
+    fixed = [twins[c] for c in (grounded(src) if src is not None else ()) if c in twins]
+    out = []
+    for o in [o for o in mine if o in fixed] or mine[:1]:
+        out += _to_hold(o) if is_flexible(o) else [o]
+    return out
+
+
 def _hold_flexible(asm, comp):
     """A fixed subassembly made flexible: FreeCAD takes the subassembly's own hold away (it can
     hold only rigid ones). SolidWorks keeps it fixed and its components move with its mates, so
     the hold goes on the components its own file fixes (its first one when it fixes none)."""
-    src = getattr(comp, "LinkedObject", None)
-    mine = sub_components(comp)
-    if src is None or not mine:
-        return []
-    held = list(grounded(src))
-    want = [o for o in mine if getattr(o, "LinkedObject", None) in held] or mine[:1]
     out = []
-    for o in want:
+    for o in _to_hold(comp) if getattr(comp, "LinkedObject", None) is not None else []:
         try:
             joint = joint_group(asm).newObject("App::FeaturePython", "Fixed")
             _ja().GroundedJoint(joint, o)
@@ -493,16 +634,47 @@ def _hold_flexible(asm, comp):
 
 
 def sub_components(comp):
-    """A subassembly's components (its own links, as this assembly holds them)."""
-    return [o for o in getattr(comp, "Group", []) or [] if o.TypeId in ("App::Link", "Assembly::AssemblyLink")
-            or (o.isDerivedFrom("Part::Feature") and o.TypeId != "Assembly::JointGroup")]
+    """A subassembly's components (its own links, as this assembly holds them), in the order of components(): where
+    they stand and which one is meant goes by it. FreeCAD holds links to its sketches and thread marks there as well."""
+    out = [o for o in getattr(comp, "Group", []) or [] if o.TypeId in ("App::Link", "Assembly::AssemblyLink")
+           or (o.isDerivedFrom("Part::Feature") and o.TypeId != "Assembly::JointGroup")]
+    return [o for o in out if not _is_marks(getattr(o, "LinkedObject", None) or o)]
+
+
+def sub_items(comp):
+    """The same with the sketches and the fasteners' thread marks: what moves, hides and is drawn with a subassembly."""
+    mine = sub_components(comp)
+    return mine + [o for o in getattr(comp, "Group", []) or [] if o not in mine
+                   and _is_marks(getattr(o, "LinkedObject", None) or o)]
+
+
+def pair(mine, theirs):
+    """[(m, t)]: which of theirs (the components of a subassembly's file, or of another copy of it) each of mine (this
+    assembly's own) stands for. The link says it: the order is not the same once the file was reordered, or one was
+    put in or taken out there. Those whose link does not say it go by their order."""
+    from . import asmsubcut
+    key = lambda o: (o.Document.Name, o.Name) if o is not None else None
+    left, shows = {key(t): t for t in theirs}, {}
+    for t in theirs:
+        shows.setdefault(key(asmsubcut.component(t)), []).append(key(t))
+    got = {}
+    for m in mine:
+        its = key(asmsubcut.component(m))
+        hit = its if its in left else next((k for k in shows.get(its, ()) if k in left), None)
+        if hit is not None:
+            got[key(m)] = left.pop(hit)
+    rest = [m for m in mine if key(m) not in got]
+    if len(rest) == len(left):
+        got.update(zip(map(key, rest), list(left.values())))
+    return [(m, got[key(m)]) for m in mine if key(m) in got]
 
 
 def source_label(obj):
     """The label a subassembly's component has in the subassembly ("Pin<1>"), not FreeCAD's
     copy in this document ("Pin<1>001"): the same part, in the same order."""
     try:
-        target = obj.LinkedObject
+        from . import asmsubcut
+        target = asmsubcut.component(obj)
         for holder in [p for p in obj.InList if is_subassembly(p)]:
             if target in components(holder.LinkedObject):
                 if target.Document is obj.Document:
@@ -546,19 +718,51 @@ def _instance(asm, name):
 
 
 def part_object(doc):
-    """What a part document gives to an assembly: its only body, else its first solid."""
-    bodies = [o for o in doc.Objects if o.TypeId == "PartDesign::Body"]
-    if bodies:
-        tips = [b for b in bodies if not b.Shape.isNull()]
-        return (tips or bodies)[0]
+    """What a part document gives to an assembly: its only body, the Part container that holds several, else its
+    first body or solid."""
     # its own top objects: a part already linked into an assembly has that link in its InList,
     # so FreeCAD's RootObjects no longer lists it
     roots = [o for o in doc.Objects if not [p for p in o.InList if p.Document is doc]]
     parts = [o for o in roots if o.TypeId in ("App::Part", "Assembly::AssemblyObject")]
+    bodies = [o for o in doc.Objects if o.TypeId == "PartDesign::Body"]
+    if bodies:
+        from . import emptybody
+        tips = [b for b in bodies if not b.Shape.isNull()]
+        ours = tips + [b for b in bodies if b.Shape.isNull() and emptybody.all_off(b)]
+        if len(ours) > 1:           # one that is suppressed now comes in with the others: it can come back
+            whole = [p for p in parts if p.TypeId == "App::Part" and all(b in p.OutListRecursive for b in ours)]
+            if whole:
+                return whole[0]
+        return (tips or bodies)[0]
     if parts:
         return parts[0]
     solids = [o for o in roots if o.isDerivedFrom("Part::Feature") and not o.Shape.isNull()]
     return solids[0] if solids else None
+
+
+def left_out(target):
+    """The labels of the bodies and solids of target's part that an assembly does not get with it: a FreeCAD part
+    can hold several with no container round them, and a component shows one object."""
+    try:
+        doc = target.Document
+        if target.TypeId in ("App::Part", "Assembly::AssemblyObject"):
+            mine = set(target.OutListRecursive)
+        else:
+            mine = {target}
+        return [o.Label for o in doc.Objects if o is not target and o not in mine and o.isDerivedFrom("Part::Feature")
+                and (o.TypeId == "PartDesign::Body" or not [p for p in o.InList if p.Document is doc])
+                and getattr(o, "Visibility", True) and not o.Shape.isNull() and o.Shape.Solids]
+    except Exception as _fw_err:
+        _fw_log("asmcore.py:left_out", _fw_err)
+        return []
+
+
+def left_out_message(target):
+    names = left_out(target)
+    if not names:
+        return ""
+    return ("Only %s comes in. The file also holds %s. The whole part comes in when one Part container holds "
+            "them all." % (target.Label, ", ".join(names)))
 
 
 def insert(asm, target, placement=None):
@@ -571,7 +775,8 @@ def insert(asm, target, placement=None):
         _fw_log("asmcore.py:434", _fw_err)
     first = not components(asm)
     if getattr(target, "FwAsmCutBody", None) is not None:
-        target = target.FwAsmCutBody        # a cut component's copy starts from its own part
+        from . import asmfeature
+        target = asmfeature.in_file(target)     # a cut component's copy starts from its own part
     sub = target.TypeId == "Assembly::AssemblyObject"
     link = asm.newObject("Assembly::AssemblyLink" if sub else "App::Link", "Component")
     link.LinkedObject = target
@@ -583,6 +788,8 @@ def insert(asm, target, placement=None):
     if first:
         fix(asm, link)
         asm.Document.recompute()
+        if sub:
+            _settle_inner(link)
         return link
     # one more free component changes nothing for the solver: build only the new link, so a run
     # of inserts does not rebuild the whole assembly (and its status bar) once per component
@@ -594,7 +801,19 @@ def insert(asm, target, placement=None):
             asm.purgeTouched()
     except Exception:
         asm.Document.recompute()
+    if sub:
+        _settle_inner(link)
     return link
+
+
+def _settle_inner(link):
+    """A flexible subassembly further inside: FreeCAD laid its components on each other at the origin until the next
+    rebuild, and for good when the new one was made flexible, moved or saved before that."""
+    from . import asmreorg
+    try:
+        asmreorg.settle(link)
+    except Exception as _fw_err:
+        _fw_log("asmcore.py:insert, inside", _fw_err)
 
 
 _GROUNDED = {}
@@ -652,8 +871,9 @@ def _quiet(joint, tree=True):
     try:
         vobj = joint.ViewObject
         if not tree:
-            vobj.Visibility = False
-            vobj.ShowInTree = False
+            for prop in ("Visibility", "ShowInTree"):
+                if getattr(vobj, prop):     # writing the same value again marks the file as changed
+                    setattr(vobj, prop, False)
             return
         mode = getattr(vobj.Proxy, "display_mode", None)
         if mode is not None and mode.getNumChildren():
@@ -665,13 +885,12 @@ def _quiet(joint, tree=True):
 def quiet_all(asm):
     for joint in joint_items(asm):
         _quiet(joint, tree=not hasattr(joint, "ObjectToGround"))
-    for comp in asm.Group:      # a flexible subassembly: FreeCAD's copies of its mates show their frames too,
-        if comp.TypeId != "Assembly::AssemblyLink" or getattr(comp, "Rigid", True):     # and a drag picked them
-            continue
-        for g in getattr(comp, "Group", []) or []:
-            if g.TypeId == "Assembly::JointGroup":
-                for joint in g.Group:
-                    _quiet(joint)
+    # FreeCAD's copies of the mates of a flexible subassembly show their frames too, and a drag picked them: also of one
+    # inside another subassembly, and the mates of a virtual one, which are in this file
+    for group in asm.Document.findObjects("Assembly::JointGroup"):
+        if group not in asm.Group:
+            for joint in group.Group:
+                _quiet(joint)
     if App.GuiUp:
         for o in asm.Group:     # FreeCAD's Exploded_Views folder: SolidWorks lists exploded views in the
             if o.TypeId == "Assembly::ViewGroup" and o.ViewObject is not None:      # ConfigurationManager only
@@ -713,6 +932,79 @@ class temp_ground:
                 doc.removeObject(joint.Name)
             except Exception as _fw_err:
                 _fw_log("asmcore.py:571", _fw_err)
+        self.joints = []
+        return False
+
+
+def _shown(sub):
+    """The assembly that a subassembly shows (through the links of the files between)."""
+    src = getattr(sub, "LinkedObject", None)
+    for _n in range(20):
+        if not is_subassembly(src):
+            break
+        src = getattr(src, "LinkedObject", None)
+    return src if src is not None and src.TypeId == "Assembly::AssemblyObject" else None
+
+
+def _nested_flexible(asm):
+    """[(subassembly, the assembly it shows)]: the flexible subassemblies inside the flexible ones, all the way down."""
+    out, todo = [], [k for c in _flexible_subs(asm) for k in sub_components(c)]
+    while todo:
+        sub = todo.pop()
+        if not is_flexible(sub):
+            continue
+        if _shown(sub) is not None:
+            out.append((sub, _shown(sub)))
+        todo += sub_components(sub)
+    return out
+
+
+class nested_mates:
+    """FreeCAD solves an assembly with the mates of its flexible subassemblies, and leaves out those of a flexible
+    subassembly inside such a one: its components stayed where they were, with no message. Here they are the assembly's
+    own (hidden) mates for one solve, on the same components."""
+
+    def __init__(self, asm):
+        self.asm, self.joints = asm, []
+
+    def __enter__(self):
+        from . import asmisland
+        if asmisland.STATE["inner"] is not None and asmisland.STATE["doc"] == self.asm.Document.Name:
+            return self         # there for a drag already
+        for sub, src in _nested_flexible(self.asm):
+            twins = _twins(components(src), sub_components(sub))
+            for j in joint_items(src):
+                if not hasattr(j, "JointType") or hasattr(j, "ObjectToGround") or getattr(j, "Suppressed", False):
+                    continue
+                refs = [getattr(j, p, None) for p in ("Reference1", "Reference2")]
+                if not all(r and r[1] and r[0] in twins for r in refs):
+                    continue
+                try:
+                    self.joints.append(self._made(j, twins))
+                except Exception as error:
+                    App.Console.PrintLog("FreeCAD: mate %s of %s: %s\n" % (j.Label, sub.Label, error))
+        return self
+
+    def _made(self, j, twins):
+        JO = _ja()
+        joint = joint_group(self.asm).newObject("App::FeaturePython", "FwInner")
+        _joint_proxy(JO, joint, 0)
+        if App.GuiUp:
+            JO.ViewProviderJoint(joint.ViewObject)
+            _quiet(joint, tree=False)
+        # its picks after its values: with them FreeCAD puts one of the two parts on the other for each Offset it is given,
+        # and a part that is free to slide went a bit further at every solve. The frames last: the picks work them out anew.
+        values = [(p, getattr(j, p)) for p in FLEX_SYNC if hasattr(j, p) and hasattr(joint, p)]
+        _copy_props(joint, [("JointType", j.JointType)] + values + _own_refs(j, joint, twins)
+                    + [v for v in values if v[0] in ("Placement1", "Placement2")])
+        return joint
+
+    def __exit__(self, *exc):
+        for joint in self.joints:
+            try:
+                self.asm.Document.removeObject(joint.Name)
+            except Exception as error:
+                _fw_log("asmcore.py:nested mates", error)
         self.joints = []
         return False
 
@@ -864,28 +1156,41 @@ def reference(asm, root, sub):
     return comp, new_sub
 
 
-def _flexible_refs(asm, comp, flexible):
-    """FreeCAD's solver moves the part a mate names: a mate on a flexible subassembly's component
-    names that component (FreeCAD's copy of it in the subassembly, as a pick in the view does),
-    a mate on a rigid one names the subassembly and the component in it."""
-    kids = {g.Name: g for g in (getattr(comp, "Group", []) or []) if g.TypeId == "App::Link"}
-    if not kids:
-        return
+def _moving_ref(obj, subs):
+    """FreeCAD's solver moves the part a mate names: a mate on a component of a flexible subassembly names that
+    component (FreeCAD's copy of it in the subassembly, as a pick in the view does), a mate on one in a rigid
+    subassembly names the subassembly and the component in it. All the way down: (obj, subs) as the solver must have them."""
+    chain = [obj]
+    while _kid_parent(chain[0]) is not None and len(chain) < 20:
+        chain.insert(0, _kid_parent(chain[0]))
+    k = next((n for n, c in enumerate(chain[:-1]) if not is_flexible(c)), None)
+    if k is not None:       # in a rigid one
+        return chain[k], ["%s.%s" % (".".join(c.Name for c in chain[k + 1:]), x) for x in subs]
+    return _inner_ref(obj, subs)
+
+
+def _inner_ref(obj, subs):
+    """The same, down from obj only: for a mate that belongs to a subassembly itself."""
+    while is_flexible(obj):
+        kid = next((c for c in sub_components(obj) if c.Name == subs[0].split(".")[0]), None)
+        if kid is None or "." not in subs[0]:
+            break
+        obj, subs = kid, [x.split(".", 1)[1] if x.split(".")[0] == kid.Name else x for x in subs]
+    return obj, subs
+
+
+def _flexible_refs(asm):
+    """The assembly's mates name what moves (after a subassembly, or one in it, became flexible or rigid)."""
     for j in mates(asm):
         for prop in ("Reference1", "Reference2"):
             ref = getattr(j, prop, None)
-            if not ref or not ref[1]:
+            if not ref or not ref[1] or not (is_subassembly(ref[0]) or _kid_parent(ref[0]) is not None):
                 continue
-            obj, subs = ref[0], list(ref[1])
-            if flexible and obj is comp and subs[0].split(".")[0] in kids:
-                kid = kids[subs[0].split(".")[0]]
-                new = (kid, [x.split(".", 1)[1] if x.split(".")[0] == kid.Name else x for x in subs])
-            elif not flexible and obj in kids.values():
-                new = (comp, ["%s.%s" % (obj.Name, x) for x in subs])
-            else:
+            obj, subs = _moving_ref(ref[0], list(ref[1]))
+            if obj is ref[0]:
                 continue
             try:
-                setattr(j, prop, new)
+                setattr(j, prop, (obj, subs))
             except Exception as error:
                 App.Console.PrintLog("FreeCAD: flexible subassembly, mate %s: %s\n" % (j.Label, error))
 
@@ -913,7 +1218,62 @@ def element(comp, sub):
         shape = None
     if shape is None or shape.isNull():
         return _datum_face(comp, sub)
-    return shape
+    return _with_ends(shape) if not sub or sub.endswith(".") else shape
+
+
+def _with_ends(shape):
+    """A reference plane or axis of a part (its name alone, "Plane.") is a face or an edge without an end. In a part
+    that stands askew its middle came out 1e99 mm away and the mate on it froze FreeCAD, and an axis had no end to
+    measure from: a piece of it about its own origin instead, as large as the one for an origin plane."""
+    if shape.ShapeType == "Face" and not shape.Vertexes and shape.Surface.TypeId == "Part::GeomPlane":
+        piece = shape.Surface.toShape(-50, 50, -50, 50)
+    elif shape.ShapeType == "Edge" and not shape.Vertexes and shape.Curve.TypeId == "Part::GeomLine":
+        piece = shape.Curve.toShape(-50, 50)
+    else:
+        return shape
+    if shape.Orientation == "Reversed":
+        piece.reverse()
+    return piece
+
+
+def own_name(comp, sub):
+    """An element counted over the component's whole shape ("Face12"), by its name in the component: in a part of
+    several bodies that is the body's own ("BodyB.Face4")."""
+    if "." in sub or element(comp, sub) is not None:
+        return sub
+    target = comp.getLinkedObject(True) if comp.TypeId == "App::Link" else comp
+    if target is None or target.TypeId != "App::Part":
+        return sub
+    word = sub.rstrip("0123456789")
+    whole = comp.Shape.getElement(sub)
+
+    def look(obj, path):
+        for name in obj.getSubObjects():
+            inner = obj.getSubObject(name, retType=1)
+            if inner is not None and inner.TypeId == "App::Part":
+                found = look(inner, path + name)
+                if found:
+                    return found
+            shape = getattr(inner, "Shape", None) if inner is not None else None
+            for n in range(len(getattr(shape, {"Vertex": "Vertexes"}.get(word, word + "s"))) if shape is not None else 0):
+                mine = element(comp, "%s%s%s%d" % (path, name, word, n + 1))
+                if mine is not None and (mine.isSame(whole) or mine.isPartner(whole) and
+                                         (mine.BoundBox.Center - whole.BoundBox.Center).Length < 1e-6):
+                    return "%s%s%s%d" % (path, name, word, n + 1)
+        return None
+    return look(target, "") or sub
+
+
+def whole_name(comp, sub):
+    """The other way round: a body's element ("BodyB.Face4") by its number in the component's whole shape."""
+    mine = element(comp, sub) if "." in sub else None
+    if mine is None:
+        return sub
+    word = sub.split(".")[-1].rstrip("0123456789")
+    for n, other in enumerate(getattr(comp.Shape, {"Vertex": "Vertexes"}.get(word, word + "s"), []), 1):
+        if mine.isSame(other) or mine.isPartner(other) and (mine.BoundBox.Center - other.BoundBox.Center).Length < 1e-6:
+            return "%s%d" % (word, n)
+    return sub
 
 
 def _datum_face(comp, sub):
@@ -941,12 +1301,18 @@ def geometry(shape):
     centre of a big face (a plate with a hundred holes) took most of a mate check."""
     if shape is None:
         return None
+    if shape.ShapeType != "Face":
+        return _geometry(shape)
     try:
         # the hash names the shape's memory, which a later shape can reuse: its box goes in too,
-        # or a mate could be checked on another element's geometry (a hinge "not holding")
+        # or a mate could be checked on another element's geometry (a hinge "not holding"), and a place on it
+        # with the way out there: a face turned over about its own middle has the same box
         bb = shape.BoundBox
-        key = (shape.hashCode(), shape.Orientation, shape.ShapeType, tuple(shape.Placement.toMatrix().A),
-               round(bb.XMin, 9), round(bb.YMin, 9), round(bb.ZMin, 9), round(bb.XMax, 9), round(bb.YMax, 9), round(bb.ZMax, 9))
+        u0, u1, v0, v1 = shape.ParameterRange
+        p, n = shape.valueAt(u0, v0), shape.normalAt(u0, v0)
+        key = (shape.hashCode(), shape.Orientation, tuple(shape.Placement.toMatrix().A),
+               round(bb.XMin, 9), round(bb.YMin, 9), round(bb.ZMin, 9), round(bb.XMax, 9), round(bb.YMax, 9), round(bb.ZMax, 9),
+               round(p.x, 9), round(p.y, 9), round(p.z, 9), round(n.x, 9), round(n.y, 9), round(n.z, 9))
     except Exception:
         key = None
     if key is not None:
@@ -995,8 +1361,9 @@ def _geometry(shape):
         if c.TypeId in ("Part::GeomCircle", "Part::GeomArcOfCircle"):
             return ("axis", V(c.Center), V(c.Axis), c.Radius)
         if c.TypeId in ("Part::GeomLine", "Part::GeomLineSegment"):
-            p = shape.Vertexes[0].Point
-            d = shape.Vertexes[-1].Point - p
+            ends = shape.Vertexes
+            p = ends[0].Point
+            d = ends[-1].Point - p
             return ("line", p, d.normalize() if d.Length > 1e-12 else V(0, 0, 1))
         return None
     if kind == "Vertex":
@@ -1012,10 +1379,12 @@ def _choice_kind(shape):
         surface = shape.Surface.TypeId
         if surface == "Part::GeomPlane":
             return "plane"
-        if surface in ("Part::GeomCylinder", "Part::GeomCone"):
+        if surface == "Part::GeomCylinder":
             return "cylinder"
+        if surface == "Part::GeomCone":
+            return "cone"
         if surface == "Part::GeomSphere":
-            return "point"
+            return "ball"
     g = geometry(shape)
     return _kind(shape, g) if g is not None else None
 
@@ -1035,7 +1404,7 @@ def allowed(s1, s2, refs=None):
     out = _allowed(s1, s2, kinds)
     if s1 is not None and s2 is not None and sorted((s1.ShapeType, s2.ShapeType)) == ["Edge", "Vertex"]:
         out = out + ("Path Mate",)      # a vertex on a path
-    if all(k in ("line", "circle", "cylinder") for k in kinds):
+    if all(k in ("plane", "line", "circle", "cylinder", "cone") for k in kinds):
         out = out + ("Linear/Linear Coupler",)      # two directions to travel along
     if s1 is not None and s2 is not None:
         from . import asmcam
@@ -1065,19 +1434,37 @@ def _allowed(s1, s2, kinds=None, *, standard_only=False):
         ("circle", "plane"): ("Coincident", "Parallel", "Perpendicular", "Lock", "Distance"),
         ("line", "plane"): ("Coincident", "Parallel", "Perpendicular", "Lock", "Distance", "Angle"),
         ("line", "line"): ("Coincident", "Parallel", "Perpendicular", "Lock", "Distance", "Angle"),
-        ("cylinder", "line"): ("Coincident", "Concentric", "Parallel", "Perpendicular", "Lock", "Distance"),
+        ("cylinder", "line"): ("Coincident", "Concentric", "Parallel", "Perpendicular", "Tangent", "Lock", "Distance",
+                               "Angle"),
         ("plane", "point"): ("Coincident", "Lock", "Distance"),
         ("line", "point"): ("Coincident", "Lock", "Distance"),
         ("cylinder", "point"): ("Coincident", "Concentric", "Lock", "Distance"),
         ("circle", "point"): ("Coincident", "Concentric", "Lock", "Distance"),
         ("point", "point"): ("Coincident", "Lock", "Distance"),
+        # a spherical face
+        ("ball", "ball"): ("Concentric", "Tangent", "Lock", "Distance"),
+        ("ball", "cylinder"): ("Concentric", "Tangent", "Lock", "Distance"),
+        ("ball", "plane"): ("Tangent", "Lock", "Distance"),
+        ("ball", "point"): ("Coincident", "Concentric", "Lock", "Distance"),
+        ("ball", "circle"): ("Concentric", "Lock"),
+        ("ball", "cone"): ("Concentric", "Lock"),
+        ("ball", "line"): ("Lock",),
+        # a conical face
+        ("cone", "cone"): ("Concentric", "Parallel", "Perpendicular", "Lock", "Angle"),
+        ("cone", "cylinder"): ("Concentric", "Parallel", "Perpendicular", "Lock", "Angle"),
+        ("cone", "line"): ("Concentric", "Parallel", "Perpendicular", "Lock", "Angle"),
+        ("circle", "cone"): ("Concentric", "Lock"),
+        ("cone", "plane"): ("Parallel", "Perpendicular", "Lock"),
+        ("cone", "point"): ("Concentric", "Lock"),
     }
     out = table.get(tuple(k), ("Coincident", "Lock"))
+    if k == ["cone", "cone"] and abs(abs(s1.Surface.SemiAngle) - abs(s2.Surface.SemiAngle)) < 1e-6:
+        out = ("Coincident",) + out         # the same angle: one cone in the other (a countersunk screw)
     if standard_only:
         return out
-    if k[0] in ("circle", "cylinder") and k[1] in ("circle", "cylinder"):
+    if k[0] in ("circle", "cone", "cylinder") and k[1] in ("circle", "cone", "cylinder"):
         out = out + ("Hinge", "Gear", "Screw", "Universal Joint")   # Mechanical Mates: round faces or edges
-    elif "line" in k and k[0] in ("circle", "cylinder", "line") and k[1] in ("circle", "cylinder", "line") \
+    elif "line" in k and k[0] in ("circle", "cone", "cylinder", "line") and k[1] in ("circle", "cylinder", "line") \
             and k != ["line", "line"]:
         out = out + ("Rack Pinion",)        # the rack's linear edge and the pinion's round face or edge
     if k == ["plane", "plane"]:
@@ -1152,6 +1539,12 @@ def _next_mate_name(asm, kind):
     return "%s%d" % (stem, n)
 
 
+def default_name(label):
+    """"Coincident" for Coincident1, the name a mate is given when it is made; None for one the user gave."""
+    stem = label.split(" (")[0].rstrip("0123456789")
+    return stem if stem != label.split(" (")[0] and stem in {NAMES.get(k, k) for k in tuple(JOINT) + ADVANCED + MECHANICAL} else None
+
+
 def mates(asm):
     """The assembly's mates (not the fixed components' ground joints)."""
     return [j for j in joint_items(asm) if (hasattr(j, "JointType") and hasattr(j, "Reference1")
@@ -1200,9 +1593,24 @@ def _straight_edges(*refs):
 
 
 def _coincident_type(kind, want, ref1, ref2):
+    from . import asmpose
+    if want == "Cylindrical" or kind == "Coincident" and want == "Distance":
+        spot = asmpose.joint_for(kind, ref1, ref2)      # a spherical or conical face, a point on an axis
+        if spot is not None:
+            return spot
     # FreeCAD's Distance 0 between two lines only turns them parallel; its Cylindrical joint on two
     # straight edges (each edge's Z along the line) puts one on the other's line, free to slide
-    return "Cylindrical" if kind == "Coincident" and want == "Distance" and _straight_edges(ref1, ref2) else want
+    if kind in ("Parallel", "Perpendicular"):
+        # a flat face and an axis or edge: parallel to the face is square to its normal, which is what
+        # FreeCAD's joint frames show (its own Parallel turned the axis square to the face, or gave up)
+        return {"Parallel": "Perpendicular", "Perpendicular": "Parallel"}[kind] if asmpose.face_and_axis(ref1, ref2) else want
+    if kind != "Coincident" or want != "Distance":
+        return want
+    if _straight_edges(ref1, ref2):
+        return "Cylindrical"
+    # two circular edges: SolidWorks puts one on the other, centre on centre, free to turn; FreeCAD's
+    # Distance 0 set the two circles side by side, or crashed FreeCAD
+    return "Revolute" if asmpose.two_circles(ref1, ref2) else want
 
 
 def _reverse(kind, value):
@@ -1259,8 +1667,37 @@ class _no_creation_solve:
         return False
 
 
+_FRAMES = []
+
+
+class _frames_only(_no_creation_solve):
+    """A mate's frames are set from where its faces are in their parts now. FreeCAD would also lay the two parts on
+    each other at each change of an offset, one at a time: parts mated to nothing fixed slid away."""
+    def __enter__(self):
+        _ja()       # (its preSolve asks _FRAMES)
+        super().__enter__()
+        _FRAMES.append(1)
+
+    def __exit__(self, *a):
+        _FRAMES.pop()
+        return super().__exit__(*a)
+
+
+def _solved_once(make):
+    """A mate of several steps: FreeCAD solves after each value set, from a mate half made. That moved a component
+    away from where its faces had just been measured (a Slot on a loose slotted part "over defined" the assembly),
+    or never came back. Only the solves in the function itself are done."""
+    import functools
+
+    @functools.wraps(make)
+    def run(*a, **k):
+        with _no_creation_solve():
+            return make(*a, **k)
+    return run
+
+
 def add_mate(asm, kind, ref1, ref2, value=None, lock_rotation=False, flip=False, name=None, side=None, ball=False,
-             offsets=None, *, preserve_pose=False):
+             offsets=None, *, preserve_pose=False, misalign=None):
     """Makes the mate; ref = (component, element). value is the distance (mm) or angle (deg).
     side: a Distance's side (+1/-1) taken over from a mate it re-makes; None measures it.
     ball: a Coincident of two points one of which is a straight edge's middle (Select Midpoint):
@@ -1268,6 +1705,7 @@ def add_mate(asm, kind, ref1, ref2, value=None, lock_rotation=False, flip=False,
     offsets: {1|2: App.Vector} a side's joint frame moved off its vertex, in its part's axes (a Select
     Midpoint edge: the vertex at its start and the way to its middle).
     preserve_pose: bind the saved connectors without a pre-solve or placement change.
+    misalign: a misaligned Concentric's (choice, maximum) taken over from a mate it re-makes (asmmisalign.choice).
     Returns the joint."""
     import UtilsAssembly
     JO = _ja()
@@ -1284,6 +1722,9 @@ def add_mate(asm, kind, ref1, ref2, value=None, lock_rotation=False, flip=False,
     before = _save_placements(asm)
     start = [(c, App.Placement(c.Placement)) for c in components(asm)] if kind == "Lock" else None
     group = joint_group(asm)
+    from . import asmpose
+    placed = not (ball or offsets or preserve_pose) and asmpose.covers(kind, (ref1, ref2))
+    lock_rotation = lock_rotation and asmpose.joint_for(kind, ref1, ref2) is None       # two spherical faces: no axis
     joint = group.newObject("App::FeaturePython", "Mate")
     _joint_proxy(JO, joint, JO.JointTypes.index("Ball" if ball and kind == "Coincident" else _coincident_type(
         kind, joint_type(kind, lock_rotation, _reverse(kind, value)), ref1, ref2)))
@@ -1299,7 +1740,9 @@ def add_mate(asm, kind, ref1, ref2, value=None, lock_rotation=False, flip=False,
     set_value(joint, kind, value)
     with _no_creation_solve():      # solved once below: FreeCAD's own solve here doubled the time
         connectors = [[obj, [sub, sub]] for obj, sub in (ref1, ref2)]
-        if preserve_pose:
+        if placed:
+            asmpose.connect(joint, kind, (ref1, ref2))
+        elif preserve_pose:
             joint.Reference1, joint.Reference2 = connectors
             joint.Proxy.updateJCSPlacements(joint)
         else:
@@ -1317,6 +1760,8 @@ def add_mate(asm, kind, ref1, ref2, value=None, lock_rotation=False, flip=False,
                 second = UtilsAssembly.getJcsGlobalPlc(joint.Placement2, joint.Reference2)
                 axis = first.Rotation.multVec(V(0, 0, 1))
                 side = -1 if (second.Base - first.Base).dot(axis) < -1e-6 else 1
+            elif side is not None and joint.Reference1[0] != ref1[0]:
+                side = _side_from_other(joint, side)
             set_distance_side(joint, side)  # held on the side the components are on now
             set_value(joint, kind, value)
         elif kind == "Profile Center" and not preserve_pose and not offsets:
@@ -1325,6 +1770,10 @@ def add_mate(asm, kind, ref1, ref2, value=None, lock_rotation=False, flip=False,
             set_value(joint, kind, value)   # the rack first: needs the picks, set just above
         elif kind == "Tangent":
             _tangent_datum(joint)
+            set_value(joint, kind, value)   # on the side of the face the round one is on now
+        elif placed:
+            set_value(joint, kind, value)
+        asmpose.set_tilt(joint)
     if kind == "Concentric" and lock_rotation:
         keep_turn(joint, before)
     if preserve_pose:
@@ -1336,13 +1785,25 @@ def add_mate(asm, kind, ref1, ref2, value=None, lock_rotation=False, flip=False,
         _restore_placements(asm, before)   # FreeCAD's connect may move them
         cross(joint)
     _quiet(joint)
-    held = kind == "Concentric" and _held_by_concentric(asm, joint)
-    if held and _misaligned(asm, joint, before):
-        ok = True       # misaligned: not solved at all (an over defined solve is slow and can crash)
+    placed_at = before
+    if kind == "Concentric" and _turn_onto(asm, joint):
+        before = _save_placements(asm)
+    held = kind == "Concentric" and not placed and _held_by_concentric(asm, joint)
+    if held and _misaligned(asm, joint, before, misalign):
+        ok = True       # misaligned: linked to the other one, or not solved at all (an over defined solve is slow and can crash)
     elif held and misalignment(joint) > MISALIGN_TOL and _parallel(joint):
         ok = False      # off another exact Concentric: over defined for sure, no solve needed
+    elif placed and asmpose.settle(asm, joint, before, other_side=side is None and asmpose.turned(joint)):
+        ok = True       # put the least way onto the mate: nothing to optimize
+    elif kind == "Angle" and _angle_as_placed(asm, joint, before):
+        ok = True
+    elif asmpose.carry(asm, joint, before):
+        ok = True
+    elif asmpose.contradicts(asm, joint, before):
+        ok = False      # the solver can crash FreeCAD on mates that cannot hold together
     else:
-        ok = solve(asm, before)
+        ok = placed and side is None and asmpose.turned(joint) and \
+            asmpose.settle(asm, joint, before, held=True, other_side=True) or solve(asm, before)
         if not ok and kind == "Perpendicular":
             ok = _square_from_parallel(asm, joint, before)
         if kind == "Tangent" and not (ok and satisfied(joint)):
@@ -1350,7 +1811,7 @@ def add_mate(asm, kind, ref1, ref2, value=None, lock_rotation=False, flip=False,
         if not ok and kind in ("Concentric", "Coincident"):
             ok = _presolved(asm, joint, before)
         if not ok and kind == "Concentric":
-            ok = _misaligned(asm, joint, before)
+            ok = not placed and _misaligned(asm, joint, before, misalign)
             if not ok and _all_hold(asm, inner=True):
                 # last: SolidWorks takes a Concentric that already holds and agrees with the others
                 # (a rigid rod-and-piston subassembly on the crank pin and in the bore): FreeCAD's
@@ -1362,6 +1823,8 @@ def add_mate(asm, kind, ref1, ref2, value=None, lock_rotation=False, flip=False,
             ok = _line_on_plane(asm, joint, before)
         if kind == "Coincident" and _point_plane(joint) is not None and not _point_plane_holds(joint):
             ok = _point_on_plane(asm, joint, before)
+        if not ok and (placed or kind != "Concentric"):
+            ok = asmpose.find(asm, joint, before)
         if ok and kind == "Coincident" and _point_plane(joint) is not None:
             pass        # a point on a plane: its one equation holds wherever it is; no other way round
         elif ok and kind not in MECHANICAL:
@@ -1370,6 +1833,8 @@ def add_mate(asm, kind, ref1, ref2, value=None, lock_rotation=False, flip=False,
                 _keep_along(asm, joint, before)
         if kind == "Angle":
             ok = _angle_nearest(asm, joint, before, ok)
+    if not ok and before is not placed_at:
+        _restore_placements(asm, placed_at)
     if couple(asm, joint) and (ok or kind == "Screw"):   # a free nut: its hidden Concentric is what lets it solve
         ok = solve(asm)
     if kind == "Lock":
@@ -1412,7 +1877,7 @@ def _turn(plc, before):
     """How far (deg) a placement turned from before."""
     import math
     try:
-        return math.degrees((plc.Rotation * before.Rotation.inverse()).Angle)
+        return math.degrees(turn_between(before, plc))
     except Exception:
         return 0.0
 
@@ -1453,6 +1918,31 @@ def _angle_frames(joint):
     return True
 
 
+def _angle_as_placed(asm, joint, before):
+    """An Angle mate between components that are at its angle already, from either way of the second pick (a mate
+    made again in place, turned over by Flip Mate Alignment or not): nothing moves. False when they are not."""
+    import UtilsAssembly
+    from . import asmpose
+    connected = _save_placements(asm)
+    _restore_placements(asm, before)
+    if not satisfied(joint):
+        if not asmpose._known(joint):       # a cone: FreeCAD's solver finds the angle from where its connect put them
+            _restore_placements(asm, connected)
+        return False
+    z1, z2 = [UtilsAssembly.getJcsGlobalPlc(plc, ref).Rotation.multVec(V(0, 0, 1)) for plc, ref in (
+        (joint.Placement1, joint.Reference1), (joint.Placement2, joint.Reference2))]
+    want = math.radians(float(getattr(joint.Angle, "Value", joint.Angle)))
+    over = abs(z1.getAngle(z2) - want) > 1e-3
+    if over:
+        _turn_frame(joint)
+    if solve(asm, before) and satisfied(joint):
+        return True
+    if over:
+        _turn_frame(joint)
+    _restore_placements(asm, before)
+    return False
+
+
 def _angle_nearest(asm, joint, before, ok):
     """SolidWorks' Angle mate turns the component the near way from where it is, also from parallel
     faces (where FreeCAD's solver finds no direction and gives up), to the angle between the faces
@@ -1489,15 +1979,17 @@ def _angle_nearest(asm, joint, before, ok):
 
     _restore_placements(asm, now)
     best = None
-    if good(ok):
+    # from parallel faces every direction is as near: not the solver's own (it can turn about a diagonal)
+    if a0 > 1e-3 and a0 < 180.0 - 1e-3 and good(ok):
         best = (_turn(moving.Placement, start), {o.Name: o.Placement for o in _movable(asm)})
         if best[0] <= abs(want - a0) + 1e-3:
             return True         # already the near way
-    # the axes it may turn about: its round mates' axes, then the normal across both faces
+    # the axes it may turn about: its round mates' axes, then the normal across both faces, from where it was
+    _restore_placements(asm, before)
     axes = []
     for m in mates(asm):
-        if m is joint or getattr(m, "Suppressed", False):
-            continue
+        if m is joint or getattr(m, "Suppressed", False) or not hasattr(m, "Placement1"):
+            continue            # (a Limit Distance between two free parts has no joint of FreeCAD's)
         for plc, ref in ((m.Placement1, m.Reference1), (m.Placement2, m.Reference2)):
             if ref and ref[0] is moving and mate_type(m) in ("Concentric", "Hinge", "Revolute", "Cylindrical"):
                 try:
@@ -1516,8 +2008,8 @@ def _angle_nearest(asm, joint, before, ok):
             u = n1.cross(App.Vector(0, 0, 1))
             if u.Length < 1e-6:
                 u = n1.cross(App.Vector(1, 0, 0))
-            axes.append((u.normalize(), centre))
             axes.append((n1.cross(u).normalize(), centre))
+            axes.append((u.normalize(), centre))
     except Exception:
         pass
     step = abs(want - a0)
@@ -1525,7 +2017,7 @@ def _angle_nearest(asm, joint, before, ok):
         for sign in (1.0, -1.0):
             _restore_placements(asm, before)
             moving.Placement = App.Placement(App.Vector(), App.Rotation(axis, sign * step), at).multiply(start)
-            res = solve(asm, before)
+            res = satisfied(joint) and _all_hold(asm) or solve(asm, before)
             if good(res):
                 turned = _turn(moving.Placement, start)
                 if best is None or turned < best[0] - 1e-6:
@@ -1545,23 +2037,28 @@ def keep_turn(joint, before=None):
     before: the placements before FreeCAD's own connect moved one onto the other."""
     try:
         def frame(which):
-            comp = getattr(joint, "Reference%d" % which)[0]
-            plc = (before or {}).get(comp.Name, comp.Placement)
-            return plc.multiply(getattr(joint, "Placement%d" % which))
+            ref = getattr(joint, "Reference%d" % which)
+            plc = (before or {}).get(ref[0].Name, ref[0].Placement)
+            return plc.multiply(_within(ref)).multiply(getattr(joint, "Placement%d" % which))
         f1, f2 = frame(1), frame(2)
     except Exception:
         return False
     z1, z2 = f1.Rotation.multVec(V(0, 0, 1)), f2.Rotation.multVec(V(0, 0, 1))
     side = z1 if z1.dot(z2) >= 0 else -z1
-    line_up = App.Rotation(z2, side)       # the turn lining the second axis up with the first
+    from . import leastturn
+    line_up = leastturn.onto(z2, side)     # the turn lining the second axis up with the first
     want = f2.Rotation.inverted().multiply(line_up.inverted()).multiply(f1.Rotation)
     old = joint.Offset2
     JO = _ja()
     saved = getattr(JO, "solveIfAllowed", None)
     if saved is not None:
         JO.solveIfAllowed = lambda *a, **k: None    # solved right after by the caller
+    now = [(c, App.Placement(c.Placement)) for c in (joint.Reference1[0], joint.Reference2[0])]
     try:
         joint.Offset2 = App.Placement(old.Base, old.Rotation.multiply(want))
+        for comp, plc in now:       # FreeCAD slid the free one along the axis onto the other's frame
+            if not same_place(comp.Placement, plc, 1e-12):
+                comp.Placement = plc
     finally:
         if saved is not None:
             JO.solveIfAllowed = saved
@@ -1595,7 +2092,8 @@ def _least_move(joint, second_moves):
     dm.normalize()
     df.normalize()
     target = df if dm.dot(df) >= 0 else df * -1
-    turn = App.Placement(V(), App.Rotation(dm, target), pm)
+    from . import leastturn
+    turn = App.Placement(V(), leastturn.onto(dm, target), pm)
     d = pf - pm
     shift = target * d.dot(target) if plane else d - target * d.dot(target)
     return App.Placement(shift, App.Rotation()) * turn
@@ -1665,6 +2163,7 @@ def _line_on_plane(asm, joint, before):
     start from square-on. SolidWorks turns the free part the least way so the edge lies along the
     face: do that first, then solve again. True when the mate then holds."""
     try:
+        from . import leastturn
         (c_ln, p_ln, d), (c_pl, p_pl, n) = _line_plane(joint)
         fixed = set(grounded(asm))
         def lay(v, against):
@@ -1673,10 +2172,10 @@ def _line_on_plane(asm, joint, before):
                 t = against.cross(V(1, 0, 0) if abs(against.x) < 0.9 else V(0, 1, 0))
             return t.normalize()
         if c_ln not in fixed:
-            turn = App.Rotation(d, lay(d, n))
+            turn = leastturn.onto(d, lay(d, n))
             c_ln.Placement = App.Placement(V(), turn, p_ln).multiply(c_ln.Placement)
         elif c_pl not in fixed:
-            turn = App.Rotation(n, lay(n, d))
+            turn = leastturn.onto(n, lay(n, d))
             c_pl.Placement = App.Placement(V(), turn, p_pl).multiply(c_pl.Placement)
         else:
             return False
@@ -1855,9 +2354,7 @@ def unspin(asm, exclude=()):
             continue
         j = own[0]
         side1 = j.Reference1[0].Name == comp.Name
-        other = j.Reference2[0] if side1 else j.Reference1[0]
-        mine = comp.Placement * (j.Placement1 if side1 else j.Placement2)
-        theirs = other.Placement * (j.Placement2 if side1 else j.Placement1)
+        mine, theirs = _frame_at(j, 1 if side1 else 2), _frame_at(j, 2 if side1 else 1)
         rel = mine.Rotation.inverted().multiply(theirs.Rotation)
         v = rel.multVec(App.Vector(1, 0, 0))
         ang = math.degrees(math.atan2(v.y, v.x))
@@ -1880,57 +2377,151 @@ def _axis_dir(joint):
     return g1[2] if g1 and g1[0] in ("axis", "line") else None
 
 
+def bodies(asm, comps=None):
+    """The components a solve moves one by one: a flexible subassembly's own ones in its place."""
+    out = []
+    for c in components(asm) if comps is None else comps:
+        kids = [k for k in c.Group if k.TypeId in ("App::Link", "Assembly::AssemblyLink")] if is_flexible(c) else []
+        out += bodies(asm, kids) if kids else [c]
+    return out
+
+
+def _inner_mates(asm):
+    """The mates inside the flexible subassemblies (FreeCAD's copies), which the solve takes too."""
+    out, subs = [], _flexible_subs(asm)
+    while subs:
+        for g in subs.pop().Group:
+            if g.TypeId == "Assembly::JointGroup":
+                out += [j for j in g.Group if hasattr(j, "Reference1") and hasattr(j, "JointType")]
+            elif is_flexible(g):
+                subs.append(g)
+    return out
+
+
+def _all_mates(asm):
+    return mates(asm) + _inner_mates(asm)
+
+
+def _shared_axes(asm, joint):
+    """[(mate, point, direction)]: the axes the two components of a new mate already turn about together: an
+    exact Concentric, a Hinge, two circular edges Coincident (between the two, or to fixed components)."""
+    from . import asmpose
+    refs = [r[0] for r in (joint.Reference1, joint.Reference2) if r and r[0] is not None]
+    fixed = set(grounded(asm))
+    out = []
+    for other in mates(asm):
+        if other is joint or getattr(other, "Suppressed", False) or mate_error(other) \
+                or getattr(other, "JointType", "") not in ("Cylindrical", "Revolute", "Slider") \
+                or mate_type(other) not in ("Concentric", "Coincident", "Hinge") or getattr(other, asmpose.TILT_PROP, False):
+            continue
+        comps = [r[0] for r in (other.Reference1, other.Reference2) if r and r[0] is not None]
+        if len(comps) == 2 and all(c in comps or c in fixed for c in refs) and all(c in refs or c in fixed for c in comps):
+            at = geometry(element(comps[0], other.Reference1[1][0]))     # in a sub-assembly too
+            if at is not None and len(at) > 2:
+                out.append((other, at[1], at[2]))
+    return out
+
+
 def _held_by_concentric(asm, joint):
     """Both components of the new mate are already tied by an exact Concentric on a parallel axis
     (or one is fixed and the other has one): a second Concentric off its axis would only over
     define. A Concentric on a crossing axis (a piston on its pin, then in its bore) holds other
     freedoms: SolidWorks solves the two together."""
-    refs = [r[0] for r in (joint.Reference1, joint.Reference2) if r and r[0] is not None]
-    fixed = set(grounded(asm))
     mine = _axis_dir(joint)
-    for other in mates(asm):
-        if other is joint or getattr(other, "Suppressed", False) or mate_type(other) != "Concentric":
-            continue
-        theirs = _axis_dir(other)
-        if mine is not None and theirs is not None and mine.cross(theirs).Length > 1e-6:
-            continue
-        comps = {r[0] for r in (other.Reference1, other.Reference2) if r and r[0] is not None}
-        if all(c in comps or c in fixed for c in refs):
-            return True
+    return any(mine is None or mine.cross(u).Length <= 1e-6 for _j, _p, u in _shared_axes(asm, joint))
+
+
+def _tied(asm, comp, stop, only=None):
+    """comp and what is mated to it, as far as the components in stop: they move as one. only: None when a
+    mate other than this one also ties them to stop."""
+    group, todo = [comp], [comp]
+    links = [{r[0] for r in (getattr(j, "Reference1", None), getattr(j, "Reference2", None)) if r and r[0] is not None}
+             for j in _all_mates(asm) if j is not only and not getattr(j, "Suppressed", False) and not mate_error(j)]
+    while todo:
+        c = todo.pop()
+        for pair in links:
+            if c in pair:
+                new = [o for o in pair if o not in group and o not in stop and hasattr(o, "Placement")]
+                group += new
+                todo += new
+                if only is not None and pair & stop:
+                    return None
+    return group
+
+
+def _turn_onto(asm, joint):
+    """A Concentric whose axis is off, on two components that already turn about a shared axis (the first
+    bolt hole of a plate): the free one is turned about it, with what is mated to it, until the two new axes
+    are as close as they get. True when it was turned; else everything is where it was."""
+    if not _parallel(joint) or misalignment(joint) <= MISALIGN_TOL:
+        return False
+    from . import asmpose
+    start = _save_placements(asm)
+    fixed = set(grounded(asm))
+    refs = [r[0] for r in (joint.Reference1, joint.Reference2)]
+    was = getattr(joint, "Suppressed", False)
+    joint.Suppressed = True
+    try:
+        good = [j for j in mates(asm) if not getattr(j, "Suppressed", False) and not mate_error(j) and satisfied(j)]
+        axes = [(base, V(u).normalize()) for j, base, u in _shared_axes(asm, joint) if not getattr(j, LOCK_PROP, False)]
+        for i in asmpose._movers(asm, joint):
+            for base, u in axes:
+                pair = _axes(joint)
+                across = [g[1] - base - u * (g[1] - base).dot(u) for g in pair]
+                if min(r.Length for r in across) < 1e-3 or u.cross(pair[0][2]).Length > 1e-6:
+                    continue        # on the shared axis itself, or not beside it: no turn brings it nearer
+                mine, there = across[i], across[1 - i]
+                turn = App.Placement(V(), App.Rotation(u, math.degrees(math.atan2(u.dot(mine.cross(there)), mine.dot(there)))), base)
+                for comp in _tied(asm, refs[i], fixed | {refs[1 - i]}):
+                    comp.Placement = turn.multiply(comp.Placement)
+                near = abs(mine.Length - there.Length) + MISALIGN_TOL
+                if all(satisfied(j) for j in good) or solve(asm, start) and all(satisfied(j) for j in good) \
+                        and misalignment(joint) < near:
+                    return True
+                _restore_placements(asm, start)
+    finally:
+        joint.Suppressed = was
     return False
 
 
-def _size(comp):
+def extent(comp):
+    """(a component's middle in its own coordinates, half its diagonal)."""
     try:   # an AssemblyLink (subassembly) has no Shape
         import Part
         bb = Part.getShape(comp, "", needSubElement=False, transform=False).BoundBox
-        return bb.DiagonalLength / 2.0 if bb.isValid() else 10.0
+        if bb.isValid():
+            return bb.Center, bb.DiagonalLength / 2.0
     except Exception:
-        return 10.0
+        pass
+    return V(), 10.0
+
+
+def _size(comp):
+    return extent(comp)[1]
+
+
+def turn_between(old, new):
+    """The angle (radians, up to half a turn) between two placements. FreeCAD's own Rotation.Angle can be past half a
+    turn: a part turned by 78 degrees read as 282, and the other way round was taken for the nearer one."""
+    angle = (old.Rotation.inverted() * new.Rotation).Angle
+    return min(angle, 2.0 * math.pi - angle)
+
+
+def moved(comp, old, info=None):
+    """How far a component went from old: millimetres, of its middle (its origin can be far from it), plus the turn
+    weighed by its size. info (a dict) gets "turned": whether it turned."""
+    new = comp.Placement
+    if new.isSame(old, 1e-12):
+        return 0.0          # not moved: no need to measure it
+    (middle, size), turn = extent(comp), turn_between(old, new)
+    if info is not None and turn > 1e-9:
+        info["turned"] = True
+    return (new.multVec(middle) - old.multVec(middle)).Length + size * turn
 
 
 def _movement(asm, before, info=None):
-    """How far the components went from before: millimetres plus turns weighed by their size.
-    info (a dict) gets "turned": whether any component turned."""
-    total = 0.0
-    for comp in components(asm):
-        old = before.get(comp.Name)
-        if old is None:
-            continue
-        new = comp.Placement
-        if new.isSame(old, 1e-12):
-            continue        # not moved: nothing to add (and no need to measure it)
-        try:   # an AssemblyLink (subassembly) has no Shape
-            import Part
-            bb = Part.getShape(comp, "", needSubElement=False, transform=False).BoundBox
-            size = bb.DiagonalLength / 2.0 if bb.isValid() else 10.0
-        except Exception:
-            size = 10.0
-        turn = (old.Rotation.inverted() * new.Rotation).Angle
-        if info is not None and turn > 1e-9:
-            info["turned"] = True
-        total += (new.Base - old.Base).Length + size * turn
-    return total
+    """How far the components went from before (see moved)."""
+    return sum(moved(c, before[c.Name], info) for c in components(asm) if before.get(c.Name) is not None)
 
 
 def _round_distance(joint):
@@ -1958,7 +2549,9 @@ def _optimize(asm, joint, before):
     from . import asmoptions
     if not asmoptions.optimize_placement():
         return
-    if _round_distance(joint):
+    from . import asmpose
+    if _round_distance(joint) or asmpose.tangled(asm, joint) or \
+            asmpose.tilts(joint) is not None or asmpose.joint_for(mate_type(joint), *asmpose._refs(joint)):
         return      # RC1 crash guard: a mate on a round face tried the other way round crashes FreeCAD's
                     # assembly solver
     import UtilsAssembly
@@ -2010,6 +2603,7 @@ def _optimize(asm, joint, before):
         except Exception as error:
             App.Console.PrintLog("FreeCAD: least move: %s\n" % error)
     _restore_placements(asm, keep)
+    _stands(asm)
 
 
 def _held_by_other(asm, joint, comp):
@@ -2017,7 +2611,7 @@ def _held_by_other(asm, joint, comp):
     FreeCAD's solver can crash pulling it back (a Concentric right after a Coincident); the
     solved placement already keeps the other mate, as in SolidWorks."""
     try:
-        for j in joint_items(asm):
+        for j in list(joint_items(asm)) + _inner_mates(asm):
             if j is joint or not hasattr(j, "JointType") or getattr(j, "Suppressed", False):
                 continue
             for r in (getattr(j, "Reference1", None), getattr(j, "Reference2", None)):
@@ -2150,7 +2744,8 @@ def _lay_tangent(asm, joint, before):
         except Exception:
             centre = comp.Placement.Base
         _restore_placements(asm, before)
-        comp.Placement = App.Placement(V(), App.Rotation(a, flat), centre).multiply(comp.Placement)
+        from . import leastturn
+        comp.Placement = App.Placement(V(), leastturn.onto(a, flat), centre).multiply(comp.Placement)
         _tangent_datum(joint)       # an origin plane: the frame again from the laid-down pin
         if solve(asm) and satisfied(joint):
             return True
@@ -2162,12 +2757,13 @@ def _lay_tangent(asm, joint, before):
     return False
 
 
-def _misaligned(asm, joint, before):
+def _misaligned(asm, joint, before, choice=None):
     """Allow creation of misaligned mates: a Concentric that over defines only because its axis is
-    off another one is kept, the offset shown (at most the smaller radius). The components stay
-    where the other mates put them; the misaligned mate is left out of FreeCAD's solve (a
-    Parallel joint fighting the exact Concentric crashed the solver on Windows)."""
-    from . import asmoptions
+    off another one is kept, the offset shown (at most Maximum deviation). It is linked to the other one
+    (asmmisalign). Where a third mate holds the turn already, the components stay where the other mates put
+    them and it is left out of FreeCAD's solve (a Parallel joint fighting the exact Concentric crashed the
+    solver on Windows). choice: (which one is exact, its own maximum) from a mate this one re-makes."""
+    from . import asmmisalign, asmoptions
     if not asmoptions.misaligned():
         return False
     import UtilsAssembly
@@ -2178,8 +2774,12 @@ def _misaligned(asm, joint, before):
     if g1[2].cross(g2[2]).Length > 1e-3:
         return False                                  # not parallel: a real over definition
     off = misalignment(joint)
-    limit = min(r for r in (g1[3], g2[3]) if r) if (g1[3] or g2[3]) else 1.0
-    if off < MISALIGN_TOL or off > limit + 1e-6:
+    if off < MISALIGN_TOL:
+        return False
+    made = asmmisalign.link(asm, joint, before, *(choice or (None, None)))
+    if made is not None:
+        return made
+    if off > asmmisalign.maximum(joint)[0] + 1e-6:
         return False
     if not hasattr(joint, MISALIGNED_PROP):
         joint.addProperty("App::PropertyFloat", MISALIGNED_PROP, "FreeCAD", "Misaligned Concentric: axis offset (mm)")
@@ -2213,7 +2813,8 @@ def _hold_pose(asm, joint, before):
         back()
         a, b = _part_of(asm, joint.Reference1), _part_of(asm, joint.Reference2)
         o1 = joint.Offset1
-        want = b.Placement.multiply(joint.Placement2).inverse().multiply(a.Placement.multiply(joint.Placement1).multiply(o1))
+        a, b = a.Placement.multiply(_within(joint.Reference1)), b.Placement.multiply(_within(joint.Reference2))
+        want = b.multiply(joint.Placement2).inverse().multiply(a.multiply(joint.Placement1).multiply(o1))
         JO = _ja()
         saved = getattr(JO, "solveIfAllowed", None)
         if saved is not None:
@@ -2228,8 +2829,37 @@ def _hold_pose(asm, joint, before):
         except Exception as _fw_err:
             _fw_log("asmcore.py:lock jcs", _fw_err)
         back()
+        from . import asmhold
+        asmhold.note_pose(joint)
     except Exception as error:
         App.Console.PrintLog("FreeCAD: lock: %s\n" % error)
+
+
+def _within(ref):
+    """Where the object picked is in its component. FreeCAD keeps a mate's frame in that object: a body in a Part
+    container, or a part in a subassembly, has a place of its own there."""
+    comp, sub = ref[0], str(ref[1][0]) if ref[1] else ""
+    if "." not in sub:
+        return App.Placement()
+    try:
+        import UtilsAssembly
+        owner = UtilsAssembly.getObject(ref)
+        if owner is None or owner is comp:
+            return App.Placement()
+        return comp.Placement.inverse().multiply(comp.getPlacementOf(sub, owner))
+    except Exception as _fw_err:
+        _fw_log("asmcore.py:within", _fw_err)
+        return App.Placement()
+
+
+def _seat(ref):
+    """Where the object picked is in the assembly."""
+    return ref[0].Placement.multiply(_within(ref))
+
+
+def _frame_at(joint, k):
+    """The mate's frame k (1, 2) in the assembly."""
+    return _seat(getattr(joint, "Reference%d" % k)).multiply(getattr(joint, "Placement%d" % k))
 
 
 DIST_SIDE_PROP = "FwDistanceSide"    # Distance: +1/-1, FreeCAD's signed distance on the side the parts were
@@ -2267,9 +2897,15 @@ def _facing_side(joint, z1):
 
 
 def _measured_side(joint):
+    from . import asmpose
+    now = asmpose.side_now(joint)       # a round face, an edge or a point off a flat face
+    if now is not None:
+        return now
+    if not asmpose.signed(joint):
+        return 1                        # between axes and points: no side to tell
     try:
-        g1 = joint.Reference1[0].Placement.multiply(joint.Placement1)
-        g2 = joint.Reference2[0].Placement.multiply(joint.Placement2)
+        g1 = _frame_at(joint, 1)
+        g2 = _frame_at(joint, 2)
         z1 = g1.Rotation.multVec(V(0, 0, 1))
         d = (g2.Base - g1.Base).dot(z1)
     except Exception:
@@ -2278,6 +2914,19 @@ def _measured_side(joint):
     if facing is not None:
         return facing
     return -1 if d < -1e-6 else 1
+
+
+def _side_from_other(joint, side):
+    """The side of a Distance between two flat faces that is made again, once FreeCAD has put its picks the other way
+    round (the fixed component first): it counts along the first pick's axis, now the other face's."""
+    from . import asmpose
+    try:
+        if [asmpose.element_kind(element(*ref)) for ref in asmpose._refs(joint)] != ["plane", "plane"]:
+            return side                 # counted from the flat face, whichever pick it is
+        return -side if asmpose._frame_axis(joint, 1).dot(asmpose._frame_axis(joint, 2)) > 0 else side
+    except Exception as _fw_err:
+        _fw_log("asmcore.py:_side_from_other", _fw_err)
+        return side
 
 
 def set_distance_side(joint, side=None):
@@ -2294,15 +2943,20 @@ def set_distance_side(joint, side=None):
 
 def distance_value(joint):
     """The Distance mate's value as SolidWorks shows it (negative with Flip dimension)."""
+    from . import asmpose
     v = getattr(joint, "Distance", 0.0)
-    return float(getattr(v, "Value", v)) * distance_side(joint)
+    return asmpose.shown(joint, float(getattr(v, "Value", v)), distance_side(joint))
 
 
 def set_value(joint, kind, value):
     if kind == "Distance":
-        joint.Distance = float(value or 0.0) * distance_side(joint)
+        from . import asmpose
+        if DIST_SIDE_PROP in joint.PropertiesList and not asmpose.signed(joint):
+            set_distance_side(joint, -1 if float(value or 0.0) < 0 else 1)     # Flip dimension
+        joint.Distance = asmpose.raw(joint, value, distance_side(joint))
     elif kind in ("Coincident", "Tangent"):
-        joint.Distance = 0.0
+        from . import asmpose
+        joint.Distance = asmpose.touching(joint, kind)
     elif kind == "Angle":
         joint.Angle = float(value or 0.0)
     elif kind == "Gear":
@@ -2339,7 +2993,28 @@ def set_value(joint, kind, value):
         setattr(joint, REVERSE_PROP, _reverse(kind, value))
 
 
-def change_mate(asm, joint, kind, value=None, lock_rotation=False, editing=False):
+def drop_equations(joint):
+    """A mate made into another type: an equation drove the old type's value, and would silently drive the new one's."""
+    for name, _equation in joint.ExpressionEngine:
+        if name in ("Distance", "Distance2", "Angle"):
+            joint.setExpression(name, None)
+
+
+def change_mate(asm, joint, kind, value=None, lock_rotation=False, editing=False, misalign=None):
+    """Edits a mate in place (_change_mate). One of a misaligned pair: the pair is made again after it.
+    misalign: a Concentric's (choice, maximum) where it becomes one of a pair (asmmisalign.choice)."""
+    from . import asmlink, asmmisalign
+    if asmlink.waits(joint):        # it shares its value: the others change with it
+        return asmlink.change(asm, joint, kind, value, lambda: _change_mate(
+            asm, joint, kind, value, lock_rotation, editing, misalign))
+    two, one = asmmisalign.pair(asm, joint)
+    if two is None:
+        return _change_mate(asm, joint, kind, value, lock_rotation, editing, misalign)
+    return asmmisalign.around(asm, two, one, joint, lambda choice: _change_mate(
+        asm, joint, kind, value, lock_rotation, editing, choice))
+
+
+def _change_mate(asm, joint, kind, value=None, lock_rotation=False, editing=False, misalign=None):
     """Edits a mate in place: another type, distance or angle. editing: an existing mate opened
     again (System Options > Assemblies > Change mate alignments on edit decides a flip)."""
     import UtilsAssembly
@@ -2347,7 +3022,13 @@ def change_mate(asm, joint, kind, value=None, lock_rotation=False, editing=False
     _unsuppress(joint)
     if getattr(joint, ERROR_PROP, False):
         setattr(joint, ERROR_PROP, False)   # checked again below: an old error must not hide a new one
+    from . import asmpose
+    lock_rotation = lock_rotation and asmpose.joint_for(kind, *asmpose.picked(joint)) is None
     want = joint_type(kind, lock_rotation, _reverse(kind, value))
+    if mate_type(joint) == "Hinge" and kind != "Hinge":
+        _unhinge(joint)
+    placed = asmpose.reconnect(joint, kind)
+    was_turned = mate_type(joint) == "Distance" and asmpose.turned(joint)
     try:
         want = _coincident_type(kind, want, (joint.Reference1[0], joint.Reference1[1][0]),
                                 (joint.Reference2[0], joint.Reference2[1][0]))
@@ -2370,6 +3051,8 @@ def change_mate(asm, joint, kind, value=None, lock_rotation=False, editing=False
     if kind == "Distance" and (mate_type(joint) != "Distance" or DIST_SIDE_PROP not in joint.PropertiesList):
         set_distance_side(joint, 1 if DIST_SIDE_PROP not in joint.PropertiesList and mate_type(joint) == "Distance" else None)
     was_tangent = mate_type(joint) == "Tangent"
+    if mate_type(joint) != kind:
+        drop_equations(joint)
     setattr(joint, MATE_PROP, kind)
     setattr(joint, LOCK_PROP, bool(lock_rotation))
     if kind == "Tangent":
@@ -2387,27 +3070,49 @@ def change_mate(asm, joint, kind, value=None, lock_rotation=False, editing=False
             if saved is not None:
                 JO.solveIfAllowed = saved
         joint.Proxy.updateJCSPlacements(joint)
-    base = joint.Label.split(" (")[0]
-    old = "".join(ch for ch in base if not ch.isdigit())
-    if old != NAMES.get(kind, kind):
-        joint.Label = _next_mate_name(asm, kind)
-    set_value(joint, kind, value)
+    if default_name(joint.Label) not in (None, NAMES.get(kind, kind)):
+        joint.Label = _next_mate_name(asm, kind)        # a name the user gave stays
+    if placed or parts(asm):    # (a Rack Pinion's hidden Slider: the rack slides away in a solve that cannot hold both)
+        with _no_creation_solve():      # solved below, from where the mate puts them
+            set_value(joint, kind, value)
+    else:
+        set_value(joint, kind, value)
+    asmpose.set_tilt(joint)
     if getattr(joint, MISALIGNED_PROP, 0.0):
         setattr(joint, MISALIGNED_PROP, 0.0)
         joint.Suppressed = False
-    ok = solve(asm, before)
+    placed_at = before
+    if kind == "Concentric":
+        if _turn_onto(asm, joint):
+            before = _save_placements(asm)
+        if not placed and _held_by_concentric(asm, joint) and _misaligned(asm, joint, before, misalign):
+            couple(asm, joint)              # the old type's hidden joints go
+            return _mark(joint, True)       # misaligned: not solved, as when it was made
+    other_side = placed and asmpose.turned(joint) != was_turned
+    settled = (placed or kind == "Angle") and (     # an Angle: about the edge it is turned about now
+        asmpose.settle(asm, joint, before, other_side=other_side) or
+        other_side and asmpose.settle(asm, joint, before, held=True, other_side=True))
+    if not settled and asmpose.contradicts(asm, joint, before):
+        couple(asm, joint)                  # the old type's hidden joints go
+        _restore_placements(asm, placed_at)
+        return _mark(joint, False)          # no solve: it can crash FreeCAD on mates that cannot hold together
+    ok = settled or solve(asm, before)
     if not ok and kind in ("Perpendicular", "Parallel", "Coincident"):
         ok = _square_from_parallel(asm, joint, before)     # another type from where the old one put them
     if kind == "Tangent" and not (ok and satisfied(joint)):
         ok = _lay_tangent(asm, joint, before)
-    if not ok and kind == "Concentric":
-        ok = _misaligned(asm, joint, before)
-    elif ok and not editing and kind not in MECHANICAL:
+    if not ok and kind == "Concentric" and not placed:
+        ok = _misaligned(asm, joint, before, misalign)
+    elif ok and not settled and not editing and kind not in MECHANICAL:
         _optimize(asm, joint, before)
     if couple(asm, joint) and (ok or kind == "Screw"):   # a free nut: its hidden Concentric is what lets it solve
         ok = solve(asm)
     if not ok and editing and kind not in MECHANICAL:
         ok = _flip_on_edit(asm, joint, before)
+    if not ok and (placed or kind != "Concentric"):
+        ok = asmpose.find(asm, joint, before)
+    if not ok and before is not placed_at:
+        _restore_placements(asm, placed_at)
     if ok and kind == "Angle":
         _mark(joint, ok)
         return keep_angle_sense(asm, joint)
@@ -2469,56 +3174,110 @@ def _kept(asm, joint, signs):
     return True
 
 
+def _turn_frame(joint):
+    """The mate's second frame turned over: an Angle mate then holds the angle from the other way of its pick."""
+    JO = _ja()
+    saved = getattr(JO, "solveIfAllowed", None)
+    if saved is not None:
+        JO.solveIfAllowed = lambda *a, **k: None    # solved right after by the caller
+    try:
+        old = joint.Offset2
+        joint.Offset2 = App.Placement(old.Base, old.Rotation.multiply(App.Rotation(V(1, 0, 0), 180)))
+    finally:
+        if saved is not None:
+            JO.solveIfAllowed = saved
+    joint.Proxy.updateJCSPlacements(joint)
+
+
+def _flip_axes(asm, joint, moving, n):
+    """The ways to turn moving over so that its pick's direction n points the other way: along the ways its
+    other mates hold it by (the only ones they may allow), then along x, y and z; all square to n."""
+    ways = []
+    for m in mates(asm):
+        if getattr(m, "Suppressed", False):
+            continue
+        for ref in (m.Reference1, m.Reference2):
+            if ref and ref[0] is moving:
+                try:
+                    d = _direction(geometry(element(ref[0], ref[1][0])))
+                except Exception:
+                    d = None
+                if d is not None:
+                    ways += [d, n.cross(d)]
+    if mate_type(joint) == "Angle":         # first about the axis the angle opens round
+        f = angle_frame(asm, joint)
+        ways = ([f[2]] if f is not None else []) + ways
+    out = []
+    for a in ways + [V(1, 0, 0), V(0, 1, 0), V(0, 0, 1)]:
+        a = a - n * a.dot(n)
+        if a.Length > 1e-6 and not any(abs(abs(a.normalize().dot(b)) - 1) < 1e-6 for b in out):
+            out.append(V(a).normalize())
+    return out
+
+
 def flip(asm, joint):
-    """Flip Mate Alignment: the component turned over onto the other side of the mate, as
-    SolidWorks turns it about an axis its other mates allow (FreeCAD turns it about the mate
-    frame's x axis only, which its other mates can forbid: then nothing flipped)."""
-    import UtilsAssembly
+    """Flip Mate Alignment: the component turned over where it is, about its own pick, onto the other side of
+    the mate, as SolidWorks turns it about an axis its other mates allow; what is mated to it goes along.
+    FreeCAD's own flip lays the two picks on each other first (a Parallel component jumped onto the other
+    one) and turns about the mate frame's x axis only: it is the last resort."""
+    from . import asmpose
     before = _save_placements(asm)
     _unsuppress(joint)
     d0 = _align_dot(joint)
     signs = _signs(asm, joint)
-    joint.Proxy.flipOnePart(joint)
-    ok = solve(asm, before)
-    d1 = _align_dot(joint)
-    if d0 is None or abs(d0) < 1e-6 or (ok and d1 is not None and d1 * d0 < 0 and _kept(asm, joint, signs)):
-        return _mark(joint, ok)
-    _restore_placements(asm, before)
-    c1, c2 = joint.Reference1[0], joint.Reference2[0]
+    angle = mate_type(joint) == "Angle"
+
+    def good(ok):
+        d = _align_dot(joint)
+        return ok and d is not None and d * d0 < 0 and _kept(asm, joint, signs)
+
+    if angle:
+        _turn_frame(joint)
     fixed = set(grounded(asm))
     best = None
-    for moving, ref in ((c1, joint.Reference1), (c2, joint.Reference2)):
-        if moving in fixed:
-            continue
-        try:
-            f = element(moving, ref[1][0])
-            n = _direction(geometry(f))
-            at = f.CenterOfMass if hasattr(f, "CenterOfMass") else f.Point
-        except Exception:
-            continue
-        if n is None:
-            continue
-        n = V(n).normalize()
-        axes = []
-        for a in (V(1, 0, 0), V(0, 1, 0), V(0, 0, 1)):
-            a = a - n * a.dot(n)        # in the face's plane (across the axis)
-            if a.Length > 1e-6 and not any(abs(abs(a.normalize().dot(b)) - 1) < 1e-6 for b in axes):
-                axes.append(V(a).normalize())
-        start = App.Placement(before.get(moving.Name, moving.Placement))
-        for a in axes:
-            _restore_placements(asm, before)
-            moving.Placement = App.Placement(V(), App.Rotation(a, 180), at).multiply(start)
-            if solve(asm, before) and (_align_dot(joint) or 0) * d0 < 0 and _kept(asm, joint, signs):
-                moved = (moving.Placement.Base - start.Base).Length
-                if best is None or moved < best[0] - 1e-9:
-                    best = (moved, {o.Name: o.Placement for o in _movable(asm)})
-        if best is not None:
-            break       # the first pick's component turns, as FreeCAD's flip does
-    if best is None:
+    if d0 is not None and abs(d0) > 1e-6:
+        for moving, ref, other in ((joint.Reference1[0], joint.Reference1, joint.Reference2[0]),
+                                   (joint.Reference2[0], joint.Reference2, joint.Reference1[0])):
+            if moving in fixed:
+                continue
+            try:
+                f = element(moving, ref[1][0])
+                n = V(_direction(geometry(f))).normalize()
+                at = V(f.CenterOfMass if hasattr(f, "CenterOfMass") else f.Point)
+                along = _tied(asm, moving, fixed | {other}, joint) or [moving]
+            except Exception:
+                continue
+            start = {c.Name: App.Placement(before.get(c.Name, c.Placement)) for c in along}
+            sided = asmpose.turn_side(joint, moving)
+            for a in _flip_axes(asm, joint, moving, n):
+                _restore_placements(asm, before)
+                turn = App.Placement(V(), App.Rotation(a, 180), at)
+                for c in along:
+                    c.Placement = turn.multiply(start[c.Name])
+                if good(solve(asm, before)):
+                    moved = (moving.Placement.Base - start[moving.Name].Base).Length
+                    if best is None or moved < best[0] - 1e-9:
+                        best = (moved, {o.Name: o.Placement for o in _movable(asm)})
+            if best is not None:
+                break       # the first pick's component turns, as FreeCAD's flip does
+            if sided:
+                asmpose.turn_side(joint, moving)
+    if best is not None:
+        _restore_placements(asm, best[1])
+        return _mark(joint, True)
+    _restore_placements(asm, before)
+    if angle:
+        _turn_frame(joint)
+    else:
+        joint.Proxy.flipOnePart(joint)
+        ok = solve(asm, before)
+        if d0 is None or abs(d0) < 1e-6 or good(ok):
+            return _mark(joint, ok)
         _restore_placements(asm, before)
-        return _mark(joint, solve(asm, before))
-    _restore_placements(asm, best[1])
-    return _mark(joint, True)
+    if App.GuiUp:
+        import FreeCADGui as Gui
+        Gui.getMainWindow().statusBar().showMessage(NO_FLIP_MESSAGE, 8000)
+    return _mark(joint, solve(asm, before))
 
 
 # ----------------------------------------------------------------------------- Angle: flip, reference direction
@@ -2686,6 +3445,9 @@ def satisfied(joint, tol=1e-3):
         (c1, e1), (c2, e2) = [(r[0], r[1][0]) for r in (joint.Reference1, joint.Reference2)]
     except Exception:
         return True
+    from . import asmtrail
+    if "?" in e1 or "?" in e2 or asmtrail.lost_pick(joint):
+        return True             # one of its faces is gone from the part: What's Wrong lists it for that
     s1, s2 = element(c1, e1), element(c2, e2)
     g1, g2 = geometry(s1), geometry(s2)
     if kind == "Hinge":
@@ -2718,11 +3480,18 @@ def satisfied(joint, tol=1e-3):
         return slot_holds(joint, tol)
     if kind == "Screw":
         kind = "Concentric"     # SolidWorks' Screw holds the two concentric
-    if g1 is None or g2 is None or kind in ("Lock",) + MECHANICAL:
+    if kind == "Lock":
+        return _locked(joint, tol)
+    if g1 is None or g2 is None or kind in MECHANICAL:
         return True     # a mechanical mate couples motion only: nothing to hold where they are
     t1, t2 = g1[0], g2[0]
     if kind in ("Coincident", "Distance") and _offset_frames(joint):
         return _offset_holds(joint, t1, t2, kind, tol)
+    if kind in ("Coincident", "Distance", "Tangent"):
+        from . import asmpose
+        there = asmpose.holds(joint, s1, s2, tol)
+        if there is not None:
+            return there
     value = abs(float(getattr(joint, "Distance", 0) or 0))
     if kind in ("Coincident", "Tangent", "Distance"):
         target = 0.0 if kind != "Distance" else value
@@ -2745,8 +3514,16 @@ def satisfied(joint, tol=1e-3):
             return kind == "Distance" or abs(gap - target) < tol * 10
         return True
     if kind == "Concentric":
-        if t1 == "point" or t2 == "point":
-            return True
+        if t1 == "point" and t2 == "point":
+            return (g2[1] - g1[1]).Length < tol * 10
+        if "point" in (t1, t2):
+            axis, point, side = (g2, g1[1], 1) if t1 == "point" else (g1, g2[1], 2)
+            if _offset_frames(joint):       # an edge's middle: the frame is there, off the edge's vertex
+                point = _frame((c1, c2)[side - 1], joint, side).Base
+            return axis[0] == "plane" or (point - axis[1]).cross(axis[2]).Length < tol * 10
+        from . import asmmisalign
+        if asmmisalign.shifted(joint):
+            return asmmisalign.holds(joint, tol)
         if is_misaligned(joint):
             return g1[2].cross(g2[2]).Length < tol
         return g1[2].cross(g2[2]).Length < tol and (g2[1] - g1[1]).cross(g1[2]).Length < tol * 10
@@ -2764,6 +3541,17 @@ def satisfied(joint, tol=1e-3):
         got = _m.acos(max(-1.0, min(1.0, g1[2].dot(g2[2]))))
         return min(abs(got - want), abs(_m.pi - got - want)) < 1e-3
     return True
+
+
+def _locked(joint, tol=1e-3):
+    """Lock: the two components stand to each other as they did when it was made."""
+    try:
+        gap = _frame_at(joint, 1).inverse().multiply(_frame_at(joint, 2))
+    except Exception as _fw_err:
+        _fw_log("asmcore.py:locked", _fw_err)
+        return True
+    turn = abs(gap.Rotation.Angle)
+    return gap.Base.Length < tol * 10 and min(turn, abs(2 * math.pi - turn)) < tol
 
 
 def _offset_frames(joint):
@@ -2802,6 +3590,9 @@ def _mark(joint, ok):
     off = (not ok) or is_misaligned(joint) or is_redundant(joint)   # misaligned / redundant: out of the solve
     if hasattr(joint, "Suppressed") and joint.Suppressed != off:
         joint.Suppressed = off
+    if ok:
+        from . import asmhold
+        asmhold.note(joint)         # it holds by its faces as they are now: from here on it follows them
     return ok
 
 
@@ -2818,113 +3609,215 @@ def _mesh_turn(comp, axis, deg, centre):
     comp.Placement = App.Placement(V(), App.Rotation(axis, deg), centre).multiply(comp.Placement)
 
 
-def follow_cross(asm, moved):
-    """SolidWorks' Universal Joint passes a shaft's turn to the other shaft about its own axis. FreeCAD
-    holds it as a Perpendicular between two arms (cross()), and its static solve shares a typed turn
-    between both shafts. The other shaft is turned here until its arm is square to the first arm again,
-    so the solve has nothing to undo (the smaller of the two turns that do it). Returns those it turned."""
-    out = []
-    if moved is None:
-        return out
-    held = grounded(asm)
-    for j in mates(asm):
-        if getattr(j, "Suppressed", False) or mate_type(j) != "Universal Joint":
-            continue
-        r1, r2 = getattr(j, "Reference1", None), getattr(j, "Reference2", None)
-        if not r1 or not r2 or moved not in (r1[0], r2[0]):
-            continue
-        ms, os_ = (1, 2) if moved is r1[0] else (2, 1)
-        other = (r2 if ms == 1 else r1)[0]
-        if other is moved or other in held:
-            continue
-        try:
-            ax = _axis_now(other, (r2 if ms == 1 else r1)[1][0])
-            if ax is None:
-                continue
-            centre, v = ax
-            arm_m = _frame(moved, j, ms).Rotation.multVec(V(0, 0, 1))
-            arm_o = _frame(other, j, os_).Rotation.multVec(V(0, 0, 1))
-            arm_o = arm_o - v * arm_o.dot(v)
-            if arm_o.Length < 1e-9:
-                continue
-            arm_o.normalize()
-            c, s_ = arm_o.dot(arm_m), v.cross(arm_o).dot(arm_m)
-            if abs(c) < 1e-9 or abs(c) < 1e-9 * abs(s_):
-                continue            # already square
-            phi = math.atan2(-c, s_)
-            if phi > math.pi / 2:
-                phi -= math.pi
-            elif phi < -math.pi / 2:
-                phi += math.pi
-            _mesh_turn(other, v, math.degrees(phi), centre)
-            out.append(other)
-        except Exception as _fw_err:
-            _fw_log("asmcore.py:follow_cross", _fw_err)
+def locked_down(asm):
+    """The components that are fixed, or held by Lock mates to one that is: no move can take them away."""
+    out = set(grounded(asm))
+    pairs = [(j.Reference1[0], j.Reference2[0]) for j in mates(asm) if mate_type(j) == "Lock" and not mate_error(j)
+             and not getattr(j, "Suppressed", False) and j.Reference1 and j.Reference2]
+    more = True
+    while more:
+        more = {a if b in out else b for a, b in pairs if (a in out) != (b in out)}
+        out |= more
     return out
 
 
-def follow_mesh(asm, moved, before):
-    """SolidWorks' Gear and Rack Pinion mates follow a component turned or moved with Move / Rotate
-    Component: FreeCAD couples them only in its own drag, its solve leaves the meshing part where it is
-    (Screw is held by screw_follow after the solve).
-    The meshing part is turned (or slid) to match the move of moved (its placement was before); the
-    solve that follows does the rest. Returns the components it moved."""
+def follow_mesh(asm, moved, before, places=None, also=(), by=None, went=()):
+    """SolidWorks' Gear, Rack Pinion and Universal Joint mates follow a component turned or moved with Move /
+    Rotate Component: FreeCAD couples gears and racks only in its own drag, its solve leaves the meshing part where
+    it is, and shares a turn between the two shafts of a joint (Screw is held by screw_follow after the solve).
+    The meshing part is turned (or slid) to match the move of moved (its placement was before), the next
+    ones that mesh with it too, and what is fixed to one of them goes along; the solve that follows does
+    the rest. places: every component's placement before the move ({name: placement}), when a solve came in
+    between. also: the other (component, placement before) moved at once. by: (axis, radians) they were turned, when
+    known: a placement doesn't tell 200 degrees from -160. went: what a first pass moved, before the solve: back again
+    when the solve put the moved one back. Returns the components it moved."""
     if moved is None or before is None:
         return []
     out = []
-    held = grounded(asm)
+    held, joints = grounded(asm), []
+    free = {c.Name for c in components(asm) if c not in held}
     for j in mates(asm):
-        if getattr(j, "Suppressed", False) or mate_type(j) not in ("Gear", "Rack Pinion"):
-            continue
         r1, r2 = getattr(j, "Reference1", None), getattr(j, "Reference2", None)
-        if not r1 or not r2 or moved not in (r1[0], r2[0]):
-            continue
-        other = r2[0] if moved is r1[0] else r1[0]
-        if other is moved or other in held or other in out:
-            continue
-        ms, os_ = ("1", "2") if moved is r1[0] else ("2", "1")
-        try:
-            fb = before.multiply(getattr(j, "Placement" + ms))
-            fn = moved.Placement.multiply(getattr(j, "Placement" + ms))
-            fo = other.Placement.multiply(getattr(j, "Placement" + os_))
-            if mate_type(j) == "Gear":
-                axis = fb.Rotation.multVec(V(0, 0, 1))
-                d = fn.Rotation.multiply(fb.Rotation.inverted())
-                if d.Angle < 1e-9 or abs(d.Axis.dot(axis)) < 0.99:
-                    continue
-                deg = math.degrees(d.Angle) * (1 if d.Axis.dot(axis) > 0 else -1)
-                rm = float(j.Distance if ms == "1" else j.Distance2)
-                ro = float(j.Distance2 if ms == "1" else j.Distance)
-                same = getattr(j, "JointType", "") == "Belt"        # Reverse: both turn the same way
-                _mesh_turn(other, axis, deg * rm / ro * (1 if same else -1), fo.Base)
-            else:
-                r = abs(float(j.Distance))
-                sign = -1.0 if float(j.Distance) < 0 else 1.0
-                if ms == "2":           # the pinion turned: the rack slides along with its pitch circle
-                    axis = fb.Rotation.multVec(V(0, 0, 1))
-                    d = fn.Rotation.multiply(fb.Rotation.inverted())
-                    if d.Angle < 1e-9 or abs(d.Axis.dot(axis)) < 0.99:
+        if not getattr(j, "Suppressed", False) and r1 and r2 and r1[0] is not None and r2[0] is not None:
+            joints.append((j, r1[0], r2[0], mate_type(j) in ("Gear", "Rack Pinion", "Universal Joint")))
+    if not any(mesh for _j, _c1, _c2, mesh in joints):
+        return out
+    places = places or {c.Name: was for c, was in also}
+    ready, rest = [(moved, before, False, by)], [(c, was, False, by) for c, was in also]
+    done = {moved.Name}
+    while ready or rest:
+        if not ready:
+            ready.append(rest.pop(0))
+            if ready[0][0].Name in done:        # it went along with one before it
+                ready.pop()
+                continue
+            done.add(ready[0][0].Name)
+        comp, was, meshed, turn = ready.pop(0)
+        for j, c1, c2, mesh in sorted(joints, key=lambda row: not row[3]):      # what it meshes with first
+            other = c2 if comp is c1 else c1
+            if comp not in (c1, c2) or other is comp or other in held or other.Name in done:
+                continue
+            old = App.Placement(places.get(other.Name) or other.Placement)
+            try:
+                on = turn       # what goes along turns as far
+                if mesh:
+                    new, on = _cross_place(j, comp, was, other, old, turn) if mate_type(j) == "Universal Joint" \
+                        else _mesh_place(j, comp, was, other, old, turn)
+                    if new is None:
+                        if other not in went:
+                            continue
+                        new, on = old, None         # another mate held the one that was to turn: this one stays too
+                    other.Placement = new
+                    out.append(other)
+                elif meshed or other.Placement.isSame(old, 1e-6):       # (else the solve took it along)
+                    holds = [k for k, a, b, turns in joints if k is not j and other in (a, b) and not turns
+                             and ((b if a is other else a).Name in done or (b if a is other else a).Name not in free)]
+                    along = _goes_along(j, comp, was, other, old, meshed, holds)
+                    if not along:
                         continue
-                    ang = d.Angle * (1 if d.Axis.dot(axis) > 0 else -1)
-                    t = fo.Rotation.multVec(V(0, 0, 1))     # the rack slides along its edge (the mate frame's Z)
-                    if (axis.cross(fo.Base - fb.Base)).dot(t) < 0:
-                        t = -t
-                    other.Placement = App.Placement(other.Placement.Base + t * (r * ang * sign), other.Placement.Rotation)
-                else:                   # the rack slid: the pinion turns
-                    axis = fo.Rotation.multVec(V(0, 0, 1))
-                    t = fb.Rotation.multVec(V(0, 0, 1))     # the rack's edge
-                    if (axis.cross(fb.Base - fo.Base)).dot(t) < 0:
-                        t = -t
-                    if r < 1e-9:
-                        continue
-                    ang = (fn.Base - fb.Base).dot(t) / r * sign
-                    if abs(ang) < 1e-12:
-                        continue
-                    _mesh_turn(other, axis, math.degrees(ang), fo.Base)
-            out.append(other)
-        except Exception as _fw_err:
-            _fw_log("asmcore.py:follow_mesh", _fw_err)
+                    on = None if along == "part" else turn
+                    out.append(other)
+                done.add(other.Name)
+                ready.append((other, old, mesh or meshed, on))
+            except Exception as _fw_err:
+                _fw_log("asmcore.py:follow_mesh", _fw_err)
     return out
+
+
+def solve_meshed(asm, was, places, by=None):
+    """Solves after a move of was ([(component, placement before)]), with gears, racks, pinions and joined shafts going
+    along: before it, so that the solve has nothing to share out, and after it, from where the mates let the moved ones
+    go. Where a mate that held is broken by it, the solve found no way there: nothing moves."""
+    if not was:
+        solve(asm)
+        return
+    went = follow_mesh(asm, *was[0], None, was[1:], by)
+    asked = App.Rotation(was[0][0].Placement.Rotation)
+    solve(asm)
+    if not asked.isSame(was[0][0].Placement.Rotation, 1e-5):
+        by = None                       # its mates let it turn less far
+    follow_mesh(asm, *was[0], places, was[1:], by, went)
+    broken = [j for j in mates(asm) if not getattr(j, "Suppressed", False) and not satisfied(j)]
+    if broken and places:
+        now = _save_placements(asm)
+        _restore_placements(asm, places)
+        if not any(satisfied(j) for j in broken):
+            _restore_placements(asm, now)       # broken before the move already
+
+
+def _goes_along(joint, comp, was, other, old, loose, holds):
+    """other is fixed to comp: moved as comp was, when its other mates let it, else turned as far where it is, and
+    comp is laid on it again (a crank turned about its middle turns the shaft it is on). "part": it turns less far.
+    loose: also when it is held by any other mate that doesn't hold any more. holds: its mates to what stays or has
+    its new place already."""
+    fixed = mate_type(joint) == "Lock" or bool(getattr(joint, LOCK_PROP, False))
+    if not fixed and (not loose or satisfied(joint)):
+        return False
+    now = App.Placement(other.Placement)
+    other.Placement = comp.Placement.multiply(was.inverse()).multiply(old)
+    if all(satisfied(j) for j in holds):
+        return True
+    turn = comp.Placement.Rotation.multiply(was.Rotation.inverted())
+    if not loose and not turn.isSame(App.Rotation(), 1e-9):     # (one that meshes with another keeps its place)
+        other.Placement = old
+        pivots = []
+        for j in holds:
+            ref = j.Reference1 if j.Reference1[0] is other else j.Reference2
+            shape = element(other, ref[1][0]) if ref[1] else None
+            if shape is not None:
+                at = shape.CenterOfMass if hasattr(shape, "CenterOfMass") else shape.BoundBox.Center
+                pivots.append((at, turn))
+                way = _direction(geometry(shape))
+                if way is not None and way.Length > 1e-9:       # the part of the turn about its axis
+                    way, q = App.Vector(way).normalize(), turn.Q
+                    pivots.append((at, App.Rotation(way, math.degrees(2 * math.atan2(App.Vector(*q[:3]).dot(way), q[3])))))
+        pivots = [p for p in pivots if not p[1].isSame(App.Rotation(), 1e-9)]
+        for at, part in pivots:
+            other.Placement = App.Placement(App.Vector(), part, at).multiply(old)
+            if all(satisfied(j) for j in holds):
+                comp.Placement = other.Placement.multiply(old.inverse()).multiply(was)
+                return "whole" if part is turn else "part"
+    other.Placement = now
+    return False
+
+
+def _turn_about(axis, fb, fn, by=None):
+    """The turn (radians, the short way round or as by says) from frame fb to fn about axis; 0 when it is about another
+    one."""
+    near = by[1] * by[0].dot(axis) if by is not None and abs(by[0].dot(axis)) > 0.99 else 0.0
+    d = fn.Rotation.multiply(fb.Rotation.inverted())
+    ang = math.atan2(math.sin(d.Angle), math.cos(d.Angle))      # (FreeCAD gives 317 degrees for -43 the other way round)
+    if abs(ang) < 1e-9:
+        ang = 0.0
+    elif abs(d.Axis.dot(axis)) < 0.99:
+        return 0.0
+    elif d.Axis.dot(axis) < 0:
+        ang = -ang
+    return ang + 2 * math.pi * round((near - ang) / (2 * math.pi))
+
+
+def _cross_place(j, moved, before, other, old, by=None):
+    """Where the other shaft of a universal joint goes, and its own turn. FreeCAD holds the joint as a Perpendicular
+    between two arms (cross()): the other shaft is turned until its arm is square to the first arm again. Two turns do
+    that, half a turn apart: the one nearest to the first shaft's own (they never differ by a quarter turn)."""
+    ms, os_ = (1, 2) if moved is j.Reference1[0] else (2, 1)
+    now = App.Placement(other.Placement)
+    other.Placement = old
+    try:
+        first, second = (_axis_now(c, getattr(j, "Reference%d" % n)[1][0]) for c, n in ((moved, ms), (other, os_)))
+        arm_m, arm_o = (_frame(c, j, n).Rotation.multVec(V(0, 0, 1)) for c, n in ((moved, ms), (other, os_)))
+    finally:
+        other.Placement = now
+    if first is None or second is None:
+        return None, None
+    centre, v = second
+    arm_o = arm_o - v * arm_o.dot(v)
+    if arm_o.Length < 1e-9:
+        return None, None
+    arm_o.normalize()
+    ang = _turn_about(first[1], before, moved.Placement, by) * (-1.0 if first[1].dot(v) < 0 else 1.0)
+    phi = math.atan2(-arm_o.dot(arm_m), v.cross(arm_o).dot(arm_m))
+    phi += math.pi * round((ang - phi) / math.pi)
+    if abs(phi) < 1e-9:
+        return None, None               # already square
+    return App.Placement(V(), App.Rotation(v, math.degrees(phi)), centre).multiply(old), (v, phi)
+
+
+def _mesh_place(j, moved, before, other, old, by=None):
+    """Where a gear, rack or pinion that was at old goes when the one it meshes with moved from before, and its own turn
+    (axis, radians); (None, None) when it stays."""
+    ms, os_ = ("1", "2") if moved is j.Reference1[0] else ("2", "1")
+    fb = before.multiply(getattr(j, "Placement" + ms))
+    fn = moved.Placement.multiply(getattr(j, "Placement" + ms))
+    fo = old.multiply(getattr(j, "Placement" + os_))
+    turned = lambda axis, ang: (
+        App.Placement(V(), App.Rotation(axis, math.degrees(ang)), fo.Base).multiply(old), (axis, ang))
+    if mate_type(j) == "Gear":
+        axis = fb.Rotation.multVec(V(0, 0, 1))
+        ang = _turn_about(axis, fb, fn, by)
+        if not ang:
+            return None, None
+        rm = float(j.Distance if ms == "1" else j.Distance2)
+        ro = float(j.Distance2 if ms == "1" else j.Distance)
+        same = getattr(j, "JointType", "") == "Belt"        # Reverse: both turn the same way
+        return turned(axis, ang * rm / ro * (1 if same else -1))
+    r = abs(float(j.Distance))
+    sign = -1.0 if float(j.Distance) < 0 else 1.0
+    if ms == "2":           # the pinion turned: the rack slides along with its pitch circle
+        axis = fb.Rotation.multVec(V(0, 0, 1))
+        ang = _turn_about(axis, fb, fn, by)
+        if not ang:
+            return None, None
+        t = fo.Rotation.multVec(V(0, 0, 1))     # the rack slides along its edge (the mate frame's Z)
+        if (axis.cross(fo.Base - fb.Base)).dot(t) < 0:
+            t = -t
+        return App.Placement(old.Base + t * (r * ang * sign), old.Rotation), None
+    axis = fo.Rotation.multVec(V(0, 0, 1))      # the rack slid: the pinion turns
+    t = fb.Rotation.multVec(V(0, 0, 1))         # the rack's edge
+    if (axis.cross(fb.Base - fo.Base)).dot(t) < 0:
+        t = -t
+    ang = (fn.Base - fb.Base).dot(t) / r * sign if r >= 1e-9 else 0.0
+    return turned(axis, ang) if abs(ang) >= 1e-12 else (None, None)
 
 
 def solve(asm, before=None):
@@ -2934,6 +3827,7 @@ def solve(asm, before=None):
     import UtilsAssembly
     if before is None:
         before = _save_placements(asm)
+    asked = _save_placements(asm)       # what the user moved is told by this, not by what is put right below
     for joint in mates(asm):
         if getattr(joint, MATE_PROP, "") == "Angle Range":
             _angle_range_clamp(asm, joint)      # asmpkg351: turned past a Limit Angle: back to its end first
@@ -2943,36 +3837,100 @@ def solve(asm, before=None):
         asmpersist.keep(asm)        # mates keep their faces when a part renumbers them
     except Exception as error:
         App.Console.PrintLog("FreeCAD: mate references: %s\n" % error)
+    from . import asmhold
     sync_parts(asm)
+    asmhold.sync(asm)           # and hold by those faces as they are now (Width, Hinge, Slot, Lock)
     sync_flexible(asm)
     sync_limits(asm)
+    from . import asmmisalign, asmpose
+    asmmisalign.adopt(asm)      # and those of an older file
+    asmmisalign.sync(asm)       # misaligned Concentric mates: the offset from where the holes are now
     for joint in mates(asm):
         if getattr(joint, MATE_PROP, "") == "Profile Center":
             _sync_profile(joint)
+        elif getattr(joint, MATE_PROP, "") == "Distance":
+            asmpose.renew(joint)
         elif getattr(joint, MATE_PROP, "") == "Distance Range":
-            _range_clamp(asm, joint)    # a free range: a move past its end stops there
+            _range_clamp(asm, joint)    # a move past its end stops there
         elif getattr(joint, MATE_PROP, "") == "Hinge":
             _hinge_clamp(asm, joint)    # a Hinge turned past its limit stops there
         elif getattr(joint, TANGENT_FRAME, False) and getattr(joint, MATE_PROP, "") == "Tangent":
             _tangent_datum(joint)       # from where the round part is now: it stays free to roll
+    slot_free_clamp(asm)        # a pin past the end of its slot (moved there, or the slot is shorter now) goes back to it
+    from . import asmlink
+    asmlink.follow(asm)         # linked Distance and Angle mates: one changed, the others follow
     sync_symmetric(asm)
     from . import asmpath
     asmpath.sync(asm)
     comps = components(asm) if not grounded(asm) else []
     if _retry_errors(asm, before, comps):
         return True
+    now = _save_placements(asm)
+    if not asmpose.near(asm, now):
+        return _by_copies(asm, before, comps, asked)
     try:
-        result = _solve_now(asm, comps)
+        result = _solve_now(asm, comps, asked)
         if result != 0 and _virtual_flexible(asm):
             # a flexible virtual subassembly: its mates' copies share this document and are
             # placed at a recompute; from there the same solve goes through
             _restore_placements(asm, before)
             asm.Document.recompute()
-            result = _solve_now(asm, comps)
+            result = _solve_now(asm, comps, asked)
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: assembly not solved: %s\n" % error)
         result = -1
-    return _solved(asm, before, result)
+    far = None
+    if _solved(asm, before, result):
+        if not SOLVE_STATS["swung"]:
+            return True
+        far = _save_placements(asm)     # solved, but more has moved than had to: only when nothing below does better
+    for put in (lambda a, start: _racks_free(a, start, asked), asmhold.lay, asmpose.regain, _lay_regain):
+        if put(asm, now):               # FreeCAD's solver gave up, or said solved with mates that do not hold
+            try:
+                result = _solve_now(asm, comps, asked)   # from there it goes through
+            except Exception as error:
+                App.Console.PrintLog("FreeCAD: solve from the mates' own place: %s\n" % error)
+                result = -1
+            if _solved(asm, before, result) and (far is None or not SOLVE_STATS["swung"]):
+                return True
+    if far is None:
+        return _by_copies(asm, before, comps, asked)
+    _restore_placements(asm, far)
+    return True
+
+
+def _by_copies(asm, before, comps, asked):
+    """The copies of a component pattern stand where the pattern has them, and what is mated to them comes along.
+    FreeCAD's solver takes a copy for a loose part: it moved the copy to its mate, the pattern put it back, and so no
+    place held (a pattern changed, or its original moved: all stayed as it was, without a message). False, with
+    everything back at before, when this finds no place either."""
+    from . import asmcpattern, asmpose
+    try:
+        mated = {r[0] for j in mates(asm) if not getattr(j, "Suppressed", False) and not mate_error(j)
+                 for r in (getattr(j, "Reference1", None), getattr(j, "Reference2", None)) if r and r[0] is not None}
+        copies = [c for c in asmcpattern.copies(asm) if c in mated]
+        if copies:
+            _restore_placements(asm, asked)
+        for _n in range(3 if copies else 0):        # (a round that moves the original moves its copies once more)
+            asmcpattern.follow(asm)
+            with temp_ground(asm, copies):
+                if not asmpose.near(asm, _save_placements(asm)):
+                    break
+                result = _solve_now(asm, comps, asked)
+            there = _save_placements(asm)
+            if _solved(asm, before, result):
+                return True
+            _restore_placements(asm, there)
+    except Exception as error:
+        App.Console.PrintLog("FreeCAD: solve by the pattern's copies: %s\n" % error)
+    _restore_placements(asm, before)
+    return False
+
+
+def _lay_regain(asm, start):
+    """Widths, Hinges and Slots onto their faces, then the rest of the mates from there."""
+    from . import asmhold, asmpose
+    return asmhold.lay(asm, start) and asmpose.regain(asm, _save_placements(asm))
 
 
 def _virtual_flexible(asm):
@@ -2992,6 +3950,12 @@ def _retried_key(asm, errs):
     for c in components(asm):       # Solve as Flexible / Rigid changes what the mates can do
         if is_subassembly(c):
             rows.append(("flexible", c.Name, bool(is_flexible(c))))
+    for name in {r[0].Name for j in errs for r in (j.Reference1, j.Reference2) if r and r[0] is not None}:
+        shape = getattr(asm.Document.getObject(name).getLinkedObject(True), "Shape", None)
+        if shape is not None:       # a hole put right in the part
+            rows.append((name, shape.hashCode(), str(shape.BoundBox)))
+    from . import asmrebuild
+    rows.append(asmrebuild.state(asm))      # the same for one inside a Part container or a subassembly
     return tuple(rows)
 
 
@@ -3009,28 +3973,46 @@ def _retry_errors(asm, before, comps):
     if _RETRIED.get(tag) == key:
         return False
     import UtilsAssembly
+    from . import asmmisalign, asmpose
+    start = _save_placements(asm)
+    wrong = [j for j in errs if mate_error(j)]
     for j in errs:
+        if j in wrong:
+            setattr(j, ERROR_PROP, False)
         j.Suppressed = False
+    asmmisalign.sync(asm)           # a misaligned pair's holes can be near enough again
+    ok = False
     try:
-        result = _solve_now(asm, comps)
-    except Exception:
-        result = -1
-    ok = _solved(asm, before, result) and all(satisfied(j) for j in errs)
+        # mates that still cannot hold together are not solved: FreeCAD's solver can crash on them
+        if not any(asmpose.contradicts(asm, j, start, errs) for j in errs):
+            ok = _solved(asm, before, _solve_now(asm, comps)) and all(satisfied(j) for j in errs)
+            if not ok and asmpose.regain(asm, start):       # as in solve()
+                ok = _solved(asm, before, _solve_now(asm, comps)) and all(satisfied(j) for j in errs)
+    except Exception as error:
+        App.Console.PrintLog("FreeCAD: mates with an error tried again: %s\n" % error)
+        ok = False
     if ok:
         for j in errs:
-            setattr(j, ERROR_PROP, False)
             _set_redundant(j, False)
         _RETRIED.pop(tag, None)
         return True
     for j in errs:
+        if j in wrong:
+            setattr(j, ERROR_PROP, True)
         j.Suppressed = True
+    asmmisalign.sync(asm)
     _restore_placements(asm, before)
     _RETRIED[tag] = _retried_key(asm, errs)
     return False
 
 
 _SOLVED = {}        # (document, assembly) -> what every mate input was right after its last good solve
-SOLVE_STATS = {"solved": 0, "skipped": 0}
+SOLVE_STATS = {"solved": 0, "skipped": 0, "swung": False}       # swung: the last solve turned what should stand still
+
+
+def _place_row(name, p):
+    """Rounded: a solve's own noise (1e-12) is no change."""
+    return name, tuple(round(x, 7) for x in p.Base), tuple(round(x, 9) for x in p.Rotation.Q)
 
 
 def _solve_key(asm, depth=0):
@@ -3042,8 +4024,7 @@ def _solve_key(asm, depth=0):
             return None
         rows = []
         for o in _movable(asm):
-            p = o.Placement     # rounded: a solve's own noise (1e-12) is no change
-            rows.append((o.Name, tuple(round(x, 7) for x in p.Base), tuple(round(x, 9) for x in p.Rotation.Q)))
+            rows.append(_place_row(o.Name, o.Placement))
         for j in joint_items(asm):
             for name in j.PropertiesList:
                 if name in ("Label2", "Visibility", "ExpressionEngine"):
@@ -3063,10 +4044,15 @@ def _solve_key(asm, depth=0):
             if c.TypeId == "Assembly::AssemblyLink":
                 p = c.Placement
                 rows.append((c.Name, bool(getattr(c, "Rigid", True)), tuple(p.Base), tuple(p.Rotation.Q)))
-                for o in getattr(c, "Group", []) or []:
+                inside = list(getattr(c, "Group", []) or [])
+                while inside:
+                    o = inside.pop()
                     q = getattr(o, "Placement", None)
                     if q is not None:
-                        rows.append((c.Name, o.Name, tuple(q.Base), tuple(q.Rotation.Q)))
+                        rows.append((c.Name, o.Name, bool(getattr(o, "Rigid", True)), tuple(q.Base),
+                                     tuple(q.Rotation.Q)))
+                    if is_flexible(o):      # what is in it is solved with this assembly too
+                        inside += sub_components(o)
                 inner = getattr(c, "LinkedObject", None)
                 if inner is None or inner is asm:
                     return None
@@ -3097,26 +4083,61 @@ def _solve_key(asm, depth=0):
 _SUB_KEYS = {}      # one key per subassembly document while a key is made
 
 
-def _solve_now(asm, comps):
-    """FreeCAD's solve, skipped when no input changed since the last good solve (the solver
+def _solve_now(asm, comps, start=None):
+    """start: where the components were when this solve was asked for (what was moved, against the last one).
+    FreeCAD's solve, skipped when no input changed since the last good solve (the solver
     then puts every component back where it is: a whole solve of a 300-part assembly, 3 s, for
     nothing). A drag, a mate edit, a part change or a component moved makes it run."""
+    from . import asmpose
+    for joint in _all_mates(asm):
+        if getattr(joint, asmpose.TILT_PROP, False):
+            asmpose.loosen(joint)       # from the way its component stands now
     tag = (asm.Document.Name, asm.Name, getattr(asm, "ID", 0), getattr(asm.Document, "Uid", ""))   # never a deleted namesake
     key = _solve_key(asm)
     if key is not None and _SOLVED.get(tag) == key:
         SOLVE_STATS["skipped"] += 1
+        SOLVE_STATS["swung"] = False
         return 0
     SOLVE_STATS["solved"] += 1
+    SOLVE_STATS["swung"] = False
     result = None
     if not comps and key is not None and _SOLVED.get(tag) is not None:
         result = _solve_cluster(asm, set(_SOLVED[tag]).symmetric_difference(key))
     if result is None:
-        result = _solve_now_real(asm, comps)
+        was = set(_SOLVED.get(tag) or ())
+        names = {r[0] for r in was if r}
+        made = {j.Name for j in mates(asm)} - names
+        moved = _bigger_side(asm, made) if made and was else \
+            {n for n, p in (start or _save_placements(asm)).items() if n in names and _place_row(n, p) not in was}
+        result = _solve_now_real(asm, comps, moved)
+    _straighten(asm)
     if result == 0 and key is not None:
         _SOLVED[tag] = _solve_key(asm)
     else:
         _SOLVED.pop(tag, None)
     return result
+
+
+def _stands(asm):
+    """The components were put back to where the solver had them: for the next solve none of them was moved."""
+    tag = (asm.Document.Name, asm.Name, getattr(asm, "ID", 0), getattr(asm.Document, "Uid", ""))
+    key = _solve_key(asm)
+    if key is not None and _SOLVED.get(tag) is not None:
+        _SOLVED[tag] = key
+
+
+def _bigger_side(asm, made):
+    """For new mates (made: their names): the component of each with more mated to it. The other one comes to it, and
+    not a whole group of mated components to a new one."""
+    out = set()
+    for j in mates(asm):
+        if j.Name in made and j.Reference1 and j.Reference2:
+            a, b = j.Reference1[0], j.Reference2[0]
+            if a is not None and b is not None and a is not b:
+                n, m = len(_tied(asm, a, {b})), len(_tied(asm, b, {a}))
+                if n != m:
+                    out.add((a if n > m else b).Name)
+    return out
 
 
 CLUSTER_MIN = 40     # mates in an assembly before only the part of it that changed is solved
@@ -3199,7 +4220,14 @@ def _solve_cluster(asm, changed):
             for j in out:
                 j.Suppressed = True
             try:
-                result = asm.solve()
+                _hair(asm)
+                hold = _loose(asm, names)
+                stand = {c.Name: (c, App.Placement(c.Placement)) for c in list(grounded(asm)) + hold}
+                with temp_ground(asm, hold):
+                    result = asm.solve()
+                    if result == 0 and not _turn_back(asm, stand):
+                        result = asm.solve()
+                        _turn_back(asm, stand)
             finally:
                 for j in out:
                     j.Suppressed = False
@@ -3267,23 +4295,127 @@ class quiet_edit:
         return False
 
 
-def _solve_now_real(asm, comps):
-    if comps:
-        # nothing fixed (every component floated): SolidWorks still solves the mates; FreeCAD
-        # needs one component held, so the first is held for this solve
-        with temp_ground(asm, comps[:1]):
-            return asm.solve()
-    result = asm.solve()
-    if result != 0:
-        result = _solve_nudged(asm, result)
+def _hair(asm):
+    """FreeCAD's solver can close the program on parts that stand exactly on their mates, turned by nothing but
+    right angles: the same solve goes through from a hair away. They stay that hair off (_straighten), for the solves
+    that FreeCAD starts itself: a recompute, a drag. 1e-13 rad, since from 1e-12 on a drawing shows a hole as an ellipse.
+    Turned about one axis or by right angles only: at least four numbers of the matrix are 0, but for a rounding error."""
+    held = {c.Name for c in grounded(asm)}
+    for i, c in enumerate(_movable(asm)):
+        plc = c.Placement
+        m = plc.Rotation.toMatrix().A
+        if c.Name not in held and sum(abs(m[k]) < 1e-14 for k in (0, 1, 2, 4, 5, 6, 8, 9, 10)) > 3:
+            square = App.Rotation(App.Matrix(*[0.0 if abs(x) < 1e-12 else x for x in m]))    # (hairs don't add up)
+            c.Placement = App.Placement(plc.Base, App.Rotation(V(1 + i % 3, 2, 3), math.degrees(1e-13)) * square)
+
+
+def _solve_now_real(asm, comps, moved=()):
+    """comps: the components when none is fixed. moved: names of what changed since the last solve."""
+    from . import asmrebuild
+    asmrebuild._straighten(asm)     # FreeCAD's solver goes on without an end from a flexible subassembly's parts thrown apart
+    _hair(asm)
+    hold = _loose(asm, moved)
+    if comps and not hold:
+        hold = comps[:1]
+    stand = {c.Name: (c, App.Placement(c.Placement)) for c in list(grounded(asm)) + hold}
+    try:
+        with temp_ground(asm, hold), nested_mates(asm):
+            for _n in range(2):
+                result = asm.solve()
+                if result != 0:
+                    result = _solve_nudged(asm, result, hold)
+                if result != 0 or _turn_back(asm, stand):
+                    break
+    finally:
+        for c, plc in stand.values():
+            if not same_place(c.Placement, plc, 1e-12):
+                c.Placement = plc
     return result
 
 
-def _solve_nudged(asm, result):
+def _straighten(asm):
+    """FreeCAD's solver leaves some components turned by up to 1e-7 rad. A drawing then shows a hole as an ellipse, without
+    its dimension: what is square to the assembly but for that is made square, but for the hair that the next solve needs."""
+    for c in _movable(asm):
+        m = c.Placement.Rotation.toMatrix()
+        if any(5e-13 < abs(x) < STRAIGHT for x in m.A):       # (not the hair's 1e-13)
+            m = App.Matrix(*[0.0 if abs(x) < STRAIGHT else x for x in m.A])
+            c.Placement = App.Placement(c.Placement.Base, App.Rotation(m))
+    _hair(asm)
+
+
+STRAIGHT = 2e-7         # rad: 0.0002 mm on a part of 1 m
+
+
+def _joined(asm):
+    """[{name: component}]: the groups of components that FreeCAD's joints hold together, those with most mates first."""
+    import UtilsAssembly
+    parts, group, n = {}, {}, {}        # name -> component; name -> the names it is mated to, itself too (one shared set)
+    for j in joint_items(asm):
+        if not hasattr(j, "JointType") or getattr(j, "Suppressed", False) or \
+                j.JointType in ("RackPinion", "Screw", "Gears", "Belt"):    # (to FreeCAD these connect nothing)
+            continue
+        ends = [UtilsAssembly.getMovingPart(ref) for ref in (j.Reference1, j.Reference2) if ref]
+        if len(ends) < 2 or None in ends:
+            continue
+        both = set()
+        for c in ends:
+            parts[c.Name], n[c.Name] = c, n.get(c.Name, 0) - 1
+            both |= group.get(c.Name, {c.Name})
+        for name in both:
+            group[name] = both
+    tree = {c.Name: k for k, c in enumerate(_movable(asm))}
+    first = lambda name: (n[name], tree.get(name, len(tree)), name)
+    return [{name: parts[name] for name in sorted(g, key=first)} for g in {id(g): g for g in group.values()}.values()]
+
+
+def _loose(asm, moved=()):
+    """Components mated to each other and to nothing fixed: SolidWorks solves their mates like all others, FreeCAD
+    leaves them out. One of each such group is held for the solve: the one just moved (moved), so that the others
+    follow it, or else the one with most mates, so that the least has to move."""
+    fixed, movable = {c.Name for c in grounded(asm)}, {c.Name for c in _movable(asm)}
+    out = []
+    for group in _joined(asm):
+        if not fixed.intersection(group) and movable.issuperset(group):     # (the assembly's own planes stand still)
+            out.append(group[next((n for n in group if n in moved), next(iter(group)))])
+    return out
+
+
+def _turn_back(asm, stand):
+    """What is fixed or held stands where it is, the assembly's own planes too. FreeCAD's solver holds it by a
+    constraint like the others: from a far start it stops with it turned by some 1e-6 rad (enough for its faces not to
+    count as parallel to another's any more), and when a freedom is held twice, the constraint it drops can be this
+    one: then it swings far round. What is mated to it goes back with it as one, so the mates stay as they were solved.
+    stand: {name: (object, placement)}. False when it had to go back alone (two fixed ones had moved apart, a flexible
+    subassembly): the rest wants another solve."""
+    own, done = {c.Name for c in components(asm)}, True
+    groups = _joined(asm)
+    seen = set().union(*groups) if groups else set()
+    for group in groups + [{n: c} for n, (c, _plc) in stand.items() if n not in seen]:
+        still = [n for n in group if n in stand]
+        off = [n for n in still if not same_place(group[n].Placement, stand[n][1], 1e-10)]
+        if not off:
+            continue
+        if not all(same_place(group[n].Placement, stand[n][1], 1e-4) for n in off):
+            SOLVE_STATS["swung"] = True
+        turn = stand[off[0]][1].multiply(group[off[0]].Placement.inverse())
+        rest = {n: c for n, c in group.items() if n not in stand}
+        if own.issuperset(rest) and not any(is_flexible(c) for c in rest.values()) and \
+                all(same_place(turn.multiply(group[n].Placement), stand[n][1], 1e-9) for n in still):
+            for c in rest.values():
+                c.Placement = turn.multiply(c.Placement)
+        else:
+            done = done and not rest
+        for n in still:
+            group[n].Placement = stand[n][1]
+    return done
+
+
+def _solve_nudged(asm, result, hold=()):
     """FreeCAD's solver can fail on placements it solves a hair away (a crank at one exact angle,
-    "vector::_M_range_check"): the free components are turned 1e-4 rad and solved once more, as
+    "vector::_M_range_check"): the free components are turned 1e-4 degrees and solved once more, as
     SolidWorks solves it; when that fails too everything is put back."""
-    fixed = set(grounded(asm))
+    fixed = set(grounded(asm)) | set(hold)
     free = [c for c in components(asm) if c not in fixed]
     if not free:
         return result
@@ -3314,6 +4446,7 @@ def _solved(asm, before, result):
         from . import asmcam
         asmcam.follow(asm)      # Cam: each follower back on its cam
         width_free_clamp(asm)   # Width Free: the tab kept inside the groove
+        slot_free_clamp(asm)    # Slot Free: the pin between the slot's ends
         from . import asmnewpart
         asmnewpart.follow(asm)  # InPlace: a new part kept on the face it was made on
         from . import asmcpattern
@@ -3373,12 +4506,7 @@ def couple(asm, joint):
         before = _save_placements(asm)
         part = _hidden(asm, joint, "Slider", [[rack, [edge, edge]], [anchor, ["", ""]]])
         _restore_placements(asm, before)   # FreeCAD's connect moved the rack
-        # the anchor's frame where the rack's is now: it slides from here along the edge
-        part.Offset2 = anchor.Placement.inverse().multiply(rack.Placement.multiply(part.Placement1))
-        try:
-            part.Proxy.updateJCSPlacements(part)
-        except Exception as _fw_err:
-            _fw_log("asmcore.py:2046", _fw_err)
+        _rack_seat(part)
         return True
     if kind == "Profile Center":
         return _profile_finish(asm, joint)
@@ -3396,15 +4524,82 @@ def couple(asm, joint):
     return False
 
 
+def rack_slides(asm):
+    """The hidden Sliders of the Rack Pinion mates."""
+    return [p for p in parts(asm) if p.JointType == "Slider" and whole(p) and
+            mate_type(asm.Document.getObject(getattr(p, PART_OF_PROP))) == "Rack Pinion"]
+
+
+def whole(joint):
+    """Both its components are there."""
+    return all(r and r[0] is not None and r[1] for r in (joint.Reference1, joint.Reference2))
+
+
+def rack_side(part):
+    """The hidden Slider of a Rack Pinion: which of its two picks (1, 2) is the rack's edge. FreeCAD puts the part
+    that is mated to nothing yet second."""
+    return 2 if not (part.Reference1[1] and part.Reference1[1][0]) else 1
+
+
+def _rack_seat(part):
+    """The hidden Slider of a Rack Pinion: the anchor's frame where the rack's is now, it slides from here along
+    the edge."""
+    k = rack_side(part)
+    anchor = getattr(part, "Reference%d" % (3 - k))[0]
+    with _frames_only():
+        try:
+            part.Proxy.updateJCSPlacements(part)
+        except Exception as _fw_err:
+            _fw_log("asmcore.py:2046", _fw_err)
+        setattr(part, "Offset%d" % (3 - k), anchor.Placement.inverse().multiply(_frame_at(part, k)))
+
+
+def _held_too(asm, part):
+    """The rack of this hidden Slider has other mates that hold it."""
+    rack = getattr(part, "Reference%d" % rack_side(part))[0]
+    return any(j is not part and not getattr(j, "Suppressed", False) and not mate_error(j) and
+               getattr(j, "JointType", "") not in ("", "RackPinion", "Screw", "Gears", "Belt") and
+               rack in [r[0] for r in (j.Reference1, j.Reference2) if r] for j in joint_items(asm))
+
+
+def _racks_free(asm, start, asked=None):
+    """A rack held by other mates that hold it somewhere else now (their distance was edited, the part under it is
+    thicker): it goes there without its Slider, which starts from there again. SolidWorks' rack only turns the
+    pinion, it is not held on a line. False when there is none, or that did not help."""
+    slides = [p for p in rack_slides(asm) if not p.Suppressed and _held_too(asm, p)]
+    if not slides:
+        return False
+    _restore_placements(asm, start)
+    with _no_creation_solve():
+        for p in slides:
+            p.Suppressed = True
+        try:
+            comps = components(asm) if not grounded(asm) else []
+            if not _solved(asm, start, _solve_now(asm, comps, asked or start)):
+                return False
+            for p in slides:
+                _rack_seat(p)
+            return True
+        finally:
+            for p in slides:
+                p.Suppressed = False
+
+
 SCREW_STATE_PROP = "FwScrewState"     # Screw: the turn and travel last seen (radians, mm)
+
+
+SCREW_FRAMES_PROP = "FwScrewFrames"   # and the mate's two frames, each in its part, at that time
+
+
+def _screw_frames(joint):
+    return " ".join("%.5f" % (v + 0.0) for p in (joint.Placement1, joint.Placement2)
+                    for v in (*p.Base, *p.Rotation.multVec(V(1, 0, 0)), *p.Rotation.multVec(V(0, 0, 1)))).replace("-0.00000", "0.00000")
 
 
 def _screw_now(joint):
     """(turn, travel, axis, first frame, second frame) of a Screw mate as its components are
     now: the second frame's turn about the first frame's z and its travel along it."""
-    c1, c2 = joint.Reference1[0], joint.Reference2[0]
-    g1 = c1.Placement.multiply(joint.Placement1)
-    g2 = c2.Placement.multiply(joint.Placement2)
+    g1, g2 = _frame_at(joint, 1), _frame_at(joint, 2)
     z = g1.Rotation.multVec(V(0, 0, 1))
     x2 = g1.Rotation.inverted().multVec(g2.Rotation.multVec(V(1, 0, 0)))
     return math.atan2(x2.y, x2.x), (g2.Base - g1.Base).dot(z), z, g1, g2
@@ -3417,9 +4612,13 @@ def _screw_store(joint, state=None):
         if not hasattr(joint, SCREW_STATE_PROP):
             joint.addProperty("App::PropertyString", SCREW_STATE_PROP, "FreeCAD", "Screw: turn and travel last seen")
             joint.setPropertyStatus(SCREW_STATE_PROP, "Hidden")
+        if SCREW_FRAMES_PROP not in joint.PropertiesList:
+            joint.addProperty("App::PropertyString", SCREW_FRAMES_PROP, "FreeCAD", "Screw: its frames in the parts then")
+            joint.setPropertyStatus(SCREW_FRAMES_PROP, "Hidden")
         text = "%r %r" % (float(state[0]), float(state[1]))
-        if getattr(joint, SCREW_STATE_PROP) != text:
-            setattr(joint, SCREW_STATE_PROP, text)
+        for prop, now in ((SCREW_STATE_PROP, text), (SCREW_FRAMES_PROP, _screw_frames(joint))):
+            if getattr(joint, prop) != now:
+                setattr(joint, prop, now)
     except Exception as error:
         App.Console.PrintLog("FreeCAD: screw state: %s\n" % error)
 
@@ -3431,7 +4630,6 @@ def screw_follow(asm):
     move, a motor) the one that moved drives the other here. Returns the states to keep once
     the solve is taken."""
     keep = []
-    fixed = set(grounded(asm))
     for joint in mates(asm):
         if mate_type(joint) != "Screw" or getattr(joint, "Suppressed", False):
             continue
@@ -3439,8 +4637,9 @@ def screw_follow(asm):
             pitch = float(getattr(joint, "Distance", 0.0))
             th, t, z, g1, g2 = _screw_now(joint)
             text = getattr(joint, SCREW_STATE_PROP, "") or ""
-            if not text or abs(pitch) < 1e-12:
-                keep.append((joint, (th, t)))
+            if not text or abs(pitch) < 1e-12 or \
+                    (getattr(joint, SCREW_FRAMES_PROP, "") or _screw_frames(joint)) != _screw_frames(joint):
+                keep.append((joint, (th, t)))   # (a part was edited: its hole starts somewhere else, nothing turned)
                 continue
             th0, t0 = [float(v) for v in text.split()]
             dth = math.atan2(math.sin(th - th0), math.cos(th - th0))
@@ -3448,17 +4647,12 @@ def screw_follow(asm):
             c1, c2 = joint.Reference1[0], joint.Reference2[0]
             if abs(dth) > 1e-7:
                 miss = pitch * dth / (2 * math.pi) - dt
-                if abs(miss) > 1e-9:
-                    comp, step = (c2, miss) if c2 not in fixed else (c1, -miss)
-                    if comp in fixed:
-                        continue
-                    comp.Placement = App.Placement(comp.Placement.Base + z * step, comp.Placement.Rotation)
+                if abs(miss) > 1e-9 and not _push(asm, c2, c1, z * miss):
+                    continue
             elif abs(dt) > 1e-9:
                 turn = math.degrees(2 * math.pi * dt / pitch)
-                comp, turn, at = (c1, -turn, g1.Base) if c1 not in fixed else (c2, turn, g2.Base)
-                if comp in fixed:
+                if not _push(asm, c1, c2, App.Placement(V(), App.Rotation(z, -turn), g1.Base)):
                     continue
-                comp.Placement = App.Placement(V(), App.Rotation(z, turn), at).multiply(comp.Placement)
             keep.append((joint, _screw_now(joint)[:2]))
         except Exception as error:
             App.Console.PrintLog("FreeCAD: screw: %s\n" % error)
@@ -3481,7 +4675,7 @@ def _profile_offset(ref, gap=0.0, *, refresh=False):
             if data is not None:
                 # The native face connector starts at the area centroid.
                 # Apply only the in-plane correction in the connector frame.
-                frame = comp.Placement.multiply(UtilsAssembly.findPlacement(ref))
+                frame = _seat(ref).multiply(UtilsAssembly.findPlacement(ref))
                 local = frame.inverse().multVec(data[1])
                 delta.x, delta.y = local.x, local.y
     return App.Placement(delta, App.Rotation())
@@ -3505,7 +4699,7 @@ def _sync_profile(joint):
             if new is not None and (new.Base - old.Base).Length > 1e-7:
                 changes.append(("Offset" + side, App.Placement(new.Base, old.Rotation)))
         if changes:
-            with _no_creation_solve():
+            with _frames_only():
                 for name, value in changes:
                     setattr(joint, name, value)
                 joint.Proxy.updateJCSPlacements(joint)
@@ -3554,9 +4748,9 @@ def _profile_finish(asm, joint):
         _restore_placements(asm, before)
     # Keep the solved position while locking rotation. Clearing Offset2
     # even briefly can move the component to the face's area centroid.
-    first = refs[0][0].Placement.multiply(joint.Placement1)
+    first = _frame_at(joint, 1)
     raw = joint.Placement2.multiply(joint.Offset2.inverse())
-    joint.Offset2 = raw.inverse().multiply(refs[1][0].Placement.inverse()).multiply(first)
+    joint.Offset2 = raw.inverse().multiply(_seat(joint.Reference2).inverse()).multiply(first)
     joint.Proxy.updateJCSPlacements(joint)
     return True
 
@@ -3571,8 +4765,10 @@ def _faces(joint_or_refs):
 
 def picked_value(kind, refs):
     """SolidWorks' value between the picks: the distance between the two parallel flat faces
-    (signed along the first face's normal), or the angle between their normals (degrees)."""
+    (signed along the first face's normal), or the angle between their normals (degrees). None: a pick is gone."""
     g1, g2 = _faces(refs)
+    if g1 is None or g2 is None:
+        return None
     if kind == "Distance Range":
         return g1[2].dot(g2[1] - g1[1])
     c = max(-1.0, min(1.0, g1[2].dot(g2[2])))
@@ -3581,8 +4777,8 @@ def picked_value(kind, refs):
 
 def _host_value(kind, host):
     """FreeCAD's own length or angle of the host joint, from its two frames as they are now."""
-    f1 = host.Reference1[0].Placement.multiply(host.Placement1)
-    f2 = host.Reference2[0].Placement.multiply(host.Placement2)
+    f1 = _frame_at(host, 1)
+    f2 = _frame_at(host, 2)
     z1 = f1.Rotation.multVec(V(0, 0, 1))
     if kind == "Distance Range":
         return z1.dot(f2.Base - f1.Base)
@@ -3611,7 +4807,7 @@ def limit_host(asm, kind, refs, skip=None):
             r1, r2 = j.Reference1[0], j.Reference2[0]
             if a1 & a2 or not ((r1 in a1 and r2 in a2) or (r1 in a2 and r2 in a1)):
                 continue
-        f1 = j.Reference1[0].Placement.multiply(j.Placement1)
+        f1 = _frame_at(j, 1)
         z = f1.Rotation.multVec(V(0, 0, 1))
         if kind == "Distance Range" and g1[2].cross(z).Length < 1e-6 and g1[2].cross(g2[2]).Length < 1e-6:
             return j
@@ -3648,7 +4844,7 @@ def _rigid_set(asm, comp):
 def _rate(kind, host, refs):
     """How the picked value changes per unit of the host's own value (+1 or -1), found by
     moving the host's second component a little along or about the host's axis."""
-    f1 = host.Reference1[0].Placement.multiply(host.Placement1)
+    f1 = _frame_at(host, 1)
     z = f1.Rotation.multVec(V(0, 0, 1))
     comp, sign = host.Reference2[0], 1.0
     picked = {refs[0][0], refs[1][0]}
@@ -3746,7 +4942,9 @@ def _range_clamp(asm, joint):
     """A free Distance range out of its range: the moving component goes along the faces'
     normal to the nearer end. True when something moved."""
     data = limit_values(joint)
-    if data is None or data[0] is not None or getattr(joint, "Suppressed", False):
+    if data is not None and data[0] is not None:
+        return _slide_clamp(asm, joint, data[0])
+    if data is None or getattr(joint, "Suppressed", False):
         return False
     refs = [(r[0], r[1][0]) for r in (joint.Reference1, joint.Reference2)]
     g1, _g2 = _faces(refs)
@@ -3768,6 +4966,29 @@ def _range_clamp(asm, joint):
     comp, other = refs[1][0], refs[0][0]
     if comp in fixed:
         comp, other, d = refs[0][0], refs[1][0], -d
+    if comp in fixed:
+        return False
+    for c in _carried(asm, comp, other):
+        c.Placement = App.Placement(c.Placement.Base + d, c.Placement.Rotation)
+    return True
+
+
+def _slide_clamp(asm, joint, host):
+    """The same for a Distance range on a shaft (its host joint's limits): the component slides along the axis
+    to the nearer end. FreeCAD's solver keeps a joint's limits only while dragging."""
+    if getattr(joint, "Suppressed", False) or getattr(host, "Suppressed", False):
+        return False
+    low, high = sorted(float(x) for x in getattr(joint, LIMIT_PROP)[3:5])
+    now = _host_value("Distance Range", host)
+    if low - 1e-6 <= now <= high + 1e-6:
+        return False
+    edge = min(1e-3, (high - low) / 4.0)       # just inside, as for a Limit Angle
+    z = _frame_at(host, 1).Rotation.multVec(V(0, 0, 1))
+    d = z * ((low + edge if now < low else high - edge) - now)
+    fixed = set(grounded(asm))
+    comp, other = host.Reference2[0], host.Reference1[0]
+    if comp in fixed:
+        comp, other, d = other, comp, -d
     if comp in fixed:
         return False
     for c in _carried(asm, comp, other):
@@ -3873,7 +5094,7 @@ def limit_move(asm, joint, kind, target):
     d = (float(target) - now) * _rate(kind, host, refs)
     if abs(d) < 1e-9:
         return True
-    f1 = host.Reference1[0].Placement.multiply(host.Placement1)
+    f1 = _frame_at(host, 1)
     z = f1.Rotation.multVec(V(0, 0, 1))
     comp = host.Reference2[0]
     picked = {refs[0][0], refs[1][0]}
@@ -3943,6 +5164,8 @@ def limit_holds(joint, tol=1e-3):
         v = picked_value(kind, refs)
     except Exception:
         return True
+    if v is None:
+        return True                 # a pick is gone: the mate has its own error for that
     v = abs(v) if kind == "Distance Range" else v
     slack = tol * 10 if kind == "Distance Range" else 0.05
     return data[1] - slack <= v <= data[2] + slack
@@ -3966,6 +5189,7 @@ def _side(plane, ref):
     return p[2].dot(g[1] - p[1])
 
 
+@_solved_once
 def make_symmetric(asm, plane, entities, joint=None):
     """SolidWorks' Symmetric: the second entity mirrors the first about the symmetry plane.
     FreeCAD has no joint between three components: the second entity is held at the first's
@@ -3995,7 +5219,7 @@ def make_symmetric(asm, plane, entities, joint=None):
     _quiet(joint)
     ok = False
     for sign in ("1", "-1"):        # FreeCAD's Distance may count along either frame's z
-        setattr(joint, SYMMETRIC_PROP, [getattr(joint, SYMMETRIC_PROP)[0], sign])
+        setattr(joint, SYMMETRIC_PROP, [getattr(joint, SYMMETRIC_PROP)[0], sign, plane[0].Name])
         r = solve(asm, before)
         if r and symmetric_holds(joint):
             ok = True
@@ -4012,6 +5236,14 @@ def symmetric_first(joint):
     return (joint.Document.getObject(name), elem), float(data[1]) if len(data) > 1 else 1.0
 
 
+def symmetric_sides(joint):
+    """(the symmetry plane, the second entity) of a Symmetric mate."""
+    data = list(getattr(joint, SYMMETRIC_PROP, []) or [])
+    refs = [(r[0], r[1][0]) for r in (joint.Reference1, joint.Reference2)]
+    # (FreeCAD puts the fixed component first)
+    return refs[::-1] if len(data) > 2 and data[2] == refs[1][0].Name else refs
+
+
 def sync_symmetric(asm):
     """Each Symmetric mate's distance from the first entity's side of the plane, now."""
     for joint in mates(asm):
@@ -4020,10 +5252,11 @@ def sync_symmetric(asm):
         first, sign = symmetric_first(joint)
         if first is None or first[0] is None:
             continue
-        plane = (joint.Reference1[0], joint.Reference1[1][0])
+        plane, second = symmetric_sides(joint)
         try:
+            _symmetric_turn(asm, joint, plane, first)
             want = -_side(plane, first) * sign
-            g = geometry(element(joint.Reference2[0], joint.Reference2[1][0]))
+            g = geometry(element(*second))
             if g is not None and g[0] == "axis" and abs(want) > g[3]:
                 want -= g[3] if want > 0 else -g[3]   # FreeCAD's Distance measures to a cylinder's surface
         except Exception:
@@ -4032,13 +5265,28 @@ def sync_symmetric(asm):
             joint.Distance = want
 
 
+def _symmetric_turn(asm, joint, plane, first):
+    """The first entity's face parallel to the symmetry plane again, once the plane's component was turned: no
+    FreeCAD joint holds the first component. Only when no other mate does."""
+    comp = first[0]
+    p, g = geometry(element(*plane)), geometry(element(*first))
+    if p is None or g is None or p[0] != "plane" or g[0] != "plane" or p[2].cross(g[2]).Length < 1e-9 or \
+            comp is plane[0] or comp in grounded(asm) or _held_by_other(asm, joint, comp):
+        return
+    from . import leastturn
+    turn = leastturn.onto(g[2], p[2] if g[2].dot(p[2]) >= 0 else p[2] * -1)
+    comp.Placement = App.Placement(V(), turn, g[1]).multiply(comp.Placement)
+
+
 def symmetric_holds(joint, tol=1e-3):
     first, _sign = symmetric_first(joint)
     if first is None or first[0] is None:
         return True
-    plane = (joint.Reference1[0], joint.Reference1[1][0])
-    second = (joint.Reference2[0], joint.Reference2[1][0])
+    plane, second = symmetric_sides(joint)
     try:
+        p, g = geometry(element(*plane)), geometry(element(*first))
+        if p[0] == g[0] == "plane" and p[2].cross(g[2]).Length > 1e-5:
+            return False
         return abs(_side(plane, first) + _side(plane, second)) < tol * 10
     except Exception:
         return True
@@ -4095,6 +5343,30 @@ def width_offsets(width, tab, mode="centered", value=50.0, flip=False):
     return s, c[2].dot(d[1] - c[1]) / 2.0
 
 
+def _plane_first(joint, comp):
+    """The flat face's component first, as FreeCAD's solver takes a Distance from a flat face to a round one. It
+    exchanges the two references itself otherwise, and leaves the two offsets where they are."""
+    if joint.Reference1[0] is not comp:
+        joint.Reference1, joint.Reference2 = joint.Reference2, joint.Reference1
+
+
+def _round_lay(asm, width, tab, t):
+    """The loose component of a Width mate with a cylindrical tab put the least way where the mate holds."""
+    a, g = geometry(element(*width[0])), geometry(element(*tab[0]))
+    n, d = V(a[2]).normalize(), V(g[2]).normalize()
+    if width[0][0] not in grounded(asm):
+        m = n - d * n.dot(d)
+        if m.Length < 1e-6:
+            return
+        m.normalize()
+        _lay(width[0][0], a[1], _onto(n, m), m * (m.dot(g[1] - a[1]) - t))
+    elif tab[0][0] not in grounded(asm):
+        m = d - n * d.dot(n)
+        if m.Length < 1e-6:
+            return
+        _lay(tab[0][0], g[1], _onto(d, m.normalize()), n * (t - n.dot(g[1] - a[1])))
+
+
 def _round_width(asm, joint, width, tab, mode, value, flip, before):
     """Width with a cylindrical tab: the axis on the mid-plane (or where the constraint puts it).
     Free: FreeCAD's Perpendicular (the axis along the width faces) and the clamp; otherwise
@@ -4104,8 +5376,9 @@ def _round_width(asm, joint, width, tab, mode, value, flip, before):
     if joint.JointType != want:
         joint.Proxy.setJointType(joint, want)
     joint.Proxy.setJointConnectors(joint, [[width[0][0], [width[0][1]] * 2], [tab[0][0], [tab[0][1]] * 2]])
-    _restore_placements(asm, before)
+    _plane_first(joint, width[0][0])
     joint.Offset1 = joint.Offset2 = App.Placement()
+    _restore_placements(asm, before)
     try:
         joint.Proxy.updateJCSPlacements(joint)
     except Exception as _fw_err:
@@ -4117,10 +5390,16 @@ def _round_width(asm, joint, width, tab, mode, value, flip, before):
     t, _z = width_offsets(width, tab, mode, value, flip)
     r = geometry(element(*tab[0]))[3]
     ok = False
-    for d in (t - r if t >= 0 else t + r, -(t - r) if t >= 0 else -(t + r)):
-        joint.Distance = d if abs(d) > 1e-7 else 1e-7     # FreeCAD's solver fails at exactly 0
+    a = geometry(element(*width[0]))
+    joint.Distance = 0.0            # a distance put into the frame holds on a loose groove too (_plane_frame)
+    for laid, sign in ((None, 1), (None, -1), (True, 1), (True, -1)):
+        _plane_frame(joint, width[0][0], a[2], a[1] + V(a[2]).normalize() * t, r, sign)
+        if laid:                    # FreeCAD's solver gives up on a part that is far off or tilted: put there first
+            _round_lay(asm, width, tab, t)
         ok = solve(asm, before) and _round_holds(joint)
         if ok:
+            from . import asmhold
+            asmhold.note_sign(joint, sign)
             break
         _restore_placements(asm, before)
     return joint, _mark(joint, ok)
@@ -4143,6 +5422,7 @@ def _round_holds(joint, tol=1e-3):
     return abs(n.dot(g[1] - a[1]) - t) < tol * 10
 
 
+@_solved_once
 def make_width(asm, width, tab, mode="centered", value=50.0, flip=False, joint=None):
     """SolidWorks' Width: the tab's mid-plane where the constraint puts it between the width
     faces (Centered: on the width faces' mid-plane). FreeCAD's Distance between the first width
@@ -4199,12 +5479,11 @@ def make_width(asm, width, tab, mode="centered", value=50.0, flip=False, joint=N
         joint.Proxy.updateJCSPlacements(joint)
     except Exception as _fw_err:
         _fw_log("asmcore.py:2552", _fw_err)
-    n1 = geometry(element(*width[0]))[2]
-    n2 = geometry(element(*tab[0]))[2]
-    z1 = width[0][0].Placement.multiply(joint.Placement1).Rotation.multVec(V(0, 0, 1))
-    z2 = tab[0][0].Placement.multiply(joint.Placement2).Rotation.multVec(V(0, 0, 1))
-    joint.Offset1 = App.Placement(V(0, 0, s1 * (1 if z1.dot(n1) > 0 else -1)), App.Rotation())
-    joint.Offset2 = App.Placement(V(0, 0, s2 * (1 if z2.dot(n2) > 0 else -1)), App.Rotation())
+    for (comp, face), s in ((width[0], s1), (tab[0], s2)):
+        k = 1 if joint.Reference1[0] is comp else 2     # FreeCAD puts the fixed component first
+        z = _frame_at(joint, k).Rotation.multVec(V(0, 0, 1))
+        s = s if z.dot(geometry(element(comp, face))[2]) > 0 else -s
+        setattr(joint, "Offset%d" % k, App.Placement(V(0, 0, s), App.Rotation()))
     try:
         joint.Proxy.updateJCSPlacements(joint)
     except Exception as _fw_err:
@@ -4253,7 +5532,6 @@ def _width_range(joint):
 def width_free_clamp(asm):
     """Width Free: a tab pushed past the groove's faces is put back against the face it went
     past. True when something moved."""
-    fixed = set(grounded(asm))
     moved = False
     for joint in mates(asm):
         if mate_type(joint) != "Width" or getattr(joint, "Suppressed", False):
@@ -4268,21 +5546,33 @@ def width_free_clamp(asm):
         want = min(max(mid, lo), hi)
         if abs(want - mid) < 1e-9:
             continue
-        if tab not in fixed:
-            tab.Placement = App.Placement(tab.Placement.Base + n * (want - mid), tab.Placement.Rotation)
-        elif groove not in fixed:
-            groove.Placement = App.Placement(groove.Placement.Base - n * (want - mid), groove.Placement.Rotation)
-        else:
-            continue
-        moved = True
+        moved = _push(asm, tab, groove, n * (want - mid)) or moved
     return moved
+
+
+def _push(asm, comp, other, move):
+    """comp by move (a way or a placement), or other as far the opposite way, with what is mated to it: the side with
+    less on it, comp when they are alike, never what is fixed. False when neither can."""
+    fixed, sides = set(grounded(asm)), []
+    if isinstance(move, App.Vector):
+        move = App.Placement(move, App.Rotation())
+    for c, o, by in ((comp, other, move), (other, comp, move.inverse())):
+        group = _tied(asm, c, {o})
+        if c not in fixed:
+            sides.append((bool(fixed.intersection(group)), len(group), by, [x for x in group if x not in fixed]))
+    if not sides:
+        return False
+    held, _n, by, group = min(sides, key=lambda side: side[:2])
+    for c in group[:1] if held else group:      # (tied to a fixed one as well: the solve after this decides)
+        c.Placement = by.multiply(c.Placement)
+    return True
 
 
 def _planes_meet(joint, tol=1e-3):
     """The two frames' planes on each other (Width: mid-plane on mid-plane)."""
     try:
-        f1 = joint.Reference1[0].Placement.multiply(joint.Placement1)
-        f2 = joint.Reference2[0].Placement.multiply(joint.Placement2)
+        f1 = _frame_at(joint, 1)
+        f2 = _frame_at(joint, 2)
     except Exception:
         return True
     z1, z2 = f1.Rotation.multVec(V(0, 0, 1)), f2.Rotation.multVec(V(0, 0, 1))
@@ -4292,8 +5582,8 @@ def _planes_meet(joint, tol=1e-3):
 def _frames_meet(joint, tol=1e-3):
     """The two frames' origins on each other and their z axes in line (Profile Center)."""
     try:
-        f1 = joint.Reference1[0].Placement.multiply(joint.Placement1)
-        f2 = joint.Reference2[0].Placement.multiply(joint.Placement2)
+        f1 = _frame_at(joint, 1)
+        f2 = _frame_at(joint, 2)
     except Exception:
         return True
     z1, z2 = f1.Rotation.multVec(V(0, 0, 1)), f2.Rotation.multVec(V(0, 0, 1))
@@ -4306,9 +5596,10 @@ def _axis_now(comp, elem):
 
 
 def _frame(comp, joint, which):
-    return comp.Placement.multiply(getattr(joint, "Placement%d" % which))
+    return comp.Placement.multiply(_within(getattr(joint, "Reference%d" % which))).multiply(getattr(joint, "Placement%d" % which))
 
 
+@_solved_once
 def cross(joint):
     """SolidWorks' Universal Joint couples the turn of one shaft to the other's about its own
     axis, as the cross of a universal joint does. FreeCAD has no universal joint; its
@@ -4410,15 +5701,14 @@ def _arms_square(joint, tol=1e-3):
 def _here(joint):
     """FreeCAD's solve holds a screw's turn and travel from where its two frames meet: the
     second frame is put on the first as the components are now, so they start from here."""
-    c1, c2 = joint.Reference1[0], joint.Reference2[0]
     joint.Offset2 = App.Placement()
     try:
         joint.Proxy.updateJCSPlacements(joint)
     except Exception as _fw_err:
         _fw_log("asmcore.py:2769", _fw_err)
     raw2 = joint.Placement2
-    first = c1.Placement.multiply(joint.Placement1)
-    joint.Offset2 = raw2.inverse().multiply(c2.Placement.inverse()).multiply(first)
+    first = _frame_at(joint, 1)
+    joint.Offset2 = raw2.inverse().multiply(_seat(joint.Reference2).inverse()).multiply(first)
     try:
         joint.Proxy.updateJCSPlacements(joint)
     except Exception as _fw_err:
@@ -4492,6 +5782,12 @@ def sync_parts(asm):
         if joint is None or mate_type(joint) not in ("Rack Pinion", "Screw", "Slot", "Path Mate"):
             doc.removeObject(part.Name)
             continue
+        if mate_type(joint) == "Rack Pinion" and not whole(part):
+            if whole(joint):       # the fixed component it was held to is gone: to another one
+                couple(asm, joint)
+            else:
+                doc.removeObject(part.Name)
+            continue
         off = bool(getattr(joint, "Suppressed", False))
         if part.Suppressed != off:
             part.Suppressed = off
@@ -4511,50 +5807,140 @@ def _sync_flexible(asm):
     """A flexible subassembly solves with this assembly from FreeCAD's copies of its mates: a
     mate changed in the subassembly's own file (a new distance, suppressed) reaches its copy
     here, as SolidWorks rebuilds a flexible subassembly with its file's mates."""
-    for sub in components(asm):
-        if not is_flexible(sub):
-            continue
-        src = getattr(sub, "LinkedObject", None)
+    nested = _nested_flexible(asm)
+    if nested:
+        for sub, _src in nested:
+            _place_inside(sub)      # (the solver takes its components' places as those in the assembly)
+        _flexible_refs(asm)
+    for sub, src in [(c, getattr(c, "LinkedObject", None)) for c in _flexible_subs(asm)] + nested:
         if src is None:
             continue
-        # FreeCAD copies the subassembly's own joints only: not a range mate's row (its limits sit
-        # on the joint it limits), not a hold. Counting those rows made the copies anew at every
-        # solve, which put the components back where the file has them (a limited slider froze).
-        real = [j for j in joint_items(src) if hasattr(j, "JointType") and not hasattr(j, "ObjectToGround")]
-        copies = [c for g in (getattr(sub, "Group", []) or []) if g.TypeId == "Assembly::JointGroup" for c in g.Group]
-        order = real if len(real) == len(copies) else [j for j in real if not getattr(j, "Suppressed", False)]
-        theirs = {j.Label: j for j in order}
-        stale = len(copies) != len(order)
-        same_doc = src.Document is sub.Document     # a virtual subassembly: the copies' labels were made unique
-        for i, copy in enumerate(copies):
-            j = theirs.get(copy.Label)
-            if j is None and i < len(order) and (same_doc or len(copies) == len(order)):
-                j = order[i]        # FreeCAD names its copies anew (Mate156): the file's order
-            if j is None:
-                stale = True
-                break
-            changed = []
+        pairs, stale = _mate_copies(sub, src)
+        twins = _twins(components(src), sub_components(sub))
+        for copy, j in pairs:
+            changed = _own_refs(j, copy, twins)
             for prop in FLEX_SYNC:
                 if not hasattr(j, prop) or not hasattr(copy, prop):
                     continue
                 try:
-                    v, old = getattr(j, prop), getattr(copy, prop)
-                    if not (old.isSame(v, 1e-12) if hasattr(old, "isSame") else old == v):
+                    v = getattr(j, prop)
+                    if _differs(getattr(copy, prop), v):
                         changed.append((prop, v))
                 except Exception as _fw_err:
                     _fw_log("asmcore.py:2890", _fw_err)
             if changed and not _copy_props(copy, changed):
                 stale = True
                 break
-        if stale:
-            # FreeCAD makes its copies when the subassembly turns flexible: made again from the file
+        if stale and (sub, src) not in nested and not getattr(sub.Document, "Recomputing", False):
+            # FreeCAD makes, writes and takes away its copies when it rebuilds the subassembly. (Turned rigid and flexible again,
+            # as before, all of them were made anew, and an Undo of that brought back a mate that FreeCAD never got rid of again.)
             try:
-                sub.Rigid = True
-                sub.recompute()
-                sub.Rigid = False
-                sub.recompute()
+                with _frames_only():
+                    sub.touch()
+                    sub.recompute()
+                names_from_here(sub)
             except Exception as error:
                 App.Console.PrintLog("FreeCAD: flexible subassembly: %s\n" % error)
+
+
+def _mate_copies(sub, src):
+    """([(copy, the mate of src that it copies)], whether the copies are not those of src's mates any more) of a flexible
+    subassembly.
+    One rule, FreeCAD's own: it writes the active mates of the file, one after another, to the copies that are not
+    suppressed themselves, makes what is missing at the end and takes away what is left over at the end. A copy is a
+    place for a mate and no more: its label, its picks and its values can still be those of the mate that was there before."""
+    # FreeCAD copies the subassembly's own joints only: not a range mate's row (its limits sit
+    # on the joint it limits), not a hold. Counting those rows made the copies anew at every
+    # solve, which put the components back where the file has them (a limited slider froze).
+    active = [j for j in joint_items(src) if hasattr(j, "JointType") and not hasattr(j, "ObjectToGround") and _written(j)]
+    places = [c for g in (getattr(sub, "Group", []) or []) if g.TypeId == "Assembly::JointGroup" for c in g.Group
+              if hasattr(c, "JointType") and not getattr(c, "Suppressed", False)]
+    out = []
+    for copy, joint in zip(places, active):
+        if copy.JointType != joint.JointType:
+            return out, True
+        out.append((copy, joint))
+    return out, len(places) != len(active)
+
+
+def _written(joint):
+    """Whether FreeCAD copies this mate of a subassembly's file: not a suppressed one, one with an error or one without two parts."""
+    if getattr(joint, "Suppressed", False) or "Invalid" in joint.State:
+        return False
+    refs = [getattr(joint, p, None) for p in ("Reference1", "Reference2")]
+    return all(r and r[0] is not None for r in refs)
+
+
+def _differs(old, new):
+    return not (old.isSame(new, 1e-12) if hasattr(old, "isSame") else old == new)
+
+
+def names_from_here(sub):
+    """FreeCAD has just rebuilt the subassembly sub, and written the picks of the mates' copies in it with the names from the
+    file: right again before the assembly is solved by them."""
+    src = getattr(sub, "LinkedObject", None)
+    if src is None or not is_flexible(sub):
+        return
+    twins = _twins(components(src), sub_components(sub))
+    for copy, joint in _mate_copies(sub, src)[0]:
+        refs = _own_refs(joint, copy, twins)
+        # Its values and frames too: FreeCAD writes one property after the other, and a copy that was another mate before has no
+        # frame (or a wrong one) in between and keeps it. FreeCAD's solver then turned the parts, and nothing told of it.
+        frames = [(p, getattr(joint, p)) for p in ("Placement1", "Placement2")]
+        values = [(p, getattr(joint, p)) for p in (MATE_PROP, "Distance", "Distance2", "Angle", "Offset1", "Offset2")
+                  if hasattr(joint, p) and hasattr(copy, p) and _differs(getattr(copy, p), getattr(joint, p))]
+        if refs or values or any(_differs(getattr(copy, p), v) for p, v in frames):
+            due = "Touched" in copy.State
+            _copy_props(copy, values + refs + frames)
+            if not due:
+                copy.purgeTouched()
+
+
+def _twins(theirs, mine):
+    """{component: the same one in mine}, all the way down. theirs: the components of an assembly, mine: those of a
+    subassembly that shows it. Each of mine links the one it shows, or what that one links; the order can differ (dragged in
+    the tree of the subassembly's own file) and is used only when the links don't tell."""
+    from . import asmsubcut
+    out, chains = {}, []
+    for m in mine:
+        chain = [asmsubcut.component(m)]        # (one in a subassembly further down links the file between first)
+        while len(chain) < 20 and getattr(chain[-1], "TypeId", "") in ("App::Link", "Assembly::AssemblyLink"):
+            chain.append(asmsubcut.component(chain[-1]))
+        chains.append([c for c in chain if c is not None])
+    for i, t in enumerate(theirs):
+        shown = [m for m, chain in zip(mine, chains) if t in chain] or \
+            [m for m, chain in zip(mine, chains) if asmsubcut.component(t) in chain[:1]]
+        m = shown[0] if len(shown) == 1 else mine[i] if len(theirs) == len(mine) else None
+        if m is None:
+            continue
+        out[t] = m
+        if is_subassembly(t) and is_subassembly(m):
+            out.update(_twins(sub_components(t), sub_components(m)))
+    return out
+
+
+def _own_refs(joint, copy, twins):
+    """[(property, value)]: what copy, the copy of a mate in a flexible subassembly, must have as its picks. FreeCAD gives it
+    the names from the file: a part in a subassembly inside that one has another name here, and the mate went to
+    whatever part had that name, or to none."""
+    out = []
+    for prop in ("Reference1", "Reference2"):
+        ref, now = getattr(joint, prop, None), getattr(copy, prop, None)
+        if not ref or ref[0] not in twins or not ref[1]:
+            continue
+        subs = []
+        for text in ref[1]:
+            at, path = ref[0], text.split(".")
+            for i, name in enumerate(path[:-1]):
+                at = next((k for k in sub_components(at) if k.Name == name), None) if is_subassembly(at) else None
+                if at not in twins:
+                    break
+                path[i] = twins[at].Name
+            subs.append(".".join(path))
+        obj, subs = _inner_ref(twins[ref[0]], subs)
+        if not now or now[0] is not obj or list(now[1]) != subs:
+            out.append((prop, (obj, subs)))
+    return out
 
 
 def _copy_props(copy, changed):
@@ -4613,13 +5999,58 @@ def circle_edge(comp, elem):
     return None
 
 
+HINGE_PICKS_PROP = "FwHingePicks"     # Hinge: Concentric Selections, then Coincident Selections ("component element" each)
+
+
+def hinge_picks(joint):
+    """(Concentric Selections, Coincident Selections) of a Hinge, first component first, for the Mate page;
+    ([], []) for one that does not keep them (made before 0.5.5, or its faces were renumbered since)."""
+    picks = []
+    for text in list(getattr(joint, HINGE_PICKS_PROP, None) or []):
+        name, elem = text.split(" ", 1)
+        picks.append((joint.Document.getObject(name), elem))
+    if len(picks) != 4:
+        return [], []
+    try:
+        for i, ref in enumerate((joint.Reference1, joint.Reference2)):
+            (c1, axis), (c2, face) = picks[i], picks[i + 2]
+            if c1 is not ref[0] or c2 is not ref[0]:
+                return [], []
+            g, a, p = geometry(element(ref[0], ref[1][0])), geometry(element(c1, axis)), geometry(element(c2, face))
+            frame = _frame_at(joint, i + 1)
+            along = V(g[2]).normalize()
+            if a[0] == "plane" or p[0] != "plane" or V(a[2]).normalize().cross(along).Length > 1e-6 \
+                    or (a[1] - g[1]).cross(along).Length > 1e-5 or V(p[2]).normalize().cross(along).Length > 1e-6 \
+                    or abs((p[1] - frame.Base).dot(along)) > 1e-5:
+                return [], []
+    except Exception:
+        return [], []
+    return picks[:2], picks[2:]
+
+
+def _unhinge(joint):
+    """A Hinge becoming another mate: its frames come off the flat faces and its angle limits go; the mate is
+    made of the two round picks again."""
+    rounds = hinge_picks(joint)[0] or [(r[0], r[1][0]) for r in (joint.Reference1, joint.Reference2)]
+    with _no_creation_solve():
+        set_limits(joint, None)
+        joint.Offset1 = joint.Offset2 = App.Placement()
+        joint.Reference1, joint.Reference2 = [[c, [e, e]] for c, e in rounds]
+        joint.Proxy.updateJCSPlacements(joint)
+    for prop in (HINGE_PICKS_PROP, HINGE_ANGLE_PROP):
+        if prop in joint.PropertiesList:
+            setattr(joint, prop, [])        # not removed: taken off and put back in one step, Redo loses it
+
+
+@_solved_once
 def make_hinge(asm, joint, planes, limits=None):
     """SolidWorks' Hinge: the joint's two round picks share one axis and the two flat faces
     (planes: [(component, face)], one on each component) lie on each other; FreeCAD's Revolute
     with each frame moved along the axis onto its face. limits: (min deg, max deg) or None."""
     import UtilsAssembly
+    from . import asmpose
     before = _save_placements(asm)
-    refs = [(joint.Reference1[0], joint.Reference1[1][0]), (joint.Reference2[0], joint.Reference2[1][0])]
+    refs = hinge_picks(joint)[0] or asmpose.picked(joint)
     by_comp = {c: e for c, e in planes}
     new_refs, offsets = [], []
     for comp, elem in refs:
@@ -4631,22 +6062,28 @@ def make_hinge(asm, joint, planes, limits=None):
         p = geometry(element(comp, face))
         if g is None or p is None or p[0] != "plane":
             return False
-        d = (p[1] - g[1]).dot(g[2])
         new_refs.append([comp, [edge, edge]])
-        offsets.append(d)
+        offsets.append((comp, (p[1] - g[1]).dot(g[2])))
     _unsuppress(joint)
     if joint.JointType != "Revolute":
         joint.Proxy.setJointType(joint, "Revolute")
     setattr(joint, MATE_PROP, "Hinge")
-    joint.Label = _next_mate_name(asm, "Hinge") if not joint.Label.startswith("Hinge") else joint.Label
+    if default_name(joint.Label) not in (None, "Hinge"):
+        joint.Label = _next_mate_name(asm, "Hinge")
     joint.Proxy.setJointConnectors(joint, new_refs)
-    joint.Offset1 = App.Placement(V(0, 0, offsets[0]), App.Rotation())
-    joint.Offset2 = App.Placement(V(0, 0, offsets[1]), App.Rotation())
+    for comp, d in offsets:
+        setattr(joint, "Offset%d" % (1 if joint.Reference1[0] is comp else 2), App.Placement(V(0, 0, d), App.Rotation()))
     set_limits(joint, limits)
+    asmpose.note_face(joint, None)
+    if HINGE_PICKS_PROP not in joint.PropertiesList:
+        joint.addProperty("App::PropertyStringList", HINGE_PICKS_PROP, "FreeCAD", "Hinge: Concentric and Coincident Selections")
+        joint.setPropertyStatus(HINGE_PICKS_PROP, "Hidden")
+    setattr(joint, HINGE_PICKS_PROP, ["%s %s" % (c.Name, e) for c, e in list(refs) + [(c, by_comp[c]) for c, _e in refs]])
     try:
         joint.Proxy.updateJCSPlacements(joint)
     except Exception as _fw_err:
         _fw_log("asmcore.py:2969", _fw_err)
+    _restore_placements(asm, before)    # FreeCAD's own calls above moved one onto the other
     ok = solve(asm, before)
     if not ok:
         joint.Proxy.flipOnePart(joint)
@@ -4680,7 +6117,7 @@ def hinge_angle_refs(joint):
 def hinge_angle(joint, refs):
     """SolidWorks' hinge angle: between the Angle Selections' faces, about the hinge's axis
     (degrees, signed; first the face on the hinge's first component)."""
-    f1 = joint.Reference1[0].Placement.multiply(joint.Placement1)
+    f1 = _frame_at(joint, 1)
     z = f1.Rotation.multVec(V(0, 0, 1))
     by = {c: e for c, e in refs}
     g1 = geometry(element(joint.Reference1[0], by[joint.Reference1[0]]))
@@ -4759,7 +6196,7 @@ def _angle_range_clamp(asm, joint):
     edge = min(1e-3, (high - low) / 4.0)       # just inside: FreeCAD's solver fails on a limit's very end
     want = low + edge if abs(now - low) <= abs(now - high) else high - edge
     d = (want - now) * _rate("Angle Range", host, refs)
-    f1 = host.Reference1[0].Placement.multiply(host.Placement1)
+    f1 = _frame_at(host, 1)
     z = f1.Rotation.multVec(V(0, 0, 1))
     comp = host.Reference2[0]
     picked = {refs[0][0], refs[1][0]}
@@ -4782,7 +6219,7 @@ def _hinge_clamp(asm, joint):
     wrap = lambda x: (x + 180.0) % 360.0 - 180.0
     to_lo, to_hi = wrap(lo - own), wrap(hi - own)
     turn = to_lo if abs(to_lo) <= abs(to_hi) else to_hi
-    f1 = joint.Reference1[0].Placement.multiply(joint.Placement1)
+    f1 = _frame_at(joint, 1)
     z = f1.Rotation.multVec(V(0, 0, 1))
     fixed = set(grounded(asm))
     comp = joint.Reference2[0]
@@ -5074,10 +6511,11 @@ def assembly_state(asm):
 SLOT_MODES = ("Free", "Center in Slot", "Distance Along Slot", "Percent Along Slot")
 
 
-def _faces_of(comp):
+def _faces_of(comp, path=""):
+    """The faces of a component, or of what stands at path in it ("Body." in a Part container or a subassembly)."""
     out = []
     for i in range(1, 100000):
-        name = "Face%d" % i
+        name = "%sFace%d" % (path, i)
         try:
             s = comp.getSubObject(name)
         except Exception:
@@ -5097,16 +6535,16 @@ def _slot_end(face):
     return last - first < 2 * math.pi - 1e-7
 
 
-def slot(comp, elem):
-    """The straight slot a picked face belongs to (a flat side or a round end of it), as
-    {"start", "end": the end arcs' axis points, "depth", "along": unit directions, "radius":
+def slot(comp, elem, first=None):
+    """The straight slot a picked face belongs to (a flat side or a round end of it; first: the round end it
+    is counted from, kept by the mate), as {"start", "end": the end arcs' axis points, "ends": their faces, "depth", "along": unit directions, "radius":
     half its width, "side": a flat side's element}; None when the face is not a slot's."""
     shape = element(comp, elem)
     if shape is None or shape.ShapeType != "Face":
         return None
     if shape.Surface.TypeId != "Part::GeomPlane" and not _slot_end(shape):
         return None
-    faces = _faces_of(comp)
+    faces = _faces_of(comp, elem[:elem.rfind(".") + 1])
     cyls = [(n, geometry(f)) for n, f in faces if _slot_end(f)]
     if len(cyls) < 2:
         return None
@@ -5168,21 +6606,21 @@ def slot(comp, elem):
     if best is None:
         return None
     _l, start, end, ax, along, radius, side, n1, n2 = best
-    if g[0] == "plane" and int(n1[4:]) > int(n2[4:]):
-        start, end, along = end, start, -along      # picked a side: from the end named first
-    return {"start": start, "end": end, "depth": ax, "along": along, "radius": radius,
+    if first == n2 or (first != n1 and g[0] == "plane" and int(n1.rpartition("Face")[2]) > int(n2.rpartition("Face")[2])):
+        start, end, along, n1, n2 = end, start, -along, n2, n1      # picked a side: from the end named first
+    return {"start": start, "end": end, "ends": (n1, n2), "depth": ax, "along": along, "radius": radius,
             "side": side, "length": (end - start).Length}
 
 
-def slot_refs(refs):
-    """(pin, slot pick, slot) from the two picks in either order, or None."""
+def slot_refs(refs, first=None):
+    """(pin, slot pick, slot) from the two picks in either order, or None. first: see slot()."""
     for a, b in (refs, refs[::-1]):
         s = element(*a)
         if (s is None or s.ShapeType != "Face"
                 or s.Surface.TypeId not in ("Part::GeomCylinder", "Part::GeomCone")):
             continue
         g = geometry(s)
-        found = slot(*b)
+        found = slot(b[0], b[1], first)
         if found is not None and found["radius"] >= g[3] - 1e-6:
             return a, b, found
     return None
@@ -5210,7 +6648,7 @@ def _plane_frame(part, slot_comp, normal, point, radius, sign):
         part.Proxy.updateJCSPlacements(part)
     except Exception as _fw_err:
         _fw_log("asmcore.py:3417", _fw_err)
-    raw = slot_comp.Placement.multiply(getattr(part, "Placement%d" % which))
+    raw = _frame_at(part, which)
     n = V(normal).normalize()
     origin = point - n * (radius * sign)
     local = raw.inverse()
@@ -5229,7 +6667,7 @@ def _square_frame(part, slot_comp, direction):
         part.Proxy.updateJCSPlacements(part)
     except Exception as _fw_err:
         _fw_log("asmcore.py:3436", _fw_err)
-    raw = slot_comp.Placement.multiply(getattr(part, "Placement%d" % which))
+    raw = _frame_at(part, which)
     setattr(part, "Offset%d" % which, App.Placement(V(), App.Rotation(V(0, 0, 1), raw.Rotation.inverted().multVec(direction))))
     try:
         part.Proxy.updateJCSPlacements(part)
@@ -5244,6 +6682,34 @@ def slot_values(joint):
     return mode, value
 
 
+def _lay(comp, at, turn, way):
+    """comp turned about a point, then moved."""
+    comp.Placement = App.Placement(way, App.Rotation()).multiply(
+        App.Placement(at, turn).multiply(App.Placement(-at, App.Rotation()))).multiply(comp.Placement)
+
+
+def _onto(a, b):
+    """The least turn that brings direction a onto b or onto its opposite."""
+    from . import leastturn
+    return leastturn.onto(a, b if a.dot(b) >= 0 else -b)
+
+
+def _slot_lay(asm, pin, comp, info, target):
+    """The loose component of a Slot mate put the least way where the mate holds."""
+    g = geometry(element(*pin))
+    p, d, depth = V(g[1]), V(g[2]).normalize(), info["depth"]
+    along = info["along"]
+    if target is None:
+        target = info["start"] + along * min(max((p - info["start"]).dot(along), 0.0), info["length"])
+    if comp not in grounded(asm):
+        way = p - target
+        _lay(comp, target, _onto(depth, d), way - d * way.dot(d))
+    elif pin[0] not in grounded(asm):
+        way = target - p
+        _lay(pin[0], p, _onto(d, depth), way - depth * way.dot(depth))
+
+
+@_solved_once
 def make_slot(asm, refs, mode="Free", value=0.0, joint=None):
     """SolidWorks' Slot: a pin (round face) held in a straight slot, its axis on the slot's
     middle plane and square to the slot's run; Free along it, or held at its centre, at a
@@ -5252,7 +6718,8 @@ def make_slot(asm, refs, mode="Free", value=0.0, joint=None):
     Perpendicular holds it square (Free), or a second line in a plane across the slot holds it
     at its place. Free does not stop the pin at the slot's ends. Returns (mate, message)."""
     import UtilsAssembly
-    found = slot_refs(refs)
+    from . import asmhold
+    found = slot_refs(refs, asmhold.slot_end(joint) if joint is not None else None)
     if found is None:
         return None, "Pick the pin's round face and a face of a straight slot."
     pin, pick, info = found
@@ -5286,22 +6753,27 @@ def make_slot(asm, refs, mode="Free", value=0.0, joint=None):
     else:
         across = _hidden(asm, joint, "Distance", side)
         across.Distance = 0.0
+    for part in (middle, across):
+        _plane_first(part, comp)
     _restore_placements(asm, before)
     side_n = info["depth"].cross(info["along"])
     ok = False
-    for s1 in (1, -1):
-        for s2 in ((1, -1) if target is not None else (1,)):
-            _plane_frame(middle, comp, side_n, info["start"], radius, s1)
-            if target is None:
-                _square_frame(across, comp, info["along"])
-            else:
-                _plane_frame(across, comp, info["along"], target, radius, s2)
-            if solve(asm, before) and slot_holds(joint):
-                ok = True
-                break
-            _restore_placements(asm, before)
-        if ok:
+    tries = [(None, s1, s2) for s1 in (1, -1) for s2 in ((1, -1) if target is not None else (1,))]
+    for laid, s1, s2 in tries + [(True,) + t[1:] for t in tries]:
+        _plane_frame(middle, comp, side_n, info["start"], radius, s1)
+        if target is None:
+            _square_frame(across, comp, info["along"])
+        else:
+            _plane_frame(across, comp, info["along"], target, radius, s2)
+        if laid:                    # FreeCAD's solver gives up on a part that is far off or tilted: put there first
+            _slot_lay(asm, pin, comp, info, target)
+        if solve(asm, before) and slot_holds(joint):
+            ok = True
+            if target is None and slot_free_clamp(asm):
+                solve(asm)          # Free: between the slot's ends
             break
+        _restore_placements(asm, before)
+    asmhold.note_slot(joint, 1 if joint.Reference1[0] is comp else 2, info["ends"][0], ((middle, s1), (across, 2 * s2)))
     return joint, (None if _mark(joint, ok) else OVER_MESSAGE)
 
 
@@ -5309,7 +6781,7 @@ def slot_free_clamp(asm):
     """pkg304: SolidWorks' Free Slot stops the pin at the slot's ends: a pin dragged past an end
     is put back at that end's arc (FreeCAD's joints only hold it on the slot's middle plane).
     True when something moved."""
-    fixed = set(grounded(asm))
+    from . import asmhold
     moved = False
     for joint in mates(asm):
         if getattr(joint, MATE_PROP, "") != "Slot" or getattr(joint, "Suppressed", False):
@@ -5317,7 +6789,7 @@ def slot_free_clamp(asm):
         if slot_values(joint)[0] != "Free":
             continue
         try:
-            found = slot_refs([(r[0], r[1][0]) for r in (joint.Reference1, joint.Reference2)])
+            found = slot_refs([(r[0], r[1][0]) for r in (joint.Reference1, joint.Reference2)], asmhold.slot_end(joint))
         except Exception:
             found = None
         if found is None:
@@ -5331,24 +6803,18 @@ def slot_free_clamp(asm):
         want = min(max(s, 0.0), length)
         if abs(want - s) < 1e-7:
             continue
-        shift = info["along"] * (want - s)
-        if pin[0] not in fixed:
-            pin[0].Placement = App.Placement(pin[0].Placement.Base + shift, pin[0].Placement.Rotation)
-        elif pick[0] not in fixed:
-            pick[0].Placement = App.Placement(pick[0].Placement.Base - shift, pick[0].Placement.Rotation)
-        else:
-            continue
-        moved = True
+        moved = _push(asm, pin[0], pick[0], info["along"] * (want - s)) or moved
     return moved
 
 
 def slot_holds(joint, tol=1e-3):
-    """The pin's axis on the slot's middle plane, along its depth, at its place (not Free)."""
+    """The pin's axis on the slot's middle plane, along its depth, at its place (Free: between the slot's ends)."""
     try:
         refs = [(r[0], r[1][0]) for r in (joint.Reference1, joint.Reference2)]
     except Exception:
         return True
-    found = slot_refs(refs)
+    from . import asmhold
+    found = slot_refs(refs, asmhold.slot_end(joint))
     if found is None:
         return False
     pin, _pick, info = found
@@ -5361,4 +6827,7 @@ def slot_holds(joint, tol=1e-3):
         return False
     mode, value = slot_values(joint)
     target = slot_target(info, mode, value)
-    return target is None or abs((p - target).dot(info["along"])) < tol * 10
+    if target is None:
+        s = (p - info["start"]).dot(info["along"])
+        return -tol * 10 < s < (info["end"] - info["start"]).Length + tol * 10
+    return abs((p - target).dot(info["along"])) < tol * 10

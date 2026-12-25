@@ -31,7 +31,7 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
-from . import checkstate, paths
+from . import checkstate, paths, viewpixel
 
 VISIBLE, PHANTOM, REMOVED = "Visible", "Phantom", "Removed"
 MODES = (VISIBLE, PHANTOM, REMOVED)
@@ -123,7 +123,8 @@ def _files_busy():
                 return True
     except Exception:
         return False
-    return False
+    from . import safetimer
+    return safetimer.rebuilding()       # also while FreeCAD works on a shape without a document's flag (its progress bar)
 
 
 def _count_edges(shape):
@@ -413,9 +414,15 @@ class _Tangent:
         step). kick: run what is waiting. Neither: a pass over every object, as before."""
         if obj is not None:
             try:
-                self.dirty.add((obj.Document.Name, obj.Name))
+                key = (obj.Document.Name, obj.Name)
             except Exception:
+                key = None
+            if key is None:
                 self.full = True
+            elif None in key:
+                return              # being made or already gone: it has no name, so there is nothing to redraw
+            else:
+                self.dirty.add(key)
             if len(self.dirty) > 20000:
                 self.dirty.clear()
                 self.full = True
@@ -660,7 +667,7 @@ class _PickToZoom:
 
     def addSelection(self, doc, obj, sub, pnt):
         _stop_picking()
-        QtCore.QTimer.singleShot(0, lambda: Gui.runCommand("Std_ViewFitSelection", 0))
+        QtCore.QTimer.singleShot(0, viewpixel.fit_selection)
 
 
 class _ZoomToSelectionCmd:
@@ -673,7 +680,7 @@ class _ZoomToSelectionCmd:
 
     def Activated(self, checked=None):
         if Gui.Selection.getSelectionEx():
-            Gui.runCommand("Std_ViewFitSelection", 0)
+            viewpixel.fit_selection()
             return
         _stop_picking()
         o = _PickToZoom()

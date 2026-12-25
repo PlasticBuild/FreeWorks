@@ -77,9 +77,12 @@ def _nothing_picked(obj):
 
 def waits(obj, error):
     """True when error is a missing pick, nothing is picked and obj's PM is open: the caller then
-    builds nothing."""
+    builds nothing. An error that says so itself (still_to_pick) waits with other picks made too."""
     key = _key(obj)
-    if key is not None and str(error).startswith("Pick") and _nothing_picked(obj) and _in_pm(obj):
+    if key is None:
+        return False
+    missing = getattr(error, "still_to_pick", False) or str(error).startswith("Pick") and _nothing_picked(obj)
+    if missing and _in_pm(obj):
         _waiting[key] = str(error)
         return True
     return False

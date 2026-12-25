@@ -33,7 +33,8 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
-from . import naming, paths, smflatten, smgauge
+from . import naming, paths, smflatten, smgauge, smlive, smrelief
+from .facemerge import tidy
 
 COMMAND = "SWStyle_SMBaseFlange"
 TITLE = "Base Flange"
@@ -134,6 +135,7 @@ def _add_sw_props(obj):
         obj.addProperty(kind, name, GROUP, "Sheet metal parameter")
         if default is not None:
             setattr(obj, name, list(default) if kind.endswith("Enumeration") else default)
+    smrelief.ensure(obj)
     if getattr(obj, "MidPlane", False) and obj.SWEndCondition == "Blind":
         obj.SWEndCondition = "Mid Plane"
 
@@ -172,7 +174,12 @@ def reach(fp, link, offset=0.0):
     ref = _reference(link)
     if ref is None:
         return None
-    pl = fp.BendSketch.getGlobalPlacement()
+    from . import smedgegeom
+    move = smedgegeom.to_body(fp, link[0])
+    if not move.isSame(App.Placement(), 1e-9):      # picked in another body: into this one's coordinates
+        ref = ref.copy()
+        ref.transformShape(move.toMatrix(), True)
+    pl = fp.BendSketch.Placement
     origin, normal = pl.Base, pl.Rotation.multVec(App.Vector(0, 0, 1))
     if ref.ShapeType == "Vertex":
         d = (ref.Point - origin).dot(normal)
@@ -228,6 +235,7 @@ def make(sketch):
         obj.SWAutoRelief = p.GetString("AutoRelief", "Rectangular")
         obj.SWUseReliefRatio = p.GetBool("UseReliefRatio", True)
         obj.SWReliefRatio = p.GetFloat("ReliefRatio", 0.5)
+        smrelief.load(obj, p)
         obj.SWUseGauge = p.GetBool("UseGauge", False)
         obj.SWGaugeTable = p.GetString("GaugeTable", "")
         obj.Label = naming.next_label(doc, LABEL)
@@ -279,7 +287,7 @@ def _with_part(fp):
     new = fp.Shape
     if not _is_open(fp.BendSketch) and not fp.MidPlane:
         # a Tab on a face (or a plane through a face) of the sheet: in that face's thickness slab
-        pl = fp.BendSketch.getGlobalPlacement()
+        pl = fp.BendSketch.Placement        # in the body's own coordinates, as the sheet
         normal = pl.Rotation.multVec(App.Vector(0, 0, 1))
         slab = None
         for f in part.Faces:
@@ -295,7 +303,7 @@ def _with_part(fp):
                 slab = -slab
             tab = Part.Face(fp.BendSketch.Shape.Wires).extrude(slab * float(fp.Thickness.Value))
             if _merge_prop(fp):
-                fp.Shape = part.fuse(tab).removeSplitter()
+                fp.Shape = tidy(part.fuse(tab))
             else:
                 fp.Shape = Part.makeCompound(list(part.Solids) + list(tab.Solids))
             return
@@ -309,10 +317,11 @@ def _follow_k(obj, old, new):
         return
     body = _body_of(obj)
     for feature in (body.Group if body is not None else []):
-        k = getattr(feature, "kfactor", None)
-        if feature is not obj and k is not None and abs(float(k) - old) < 1e-9:
+        name = "kfactor" if hasattr(feature, "kfactor") else "KFactor"
+        k = getattr(feature, name, None)
+        if feature is not obj and k is not None and abs(float(k) - old) < 1e-9 and not getattr(feature, "SWCustomOn", False):
             try:
-                feature.kfactor = new
+                setattr(feature, name, new)
             except Exception as _fw_err:
                 _fw_log("smbaseflange.py:283", _fw_err)
 
@@ -323,18 +332,23 @@ def _part_thickness(obj):
     if body is None:
         return None
     for other in body.Group:
-        if other is not obj and is_base_flange(other):
+        if other is obj:        # the part's first Base Flange: a Tab after it does not make it a Tab
+            return None
+        if is_base_flange(other):
             return other.Thickness.Value
     return None
 
 
-def _spin(name, value, low, high, suffix=" mm", decimals=2, step=1.0):
+def _spin(name, value, low, high, suffix=" mm", decimals=10, step=1.0):
+    # the value keeps its own digits (3.175 mm); the page shows the part's decimals (pmlength), a ratio its own
     spin = QtWidgets.QDoubleSpinBox()
     spin.setObjectName(name)
     spin.setRange(low, high)
     spin.setDecimals(decimals)
     spin.setSingleStep(step)
     spin.setSuffix(suffix)
+    if decimals > 6 and not suffix.strip():
+        spin.textFromValue = lambda v: ("%.6f" % v).rstrip("0").rstrip(".")
     spin.setValue(value)
     return spin
 
@@ -389,7 +403,8 @@ class Panel:
         self.reverse.setIcon(pmvalues.reverse_icon())     # SolidWorks' Reverse Direction picture (PM thread, pkg83)
         self.reverse.setObjectName("SWSMReverse")
         self.reverse.setChecked(bool(obj.Reverse))
-        self.depth = _spin("SWSMDepth", obj.Length.Value, 0.01, 100000.0)
+        d1_mm = obj.Length.Value - (float(obj.SWDepth2) if obj.SWDirection2 and not obj.MidPlane else 0.0)
+        self.depth = _spin("SWSMDepth", d1_mm, 0.01, 100000.0)      # Length holds D1 + D2
         self.depth.setToolTip("Depth (D1)")
         f.addRow(self.end)
         f.addRow(self.reverse)
@@ -450,7 +465,7 @@ class Panel:
 
         params = _box("Sheet Metal Parameters")
         f = params.layout()
-        self.thickness = _spin("SWSMThickness", obj.Thickness.Value, 0.01, 1000.0, decimals=3)
+        self.thickness = _spin("SWSMThickness", obj.Thickness.Value, 0.01, 1000.0)
         self.thickness.setToolTip("Direction 1 Thickness")
         # a second Base Flange in a sheet metal part takes the part's thickness (greyed)
         self.part_thickness = _part_thickness(obj)
@@ -511,11 +526,11 @@ class Panel:
         self.allowance.setObjectName("SWSMAllowance")
         self.allowance.addItems(ALLOWANCES)
         self.allowance.setCurrentText(obj.SWBendAllowanceType)
-        self.kfactor = _spin("SWSMKFactor", obj.SWKFactor, 0.0, 1.0, suffix="", decimals=4, step=0.05)
+        self.kfactor = _spin("SWSMKFactor", obj.SWKFactor, 0.0, 1.0, suffix="", step=0.05)
         self.kfactor.setToolTip("K-Factor")
-        self.ba = _spin("SWSMBendAllowance", obj.SWBendAllowance, 0.0, 10000.0, decimals=4)
+        self.ba = _spin("SWSMBendAllowance", obj.SWBendAllowance, 0.0, 10000.0)
         self.ba.setToolTip("Bend allowance")
-        self.bd = _spin("SWSMBendDeduction", obj.SWBendDeduction, -10000.0, 10000.0, decimals=4)
+        self.bd = _spin("SWSMBendDeduction", obj.SWBendDeduction, -10000.0, 10000.0)
         self.bd.setToolTip("Bend deduction")
         self.tables = QtWidgets.QComboBox()
         self.tables.setObjectName("SWSMBendTableList")
@@ -546,7 +561,7 @@ class Panel:
         self.ratio_on = QtWidgets.QCheckBox("Use relief ratio")
         self.ratio_on.setObjectName("SWSMReliefRatioOn")
         self.ratio_on.setChecked(bool(obj.SWUseReliefRatio))
-        self.ratio = _spin("SWSMReliefRatio", obj.SWReliefRatio, 0.05, 2.0, suffix="", decimals=2, step=0.05)
+        self.ratio = _spin("SWSMReliefRatio", obj.SWReliefRatio, 0.05, 2.0, suffix="", step=0.05)
         self.ratio.setToolTip("Relief ratio")
         self.use_relief = QtWidgets.QCheckBox("Auto Relief")
         self.use_relief.setObjectName("SWSMUseRelief")
@@ -555,6 +570,14 @@ class Panel:
         f.addRow(self.relief)
         f.addRow(self.ratio_on)
         f.addRow("Ratio", self.ratio)
+        self.relief_w = _spin("SWSMReliefWidth", float(obj.SWReliefWidth), 0.01, 1000.0)
+        self.relief_w.setToolTip("Relief width")
+        self.relief_d = _spin("SWSMReliefDepth", float(obj.SWReliefDepth), 0.0, 1000.0)
+        self.relief_d.setToolTip("Relief depth")
+        f.addRow("Width", self.relief_w)
+        f.addRow("Depth", self.relief_d)
+        # the flanges on the part's default radius and relief follow a change made here
+        self.followers = smrelief.Followers(obj) if not new and self.part_thickness is None else None
 
         self.error = QtWidgets.QLabel("")
         self.error.setObjectName("SWSMError")
@@ -583,7 +606,7 @@ class Panel:
         self.radius_label.setVisible(shown)
         self.symmetric.setVisible(not self.open_profile)    # SolidWorks 2024: a flat plate only
         for w in (self.depth, self.thickness, self.radius, self.kfactor, self.ba, self.bd, self.ratio, self.depth2,
-                  self.offset, self.offset2, self.from_offset):
+                  self.offset, self.offset2, self.from_offset, self.relief_w, self.relief_d):
             w.valueChanged.connect(self._changed)
         self.end2.currentIndexChanged.connect(self._changed)
         self.active_ref = self.up_to
@@ -728,7 +751,11 @@ class Panel:
         self.radius.setEnabled(not on or self.override_r.isChecked())
         if not self.open_profile:
             self.flip.setEnabled(not self.symmetric.isChecked())
-        self.ratio.setEnabled(self.ratio_on.isChecked() and self.use_relief.isChecked())
+        tear, ratio = self.relief.currentText() == "Tear", self.ratio_on.isChecked()
+        self.ratio_on.setVisible(not tear)
+        smlive.row(self.ratio, ratio and not tear)
+        smlive.row(self.relief_w, not ratio and not tear)
+        smlive.row(self.relief_d, not ratio and not tear)
         kind = self.allowance.currentText()
         for name, w in (("K-Factor", self.kfactor), ("Bend Allowance", self.ba), ("Bend Deduction", self.bd)):
             w.setVisible(kind == name)
@@ -878,7 +905,7 @@ class Panel:
         self.busy = False
         for w in (self.allowance, self.kfactor, self.ba, self.bd, self.tables, self.browse):
             w.setEnabled(self.use_allowance.isChecked())
-        for w in (self.relief, self.ratio_on, self.ratio):
+        for w in (self.relief, self.ratio_on, self.ratio, self.relief_w, self.relief_d):
             w.setEnabled(self.use_relief.isChecked())
         for lab in self.value_labels.values():
             lab.setEnabled(self.use_allowance.isChecked())
@@ -942,8 +969,14 @@ class Panel:
         obj.SWAutoRelief = self.relief.currentText()
         obj.SWUseReliefRatio = self.ratio_on.isChecked()
         obj.SWReliefRatio = self.ratio.value()
+        obj.SWReliefWidth = self.relief_w.value()
+        obj.SWReliefDepth = self.relief_d.value()
+        if self.followers is not None:
+            self.followers.apply()
         obj.SWUseBendAllowance = self.use_allowance.isChecked()
         obj.SWUseAutoRelief = self.use_relief.isChecked()
+        from . import configedits
+        configedits.keep(obj)       # a number set per configuration goes into the one shown, else its old one comes back
         obj.Document.recompute()
         self.busy = True            # an Up To depth shows in D1 / D2 as SolidWorks' readout
         if obj.SWEndCondition in UP_TO and getattr(obj, "SWDepth1", None) is not None:
@@ -1007,6 +1040,7 @@ class Panel:
         p.SetString("AutoRelief", self.relief.currentText())
         p.SetBool("UseReliefRatio", self.ratio_on.isChecked())
         p.SetFloat("ReliefRatio", self.ratio.value())
+        smrelief.keep(self.obj, p)
         if self.open_profile or self.part_thickness is None:
             p.SetFloat("Radius", self.radius.value())
         if self.open_profile:
@@ -1060,7 +1094,29 @@ def open_on(sketch):
     obj = make(sketch)
     Gui.Selection.clearSelection()
     Gui.Control.showDialog(Panel(obj, new=True))
+    if getattr(obj, "BaseFeature", None) is None:
+        QtCore.QTimer.singleShot(500, lambda name=obj.Name, doc=obj.Document.Name: _in_sight(doc, name))
     return obj
+
+
+def _in_sight(doc_name, name, before=None, tries=20):
+    """A new part's first flange comes into view whole, as a first Extruded Boss does: leaving the sketch puts back the
+    view from before it, which shows only a corner of it."""
+    try:
+        from types import SimpleNamespace
+        from . import extrudepm
+        doc = App.getDocument(doc_name) if doc_name in App.listDocuments() else None
+        obj = doc.getObject(name) if doc is not None and doc is App.ActiveDocument else None
+        if obj is None or not Gui.Control.activeDialog():
+            return
+        view = Gui.ActiveDocument.ActiveView
+        now = view.getCamera()
+        if now != before and tries:             # still turning back from the sketch: a fit now would stop it half way
+            QtCore.QTimer.singleShot(150, lambda: _in_sight(doc_name, name, now, tries - 1))
+        elif not extrudepm._profile_in_view(SimpleNamespace(Profile=obj)):
+            extrudepm._fit(view)
+    except Exception as _fw_err:
+        _fw_log("smbaseflange.py:in_sight", _fw_err)
 
 
 # ------------------------------------------------------------------------- starting
@@ -1205,17 +1261,42 @@ class Command:
 _patched = {}
 
 
+class _InBody:
+    """The sketch as SheetMetal's smBase reads it, its plane in the body's own coordinates as its shape is.
+    SheetMetal takes the plane in the document's, so a Base Flange failed in a turned body."""
+
+    def __init__(self, sketch):
+        self.Shape, self.at = sketch.Shape, sketch.Placement
+
+    def getGlobalPlacement(self):
+        return self.at
+
+
 def _patch_execute():
     """Direction 2: the engine's wall runs D1 + D2 long; it is moved back by D2."""
     base = _engine().SMBaseBend
     if "execute" in _patched:
         return
     _patched["execute"] = base.execute
+    _patched["smBase"] = _engine().smBase
+
+    def smBase(*args, **kw):
+        sketch = kw.get("MainObject")
+        if sketch is not None and hasattr(sketch, "Placement"):
+            kw["MainObject"] = _InBody(sketch)
+        return _patched["smBase"](*args, **kw)
+    _engine().smBase = smBase
 
     def execute(self, fp, original=_patched["execute"]):
         _up_to(fp)
+        from .smedgegeom import Staged
+        with Staged(fp) as now:
+            build(self, now, original)
+            now.finish()
+
+    def build(self, fp, original):
         original(self, fp)
-        normal = fp.BendSketch.getGlobalPlacement().Rotation.multVec(App.Vector(0, 0, 1))
+        normal = fp.BendSketch.Placement.Rotation.multVec(App.Vector(0, 0, 1))
         d0 = start_shift(fp) if "SWFrom" in fp.PropertiesList else 0.0
         if abs(d0) > 1e-9:
             m = App.Matrix()

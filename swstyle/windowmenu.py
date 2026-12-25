@@ -29,7 +29,7 @@ def _fw_log(site, err):
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
-from . import i18n, paths
+from . import i18n, paths, viewpixel
 
 PARAM = "WindowMenu"
 NAME = "SWWindowMenu"
@@ -203,7 +203,7 @@ def _fit_later(view):
             from .cleanopen import view_alive      # rcmenus pkg270: the view may be gone or hidden by now
             if not view_alive(view):
                 return
-            view.fitAll()
+            viewpixel.fit(view)
         except Exception as _fw_err:
             _fw_log("windowmenu.py:181", _fw_err)
     QtCore.QTimer.singleShot(0, fit)
@@ -404,13 +404,16 @@ def _drawing_model_windows(area, subs):
             sheets.append(sub)
     if not sheets:
         return out
+    from .sheetopen import only_drawing
     owners = [(sheet, document_of(sheet)) for sheet in sheets]
     for sub in subs:
         try:
             if sub.widget() is None or "View3DInventor" not in sub.widget().metaObject().className():
                 continue
             doc = _doc_of_title(sub.windowTitle())
-            if doc is None or any(o.isDerivedFrom("Part::Feature") for o in doc.Objects):
+            # (what FreeWorks keeps in a drawing's file is hidden: the parts of an assembly and the assembly itself that
+            # views are drawn from, the wire of a section, the shape of a broken view)
+            if doc is None or not only_drawing(doc):
                 continue
             for sheet, owner in owners:
                 if owner is doc:
@@ -1106,20 +1109,59 @@ LINK = _Link()
 THUMB = QtCore.QSize(160, 120)
 
 
-def _thumbnail(doc):
-    """A picture of the document's 3D view (rendered off screen at the screen's scale), or the drawn
-    document icon when there is no 3D view."""
+def _sheet_thumbnail(sub, ratio):
+    """The sheet in this window, small on its white paper; None for any other window. The scene is only drawn (4 ms):
+    drawexport's own picture hides marks first and takes 0.4 s, too long for a box that opens on a key."""
+    try:
+        page = _sheet_page(sub)
+        scene = _tdscene().scene_for_page(page) if page is not None else None
+        if scene is None:
+            return None
+        from . import drawexport
+        w, h = drawexport._size(page)
+        k = min(THUMB.width() / w, THUMB.height() / h) * ratio
+        size = QtCore.QSize(max(1, int(w * k)), max(1, int(h * k)))
+        big = QtGui.QImage(size * 2, QtGui.QImage.Format_RGB32)
+        big.fill(QtCore.Qt.white)
+        painter = QtGui.QPainter(big)
+        scene.render(painter, QtCore.QRectF(big.rect()),
+                     QtCore.QRectF(drawexport.D.to_scene(0, h), drawexport.D.to_scene(w, 0)))
+        painter.setCompositionMode(QtGui.QPainter.CompositionMode_Multiply)
+        for _ in range(3):              # thin lines are nearly white at this size: darker, white stays white
+            painter.drawImage(0, 0, big.copy())
+        painter.end()
+        small = QtGui.QPixmap.fromImage(big.scaled(size, QtCore.Qt.IgnoreAspectRatio, QtCore.Qt.SmoothTransformation))
+        pix = QtGui.QPixmap(int(THUMB.width() * ratio), int(THUMB.height() * ratio))
+        pix.fill(QtCore.Qt.transparent)
+        painter = QtGui.QPainter(pix)
+        painter.drawPixmap((pix.width() - small.width()) // 2, (pix.height() - small.height()) // 2, small)
+        painter.end()
+        pix.setDevicePixelRatio(ratio)
+        return pix
+    except Exception as _fw_err:
+        _fw_log("windowmenu.py:sheet-thumb", _fw_err)
+        return None
+
+
+def _thumbnail(doc, sub=None):
+    """A picture of the sheet in the window sub (without sub: of the document's first sheet), else of the document's
+    3D view (rendered off screen at the screen's scale), or the drawn document icon when there is neither."""
     try:
         ratio = max(1.0, QtWidgets.QApplication.primaryScreen().devicePixelRatio())
     except Exception:
         ratio = 1.0
+    for window in [sub] if sub is not None else [s for s in _windows() if document_of(s) is doc]:
+        sheet = _sheet_thumbnail(window, ratio)     # a drawing's 3D view is empty
+        if sheet is not None:
+            return sheet
     try:
         gdoc = Gui.getDocument(doc.Name)
         views = gdoc.mdiViewsOfType("Gui::View3DInventor") if gdoc is not None else []
         if views:
             import tempfile, os
             path = os.path.join(tempfile.gettempdir(), "fw_browse_thumb_%d.png" % os.getpid())    # one file per session, written over (pkg321)
-            views[0].saveImage(path, int(THUMB.width() * ratio), int(THUMB.height() * ratio), "Current")
+            from . import viewpicture
+            viewpicture.save(views[0], path, int(THUMB.width() * ratio), int(THUMB.height() * ratio), "Current")
             pix = QtGui.QPixmap(path)
             if not pix.isNull():
                 pix.setDevicePixelRatio(ratio)
@@ -1168,7 +1210,8 @@ class BrowseDocuments(QtWidgets.QDialog):
         self.list.setFocusPolicy(QtCore.Qt.NoFocus)          # the box keeps the keys (Tab, Ctrl)
         self.setStyleSheet("QDialog#SWBrowseOpenDocuments { border: 1px solid palette(mid); }")
         import os
-        docs = list(App.listDocuments().values())
+        # not the hidden helper documents (a Fillet preview keeps one): picked, one came up as an empty part
+        docs = [d for d in App.listDocuments().values() if not getattr(d, "Temporary", False)]
         self._subs = {}
         rows_by_window = _browse_windows()
         if rows_by_window:
@@ -1177,7 +1220,7 @@ class BrowseDocuments(QtWidgets.QDialog):
             docs = rows_by_window
             active = mdi().activeSubWindow() if mdi() is not None else None
             for i, (sub, doc) in enumerate(rows_by_window):
-                item = QtWidgets.QListWidgetItem(QtGui.QIcon(_thumbnail(doc)), window_name(sub))
+                item = QtWidgets.QListWidgetItem(QtGui.QIcon(_thumbnail(doc, sub)), window_name(sub))
                 item.setToolTip(doc.FileName or i18n.tr("(not saved)"))
                 item.setData(QtCore.Qt.UserRole, doc.Name)
                 item.setData(QtCore.Qt.UserRole + 1, i)
@@ -1436,9 +1479,16 @@ def _alive_sub(sub):
         return False
 
 
+def _has_window(doc):
+    """False for a document that is only loaded, as the parts of an open assembly are."""
+    gdoc = Gui.getDocument(doc.Name)
+    return any(gdoc.mdiViewsOfType(kind) for kind in ("Gui::View3DInventor", "TechDrawGui::MDIViewPage"))
+
+
 def _browse_windows():
     """sheetnewwin r2: [(window, document)] for Browse Open Documents, one per document window, in the Window list's
-    order; a drawing's empty 3D window behind its sheet is left out. [] when the switch is off (one per document)."""
+    order; a drawing's empty 3D window behind its sheet is left out, and so is a part that is only loaded for its
+    assembly (picking it opened a new window). [] when the switch is off (one per document)."""
     try:
         if not _sheetnewwin().browse_by_window():
             return []
@@ -1453,8 +1503,9 @@ def _browse_windows():
             if doc is not None:
                 out.append((sub, doc))
         shown = {d.Name for _s, d in out}
-        if any(name not in shown for name in App.listDocuments()):
-            return []           # a document with no window of its own: keep the one-per-document list
+        if any(name not in shown and not getattr(d, "Temporary", False) and _has_window(d)
+               for name, d in App.listDocuments().items()):
+            return []           # a window whose document was not found: keep the one-per-document list
         return out
     except Exception as _fw_err:
         _fw_log("windowmenu.py:browse-windows", _fw_err)

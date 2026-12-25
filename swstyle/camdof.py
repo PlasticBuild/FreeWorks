@@ -228,10 +228,6 @@ def depth_image(view, w, h, far):
     import tempfile
     import time
     from PySide import QtGui
-    try:        # the whole scene, so the floor shadow and Ambient Occlusion's skin are drawn white too
-        root = view.getViewer().getSoRenderManager().getSceneGraph()
-    except Exception:
-        root = view.getSceneGraph()
     shader = False
     try:        # RealView's shader draws its own colour: off for the depth picture, back on after
         from . import viewsettings
@@ -249,19 +245,16 @@ def depth_image(view, w, h, far):
     mat.transparency.setValue(0.0)
     mat.setOverride(True)
     env = coin.SoEnvironment()
-    env.fogType = coin.SoEnvironment.LINEAR
+    env.fogType = coin.SoEnvironment.HAZE       # linear with the distance
     env.fogColor.setValue(0.0, 0.0, 0.0)
     env.fogVisibility = float(far)
-    nodes = (env, model, mat)
-    for i, n in enumerate(nodes):
-        root.insertChild(n, i)
+    nodes = (env, model, mat)       # the whole scene, so the floor shadow and Ambient Occlusion's skin are drawn white too
     tmp = os.path.join(tempfile.gettempdir(), "fw_depth_%d.png" % int(time.time() * 1000))
     try:
-        view.saveImage(tmp, int(w), int(h), "Black")
+        from . import viewpicture
+        viewpicture.save(view, tmp, int(w), int(h), "Black", first=nodes)
         img = QtGui.QImage(tmp)
     finally:
-        for n in nodes:
-            root.removeChild(n)
         if shader:
             try:
                 from . import viewsettings

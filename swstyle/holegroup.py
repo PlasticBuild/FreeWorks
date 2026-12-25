@@ -43,7 +43,8 @@ class HoleGroup:
     def execute(self, obj):
         base = obj.BaseFeature
         if base is not None and not base.Shape.isNull():
-            obj.Shape = base.Shape.copy()
+            from . import simplefeature
+            simplefeature.take(obj, base.Shape.copy())     # with its Placement: a part begun on the Front Plane was turned
 
     def onChanged(self, obj, prop):
         if prop == "Suppressed" and not getattr(obj.Document, "Restoring", False):

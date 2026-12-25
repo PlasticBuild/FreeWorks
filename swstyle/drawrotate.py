@@ -25,6 +25,8 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
+from . import cosmeticsafe
+
 V = App.Vector
 CMD = "FreeWorks_DrawRotateView"
 _DLG = []
@@ -65,22 +67,36 @@ def _cross_lines(v):
 def _turn_marks(v, deg):
     """Turns v's center mark crosses deg about their centres (keeps them square to the sheet when the view
     turns -deg)."""
+    with cosmeticsafe.editing(v):                       # Undo turns them back
+        n = _turn_lines(v, deg)
+    if n:
+        _turn_anchors(v, deg)
+    return n
+
+
+def _mark_centres(v):
+    """{tag: centre} of v's center mark lines: the extended lines have their mark's centre too."""
+    out = {t: (a + b) * 0.5 for t, (a, b) in _cross_lines(v).items()}
+    for row in list(getattr(v, "SWCenterMarkAnchors", []) or []):
+        tags = [t for t in row.split("|")[0].split(",") if t]
+        if tags and tags[0] in out:
+            out.update((t, out[tags[0]]) for t in tags)
+    return out
+
+
+def _turn_lines(v, deg):
     ca, sa = math.cos(math.radians(deg)), math.sin(math.radians(deg))
     n = 0
-    for tag, (a, b) in _cross_lines(v).items():
-        m = (a + b) * 0.5
-        d = (b - a) * 0.5
-        r = V(d.x * ca - d.y * sa, d.x * sa + d.y * ca, 0)
+    for tag, m in _mark_centres(v).items():
         try:
             ce = v.getCosmeticEdge(tag)
-            ce.Start, ce.End = m - r, m + r
+            ends = [V(p) - m for p in (ce.Start, ce.End)]
+            cosmeticsafe.set_ends(ce, *[m + V(d.x * ca - d.y * sa, d.x * sa + d.y * ca, 0) for d in ends])
             if hasattr(v, "replaceCosmeticEdge"):      # FreeCAD 1.1 has none: the edge is changed in place
                 v.replaceCosmeticEdge(ce)
             n += 1
         except Exception as error:
             App.Console.PrintLog("FreeCAD: Rotate View center mark: %s\n" % error)
-    if n:
-        _turn_anchors(v, deg)
     return n
 
 

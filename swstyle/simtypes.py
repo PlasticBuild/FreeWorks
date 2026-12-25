@@ -1084,6 +1084,9 @@ def _patch_ccx():
     cls = ccxtools.FemToolsCcx
     if getattr(cls, "_fw_drop", False):
         return True
+    from . import fcupdate
+    if not fcupdate.fits("Connectors, supports and drop tests of a study"):
+        return False
     write0 = cls.write_inp_file
     check0 = cls.check_prerequisites
 
@@ -1164,6 +1167,30 @@ def _progress(text):
         _fw_log("simtypes.py:progress", _fw_err)
 
 
+def _needs(a):
+    """The changes of ours to FreeCAD's solver input (fcupdate.py) without which this study would be solved wrong:
+    FreeCAD's own input leaves connectors, elastic supports and a drop test's impact out."""
+    from . import asmsim, simconnect, simroutes
+    needs, live = [], [o for o in a.Group if not getattr(o, "Suppressed", False)]
+    if asmsim.is_assembly_study(a) or is_drop(a) or asmsim.connectors(a) or any(simroutes.is_elastic(o) for o in live):
+        needs.append("Connectors, supports and drop tests of a study")
+    if asmsim.is_assembly_study(a):
+        needs.append("Fixtures of a study on several bodies")
+    if any(getattr(o, simconnect.SET, None) is not None for o in live):
+        needs.append("Contact and bonded sets of a study")
+    return needs
+
+
+def _stop_if_off(a):
+    """A FreeCAD update may have put one of those off: then the study stops here, not with a result that is wrong."""
+    from . import fcupdate
+    off = fcupdate.missing(*_needs(a))
+    if off:
+        raise RuntimeError("This study can't be solved correctly with FreeCAD %s. FreeCAD has changed what these need: %s. "
+                           "Look for an update of this add-on (Help > About names the FreeCAD version it was tested with)." % (
+                               fcupdate.freecad_version(), "; ".join(off)))
+
+
 def _patch_run():
     """Run This Study: a fatigue study runs its events; a drop test needs no fixtures."""
     from . import addintabs
@@ -1172,6 +1199,7 @@ def _patch_run():
     run0 = addintabs.run_study
 
     def run_study(analysis):
+        _stop_if_off(analysis)
         if is_fatigue(analysis):
             run_fatigue(analysis)
             return fatigue_summary(analysis)
@@ -1214,6 +1242,9 @@ def _patch_pipeline():
         return False
     if getattr(imp, "_fw_unique", False):
         return True
+    from . import fcupdate
+    if not fcupdate.fits("Study results with two equal steps"):
+        return False
     setup0 = imp.setupPipeline
 
     def setupPipeline(doc, analysis, results_name, result_data):

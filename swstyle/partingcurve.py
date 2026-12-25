@@ -14,14 +14,18 @@ wall it left the wall as it was (the draft did nothing, with no message). Each p
 wall above the line moves in by its height over the line times tan(angle): the new wall is the
 ruled surface from the parting line leaning in by the draft angle. The other parting edges of the
 same feature (straight ones, level ones) go through partingdraft as before, first.
-Direction 2 (the other side drafted the other way) and Step Draft are left as they were.
+Step Draft is left as it was.
 
-Off by default: User parameter:BaseApp/Preferences/Mod/FreeWorks/PartingCurveDraft (bool; read at start-up).
+Direction 2 drafts the other side of the same line the other way (055). Level circles on a cylinder go through
+partingdraft, which makes an exact cone of the wall.
+
+On by default since 0.5.5: User parameter:BaseApp/Preferences/Mod/FreeWorks/PartingCurveDraft (bool; read at start-up).
 partingdraft.py is not edited: parting_draft is wrapped at start-up (the feature's execute looks it up at each call).
 """
 import math
 
 import FreeCAD as App
+from .facemerge import tidy
 
 PARAM = "PartingCurveDraft"
 SAMPLES = 240
@@ -31,7 +35,15 @@ V = App.Vector
 
 def enabled():
     try:
-        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(PARAM, False)
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(PARAM, True)
+    except Exception:
+        return False
+
+
+def _asked_for():
+    """The switch was turned on by hand, as it had to be before 0.5.5: older drafts were made with it."""
+    try:
+        return PARAM in App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBools() and enabled()
     except Exception:
         return False
 
@@ -72,14 +84,26 @@ def curved_climbing(edge, d):
     return partingdraft._edge_line(edge) is None and climbs(_heights(edge, d))
 
 
-def _bspline(points):
+def _bspline(points, at=None):
     import Part
     c = Part.BSplineCurve()
-    c.interpolate(points, PeriodicFlag=True)
+    if at is None:
+        c.interpolate(points, PeriodicFlag=True)
+    else:
+        c.interpolate(Points=points, PeriodicFlag=True, Parameters=at)
     return c.toShape()
 
 
-def draft_wall(solid, face, edges, d, angle):
+def _stations(points):
+    """One curve parameter per point (and one for the way back to the first): the four outlines of the
+    tool share them, so that a ruled surface joins each point with its own twin."""
+    at = [0.0]
+    for a, b in zip(points, points[1:] + points[:1]):
+        at.append(at[-1] + (b - a).Length)
+    return at
+
+
+def draft_wall(solid, face, edges, d, angle, number=1):
     """solid with the wall face drafted by angle from the closed parting line (edges) up the pull d."""
     import Part
     wire = Part.Wire(Part.__sortEdges__(list(edges)))
@@ -105,19 +129,27 @@ def draft_wall(solid, face, edges, d, angle):
         top.append(q)
         bottom_out.append(p + n * reach)
         top_out.append(q + n * reach)
-    eb, et, ebo, eto = (_bspline(x) for x in (bottom, top, bottom_out, top_out))
+    at = _stations(bottom)
+    eb, et, ebo, eto = (_bspline(x, at) for x in (bottom, top, bottom_out, top_out))
     faces = [Part.makeRuledSurface(eb, et), Part.makeRuledSurface(ebo, eto),
              Part.makeRuledSurface(eb, ebo), Part.makeRuledSurface(et, eto)]
     shell = Part.Shell(faces)
     shell.sewShape()
-    tool = Part.Solid(shell)
+    from . import safesolid
+    tool = safesolid.solid(shell)
     if tool.Volume < 0:
         tool.reverse()
     if not tool.isValid() or tool.Volume <= 1e-9:
         raise RuntimeError("The draft could not be made.")
+    from . import partingopen
+    partingopen._named(tool, number)        # or a Fillet beside the wall loses its edges at every rebuild
     out = solid.cut(tool)
+    from . import partingdraft
+    if abs(out.Volume - solid.Volume) < 1e-6 and partingdraft._tops_stay():
+        raise RuntimeError("The wall lies on the other side of this curved parting line that climbs. "
+                           "Reverse the Direction of Pull.")
     try:
-        out = out.removeSplitter()
+        out = tidy(out)
     except Exception:
         pass
     if out.isNull() or not out.isValid() or not out.Solids:
@@ -134,46 +166,93 @@ def _closed(edges):
         return False
 
 
+def _round_wall(face, d):
+    """partingdraft drafts this wall itself, exactly: a cylinder along the pull."""
+    from . import partingdraft
+    surface = face.Surface
+    return (partingdraft.round_walls_on() and surface.__class__.__name__ == "Cylinder"
+            and abs(abs(surface.Axis.dot(d)) - 1.0) < 1e-9)
+
+
+def _walls(solid, edges, d, angle, others, angle2):
+    """[(wall, its parting edges, pull, angle), ...] of all the parting edges."""
+    from . import partingdraft
+    walls = []
+    for e in edges:
+        other = any(e.isSame(o) for o in others)
+        for second, (dd, a) in enumerate(((d, angle), (d * -1, angle2))):
+            face = partingdraft.drafted_face(solid, e, d, other != bool(second)) if a is not None else None
+            if face is None:
+                continue
+            row = next((w for w in walls if w[0].isSame(face) and w[2] == dd), None)
+            if row is None:
+                walls.append((face, [e], dd, a))
+            else:
+                row[1].append(e)
+    return walls
+
+
 def parting_draft(solid, edges, pull_point, d, angle, mode, others=(), tangent=False,
                   steps="Tapered steps", angle2=None, reduced=False):
     original = ORIGINAL["parting_draft"]
-    if mode == "Step Draft" or angle2 is not None:
+    if mode == "Step Draft":
         return original(solid, edges, pull_point, d, angle, mode, others, tangent, steps, angle2, reduced)
     from . import partingdraft
-    groups = []                 # [face, [edges]]: the curved parting edges, by the wall they draft
+    groups = []                 # [face, [edges], pull, angle]: the curved parting edges, by the wall they draft
     for e in edges:
         if partingdraft._edge_line(e) is not None:
             continue
         other = any(e.isSame(o) for o in others)
-        f = partingdraft.drafted_face(solid, e, d, other)
-        if f is None:
-            continue
-        g = next((g for g in groups if g[0].isSame(f)), None)
-        if g is None:
-            groups.append([f, [e]])
-        else:
-            g[1].append(e)
+        for second, (dd, a) in enumerate(((d, angle), (d * -1, angle2))):
+            if a is None:
+                continue
+            f = partingdraft.drafted_face(solid, e, d, other != bool(second))
+            if f is None:
+                continue
+            g = next((g for g in groups if g[0].isSame(f) and g[2] == dd), None)
+            if g is None:
+                groups.append([f, [e], dd, a])
+            else:
+                g[1].append(e)
     # ours: a wall whose curved line climbs (partingdraft refuses it), or goes all the way round level (partingdraft
-    # turns flat faces only: on a round wall it left the wall as it was, drafting nothing)
-    groups = [g for g in groups if any(curved_climbing(e, d) for e in g[1]) or _closed(g[1])]
+    # turns flat faces and cylinders only: any other wall it left as it was, drafting nothing)
+    climbing = [e for g in groups for e in g[1] if curved_climbing(e, d)]
+    if climbing and not tangent and not reduced and any(
+            not _closed(g[1]) for g in groups if any(e.isSame(c) for e in g[1] for c in climbing)):
+        from . import partingopen
+        return partingopen.draft(solid, _walls(solid, edges, d, angle, others, angle2))
+    level_too = not partingdraft.AS_SAVED[0] or _asked_for()    # an older file's wall left alone stays so
+    groups = [g for g in groups if any(e.isSame(c) for e in g[1] for c in climbing)
+              or (level_too and _closed(g[1]) and not _round_wall(g[0], d))]
     if not groups:
-        return original(solid, edges, pull_point, d, angle, mode, others, tangent, steps, angle2, reduced)
+        try:
+            return original(solid, edges, pull_point, d, angle, mode, others, tangent, steps, angle2, reduced)
+        except RuntimeError:
+            walls = [] if tangent or reduced or partingdraft.AS_SAVED[0] else _walls(solid, edges, d, angle, others, angle2)
+            if not any(_round_wall(row[0], d) for row in walls):
+                raise
+            from . import partingopen
+            try:                        # a round boss with a plate and a rib running into it (AX-110C)
+                return partingopen.draft(solid, walls, strict=True)
+            except Exception:
+                pass
+            raise
     mine = [e for g in groups for e in g[1]]
     rest = [e for e in edges if not any(e.isSame(m) for m in mine)]
     out = solid
     if rest:
         rest_others = [o for o in others if any(o.isSame(e) for e in rest)]
-        out = original(solid, rest, pull_point, d, angle, mode, rest_others, tangent, steps, None, reduced)
-    for face, edges_here in groups:
+        out = original(solid, rest, pull_point, d, angle, mode, rest_others, tangent, steps, angle2, reduced)
+    for number, (face, edges_here, dd, full) in enumerate(groups, 1):
         live_face = next((f for f in out.Faces if partingdraft._same_face(face, f)), None)
         live_edges = [next((g for g in out.Edges if partingdraft._same_edge(e, g)), None) for e in edges_here]
         if live_face is None or any(e is None for e in live_edges):
             raise RuntimeError("The draft could not be made: a parting edge was changed by the other edges' drafts.")
-        tries = [angle] + ([angle / 2.0, angle / 4.0, angle / 8.0] if reduced else [])
+        tries = [full] + ([full / 2.0, full / 4.0, full / 8.0] if reduced else [])
         last = None
         for a in tries:
             try:
-                out = draft_wall(out, live_face, live_edges, d, a)
+                out = draft_wall(out, live_face, live_edges, dd, a, number)
                 last = None
                 break
             except Exception as err:
@@ -185,6 +264,8 @@ def parting_draft(solid, edges, pull_point, d, angle, mode, others=(), tangent=F
 
 def install():
     """Wrap partingdraft.parting_draft; True when on."""
+    from . import draftplace        # a Draft is right the first time it is built
+    draftplace.install()
     if not enabled():
         return False
     from . import partingdraft

@@ -10,7 +10,7 @@ the status bar: delete it and add it again.
 
 Before this a placed caterpillar or end treatment could not be changed: picking it opened nothing.
 
-Off by default until the PC check passes: Preferences parameter "WeldBeadEdit" (Mod/FreeWorks/Drawings) = True,
+On by default. Switch: Preferences parameter "WeldBeadEdit" (Mod/FreeWorks/Drawings) = True,
 read each time (no restart). install() (drawannot calls it when it loads) wraps drawannot.make_caterpillar and
 make_end_treatment (they keep their settings on the symbol), CaterpillarPanel's and EndTreatmentPanel's
 sheet_click, and drawselect's pick watcher.
@@ -42,7 +42,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 

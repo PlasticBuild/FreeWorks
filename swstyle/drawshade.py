@@ -41,10 +41,11 @@ def _fw_xs(v):
     return DV.xsource(v)
 
 def _shapes(v):
+    from . import drawviews as DV
     out = []
     for o in _fw_xs(v) + list(getattr(v, "Source", []) or []):
         try:
-            sh = o.Shape
+            sh = DV.placed_shape(o)
         except Exception:
             continue
         if sh is None or sh.isNull() or not sh.Faces:
@@ -114,11 +115,64 @@ def _decals(v, shapes):
     return out
 
 
+def _view_centre(v, box):
+    """The point of the model TechDraw puts in the middle of view v."""
+    try:
+        c = v.getGeometricCenter()
+        if c.distanceToPoint(box.Center) <= box.DiagonalLength:     # (in front of a thin plate it is outside the box)
+            return c
+    except Exception as _fw_err:
+        _fw_log("drawshade.py:centre", _fw_err)
+    return box.Center
+
+
+NEAREST_MAX = 40000             # facets; a model with more has small ones, which far-first drawing shows right
+
+
+def _opaque(tris):
+    return all(hasattr(t[2], "alpha") and t[2].alpha() == 255 for t in tris)
+
+
+def _nearest(flat, colours, W, H, hw, hh, sx, sy):
+    """The facets as a picture, each pixel from the nearest one. (Far-first drawing sorts whole facets by their middles:
+    the large facets of a plate came out over the edge in front of them.) None without numpy."""
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+    from PySide import QtGui
+    depth = np.full((H, W), -np.inf)
+    out = np.zeros((H, W), dtype=np.uint32)
+    for corners, rgb in zip(flat, colours):
+        (x0, y0, z0), (x1, y1, z1), (x2, y2, z2) = [((p[0] + hw) * sx, (hh - p[1]) * sy, p[2]) for p in corners[:3]]
+        area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
+        if abs(area) < 1e-9:
+            continue
+        left, right = max(0, int(min(x0, x1, x2) - .5)), min(W, int(max(x0, x1, x2) + 1.5))
+        top, low = max(0, int(min(y0, y1, y2) - .5)), min(H, int(max(y0, y1, y2) + 1.5))
+        if left >= right or top >= low:
+            continue
+        px = np.arange(left, right) + .5
+        py = (np.arange(top, low) + .5)[:, None]
+        a = ((x1 - px) * (y2 - py) - (x2 - px) * (y1 - py)) / area
+        b = ((x2 - px) * (y0 - py) - (x0 - px) * (y2 - py)) / area
+        c = 1.0 - a - b
+        reach = .4 * max(abs(x1 - x0) + abs(y1 - y0), abs(x2 - x1) + abs(y2 - y1), abs(x0 - x2) + abs(y0 - y2)) / abs(area)
+        inside = (a >= -reach) & (b >= -reach) & (c >= -reach)          # (a little over the seams)
+        z = a * z0 + b * z1 + c * z2
+        here = depth[top:low, left:right]
+        new = inside & (z > here)
+        here[new] = z[new]
+        out[top:low, left:right][new] = rgb
+    return QtGui.QImage(out.tobytes(), W, H, 4 * W, QtGui.QImage.Format_ARGB32).copy()
+
+
 def render(v, path, ppm=PPM):
     """A picture of view v's model as SolidWorks shades it, written to path (PNG, transparent background).
-    Returns (width, height) on the sheet in mm, else None. The picture is centred on the model's box centre, as
-    TechDraw centres the view. Drawn in software (each facet lit by its normal, far ones first), so it needs no
-    OpenGL and comes out the same on any computer."""
+    Returns (width, height) on the sheet in mm, else None. The picture is centred where TechDraw centres the view (the
+    middle of what the view shows; the middle of the model's box, used before, is another point in an isometric view of
+    most parts). Drawn in software (each facet lit by its normal), so it needs no OpenGL and comes out the same on any
+    computer."""
     from PySide import QtCore, QtGui
     shapes = _shapes(v)
     if not shapes:
@@ -130,11 +184,12 @@ def render(v, path, ppm=PPM):
             box = App.BoundBox(sh.BoundBox)
         else:
             box.add(sh.BoundBox)
-    c = box.Center
+    c = _view_centre(v, box)
     light = (d * 0.8 - x * 0.25 + y * 0.35)
     light.normalize()
     tol = max(0.05, box.DiagonalLength / 300.0)
     tris = []                     # (depth, [(u, w) x3], shade colour)
+    order = []                    # each facet's colour, as flat
     flat = []                     # each facet's corners (u, w, depth), for the decals' places in the order
     hw = hh = 1e-6
     for o, sh in shapes:
@@ -170,6 +225,7 @@ def render(v, path, ppm=PPM):
                 depth = (uv[t[0]][2] + uv[t[1]][2] + uv[t[2]][2]) / 3.0
                 tris.append((depth, (uv[t[0]][:2], uv[t[1]][:2], uv[t[2]][:2]), col))
                 flat.append((uv[t[0]], uv[t[1]], uv[t[2]], depth))
+                order.append(col.rgb())
     if not tris:
         return None
     # the decals, each laid in the far-first order just in front of its face (vdp185)
@@ -213,6 +269,11 @@ def render(v, path, ppm=PPM):
     pt = QtGui.QPainter(img)
     pt.setRenderHint(QtGui.QPainter.Antialiasing, False)
     tris.sort(key=lambda t: t[0])                 # far first (depth along the direction to the viewer)
+    if len(flat) == len(tris) <= NEAREST_MAX and _opaque(tris):
+        done = _nearest(flat, order, W, H, hw, hh, sx, sy)
+        if done is not None:
+            pt.drawImage(0, 0, done)
+            tris = []
     shaded = {}
     for _z, uvs, col in tris:
         poly = QtGui.QPolygonF([QtCore.QPointF((u + hw) * sx, (hh - w) * sy) for u, w in uvs])
@@ -392,6 +453,15 @@ def sink(doc_name, name):
                     it.setZValue(-1)
     except Exception as _fw_err:
         _fw_log("drawshade sink", _fw_err)
+
+
+def sink_all():
+    """Every shaded view's picture on the open sheets drawn under the views (a sheet makes its items when it is opened,
+    all on one level)."""
+    for name, doc in App.listDocuments().items():
+        for o in doc.findObjects("TechDraw::DrawViewImage"):
+            if getattr(o, "SWShadeOf", ""):
+                sink(name, o.Name)
 
 
 def apply(v, style):

@@ -110,18 +110,12 @@ def mass_props(comp):
     shape = comp.Shape
     density = DENSITY
     try:
-        own = comp.LinkedObject
-        mat = getattr(own, "ShapeMaterial", None)
-        if mat is not None and (getattr(mat, "UUID", "") == "7f9fd73b-50c9-41d8-b7b2-575a030c1eeb" or getattr(mat, "Name", "") == "Default"):
-            mat = None          # FreeCAD's placeholder "Default" (1 kg/m^3) is no material (as asmevaluate)
-        d = getattr(own, "Density", None) or getattr(mat, "Density", None)
-        if d:
-            density = float(getattr(d, "Value", d)) * 1e-9      # kg/m^3 -> kg/mm^3
-        elif own is not None and own.Document is not comp.Document:
-            # asmpkg361: a part in its own file weighs what Mass Properties says it weighs: its material,
-            # else the density in its Document Properties, else 1000 kg/m^3 (it was steel, 7850)
-            from . import material
-            density = float(material.density(own.Document)) * 1e-9
+        # what Mass Properties says it weighs: with the materials of its bodies, a subassembly with those of its parts, a virtual
+        # part and one in another configuration as in their own file, and with a mass typed in Override Mass Properties
+        from . import asmevaluate
+        volume = asmevaluate._value(comp, "Volume")
+        if volume > 0:
+            density = float(asmevaluate._value(comp, "Mass", 1000.0)) * 1e6 / volume * 1e-9     # g, mm^3 -> kg/mm^3
     except Exception as _fw_err:
         _fw_log("asmphysics.py:117", _fw_err)
     solids = shape.Solids or [shape]

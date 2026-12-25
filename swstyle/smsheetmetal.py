@@ -34,8 +34,10 @@ ICON = "SheetMetal_AddBase"
 
 
 def _root(body):
-    from . import smbaseflange
-    return next((o for o in body.Group if smbaseflange.is_base_flange(o)), None)
+    """The feature the sheet metal part starts from: Base Flange, Convert to Sheet Metal, Insert Bends, Lofted Bend
+    or Swept Flange. SolidWorks gives each of them the Sheet-Metal row and the Cut list."""
+    from . import smflatten
+    return smflatten.root(body)
 
 
 def feature_of(body):
@@ -45,7 +47,7 @@ def feature_of(body):
 
 class SWSheetMetal:
     def __init__(self, obj, body):
-        obj.addProperty("App::PropertyLink", "Body", GROUP, "The sheet metal part")
+        obj.addProperty("App::PropertyLinkGlobal", "Body", GROUP, "The sheet metal part")
         obj.setEditorMode("Body", 1)
         obj.Body = body
         obj.Proxy = self
@@ -118,33 +120,6 @@ def ensure(body):
     return obj
 
 
-def _bends(body, root):
-    return [o for o in body.Group if o is not root]
-
-
-def carry(body, root, old, new):
-    """Bends and Tabs still on the old defaults take the new ones."""
-    from . import smbaseflange
-    from .smedgeflange import RELIEF_TYPES
-    exprs = lambda o: {p for p, _e in o.ExpressionEngine}
-    for o in _bends(body, root):
-        if smbaseflange.is_base_flange(o) and abs(o.Thickness.Value - old["t"]) < 1e-9:
-            o.Thickness = new["t"]
-        if "radius" in o.PropertiesList and "radius" not in exprs(o) and abs(o.radius.Value - old["r"]) < 1e-9:
-            o.radius = new["r"]
-        if "reliefType" in o.PropertiesList and old["relief"] != new["relief"]:
-            was = RELIEF_TYPES.get(old["relief"])
-            if was and o.reliefType == was and RELIEF_TYPES.get(new["relief"]):
-                o.reliefType = RELIEF_TYPES[new["relief"]]
-        if "ReliefFactor" in o.PropertiesList and abs(o.ReliefFactor - old["ratio"]) < 1e-9:
-            o.ReliefFactor = new["ratio"]
-
-
-def _values(root):
-    return {"t": root.Thickness.Value, "r": root.Radius.Value, "relief": root.SWAutoRelief,
-            "ratio": root.SWReliefRatio}
-
-
 def panel_class():
     from . import smbaseflange
 
@@ -154,10 +129,9 @@ def panel_class():
         def __init__(self, feature):
             self.feature = feature
             root = _root(feature.Body)
-            smbaseflange._add_sw_props(root)
-            self.old = _values(root)
             root.Document.openTransaction("Edit " + feature.Label)
             try:
+                smbaseflange._add_sw_props(root)
                 super().__init__(root, False)
                 self.part_thickness = None              # the part's own thickness: never greyed here
                 self.busy = True
@@ -223,8 +197,6 @@ def panel_class():
             self._changed()
             if not self._report():
                 return False
-            carry(self.feature.Body, root, self.old, _values(root))
-            root.Document.recompute()
             root.Document.commitTransaction()
             self._close()
             return True
@@ -233,8 +205,21 @@ def panel_class():
 
 
 def edit(feature):
-    if feature.Body is None or _root(feature.Body) is None:
+    from . import smbaseflange
+    root = _root(feature.Body) if feature.Body is not None else None
+    if root is None:
         return None
+    if not smbaseflange.is_base_flange(root):
+        # the other starts keep the part's thickness, radius, allowance and relief on their own page
+        doc, name = root.Document.Name, root.Name
+        QtCore.QTimer.singleShot(0, lambda: _edit_start(doc, name))
+        return False
     Gui.Control.closeDialog()
     Gui.Control.showDialog(panel_class()(feature))
     return True
+
+
+def _edit_start(doc_name, name):
+    doc = App.listDocuments().get(doc_name)
+    if doc is not None and doc.getObject(name) is not None:
+        Gui.getDocument(doc_name).setEdit(name, 0)

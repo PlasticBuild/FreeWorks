@@ -807,6 +807,8 @@ def _serial(sketch, geos, base, angle=0.0, scale=1.0):
         if c.Type in DIMENSIONS:
             v = c.Value
             row.append(v * k if c.Type in LENGTHS else v)
+        if c.Third in local and c.ThirdPos and c.FirstPos == c.SecondPos == 0:     # held at a point of a third entity
+            row[5:] = [row[5] if len(row) > 5 else None, local[c.Third], c.ThirdPos]
         rels.append(row)
     # the block's own Horizontal and Vertical (and those of the blocks inside it), held in their
     # records: as they read unturned
@@ -961,6 +963,7 @@ def _relations(sketch, data, new, angle=0.0, scale=1.0):
     for row in data.get("relations", []):
         t, f, fp, s, sp = row[:5]
         value = row[5] if len(row) > 5 else None
+        via = row[6:8] if len(row) > 7 and row[6] < len(new) else None
         if f >= len(new) or (s != UNDEF and s >= len(new)):
             continue
         if t in ("Horizontal", "Vertical"):
@@ -970,6 +973,10 @@ def _relations(sketch, data, new, angle=0.0, scale=1.0):
             if turn % 2:
                 t = "Vertical" if t == "Horizontal" else "Horizontal"
         try:
+            if via and t in ("Tangent", "Perpendicular", "Angle"):
+                sketch.addConstraint(Sketcher.Constraint(t + "ViaPoint", new[f], new[s], new[via[0]], via[1],
+                                                         *([value] if t == "Angle" else [])))
+                continue
             if t in DIMENSIONS:
                 if value is None:
                     continue
@@ -1483,9 +1490,8 @@ def _insert_page_class():
         def _place_at_cursor(self):
             try:
                 view = Gui.ActiveDocument.ActiveView
-                pos = view.getCursorPos()
-                p = view.getPoint(*pos)
-                local = self.sketch.getGlobalPlacement().inverse().multVec(p)
+                from .fwsketch.toolbase import sketch_point
+                local = sketch_point(self.sketch, view, *view.getCursorPos())
             except Exception as error:
                 self.show_note("Could not place the block: %s" % error, True)
                 return

@@ -172,6 +172,9 @@ SETTINGS = (
     # SolidWorks' File menu lists up to 50 recent documents (Options > General); FreeCAD keeps 4.
     ("User parameter:BaseApp/Preferences/RecentFiles", "Integer", "RecentFiles", 50),
     ("User parameter:BaseApp/Preferences/Document", "Integer", "MaxUndoSize", 50),   # SolidWorks' 50 undo steps
+    # A drawing's or an assembly's parts open whole, as SolidWorks' resolved ones. FreeCAD loads of a part without a
+    # body only what is linked: no cosmetic threads, welds, notes, not the group it is turned in, and it is never saved.
+    ("User parameter:BaseApp/Preferences/Document", "Boolean", "NoPartialLoading", True),
     (TREE, "Boolean", "VisibilityIcon", False),
     # SolidWorks' FeatureManager rows are 22 px at 9 pt (E1 2024 frames): text height + 6
     (TREE, "Integer", "ItemSpacing", 6),
@@ -191,6 +194,9 @@ SETTINGS = (
     ("User parameter:BaseApp/Preferences/Mod/TechDraw/Colors", "Unsigned Long", "SelectColor", 0x0093FDFF),
     ("User parameter:BaseApp/Preferences/Mod/TechDraw/Colors", "Unsigned Long", "PreSelectColor", 0xFF8C00FF),
     ("User parameter:BaseApp/Preferences/Mod/TechDraw/Colors", "Unsigned Long", "Background", 0xC3CBD6FF),
+    # TechDraw draws a thin line round each piece a section cuts, also where two legs of an offset or aligned section meet
+    # and the cut goes on. The view's own edges are drawn anyway.
+    ("User parameter:BaseApp/Preferences/Mod/TechDraw/General", "Boolean", "ShowSectionEdges", False),
     ("User parameter:BaseApp/Preferences/Mod/TechDraw/Dimensions", "Unsigned Long", "Color", 0x000000FF),
     ("User parameter:BaseApp/Preferences/Mod/TechDraw/Decorations", "Unsigned Long", "CenterColor", 0x000000FF),
     ("User parameter:BaseApp/Preferences/Mod/TechDraw/Decorations", "Unsigned Long", "SectionColor", 0x000000FF),
@@ -1739,7 +1745,8 @@ def qss():
         # Qt reserves five pixels around the row. Remove the top whitespace
         # in the 26 px hint table so its 22 px mouse fits without resizing
         # the bar on every tool change. Keep the host's markup untouched.
-        sheet += "\nQStatusBar QLabel#hintLabel { min-height: 0px; margin-top: -%dpx; }\n" % round(3 * scale)
+        # The least height matches the margin: with 0 px Qt works out a size of -3 and warns on every hint.
+        sheet += "\nQStatusBar QLabel#hintLabel { min-height: %dpx; margin-top: -%dpx; }\n" % ((round(3 * scale),) * 2)
     try:
         if dark():
             sheet += fill(DARK_QSS)

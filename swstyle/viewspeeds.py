@@ -115,25 +115,6 @@ def fading():
     return any(t.isActive() for t in list(_running.values()))
 
 
-def _hook_hide_show():
-    from . import asmmenu
-    if getattr(asmmenu, "_fw_speeds", False):
-        return
-    plain = asmmenu.hide_show
-
-    def hide_show(comp):
-        ms = transition_ms("Hide/show component")
-        if ms <= 0 or not hasattr(comp.ViewObject, "OverrideMaterial"):
-            return plain(comp)
-        if asmmenu.shown(comp):
-            fade([comp], 0.0, 1.0, ms, lambda: setattr(comp.ViewObject, "Visibility", False))
-        else:
-            comp.ViewObject.Visibility = True
-            fade([comp], 1.0, 0.0, ms)
-    asmmenu.hide_show = hide_show
-    asmmenu._fw_speeds = True
-
-
 def _hook_isolate():
     from . import asmisolate, asmtools
     cls = asmisolate.Isolate
@@ -235,7 +216,7 @@ def install():
     if _done:
         return
     _done.append(True)
-    for hook in (_hook_hide_show, _hook_isolate, _hook_view_selector):
+    for hook in (_hook_isolate, _hook_view_selector):       # (Hide and Show of a component: optionsextras5)
         try:
             hook()
         except Exception as error:

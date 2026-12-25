@@ -258,6 +258,16 @@ def _dot_marker():
         return None
 
 
+def _name_at(plane, left, right, y):
+    """Where the name starts and the way it runs. It reads from the plane's front, or from the side its sketches look
+    from when they all stand on its back (sketchedge: a sketch started from an edge)."""
+    sketches = [o for o in getattr(plane, "InList", ()) if o.TypeId == "Sketcher::SketchObject"
+                and any(link[0] is plane for link in o.AttachmentSupport)]
+    if sketches and all(o.MapReversed for o in sketches):
+        return "Transform { translation %.9g %.9g 0 rotation 0 1 0 3.14159265 }" % (right, y)
+    return "Translation { translation %.9g %.9g 0 }" % (left, y)
+
+
 def _name_in_plane(plane, bounds=None):
     """Inventor lines writing the plane's name in the plane itself, along its top left edge, so it
     turns and foreshortens with the plane (SolidWorks' picked plane, like a shown one)."""
@@ -266,7 +276,7 @@ def _name_in_plane(plane, bounds=None):
     h = TEXT_SIZE * size
     inset = TEXT_IN * size
     return ["Transform { translation %s rotation %s }" % (_p(o), _frame(u, v)),
-            "Translation { translation %.9g %.9g 0 }" % (umin + inset, vmax - inset - h),
+            _name_at(plane, umin + inset, umax - inset, vmax - inset - h),
             'Font { name "Century Gothic" size %.9g }' % h,
             "AsciiText { string %s justification LEFT }" % _text(plane.Label)]
 
@@ -333,7 +343,7 @@ _kept = {}            # (document, plane) -> FreeCAD's own drawing, while ours s
 
 def _local(plane, dark):
     """A shown plane in its own coordinates: the outline and the name along the top edge."""
-    o, u, v, umin, umax, vmin, vmax = bounds or extents(plane)
+    o, u, v, umin, umax, vmin, vmax = extents(plane)
     size = max(umax - umin, vmax - vmin)
     h = TEXT_SIZE * size
     inset = TEXT_IN * size
@@ -345,7 +355,7 @@ def _local(plane, dark):
         "DrawStyle { lineWidth 1 }",
         "Coordinate3 { point [ %s ] }" % ", ".join("%.9g %.9g 0" % xy for xy in c),
         "LineSet { numVertices [ 5 ] }",
-        "Translation { translation %.9g %.9g 0 }" % (umin + inset, vmax - inset - h),
+        _name_at(plane, umin + inset, umax - inset, vmax - inset - h),
         'Font { name "Century Gothic" size %.9g }' % h,
         "AsciiText { string %s justification LEFT }" % _text(plane.Label),
         "}"]) + "\n"

@@ -76,7 +76,8 @@ def _load_sheetmetal():
     from . import smclosedcorner, smcornerrelief, smrip, smweldedcorner
     from . import smconvert, smcrossbreak, smdxf, smgusset, smloftedbend, smnobends, smnormalcut, smsweptflange
     from . import smbendtable, smcornertrim, smformingtool, smstamp, smtabslot, smvent
-    from . import smextrude, smbendnotch
+    from . import smbaselink, smextrude, smbendnotch
+    smbaselink.register()
     smbaseflange.register()
     smedgeflange.register()
     smhem.register()
@@ -160,6 +161,10 @@ def install():
         if _state[name] is not True:
             App.Console.PrintLog("FreeCAD: %s\n" % _state[name])
     if _state.get("SheetMetal") is not True:
+        # shown to everybody: without the engine a sheet metal part opens as it was saved, but doesn't follow changes
+        App.Console.PrintError("Sheet metal doesn't work in this session: its files are damaged or missing (%s). Sheet metal "
+                               "parts open as they were saved, but can't be changed. Install the add-on again and "
+                               "restart FreeCAD.\n" % _state["SheetMetal"])
         # no sheet metal engine at all: the tab's buttons offer to install the SheetMetal add-on (never greyed)
         try:
             from . import smoffer

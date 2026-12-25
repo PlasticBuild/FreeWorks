@@ -209,6 +209,7 @@ class _Hover(QtCore.QObject):
     def __init__(self):
         super().__init__()
         self.shown = None       # (component, saved look)
+        self.ending = False     # while that picture is taken away
         self.tree = None
         self.viewports = []
 
@@ -246,7 +247,7 @@ class _Hover(QtCore.QObject):
         if node is not None:            # the FeatureManager tree (fmtree): its rows carry the object
             n = node(index)
             obj = getattr(n, "obj", None)
-            if obj is not None:
+            if obj is not None or getattr(n, "far", None) is not None:
                 return obj if any(c is obj for c in comps) else None
         text = asmui.plain(index.data(QtCore.Qt.DisplayRole) or "")
         for c in comps:
@@ -276,6 +277,7 @@ class _Hover(QtCore.QObject):
             return
         comp, (override, mat) = self.shown
         self.shown = None
+        self.ending = True          # asmui._left_view: the component was hidden all along
         try:
             vo = comp.ViewObject
             if mat is not None:
@@ -285,6 +287,8 @@ class _Hover(QtCore.QObject):
             vo.Visibility = False
         except Exception as _fw_err:
             _fw_log("asmfmoptions.py:207", _fw_err)
+        finally:
+            self.ending = False
 
     def eventFilter(self, obj, ev):
         if not isinstance(ev, QtCore.QEvent):

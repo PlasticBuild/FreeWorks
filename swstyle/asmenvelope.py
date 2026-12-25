@@ -63,7 +63,8 @@ def relation(comp, env, tol=1e-6):
     try:
         vol = a.Volume
         if vol > tol and e.Solids:
-            common = a.common(e).Volume
+            from . import commonvolume
+            common = sum(commonvolume.volume(s, e) for s in a.Solids)       # (as a.Volume: body by body)
             if common <= tol * max(1.0, vol):
                 return OUTSIDE
             return INSIDE if common >= vol * (1 - 1e-6) - tol else CROSSING

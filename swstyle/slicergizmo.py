@@ -14,6 +14,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+from . import viewpixel
 import math
 
 import FreeCAD as App
@@ -204,7 +205,7 @@ class Gizmo:
                 if path.containsNode(node):
                     p = hit.getPoint()
                     try:
-                        sx, sy = self.bed.view.getPointOnScreen(App.Vector(p[0], p[1], p[2]))
+                        sx, sy = viewpixel.on_screen(self.bed.view, App.Vector(p[0], p[1], p[2]))
                         d = (sx - pos[0]) ** 2 + (sy - pos[1]) ** 2
                     except Exception:
                         d = 0.0

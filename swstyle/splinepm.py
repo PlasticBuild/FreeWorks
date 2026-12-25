@@ -40,7 +40,7 @@ def _params():
 
 
 def curvature_control_on():
-    """Spline Parameters: Radius of curvature at the spline point (SOLIDWORKS). Off by default:
+    """Spline Parameters: Radius of curvature at the spline point (SOLIDWORKS). On by default:
     User parameter .../Sketcher/General, FwSplineCurvatureControl."""
     try:
         return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General").GetBool(

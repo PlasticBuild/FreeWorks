@@ -23,7 +23,9 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import contextlib
 import json
+import os
 
 import FreeCAD as App
 import FreeCADGui as Gui
@@ -46,8 +48,8 @@ ASK = {}           # checks answer the file dialog here: "file"
 # SolidWorks prints a drawing in Black and white as lines and text, as its black and white PDF: here the sheet went
 # to the printer (and Print Preview) as a 300 / 150 dpi black and white picture, so thin lines broke up and text
 # was blurred. On: the same vector black and white the PDF export draws (drawexport.mono_vector), the picture only
-# when that can't be made. Off (as shipped): the picture, as before.
-PRINT_MONO_VECTOR = False
+# when that can't be made. Off: the picture, as before.
+PRINT_MONO_VECTOR = True
 SAVE_PDF = "Save as PDF"     # the printer list's own entry, as the part's Print box (filecmds.SAVE_PDF): needs no printer
 
 
@@ -317,24 +319,137 @@ def _source_rect(page, screen=False):
     return src
 
 
+FIELD_MARKS = -499.0         # TechDraw's layer for the blue lines under a sheet format's empty fields (a click there edits the field)
+
+
+# On screen FreeCAD 26.3 keeps a view's lines, points and center marks at one width however far the sheet is zoomed (Screen
+# Mode in its page menu). A sheet tells its lines the zoom when it is zoomed and when one of its views is drawn. The setting
+# itself must never be switched here: FreeCAD then draws every sheet it still holds, also one whose views are gone, and ends.
+def _screen_mode():
+    return App.ParamGet("User parameter:BaseApp/Preferences/Mod/TechDraw/View").GetBool("ScreenMode", True)
+
+
+def _paper_zoom():
+    """The zoom at which Screen Mode draws the lines at their width on paper."""
+    prefs = App.ParamGet("User parameter:BaseApp/Preferences/Mod/TechDraw")
+    path = prefs.GetGroup("Files").GetString("LineGroupFile", "")
+    if not os.path.isfile(path):
+        path = os.path.join(App.getResourceDir(), "Mod", "TechDraw", "LineGroup", "LineGroup.csv")
+    thick = 0.7
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            groups = [line for line in f if line.startswith("*")]
+        thick = float(groups[prefs.GetGroup("Decorations").GetInt("LineGroup", 3)].split(",")[3])
+    except (OSError, IndexError, ValueError):
+        pass
+    return prefs.GetGroup("View").GetFloat("ScreenEdgeWidth", 2.0) / (D.REZ * thick)
+
+
+def _smallest_view(window):
+    """The view of the sheet in window that is drawn fastest, None when it has none with lines."""
+    for doc in App.listDocuments().values():
+        for page in doc.findObjects("TechDraw::DrawPage"):
+            if D.page_view(page) is window:
+                views = [v for v in page.getAllViews() if v.isDerivedFrom("TechDraw::DrawViewPart") and v.ViewObject is not None and
+                         v.ViewObject.Visibility]       # also those in a projection group
+                return min(views, key=lambda v: len(v.getVisibleEdges()), default=None)
+    return None
+
+
+@contextlib.contextmanager
+def _widths_on_paper(scene):
+    """The lines at their width on paper. What was printed went by the zoom of the window: a 0.25 mm line was 0.07 mm wide
+    when zoomed in and 0.6 mm when zoomed out."""
+    window = next(iter(scene.views()), None) if _screen_mode() else None
+    view = _smallest_view(window) if window is not None else None
+    if view is None:
+        yield
+        return
+    # The window has the zoom of paper only while the lines are told, and shows nothing of it
+    was, across, down = window.transform(), window.horizontalScrollBar().value(), window.verticalScrollBar().value()
+    live = window.viewport().updatesEnabled()
+    window.viewport().setUpdatesEnabled(False)
+    zoom = _paper_zoom()
+    window.setTransform(QtGui.QTransform.fromScale(zoom, zoom))
+    try:
+        view.requestPaint()
+    finally:
+        window.setTransform(was)
+        window.horizontalScrollBar().setValue(across)
+        window.verticalScrollBar().setValue(down)
+        window.viewport().setUpdatesEnabled(live)
+    try:
+        yield
+    finally:
+        view.requestPaint()
+
+
+def widths_on_screen(view):
+    """The lines of view's sheet are told the zoom. A view that is hidden and shown again has new lines, which don't know it:
+    they were as thin as with the sheet at full size, nearly unseen, until the next zoom."""
+    if _screen_mode():
+        view.requestPaint()
+
+
+@contextlib.contextmanager
+def only_drawing(scene):
+    """The sheet without what is there for the screen only: the selection, the lines that show what a picked dimension
+    measures and FreeWorks' other marks on top of the sheet, the dashed frame of the view under the cursor, the blue
+    lines under the sheet format's empty fields, and the empty frames of dimension texts, for which Qt writes a line
+    without a colour into a PDF."""
+    for it in scene.selectedItems():
+        it.setSelected(False)
+    with _widths_on_paper(scene):       # first: it draws a view anew, and the view's old items are gone then
+        frames = [it for it in scene.items() if type(it) is QtWidgets.QGraphicsRectItem and it.isVisible() and it.data(0) is None and
+                  (it.rect().isEmpty() and it.childrenBoundingRect().isEmpty() or       # (a hatch from a picture is in an empty one)
+                   it.pen().style() == QtCore.Qt.DashLine and it.pen().widthF() == 0)]
+        frames += [it for it in scene.items() if it.zValue() >= 1e6 and it.isVisible() and it.data(0) != "SWOutOfDate" and
+                   it not in frames]
+        for it in frames:
+            it.setVisible(False)
+        _field_marks(scene, False)
+        try:
+            yield
+        finally:
+            for it in frames:
+                it.setVisible(True)
+            _field_marks(scene, True)
+
+
+def _field_marks(scene, on):
+    """Looked up each time and never kept: TechDraw's SVG export deletes them and makes new ones."""
+    for it in scene.items():
+        if it.zValue() == FIELD_MARKS and it.isVisible() != on:
+            it.setVisible(on)
+
+
 def draw_page(painter, printer, page, s, screen=False, background=False):
     """The sheet on the printer's page: Scale to fit or the Scale %, in its Drawing Color."""
     from . import drawexport
     scene = drawexport._scene(page)
     if scene is None:
         return False
-    for it in scene.selectedItems():
-        it.setSelected(False)
-    paper = [] if background else _white_paper(scene, page)      # Print background keeps the sheet's colour
-    try:
-        ok = _draw(painter, printer, page, s, screen, scene)
+    with contextlib.nullcontext() if background else white_paper(scene, page):      # Print background keeps the sheet's colour
+        with only_drawing(scene):
+            ok = _draw(painter, printer, page, s, screen, scene)
         if ok:
             _out_of_sync_mark(painter, printer, page)      # extapps84
         return ok
+
+
+@contextlib.contextmanager
+def white_paper(scene, page):
+    """The sheet's paper is plain white meanwhile: not tinted as on the screen, and without the line round it."""
+    paper = [(it, brush, it.pen()) for it, brush in _white_paper(scene, page)]
+    try:
+        for it, _brush, _pen in paper:
+            it.setPen(QtGui.QPen(QtCore.Qt.NoPen))
+        yield
     finally:
-        for it, brush in paper:
+        for it, brush, pen in paper:
             try:
                 it.setBrush(brush)
+                it.setPen(pen)
             except Exception as _fw_err:
                 _fw_log("drawprint.py:304", _fw_err)
 
@@ -385,7 +500,7 @@ def _draw(painter, printer, page, s, screen, scene):
         wmm, hmm = src.width() / D.REZ, src.height() / D.REZ
         target = QtCore.QRectF(0, 0, wmm * px_mm, hmm * px_mm)
         mode = QtCore.Qt.IgnoreAspectRatio
-    if s.get("color") == "Black and white" and PRINT_MONO_VECTOR and _mono_vector(painter, target, src, s, scene):
+    if s.get("color") == "Black and white" and PRINT_MONO_VECTOR and _mono_vector(page, painter, target, src, s, scene):
         return True
     if s.get("color") == "Black and white":
         dpi = 300 if s.get("high", True) else 150
@@ -402,15 +517,17 @@ def _draw(painter, printer, page, s, screen, scene):
     else:
         if s.get("high", True):
             painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
-        scene.render(painter, target, src, mode)
+        from . import drawsvg
+        with drawsvg.outlines(page, scene, painter):
+            scene.render(painter, target, src, mode)
     return True
 
 
-def _mono_vector(painter, target, src, s, scene):
+def _mono_vector(page, painter, target, src, s, scene):
     """Black and white as lines and text (drawexport.mono_vector, as the PDF export): True when it drew."""
     try:
         from . import drawexport
-        return bool(drawexport.mono_vector(scene, painter, target, src, s.get("high", True)))
+        return bool(drawexport.mono_vector(page, scene, painter, target, src, s.get("high", True)))
     except Exception as _fw_err:
         _fw_log("drawprint.py:mono vector", _fw_err)
         return False
@@ -638,7 +755,7 @@ def print_pages(printer, doc, rng="All", sheets_text="", copies=1, background=Fa
     area = None
     if rng == "Selection":                # the picked items' area of the active sheet (else the whole sheet)
         area = selection_rect(chosen[0])
-    with drawexport._NoPrint(doc), PrintWeights(chosen), _NoBreakLines(chosen):      # extapps84
+    with drawexport.window_stays(), drawexport._NoPrint(doc), PrintWeights(chosen), _NoBreakLines(chosen):      # extapps84
         painter = None
         copies = max(1, int(copies))
         order = [p for _c in range(copies) for p in chosen] if collate else \
@@ -973,9 +1090,17 @@ class PrintDialog(QtWidgets.QDialog):
         return next(n for n, b in self.ranges.items() if b.isChecked())
 
     def ok(self):
+        from . import drawready
         QtPrintSupport = print_support()
         p = self.printer()
-        if self.to_file.isChecked() or self.name.currentText() == SAVE_PDF:
+        chosen = chosen_pages(self.doc, self.range_name(), self.sheets.text())
+        to_file = self.to_file.isChecked() or self.name.currentText() == SAVE_PDF
+        if to_file:
+            if drawready.blocked("Print to File", self.doc, chosen):
+                return
+        elif not drawready.print_anyway(self.doc, chosen, self):
+            return
+        if to_file:
             path = ASK.pop("file", None)
             if path is None:
                 path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Print to File", (self.doc.Label or "drawing")
@@ -991,6 +1116,8 @@ class PrintDialog(QtWidgets.QDialog):
 
 
 def preview(doc, parent=None):
+    from . import drawready
+    drawready.reason(doc, pages(doc))        # the sheets as the model is now; the preview shows them in any case
     try:            # File handling's SolidWorks Print Preview window (fh235), the same as a part's
         from . import filecmds
         own = getattr(filecmds, "DrawingPreviewDialog", None)

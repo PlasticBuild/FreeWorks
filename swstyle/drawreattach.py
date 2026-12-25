@@ -38,7 +38,7 @@ def _bad_index(dim):
             if view is None or not sub or not DMT._ref_ok(dim, view, sub):
                 return n
             n += 1
-    return 0
+    return DMT.lost_reference(dim)              # its number is another line's now
 
 
 def fits(dim, view, sub):
@@ -76,8 +76,9 @@ def reattach_to(dim, view, sub):
     doc.openTransaction("Reattach")
     try:
         dim.References2D = refs
-        if "SWRefPrints" in dim.PropertiesList:
-            dim.SWRefPrints = []                    # remembered again on what it is on now
+        DMT.measured_anew(dim)
+        from . import drawdimfollow
+        drawdimfollow.reattached(dim)
         DMT._paint(dim, False)
         DMT._hide(dim, False)
         dim.recompute()

@@ -22,6 +22,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import functools
 import math
 
 import FreeCAD as App
@@ -29,6 +30,7 @@ import FreeCADGui as Gui
 import Part
 from PySide import QtCore, QtWidgets
 
+from . import bodynames
 from . import naming
 from . import simplefeature as sf
 
@@ -129,14 +131,18 @@ def _shape_profile(points, mirror=None, tilt=0.0):
     return out
 
 
-def _starts(make, starts):
-    """Multiple Start: the same thread turned round by 360/starts, starts times, as one tool."""
+def _starts(make, starts, apart=False):
+    """Multiple Start: the same thread turned round by 360/starts, starts times, as one tool. apart: they are not made one
+    (they never touch), which takes many seconds for a long thread."""
     tool = make()
+    tools = [tool]
     for i in range(1, int(starts)):
         other = make()
         other.rotate(V(0, 0, 0), V(0, 0, 1), 360.0 * i / starts)
-        tool = tool.fuse(other)
-    return tool
+        if not apart:
+            tool = tool.fuse(other)
+        tools.append(other)
+    return Part.makeCompound(tools) if apart and len(tools) > 1 else tool
 
 
 def groove(radius, pitch, length, internal=False, left=False, depth=None, lead=None, mirror=None, tilt=0.0):
@@ -170,6 +176,89 @@ def groove(radius, pitch, length, internal=False, left=False, depth=None, lead=N
     return solid.cut(ends)
 
 
+def _whole(obj, base, shape):
+    """The new solid with its faces made one, and mended where that is needed. None stays None."""
+    if shape is None:
+        return None
+    apart = shape.copy() if shape.isValid() else None       # merging changes the shape itself
+    result = sf.merged(obj, base, shape)
+    if not result.isValid():
+        # (making the faces of two slices one can break a sound solid: then they stay two)
+        result = sf.mended(obj, result) or apart or result
+    return result
+
+
+ANGLES = 17.0, 131.0, 253.0     # degrees round the axis at which a thread is looked at
+
+
+def _along(pitch, lead, left, starts, tilt, low, high):
+    """([points in the middle of the groove], [points between two turns]) of a thread from low to high, for threadfit.Lines:
+    three on every turn."""
+    low, high = low + 0.15 * pitch, high - 0.15 * pitch
+    cut, stay = [], []
+    for angle in ANGLES:
+        for i in range(starts):
+            first = lead * (((-angle if left else angle) + (1 if left else -1) * 360.0 * i / starts) % 360.0) / 360.0
+            for k in range(int((low - first) / lead) - 1, int((high - first) / lead) + 2):
+                z = first + k * lead
+                if low < z < high:
+                    cut.append((angle, z))
+                if low < z + 0.5 * pitch < high and not tilt:
+                    stay.append((angle, z + 0.5 * pitch))
+    return cut, stay
+
+
+def _cut_right(base, result, points, look):
+    """The cut is sound, every turn is there, and nothing between the turns is gone."""
+    if not result.isValid() or not result.Solids:
+        return False
+    cut, stay = points
+    old, new = look(base), look(result)
+    return not any(new.inside(p, False) for p in cut) and all(new.inside(p, True) or not old.inside(p, True) for p in stay)
+
+
+def _raised_right(base, result, points, look):
+    """An extruded thread is sound, every turn stands there, and the room between the turns is empty."""
+    if not result.isValid() or not result.Solids:
+        return False
+    empty, turns = points
+    old, new = look(base), look(result)
+    return all(new.inside(p, True) for p in turns) and not any(new.inside(p, False) and not old.inside(p, False) for p in empty)
+
+
+SLICE = 6           # turns
+LONG, VERY_LONG = 12, 30
+BESIDE = 0.002      # mm
+
+
+def _slices(base, make, length, pitch, lead, left, placement, ways, turns=SLICE):
+    """base with the thread cut (or raised) in slices of a few turns, one after the other, or None. FreeCAD's cut of a groove of
+    more than about twenty turns fails, or takes nothing away. make(length): the thread from z = 0 on. ways: functions of (the part
+    so far, the slice, from, to) for one slice; the first one that is right is taken. They give (shape, whether it is right)."""
+    count = max(1, math.ceil(length / (turns * pitch) - 0.3))
+    if count < 2:
+        return None
+    result, step = base, length / count
+    try:
+        for i in range(count):
+            piece = make(step)
+            piece.rotate(V(0, 0, 0), V(0, 0, 1), (-360.0 if left else 360.0) * (i * step / lead))
+            piece.translate(V(0, 0, i * step))
+            piece.Placement = placement.multiply(piece.Placement)
+            first = None
+            for way in ways:
+                shape, good = way(result, piece, i * step, step)
+                first = first or shape
+                if good:
+                    first = shape
+                    break
+            result = first
+        return result if result.isValid() and result.Solids else None
+    except Exception as err:
+        _fw_log("thread.slices", err)
+        return None
+
+
 def _tooth(major, depth, pitch, length, left=False, lead=None, mirror=None, tilt=0.0):
     """A raised helical tooth from radius major - depth out to major, z 0..length (an SPI bottle
     thread on its neck: a narrow rounded tooth, wide land between the turns)."""
@@ -199,44 +288,81 @@ def _circle(edge):
     return curve.Center, curve.Axis.normalize(), curve.Radius
 
 
-def _into_material(base, center, axis, radius, internal):
-    """The direction along the axis that runs into the part from the edge."""
+def _in_hole(shape, center, axis, radius):
+    """The edge is a hole's, not a shaft's."""
+    from . import threadfit
+    found = threadfit.in_hole(shape, center, axis, radius)
+    return not shape.isInside(center, 1e-6, True) if found is None else found
+
+
+def _own_wall(base, edge, center, axis, radius):
+    """The direction from the edge along the shaft's or hole's own round face, or None: it has one on neither side or as much on both."""
+    first, last = edge.ParameterRange
+    places = [edge.valueAt(first + (k + 0.5) / 12 * (last - first)) for k in range(12)]
+    sides = {1: 0, -1: 0}       # how much of the edge has the face on that side: a cut across the shaft can take a part of it
+    for face in base.Faces:
+        wall = face.Surface
+        if not isinstance(wall, Part.Cylinder) or abs(wall.Radius - radius) > 1e-5 or wall.Axis.cross(axis).Length > 1e-6 \
+                or (wall.Center - center).cross(axis).Length > 1e-5 or face.distToShape(edge)[0] > 1e-5:
+            continue
+        for side in sides:
+            sides[side] += sum(face.isInside(place + axis * (side * 0.01), 1e-4, True) for place in places)
+    if sides[1] == sides[-1]:
+        return None
+    return axis if sides[1] > sides[-1] else -axis
+
+
+def _into_material(base, center, axis, radius, internal, edge=None):
+    """The direction along the axis that runs into the part from the edge. edge: go along the round face that ends there, if one
+    does: what else lies beside the axis changes with every cut near it, and at a shoulder there is as much on the other side."""
+    own = _own_wall(base, edge, center, axis, radius) if edge is not None else None
+    if own is not None:
+        return own
     probe = radius * (0.9 if not internal else 1.1)
     side = V(1, 0, 0) if abs(axis.x) < 0.9 else V(0, 1, 0)
     radial = axis.cross(side).normalize()
     step = max(radius * 0.05, 0.05)
     # the side with more material along the axis: just past a chamfer at the shaft's end both sides are
     # solid near the edge, so look further along (up to a radius) and count
-    best, most = axis, -1
-    for direction in (axis, -axis):
-        inside = sum(1 for k in range(1, 21) if base.isInside(center + direction * (step * k) + radial * probe, 1e-6, True))
-        if inside > most:
-            best, most = direction, inside
-    return best
+    for turn in range(0, 360, 45):
+        # (a keyway, a flat or another hole can lie at one side of the axis: then the next side tells)
+        at = center + App.Rotation(axis, turn).multVec(radial) * probe
+        with_it, against = (sum(1 for k in range(1, 21) if base.isInside(at + way * (step * k), 1e-6, True)) for way in (axis, -axis))
+        if with_it or against:      # (as much both ways, at a shoulder: along the axis, as ever)
+            return axis if with_it >= against else -axis
+    return axis
 
 
-def up_to_length(base, edge, up_to, kind, reverse=False):
+def up_to_length(base, edge, up_to, kind, reverse=False, feature=None):
     """Up To Selection: how far along the thread's way the picked face, plane or vertex is from the
-    start edge."""
+    start edge. feature: the thread, so that a pick on another body counts where it stands."""
     if up_to is None or not up_to[1] and not hasattr(up_to[0], "Shape"):
         raise RuntimeError("Up To Selection: pick a face, plane or vertex")
     circle = _circle(edge)
     if circle is None:
         raise RuntimeError("Pick a circular edge of a shaft or a hole")
     center, axis, radius = circle
-    direction = _into_material(base, center, axis, radius, kind.endswith("Tap"))
+    direction = _into_material(base, center, axis, radius, kind.endswith("Tap"), edge if getattr(feature, "OwnWall", False) else None)
     if reverse:
         direction = -direction
     obj, subs = up_to
-    target = obj.Shape.getElement(subs[0]) if subs and subs[0] else obj.Shape
+    sub = subs[0] if subs else ""
+    try:
+        if feature is not None:
+            from . import holeends
+            target = holeends._local_target(feature, obj, sub)
+            if obj.TypeId in ("PartDesign::Plane", "App::Plane") and not sub:
+                target = target.Faces[0]
+        else:
+            target = obj.Shape.getElement(sub) if sub else obj.Shape
+    except Exception:
+        raise RuntimeError("The face, plane or vertex picked for this thread is gone. Edit the thread and pick it again.")
     if hasattr(target, "Surface") and isinstance(getattr(target, "Surface", None), Part.Plane):
         n = V(target.Surface.Axis)
         if abs(n.dot(direction)) > 1e-9:
             return (target.Surface.Position - center).dot(n) / n.dot(direction)
     if obj.TypeId in ("PartDesign::Plane", "App::Plane"):
-        n = obj.Placement.Rotation.multVec(V(0, 0, 1))
-        if abs(n.dot(direction)) > 1e-9:
-            return (obj.Placement.Base - center).dot(n) / n.dot(direction)
+        raise RuntimeError("The picked face or plane runs along the thread. Pick one across it.")
     pts = [v.Point for v in target.Vertexes] or [target.BoundBox.Center]
     return max((p - center).dot(direction) for p in pts)
 
@@ -254,10 +380,10 @@ def size_for(diameter, internal, kind=None):
 
 def thread_shape(base, edge, kind, size, length, offset=0.0, reverse=False, left=False, extrude=False,
                  diameter=None, pitch=None, angle=0.0, trim_start=True, trim_end=True,
-                 starts=1, mirror=None, tilt=0.0):
+                 starts=1, mirror=None, tilt=0.0, obj=None):
     """(result, tool) for a thread on base starting at the circular edge. diameter / pitch
     override the size's (SolidWorks' Override Diameter / Override Pitch); angle is the start
-    angle round the axis."""
+    angle round the axis. obj is the feature it is built for."""
     circle = _circle(edge)
     if circle is None:
         raise RuntimeError("Pick a circular edge of a shaft or a hole")
@@ -275,51 +401,132 @@ def thread_shape(base, edge, kind, size, length, offset=0.0, reverse=False, left
         # between turns is wide (a short rounded tooth, not a 60 degree V)
         t_d, e_d, _p, _turns = bottle(size)
         depth = (t_d - e_d) / 2.0
-    direction = _into_material(base, center, axis, radius, internal)
+    direction = _into_material(base, center, axis, radius, internal, edge if getattr(obj, "OwnWall", False) else None)
     if reverse:
         direction = -direction
+    if not extrude:
+        # far past the end of the part FreeCAD's cut breaks or leaves turns out, and there is nothing to cut
+        from . import threadfit
+        end = threadfit.reach(base, center, direction) - float(offset or 0.0)
+        if 0 < end + 2 * pitch < length:
+            length = end + pitch
     major = nominal / 2.0
     if extrude and not internal:
         # SolidWorks builds an extruded thread outwards: the shaft is the root, the teeth stand on it
         major = radius + (depth or 0.61343 * pitch)
     if extrude and internal:
         # Extrude thread in a hole: the hole wall is the root, the teeth stand inwards from it
-        major = radius + 0.54127 * pitch
+        major = radius
     # SolidWorks' Trim with start face / Trim with end face: the thread is cut flush at that end. Not
     # trimmed, the thread's last turn runs on half a pitch past it (an extruded thread stands out there)
     before = 0.0 if trim_start else 0.5 * pitch
     after = 0.0 if trim_end else 0.5 * pitch
     starts = max(1, int(starts or 1))
     lead = pitch * starts
-    if depth and extrude and not internal:
-        tool = _starts(lambda: _tooth(major, depth, pitch, length + before + after, left, lead, mirror, tilt), starts)
-    else:
-        tool = _starts(lambda: groove(major if not internal else major - 0.54127 * pitch, pitch, length + before + after,
-                                      internal, left, depth, lead, mirror, tilt), starts)
-    tool.translate(V(0, 0, -before))
     span = length + before + after
-    if extrude and not internal and depth:
-        pass                                    # _tooth is the raised thread itself
-    elif extrude and not internal:
-        rod = Part.makeCylinder(major, span, V(0, 0, -before))
-        tool = rod.cut(tool, 1e-4)
-    elif extrude:
-        minor = radius - 0.54127 * pitch
-        ring = Part.makeCylinder(radius + 1e-3, span, V(0, 0, -before)).cut(
-            Part.makeCylinder(minor, span, V(0, 0, -before)))
-        tool = ring.cut(tool, 1e-4)
+
+    corner = major if not internal else major - 0.54127 * pitch         # where the groove comes out of the wall of the right size
+
+    def make(long, corner=corner):
+        """The groove, or the raised thread itself, from z = 0 on."""
+        if depth and extrude and not internal:
+            return _starts(lambda: _tooth(major, depth, pitch, long, left, lead, mirror, tilt), starts)
+        tool = _starts(lambda: groove(corner, pitch, long, internal, left, depth, lead, mirror, tilt), starts, span > LONG * pitch)
+        if extrude and not internal:
+            return Part.makeCylinder(major, long).cut(tool, 1e-4)
+        if extrude:
+            return Part.makeCylinder(radius + 1e-3, long).cut(Part.makeCylinder(radius - 0.54127 * pitch, long)).cut(tool, 1e-4)
+        return tool
+
+    # FreeCAD can't cut a groove whose corner runs a ten-thousandth of a millimetre beside the wall, as in a hole of 8.376 for an
+    # M10, the tables' inner diameter: it raises an error, takes nothing away or takes too much. As a last try the corner lies on the wall then. (Last: a thread
+    # that comes out right without it keeps its shape.) A cut that fails leaves its traces in the part, also for the next rebuild,
+    # so the tries before it are made on a copy too.
+    beside = not extrude and not mirror and not tilt and 1e-7 < abs(corner - radius) < BESIDE
+    if beside:
+        base, clean, on_wall = base.copy(), base.copy(), functools.partial(make, corner=radius)
+
+        def moved():
+            piece = on_wall(span)
+            piece.Placement = tool.Placement
+            return clean.cut(piece, 1e-4)
+    tool = make(span)
     rotation = App.Rotation(V(0, 0, 1), direction).multiply(App.Rotation(V(0, 0, 1), float(angle or 0.0)))
     tool.Placement = App.Placement(center + direction * offset, rotation)
-    if extrude:
-        result = base.fuse(tool, 1e-4)
+    from . import threadfit
+    looks = []
+    deep = depth or (0.61343 if not internal else 0.54127) * pitch
+    middle = major - 0.5 * deep + (0.075 if not internal else -0.075) * pitch       # of the profile: a turned one keeps it
+
+    def look(shape):
+        """The shape along the lines; the last two are kept, because a slice starts from the result of the one before."""
+        for known in looks:
+            if known.shape is shape:
+                return known
+        looks[:] = looks[-1:] + [threadfit.Lines(shape, tool.Placement, middle, ANGLES, 0.05 * pitch)]
+        return looks[-1]
+
+    def right(part, shape, start=0.0, long=span):
+        """Whether shape is part with the thread from start on, long along the axis."""
+        if depth and extrude:
+            return shape.isValid() and bool(shape.Solids) and shape.Volume > part.Volume
+        # (volumes: something far from the thread may have gone too)
+        most = math.pi * (deep + 0.2 * pitch) * (2.0 * major + deep) * long
+        if not -1e-6 * part.Volume <= (1.0 if extrude else -1.0) * (shape.Volume - part.Volume) <= most + 1e-6 * part.Volume:
+            return False
+        return (_raised_right if extrude else _cut_right)(part, shape, _along(pitch, lead, left, starts, tilt, start, start + long), look)
+
+    def once(part, piece, start, long, close=False):
+        """One slice, cut or raised: (shape, whether it is right)."""
+        if extrude:
+            shape = part.fuse(piece, 1e-4)
+        elif close:
+            shape = threadfit.with_room(part, piece, center, direction, offset + start, long, radius, internal)
+        else:
+            shape = part.cut(piece, 1e-4)
+        return shape, shape is not None and right(part, shape, start, long)
+    # what the groove takes away at most, when its open side lies in the air
+    wide = min(pitch / 4.0 + deep * math.tan(math.radians(30)), 5.0 * pitch / 8.0)
+    most = 1.03 * deep * wide * 2.0 * math.pi * (corner + 0.5 * deep if internal else corner - deep / 3.0) * span / pitch
+    whole = lambda: base.fuse(tool, 1e-4) if extrude else base.cut(tool, 1e-4)
+    room = None if extrude else lambda: threadfit.with_room(base, tool, center, direction, offset - before, span, radius, internal)
+    slices, thinner = (lambda turns=turns, base=base, make=make: _slices(base, make, span, pitch, lead, left, tool.Placement, (
+        once, functools.partial(once, close=True)) if not extrude else (once,), turns) for turns in (SLICE, 0.6 * SLICE))
+    if span <= LONG * pitch:
+        ways = whole, room, slices, thinner
+    elif starts > 1 or span > VERY_LONG * pitch:
+        ways = slices, thinner, whole                    # the whole groove hardly ever works then, and takes up to a minute to fail
     else:
-        result = base.cut(tool, 1e-4)
-    try:
-        result = result.removeSplitter()
-    except Exception as _fw_err:
-        _fw_log("thread.py:316", _fw_err)
-    if not result.isValid() or not result.Solids:
+        ways = whole, slices, thinner
+    last = ()
+    if beside:
+        last = (moved, functools.partial(slices, base=clean, make=on_wall)) if span <= LONG * pitch else (
+            functools.partial(slices, base=clean, make=on_wall),)
+    result, good, loose = None, False, None
+    for way in ways + last:
+        try:
+            shape = _whole(obj, clean if way in last else base, way()) if way is not None else None
+        except Exception as err:            # (FreeCAD's cut raises "Null shape" now and then: the next try can be right)
+            _fw_log("thread.try", err)
+            shape = None
+        good = shape is not None and right(base, shape)
+        if good and beside and not 0.7 * most <= base.Volume - shape.Volume <= most:
+            # more is gone than the groove holds, or less (the turns stand in the part and the wall is closed over them). Kept when no
+            # other try is better: another wall can stand in the groove's way, or a part of it runs through the air
+            good, loose = False, loose or shape
+        if good or result is None:
+            result = shape
+        if good:
+            break
+    if loose is not None and not good:
+        result, good = loose, True
+    if result is None or not result.isValid() or not result.Solids:
         raise RuntimeError("The thread could not be made on this edge")
+    if obj is not None:
+        inner, outer = (major - deep, major + 0.15 * pitch) if not internal else (major - deep - 0.15 * pitch, major)
+        said = "" if extrude else threadfit.cut_note(base, center, direction, offset, length, inner, outer, internal, size,
+                                                     threadfit.nothing(base, result, tool))
+        threadfit.keep(obj, said or ("" if good else threadfit.PARTLY))
     return result, tool
 
 
@@ -375,6 +582,10 @@ class ThreadFeature:
         if "MaintainLength" not in obj.PropertiesList:
             add("App::PropertyBool", "MaintainLength", "Maintain thread length: with an Offset the thread keeps its length")
             obj.MaintainLength = True
+        if "UseEndOffset" not in obj.PropertiesList:
+            add("App::PropertyBool", "UseEndOffset", "Up To Selection: end the thread EndOffset away from the selection")
+            add("App::PropertyLength", "EndOffset", "How far past the selection the thread ends")
+            add("App::PropertyBool", "ReverseEndOffset", "End the thread before the selection instead of past it")
         kind = getattr(obj, "Kind", None) or "Metric Die"
         for name, values in (("Kind", KINDS), ("Size", [s[0] for s in sizes(str(kind))]), ("Method", METHODS),
                              ("EndCondition", ENDS)):
@@ -388,6 +599,12 @@ class ThreadFeature:
             obj.Length = 10.0
         if not obj.Revolutions:
             obj.Revolutions = 8.0
+
+    def own_wall(self, obj):
+        """A new thread runs along the round face that ends at its edge. One made before goes the way it always went."""
+        if "OwnWall" not in obj.PropertiesList:
+            obj.addProperty("App::PropertyBool", "OwnWall", "Thread", "", 4)
+        obj.OwnWall = True
 
     def onChanged(self, obj, prop):
         if prop == "Kind" and "Size" in obj.PropertiesList:
@@ -412,13 +629,18 @@ class ThreadFeature:
             sf.store(obj, base)
             return
         source, subs = obj.Edge
-        edge = source.Shape.getElement(subs[0])
+        try:
+            edge = source.Shape.getElement(subs[0])
+        except Exception:
+            raise RuntimeError("The edge this thread starts on is gone. Edit the thread and pick it again.")
         offset = float(obj.Offset) if getattr(obj, "UseOffset", True) else 0.0
         start = 0.0
         if getattr(obj, "StartAt", None) is not None:
-            start = up_to_length(base, edge, obj.StartAt, obj.Kind, obj.Reverse)
+            start = up_to_length(base, edge, obj.StartAt, obj.Kind, obj.Reverse, obj)
         if obj.EndCondition == "Up To Selection":
-            length = up_to_length(base, edge, obj.UpTo, obj.Kind, obj.Reverse) - offset
+            length = up_to_length(base, edge, obj.UpTo, obj.Kind, obj.Reverse, obj) - offset
+            if getattr(obj, "UseEndOffset", False):
+                length += -float(obj.EndOffset) if obj.ReverseEndOffset else float(obj.EndOffset)
         else:
             length = float(obj.Length) if obj.EndCondition == "Blind" else obj.Revolutions * self.pitch(obj)
             if offset and not getattr(obj, "MaintainLength", True):
@@ -437,9 +659,9 @@ class ThreadFeature:
                                     self.pitch(obj) if obj.OverridePitch else None, float(obj.StartAngle),
                                     bool(getattr(obj, "TrimStart", True)), bool(getattr(obj, "TrimEnd", True)),
                                     starts, str(obj.MirrorAxis) if getattr(obj, "MirrorProfile", False) else None,
-                                    float(getattr(obj, "ProfileAngle", 0.0)))
+                                    float(getattr(obj, "ProfileAngle", 0.0)), obj)
         solids = result.Solids
-        sf.store(obj, solids[0] if len(solids) == 1 else Part.makeCompound(solids), tool)
+        sf.store(obj, solids[0] if len(solids) == 1 else bodynames.compound(solids), tool)
 
     def onDocumentRestored(self, obj):
         self.setup(obj)
@@ -472,6 +694,7 @@ class ThreadView:
     def setEdit(self, vobj, mode=0):
         if mode != 0:
             return None
+        Gui.Selection.clearSelection()      # picked in the tree, the thread lights up the whole part
         Gui.Control.showDialog(ThreadPanel(vobj.Object, new=False))
         return True
 
@@ -557,6 +780,18 @@ class ThreadPanel:
         self.up_to.setMaximumHeight(40)
         self.up_to.setToolTip("Up To Selection: pick the face, plane or vertex the thread runs to")
         form.addRow(self.up_to)
+        self.use_end_offset = QtWidgets.QCheckBox("Offset")
+        self.use_end_offset.setObjectName("SWThreadUseEndOffset")
+        self.use_end_offset.setChecked(bool(obj.UseEndOffset))
+        self.use_end_offset.setToolTip("Ends the thread a distance past the selection")
+        self.end_offset = self._length(obj.EndOffset, 0.0)
+        self.end_offset.setObjectName("SWThreadEndOffset")
+        form.addRow(self.use_end_offset, self.end_offset)
+        self.end_offset_back = QtWidgets.QCheckBox("Reverse offset")
+        self.end_offset_back.setObjectName("SWThreadReverseEndOffset")
+        self.end_offset_back.setChecked(bool(obj.ReverseEndOffset))
+        self.end_offset_back.setToolTip("Ends the thread before the selection instead of past it")
+        form.addRow(self.end_offset_back)
         self.maintain = QtWidgets.QCheckBox("Maintain thread length")
         self.maintain.setObjectName("SWThreadMaintain")
         self.maintain.setChecked(bool(getattr(obj, "MaintainLength", True)))
@@ -649,7 +884,7 @@ class ThreadPanel:
             self._preview_group.addButton(b)
             self.preview.layout().addRow(b)
             self.preview_buttons.append(b)
-            b.toggled.connect(self._changed)
+            b.toggled.connect(lambda on: self._changed() if on else None)      # one change, not off and on
         self._display = getattr(obj.ViewObject, "DisplayMode", None) if obj.ViewObject is not None else None
         self.form = [self.location, self.ending, self.spec, self.options, self.preview]
         # pkg241: editing a thread opened no undo step, so Cancel kept the page's changes (Revolutions
@@ -667,13 +902,17 @@ class ThreadPanel:
                 _fw_log("thread.py:623", _fw_err)
         self.location.setProperty("swstyle_pm_title", "Thread")
         self.location.setProperty("swstyle_pm_icon", ICON)
-        for widget in (self.offset, self.length, self.turns, self.diameter, self.pitch_value, self.angle, self.tilt, self.starts):
+        self.spins = (self.offset, self.length, self.turns, self.end_offset, self.diameter, self.pitch_value, self.angle,
+                      self.tilt, self.starts)
+        for widget in self.spins:
+            widget.setKeyboardTracking(False)       # the thread is built once for a typed value, not at every key
             widget.valueChanged.connect(self._changed)
         for widget in (self.over_d, self.over_p):
             widget.toggled.connect(self._changed)
         for widget in (self.end, self.kind, self.size):
             widget.currentIndexChanged.connect(self._changed)
         for widget in (self.use_offset, self.reverse, self.extrude, self.left, self.maintain, self.trim_start, self.trim_end,
+                       self.use_end_offset, self.end_offset_back,
                        self.mirror, self.mirror_v, self.multi):
             widget.toggled.connect(self._changed)
         self._show()
@@ -694,8 +933,9 @@ class ThreadPanel:
 
     def _length(self, value, low):
         spin = QtWidgets.QDoubleSpinBox()
+        spin.setProperty("fw_typed_length", True)       # takes a typed unit (1/4 in); pmlength writes the digits
         spin.setRange(low, 100000.0)
-        spin.setDecimals(2)
+        spin.setDecimals(10)            # a 1/20 in pitch is 1.27, a 1/18 in one 1.4111: two places cut another thread
         spin.setSuffix(" mm")
         spin.setValue(float(value))
         return spin
@@ -704,37 +944,35 @@ class ThreadPanel:
     def addSelection(self, doc, name, sub, point):
         if doc != self.obj.Document.Name:
             return
+        # The part on screen is the thread's own result: a click on it is the same place of the part before the thread.
+        from . import advends, safe_later as _sl
         if self.active == "start":
-            picked = self.obj.Document.getObject(name)
-            if picked is not None and (sub.startswith(("Vertex", "Edge", "Face")) or
-                                       picked.TypeId in ("PartDesign::Plane", "App::Plane")):
-                if sub.startswith("Face"):
+            found = advends.pick(self.obj, ("Vertex", "Edge", "Face"), name, sub, point)
+            if found is not None:
+                if found[1].startswith("Face"):
                     try:
-                        if not isinstance(picked.Shape.getElement(sub).Surface, Part.Plane):
+                        if not isinstance(found[0].Shape.getElement(found[1]).Surface, Part.Plane):
                             return          # SolidWorks takes a flat face only
                     except Exception:
                         return
-                QtCore.QTimer.singleShot(0, lambda: self.set_start(picked, sub))
+                _sl.later(0, lambda: self.set_start(*found), self, "kind")
             return
-        if self.obj.EndCondition == "Up To Selection" and self.obj.Edge is not None and self.obj.Edge[1] \
-                and (sub.startswith(("Face", "Vertex")) or not sub):
-            picked = self.obj.Document.getObject(name)
-            if picked is not None and (sub or picked.TypeId in ("PartDesign::Plane", "App::Plane")):
-                QtCore.QTimer.singleShot(0, lambda: self.set_up_to(picked, sub))
+        if self.obj.EndCondition == "Up To Selection" and self.obj.Edge is not None and self.obj.Edge[1]:
+            found = advends.pick(self.obj, ("Face", "Vertex"), name, sub, point)
+            if found is not None:
+                _sl.later(0, lambda: self.set_up_to(*found), self, "kind")
             return
-        if not sub.startswith("Edge"):
+        if self.obj.BaseFeature is None:
             return
-        source = self.obj.BaseFeature
-        if source is None:
+        found = advends.pick(self.obj, ("Edge",), name, sub, point)
+        if found is None or found[0] != self.obj.BaseFeature:
             return
-        picked = self.obj.Document.getObject(name)
         try:
-            edge = source.Shape.getElement(sub) if picked is not None else None
+            if _circle(found[0].Shape.getElement(found[1])) is None:
+                return
         except Exception:
-            edge = None
-        if edge is None or _circle(edge) is None:
             return
-        from . import safe_later as _sl; _sl.later(0, lambda: self.set_edge(sub), self, "kind")
+        _sl.later(0, lambda: self.set_edge(found[1]), self, "kind")
 
     def set_start(self, obj, sub):
         self.obj.StartAt = (obj, [sub] if sub else [])
@@ -776,8 +1014,8 @@ class ThreadPanel:
     def set_edge(self, sub):
         source = self.obj.BaseFeature
         edge = source.Shape.getElement(sub)
-        center, _, radius = _circle(edge)
-        internal = not source.Shape.isInside(center, 1e-6, True)
+        center, axis, radius = _circle(edge)
+        internal = _in_hole(source.Shape, center, axis, radius)
         self.busy = True
         family = "Inch" if self.kind.currentText().startswith("Inch") else "Metric"
         kind = "%s %s" % (family, "Tap" if internal else "Die")
@@ -790,6 +1028,10 @@ class ThreadPanel:
         self.obj.Edge = (source, [sub])
         Gui.Selection.clearSelection()
         self._changed()
+        if getattr(self.obj, "FitNote", ""):        # it ran into a flange, or away from a thin tube
+            self.reverse.toggle()
+            if getattr(self.obj, "FitNote", "") or "Invalid" in self.obj.State:
+                self.reverse.toggle()
 
     def _changed(self, *args):
         if self.busy:
@@ -799,20 +1041,30 @@ class ThreadPanel:
         obj.Offset = self.offset.value()
         obj.Reverse = self.reverse.isChecked()
         obj.EndCondition = self.end.currentText()
+        obj.UseEndOffset = self.use_end_offset.isChecked()
+        obj.EndOffset = self.end_offset.value()
+        obj.ReverseEndOffset = self.end_offset_back.isChecked()
         obj.Length = self.length.value()
         obj.Revolutions = self.turns.value()
-        if obj.Kind != self.kind.currentText():
+        new_kind = obj.Kind != self.kind.currentText()
+        if new_kind:
             obj.Kind = self.kind.currentText()
             obj.Size = [r[0] for r in sizes(obj.Kind)]
             self.busy = True
             self._fill_sizes(obj.Kind)
+            try:                    # the new type's size that fits the picked edge, else it may cut nothing
+                source, subs = obj.Edge
+                self.size.setCurrentText(size_for(2 * _circle(source.Shape.getElement(subs[0]))[2],
+                                                  obj.Kind.endswith("Tap"), obj.Kind))
+            except Exception as _fw_err:
+                _fw_log("thread.py:size for type", _fw_err)
             if obj.Kind == BOTTLE:
                 # SolidWorks' SP4xx Bottle: an extruded thread on the neck, the finish's turns long
                 self.extrude.setChecked(True)
                 self.end.setCurrentText("Revolutions")
             self.busy = False
         if self.size.currentText() in obj.getEnumerationsOfProperty("Size"):
-            new_size = obj.Size != self.size.currentText()
+            new_size = new_kind or obj.Size != self.size.currentText()
             obj.Size = self.size.currentText()
             b = bottle(obj.Size) if obj.Kind == BOTTLE else None
             if b is not None and (new_size or obj.EndCondition == "Revolutions"):
@@ -839,8 +1091,19 @@ class ThreadPanel:
         obj.Starts = self.starts.value()
         obj.PreviewMode = next((b.text() for b in self.preview_buttons if b.isChecked()), PREVIEWS[0])
         self._apply_preview()
+        from . import configedits
+        configedits.keep(obj)       # a number per configuration stays per configuration
         obj.Document.recompute()
         self._show()
+
+    def _length_text(self, value):
+        try:
+            from . import pmlength
+            symbol, factor = pmlength.unit(self.obj.Document)
+            return "%s %s" % (pmlength._shown(value / factor, 4, converted=True).rstrip("0").rstrip("."), symbol)
+        except Exception as _fw_err:
+            _fw_log("thread.py:pitch text", _fw_err)
+            return "%g mm" % value
 
     def _show_size_values(self, obj):
         """The greyed Override diameter / Override pitch fields and the greyed Revolutions show the
@@ -882,7 +1145,10 @@ class ThreadPanel:
         self.up_to.clear()
         if obj.UpTo is not None:
             self.up_to.addItem("%s %s" % (obj.UpTo[0].Label, (obj.UpTo[1] or [""])[0]))
-        self.up_to.setVisible(obj.EndCondition == "Up To Selection")
+        for widget in (self.up_to, self.use_end_offset, self.end_offset, self.end_offset_back):
+            widget.setVisible(obj.EndCondition == "Up To Selection")
+        self.end_offset.setEnabled(bool(obj.UseEndOffset))
+        self.end_offset_back.setEnabled(bool(obj.UseEndOffset))
         self.start_at.clear()
         if getattr(obj, "StartAt", None) is not None:
             self.start_at.addItem("%s %s" % (obj.StartAt[0].Label, (obj.StartAt[1] or [""])[0]))
@@ -893,7 +1159,7 @@ class ThreadPanel:
             _fw_log("thread.py:start mark", _fw_err)
         self.offset.setEnabled(bool(obj.UseOffset))
         self.maintain.setEnabled(obj.EndCondition != "Up To Selection" and bool(obj.UseOffset) and abs(float(obj.Offset)) > 1e-9)
-        self.pitch.setText("%g mm" % obj.Proxy.pitch(obj))
+        self.pitch.setText(self._length_text(obj.Proxy.pitch(obj)))
         self.diameter.setEnabled(obj.OverrideDiameter)
         self.pitch_value.setEnabled(obj.OverridePitch)
         self._show_size_values(obj)
@@ -902,8 +1168,9 @@ class ThreadPanel:
         self.starts.setEnabled(bool(obj.MultipleStart))
         self.extrude.setEnabled(True)               # SolidWorks offers Extrude thread for shafts and holes
         bad = "Invalid" in obj.State
-        self.error.setText(obj.getStatusString() if bad else "")
-        self.error.setVisible(bad)
+        said = obj.getStatusString() if bad else getattr(obj, "FitNote", "")
+        self.error.setText(said)
+        self.error.setVisible(bool(said))
 
     def getStandardButtons(self):
         return QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
@@ -911,7 +1178,10 @@ class ThreadPanel:
     def _apply_preview(self, closing=False):
         obj = self.obj
         mode = PREVIEWS[0] if closing else obj.PreviewMode
-        obj.Proxy.partial = mode == "Partial preview"
+        partial = mode == "Partial preview"
+        if partial != bool(getattr(obj.Proxy, "partial", False)):
+            obj.Proxy.partial = partial
+            obj.touch()             # one turn or the whole thread: built again either way
         vobj = obj.ViewObject
         if vobj is not None and self._display:
             want = "Wireframe" if mode == "Wireframe preview" else self._display
@@ -932,8 +1202,11 @@ class ThreadPanel:
 
     def accept(self):
         doc = self.obj.Document
-        self.obj.Proxy.partial = False          # OK builds the whole thread
-        self.obj.touch()
+        for spin in self.spins:
+            spin.interpretText()                # a value typed just before OK
+        if getattr(self.obj.Proxy, "partial", False):
+            self.obj.Proxy.partial = False      # OK builds the whole thread
+            self.obj.touch()
         doc.recompute()
         if "Invalid" in self.obj.State or self.obj.Edge is None or not self.obj.Edge[1]:
             self.error.setText(self.obj.getStatusString() if "Invalid" in self.obj.State
@@ -946,7 +1219,14 @@ class ThreadPanel:
 
     def reject(self):
         doc = self.obj.Document
-        doc.abortTransaction()
+        from . import asmincontext
+        asmincontext.cancel(doc)
+        try:
+            if getattr(self.obj.Proxy, "partial", False):
+                self.obj.Proxy.partial = False      # the one turn of Partial preview is not the thread
+                self.obj.touch()
+        except ReferenceError:
+            self._saved = None                      # a new thread: it went with its undo step
         for name, value in (self._saved or []):
             try:
                 if name == "Size" and value not in self.obj.getEnumerationsOfProperty("Size"):
@@ -979,25 +1259,36 @@ def make(doc=None, edge=None):
     if body is None or body.Tip is None:
         App.Console.PrintWarning("FreeCAD: Thread needs a body with a solid\n")
         return None
+    from . import asmincontext
+    doc = asmincontext.begin(doc)       # the part's own file while it is edited in an assembly
     doc.openTransaction("Thread")
     try:
         obj = body.newObject(TYPE, "Thread")
-        ThreadFeature(obj)
+        ThreadFeature(obj).own_wall(obj)
         if Gui.ActiveDocument is not None:
             ThreadView(obj.ViewObject)
         obj.Label = naming.next_label(doc, "Thread")
+        circle = None
         if edge is not None:
             base = obj.BaseFeature
             shape_edge = base.Shape.getElement(edge[1])
             circle = _circle(shape_edge)
             if circle is not None:
-                internal = not base.Shape.isInside(circle[0], 1e-6, True)
+                internal = _in_hole(base.Shape, *circle)
                 obj.Kind = "Metric Tap" if internal else "Metric Die"
                 obj.Size = size_for(2 * circle[2], internal)
                 obj.Edge = (base, [edge[1]])
         doc.recompute()
+        if getattr(obj, "FitNote", "") and circle is not None and _own_wall(base.Shape, shape_edge, *circle) is None:
+            # it ran into a flange. (Along a round face of its own it goes the right way: there the note is about the length or
+            # the size, which the user has not set yet, and the other way only a chamfer would be cut)
+            obj.Reverse = True
+            doc.recompute()
+            if getattr(obj, "FitNote", "") or "Invalid" in obj.State:
+                obj.Reverse = False
+                doc.recompute()
         Gui.Selection.clearSelection()
-        Gui.ActiveDocument.setEdit(obj.Name)
+        asmincontext.open_page(obj)
     except BaseException:
         try:
             doc.abortTransaction()
@@ -1031,10 +1322,13 @@ class _Command:
             return False
         from . import simplefeature as _sf
         body = _sf.body_of(doc)
-        return body is not None and _sf.has_solid(body)       # greyed in an empty part, as SolidWorks
+        from . import sketchstart       # greyed in an empty part, as SolidWorks
+        return (body is not None and _sf.has_solid(body)) or sketchstart.import_waits(doc)
 
     def Activated(self):
-        make(edge=_picked_edge())
+        from . import sketchstart
+        if not sketchstart.take_imported(COMMAND):
+            make(edge=_picked_edge())
 
 
 def register():

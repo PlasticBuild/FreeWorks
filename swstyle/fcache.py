@@ -71,8 +71,19 @@ def _value(value, h, depth=0):
 
 def key(obj, base, skip=()):
     h = hashlib.sha1()
-    h.update(obj.FullName.encode())
+    # and its number: another file with the same name (one closed, its copy opened) holds other names for the same faces
+    h.update(("%s %d" % (obj.FullName, obj.ID)).encode())
+    try:
+        from . import ownframe
+        # what is picked outside the body is read relative to it (every digit: a placement's text is rounded)
+        h.update(repr(tuple(ownframe.own(obj).toMatrix().A)).encode())
+    except Exception as _fw_err:
+        _fw_log("fcache.py:own", _fw_err)
     shape_sig(base, h)
+    try:        # the kept result has the names it was built with: after the base was drawn anew they are others
+        h.update(repr(sorted(base.ElementMap.items())).encode())
+    except Exception as _fw_err:
+        _fw_log("fcache.py:names", _fw_err)
     for name in sorted(obj.PropertiesList):
         if name in _SKIP or name in skip:
             continue

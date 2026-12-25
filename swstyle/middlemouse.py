@@ -33,6 +33,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+from . import viewpixel
 import math
 import sys
 import time
@@ -195,7 +196,7 @@ def box_in_view(view, box):
     for x in (box.XMin, box.XMax):
         for y in (box.YMin, box.YMax):
             for z in (box.ZMin, box.ZMax):
-                px, py = view.getPointOnViewport(App.Vector(x, y, z))
+                px, py = viewpixel.on_screen(view, App.Vector(x, y, z))
                 if px < 0 or py < 0 or px > width - 1 or py > height - 1:
                     return False
     return True
@@ -696,7 +697,7 @@ class MiddleMouse:
             pivot, mark = self.centre(view, widget)
             kind = "free"
         try:
-            x, y = view.getPointOnViewport(pivot.point)
+            x, y = viewpixel.on_screen(view, pivot.point)
             dpr = widget.devicePixelRatioF()
             _, height = view.getSize()
             origin = (x / dpr, (height - 1 - y) / dpr)

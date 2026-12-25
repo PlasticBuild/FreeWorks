@@ -28,6 +28,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import copy
 import math
 import os
 
@@ -40,6 +41,7 @@ from . import naming, smflatten
 from . import pmboxes
 from .smbaseflange import _box
 from .smedgeflange import error_label
+from .facemerge import tidy
 
 UNFOLD = "SWStyle_SMUnfold"
 FOLD = "SWStyle_SMFold"
@@ -57,12 +59,16 @@ def _cylinders(shape):
     return [f for f in shape.Faces if f.Surface.TypeId == "Part::GeomCylinder"]
 
 
+def _one_line(axis, centre, axis2, centre2):
+    if abs(abs(axis.dot(axis2)) - 1) > 1e-7:
+        return False
+    d = centre2 - centre
+    return (d - axis * d.dot(axis)).Length < 1e-5
+
+
 def _coaxial(f, g):
     a, b = f.Surface, g.Surface
-    if abs(abs(a.Axis.dot(b.Axis)) - 1) > 1e-7:
-        return False
-    d = b.Center - a.Center
-    return (d - a.Axis * d.dot(a.Axis)).Length < 1e-5
+    return _one_line(a.Axis, a.Center, b.Axis, b.Center)
 
 
 def _radial(surface, p):
@@ -86,16 +92,19 @@ def _same_ends(f, g):
 def bends_of(shape):
     """Every bend of a sheet metal shape: [(inner faces, outer faces)]. A bend is the coaxial cylinders
     of two radii over the same angle; a cut through it leaves several faces, still one bend."""
-    groups = []
+    groups, axes = [], []             # axes: axis and centre of each group's first face (Surface is slow to ask)
     for f in _cylinders(shape):
-        for g in groups:
-            if _coaxial(g[0], f) and _same_ends(g[0], f):
+        surface = f.Surface
+        axis, centre = surface.Axis, surface.Center
+        for g, (a, c) in zip(groups, axes):
+            if _one_line(a, c, axis, centre) and _same_ends(g[0], f):
                 g.append(f)
                 break
         else:
             groups.append([f])
+            axes.append((axis, centre))
     out = []
-    lines = [e for e in shape.Edges if e.Curve.TypeId == "Part::GeomLine"]
+    lines = [e for e in shape.Edges if not e.Degenerated and e.Curve.TypeId == "Part::GeomLine"]
     for g in groups:
         radii = sorted({round(f.Surface.Radius, 6) for f in g})
         if len(radii) >= 2:
@@ -156,6 +165,7 @@ class Bend:
         self.surface = s
         self.Ri, self.Ro = (inner[0].Surface.Radius if inner else 0.0), s.Radius
         self.T = self.Ro - self.Ri
+        self.K = kfactor
         self.Rn = self.Ri + kfactor * self.T
         self.u0, self.u1, _v0, _v1 = outer[0].ParameterRange
         self.theta = self.u1 - self.u0
@@ -172,11 +182,34 @@ class Bend:
         p.normalize()
         return p
 
-    def seam_face(self, u, d=0.01):
-        e = self.radial(u)
-        pts = [self.C + self.a * t + e * r for t, r in ((self.t0 - d, self.Ri - d), (self.t1 + d, self.Ri - d),
-                                                        (self.t1 + d, self.Ro + d), (self.t0 - d, self.Ro + d))]
+    def seam_face(self, u, d=0.01, past=None):
+        e, past = self.radial(u), d if past is None else past
+        pts = [self.C + self.a * t + e * r for t, r in ((self.t0 - past, self.Ri - d), (self.t1 + past, self.Ri - d),
+                                                        (self.t1 + past, self.Ro + d), (self.t0 - past, self.Ro + d))]
         return Part.Face(Part.makePolygon(pts + pts[:1]))
+
+    def seam_end(self, u, shape):
+        """The part's section at one end of the bend, without that of a bend beside it: a closed bend end is longer at
+        the other end, and there the whole seam_face would also cut its neighbour. A slanting end can be longest inside
+        the sheet; at a square one the section stops where the bend does, as its neighbour's can be joined to it."""
+        e, lines, spans = self.radial(u), [], {}
+        for edge in (x for f in self.inner + self.outer for x in f.Edges):
+            ends = [v.Point - self.C for v in edge.Vertexes]
+            if len(ends) == 2 and all((q - self.a * q.dot(self.a)).normalize().dot(e) > 1 - 1e-10 for q in ends):
+                lines.append(Part.Vertex(edge.CenterOfMass))
+                spans.setdefault(round(ends[0].dot(e), 6), []).extend(q.dot(self.a) for q in ends)
+        past = self.Ro + self.T
+        t0, t1 = self.t0 - past, self.t1 + past
+        if len(spans) == 2:
+            a, b = spans.values()
+            t0 = min(a) if abs(min(a) - min(b)) < 1e-6 else t0
+            t1 = max(a) if abs(max(a) - max(b)) < 1e-6 else t1
+        pts = [self.C + self.a * t + e * r for t, r in ((t0, self.Ri - 0.01), (t1, self.Ri - 0.01), (t1, self.Ro + 0.01), (t0, self.Ro + 0.01))]
+        seam = Part.Face(Part.makePolygon(pts + pts[:1]))
+        faces = [f for f in shape.common(seam).Faces if any(f.distToShape(v)[0] < 1e-5 for v in lines)]
+        if not faces:
+            raise ValueError("This bend cannot be unfolded from the fixed face")
+        return Part.makeCompound(faces)
 
     def in_sector(self, p):
         """p lies in the bend's sector (between its two ends, between its radii)."""
@@ -241,10 +274,19 @@ def _map_wire(wire, fn, n=24):
     return Part.Wire(Part.__sortEdges__(edges))
 
 
-def _strip(bend, pieces):
-    """The bend's material laid flat: its outer faces unrolled, thickened by the sheet thickness."""
+def _strip(bend, pieces, neutral=False):
+    """The bend's material laid flat: its outer faces unrolled, thickened by the sheet thickness. neutral: its section
+    at the neutral radius instead, where slanting ends are neither too long nor too short."""
     faces = []
-    for piece in pieces:
+    if neutral:
+        middle = (bend.radial(bend.u0) + bend.radial(bend.u1)).normalize() if bend.theta < math.pi - 1e-3 \
+            else bend.radial((bend.u0 + bend.u1) / 2)
+        tube = Part.makeCylinder(bend.Rn, bend.t1 - bend.t0 + 2)
+        tube.Placement = App.Placement(bend.C + bend.a * (bend.t0 - 1), App.Rotation(middle * -1, V(), bend.a, "ZXY"))
+        round_ = next(f for f in tube.Faces if f.Surface.TypeId == "Part::GeomCylinder")
+        for f in round_.common(pieces[0].fuse(pieces[1:]) if len(pieces) > 1 else pieces[0]).Faces:
+            faces.append(Part.makeFace([_map_wire(w, bend.to_flat) for w in f.Wires], "Part::FaceMakerBullseye"))
+    for piece in pieces if not neutral else ():
         for f in piece.Faces:
             if f.Surface.TypeId == "Part::GeomCylinder" and abs(f.Surface.Radius - bend.Ro) < 1e-6 \
                     and _coaxial(f, bend.ref):
@@ -264,10 +306,44 @@ def wrap(bend, face):
     for w in wires[1:]:
         f = f.cut(Part.Face(cyl, w)).Faces[0]
     inside = bend.to_folded(face.CenterOfMass, bend.Ri + bend.T / 2)
-    solid = f.makeOffsetShape(bend.Ro - ri, 1e-7, fill=True)
-    if not solid.isInside(inside, TOL, True):
-        solid = f.makeOffsetShape(ri - bend.Ro, 1e-7, fill=True)
-    return solid
+    try:
+        solid = f.makeOffsetShape(bend.Ro - ri, 1e-7, fill=True)
+        if not solid.isInside(inside, TOL, True):
+            solid = f.makeOffsetShape(ri - bend.Ro, 1e-7, fill=True)
+        if solid.isValid() and solid.Volume > 0:
+            return solid
+    except Exception as e:
+        _fw_log("smunfold.py:wrap", e)
+        solid = None
+    made = _wrap_sides(bend, face, ri)
+    if made is None and solid is None:
+        raise ValueError("A bend's cut could not be folded back")
+    return made or solid
+
+
+def _wrap_sides(bend, face, ri):
+    """wrap made of its sides, for a face the offset fails on; None when they do not close."""
+    if len(face.Wires) != 1:
+        return None
+    try:
+        rings = [_map_wire(face.OuterWire, lambda p, r=r: bend.to_folded(p, r)) for r in (ri, bend.Ro)]
+        faces = []
+        for ring, r in zip(rings, (ri, bend.Ro)):
+            cyl = Part.Cylinder()
+            cyl.Center, cyl.Axis, cyl.Radius = bend.C, bend.ax, r
+            f = Part.Face(cyl, ring)
+            f.validate()
+            faces.append(f)
+        for a, b in zip(rings[0].OrderedEdges, rings[1].OrderedEdges):
+            faces.append(Part.makeRuledSurface(a, b))
+        shell = Part.makeCompound(faces)
+        shell.sewShape(1e-5)
+        solid = Part.Solid(shell.Shells[0])
+        solid = solid if solid.Volume > 0 else solid.reversed()
+        return solid if solid.isValid() and solid.Volume > 0 else None
+    except Exception as e:
+        _fw_log("smunfold.py:_wrap_sides", e)
+        return None
 
 
 def _holding(pieces, point):
@@ -276,13 +352,20 @@ def _holding(pieces, point):
 
 def _contact(solid, seam):
     """solid sits on the seam face (shares material across it), not just touching it at an edge."""
-    n, p = seam.normalAt(0, 0), seam.CenterOfMass
+    n, p = seam.Faces[0].normalAt(0, 0), seam.Faces[0].CenterOfMass
     area = 0.0
     for f in solid.Faces:
         if f.Surface.TypeId == "Part::GeomPlane" and abs(abs(f.normalAt(0, 0).dot(n)) - 1) < 1e-7 \
                 and abs((f.CenterOfMass - p).dot(n)) < TOL:
-            area += f.common(seam).Area
+            # the tip of a rolled hem touches the sheet it comes back to, and the seam reaches 0.01 into that sheet:
+            # a strip no wider than that is no joint
+            area += sum(c.Area for c in f.common(seam).Faces if 2 * c.Area > 0.011 * c.Length)
     return area > 1e-6
+
+
+def _with_wall(bend, piece):
+    """piece holds more than the bend: the cut at the bend's end missed a corner, and a wall is still joined to it."""
+    return any(_radial(bend.surface, v.Point).Length > bend.Ro + 1e-3 for v in piece.Vertexes)
 
 
 def unfold_bend(shape, bend, fixed_point):
@@ -311,21 +394,48 @@ def unfold_bend(shape, bend, fixed_point):
         c = s.copy()
         c.transformShape(M.toMatrix())
         moved.append(c)
-    out = A.fuse([strip] + moved).removeSplitter()
+    out = tidy(A.fuse([strip] + moved))
     if len(out.Solids) == 1:
         out = out.Solids[0]
-    return out, {"bend": bend, "A": A, "strip": strip, "B": moved, "far": rest, "M": M}
+    lost = any(_with_wall(bend, s) for s in inbend)
+    clash = lost or sum(x.Volume for x in [A, strip] + moved) - out.Volume > 1e-3
+    return out, {"bend": bend, "A": A, "strip": strip, "B": moved, "far": rest, "M": M, "clash": clash, "lost": lost}
 
 
 def unfold(shape, probes, fixed_point, kfactor):
-    """Unfold the bends at probes (points in their material) keeping fixed_point's side still."""
-    steps = []
+    """Unfold the bends at probes (points in their material) keeping fixed_point's side still.
+    kfactor is one K-Factor, or a list with one for each bend."""
     probes = list(probes)
+    ks = list(kfactor) if isinstance(kfactor, (list, tuple)) else [kfactor] * len(probes)
+    failed = None
+    try:
+        flat, steps = _unfold_in_turn(shape, probes, fixed_point, ks)
+        if not any(s["clash"] for s in steps):
+            return flat, steps
+        if any(s["lost"] for s in steps):       # a wall is not in the flat
+            failed = ValueError("This bend cannot be unfolded from the fixed face")
+    except Exception as e:
+        failed = e
+    # one bend laid flat ran into another that was still folded, as the closed bend ends of a Closed Corner do
+    try:
+        apart = _unfold_apart(shape, probes, fixed_point, ks)
+    except Exception as e:
+        _fw_log("smunfold.py:unfold", e)
+        apart = None
+    if apart is not None:
+        return apart
+    if failed is not None:
+        raise failed
+    return flat, steps
+
+
+def _unfold_in_turn(shape, probes, fixed_point, ks):
+    steps, probes = [], list(probes)
     for i in range(len(probes)):
         found = find_bend(shape, probes[i])
         if found is None:
             raise ValueError("A bend to unfold is no longer there")
-        bend = Bend(found[0], found[1], kfactor)
+        bend = Bend(found[0], found[1], ks[i])
         shape, step = unfold_bend(shape, bend, fixed_point)
         for j in range(i + 1, len(probes)):
             if any(s.isInside(probes[j], TOL, True) for s in step["far"]):
@@ -334,36 +444,230 @@ def unfold(shape, probes, fixed_point, kfactor):
     return shape, steps
 
 
+class _Apart(list):
+    """The steps of bends laid flat all at once: each step holds its bend and strip as they lie in the flat shape. zones is what
+    the flat is made of: [(solid in the flat, its bend or None, Placement from the folded part to the flat)]. parts are
+    the same pieces folded: [([solids], its bend or None, Placement)]."""
+    zones = parts = ()
+
+    def point_flat(self, p):
+        """A point of the folded part -> the flat shape."""
+        sides = [(solid, placement) for solid, bend, placement in self.zones if bend is None]
+        for solid, placement in sides:
+            if solid.isInside(placement.multVec(p), 1e-4, True):
+                return placement.multVec(p)
+        for _solid, bend, placement in self.zones:
+            if bend is not None and bend.in_sector(p) and bend.t0 - TOL <= (p - bend.C).dot(bend.a) <= bend.t1 + TOL:
+                return placement.multVec(bend.to_flat(p))
+        _solid, placement = min(sides, key=lambda x: x[0].distToShape(Part.Vertex(x[1].multVec(p)))[0])
+        return placement.multVec(p)
+
+
+def _unfold_apart(shape, probes, fixed_point, ks, lap=False):
+    """Lay the bends flat all at once: the part is taken apart at every bend first and joined again when all of it is
+    flat. Returns None when parts of the flat lie on each other, unless lap allows it."""
+    bends = []
+    for p, k in zip(probes, ks):
+        found = find_bend(shape, p)
+        if found is None:
+            raise ValueError("A bend to unfold is no longer there")
+        bends.append(Bend(found[0], found[1], k))
+    seams = [(b.seam_end(b.u0, shape), b.seam_end(b.u1, shape)) for b in bends]
+    pieces = shape.generalFuse([f for pair in seams for s in pair for f in s.Faces])[0].Solids
+
+    def of_bend(piece):
+        """The bend whose material piece is."""
+        for i, b in enumerate(bends):
+            for f in piece.Faces:
+                if (f.Surface.TypeId == "Part::GeomCylinder" and _coaxial(f, b.ref)
+                        and min(abs(f.Surface.Radius - b.Ro), abs(f.Surface.Radius - b.Ri)) < 1e-6
+                        and b.t0 - TOL <= (f.CenterOfMass - b.C).dot(b.a) <= b.t1 + TOL):
+                    return i
+        return None
+
+    owner = [of_bend(p) for p in pieces]
+    for p, i in zip(pieces, owner):
+        if i is not None and _with_wall(bends[i], p):
+            raise ValueError("This bend cannot be unfolded from the fixed face")
+    flat, steps, over = _laid_apart(bends, seams, pieces, owner, fixed_point, False)
+    if over > 1e-3 and not lap:
+        flat, steps, over = _laid_apart(bends, seams, pieces, owner, fixed_point, True)
+    # the tips of two walls that meet at a corner may touch by a hair
+    return (flat, steps) if lap or over < 1e-4 * min(p.Volume for p, i in zip(pieces, owner) if i is None) else None
+
+
+def _laid_apart(bends, seams, pieces, owner, fixed_point, neutral):
+    """The pieces of _unfold_apart laid flat: (flat, steps, how much of it lies on each other)."""
+    rigid = [p for p, i in zip(pieces, owner) if i is None]
+    root = _holding(rigid, fixed_point)
+    if root is None:
+        raise ValueError("The fixed face is not on the part")
+    placed, todo, zones, parts, laid, strips = {root: App.Placement()}, [root], [], [], [None] * len(bends), [None] * len(bends)
+    while todo:
+        at = todo.pop(0)
+        for i, b in enumerate(bends):
+            touch = [_contact(rigid[at], s) for s in seams[i]] if laid[i] is None else (False, False)
+            if not any(touch):
+                continue
+            if all(touch):
+                raise ValueError("This bend cannot be unfolded from the fixed face")
+            b.orient(touch[0])
+            here = placed[at]
+            metal = [p for p, j in zip(pieces, owner) if j == i]
+            strip = _strip(b, metal, neutral)
+            strip.transformShape(here.toMatrix())
+            zones.append((strip, b, here))
+            parts.append((metal, b, here))
+            laid[i], strips[i] = _moved_bend(b, here), strip
+            there = here.multiply(b.moving())
+            for j, piece in enumerate(rigid):
+                if _contact(piece, seams[i][1 if touch[0] else 0]):
+                    if j in placed:
+                        raise ValueError("This bend cannot be unfolded from the fixed face")
+                    placed[j] = there
+                    todo.append(j)
+    if None in laid or len(placed) < len(rigid):
+        raise ValueError("This bend cannot be unfolded from the fixed face")
+    for j, piece in enumerate(rigid):
+        parts.append(([piece], None, placed[j]))
+        piece = piece.copy()
+        piece.transformShape(placed[j].toMatrix())
+        zones.append((piece, None, placed[j]))
+    solids = [z[0] for z in zones]
+    out = tidy(solids[0].fuse(solids[1:]))
+    steps = _Apart({"bend": b, "strip": s} for b, s in zip(laid, strips))
+    steps.zones, steps.parts = zones, parts
+    over = sum(s.Volume for s in solids) - out.Volume
+    return (out.Solids[0] if len(out.Solids) == 1 else out), steps, over
+
+
+def _moved_bend(bend, placement):
+    out = copy.copy(bend)
+    out.C = placement.multVec(bend.C)
+    for name in ("a", "sweep", "ax", "e0", "d0"):
+        setattr(out, name, placement.Rotation.multVec(getattr(bend, name)))
+    return out
+
+
 def _solids(shape):
     return [s for s in shape.Solids if s.Volume > 1e-9]
 
 
+def _shared(a, b):
+    """The solids of what a and b have in common. Each is cleaned first: where a hole runs over the end of a bend, the
+    pieces OpenCASCADE cuts there can be inside out in part, and that part of a cut was not folded back."""
+    clean = a.removeSplitter(), b.removeSplitter()
+    most = min(abs(x.Volume) for x in clean) * (1 + 1e-6) + 1e-9
+    for x, y in (clean, clean[::-1], (a, b), (b, a)):
+        out = x.common(y)
+        if all(s.isValid() and s.Volume > 0 for s in out.Solids) and out.Volume <= most:
+            break
+    return _solids(out)
+
+
+def _wrapped(bend, solid):
+    """The solids that a solid on the bend's flat strip becomes round the bend."""
+    level = (bend.C + bend.e0 * (bend.Ri + bend.T / 2)).dot(bend.e0)
+    wires = solid.slice(bend.e0, level)
+    if not wires:
+        return []
+    face = Part.makeFace(wires, "Part::FaceMakerBullseye")
+    face.translate(bend.e0 * -(bend.T / 2))
+    return [s for f in face.Faces for s in _solids(wrap(bend, f))]
+
+
+def cut_flat(shape, probes, fixed_point, kfactor, make_tool):
+    """shape cut by a body made for its flat: the bends at probes are laid flat, make_tool(steps) gives the body, and
+    the cut is folded back."""
+    out = failed = None
+    try:
+        flat, steps = _unfold_in_turn(shape, probes, fixed_point, [kfactor] * len(probes))
+        if not any(s["clash"] for s in steps):
+            out = fold(shape, flat, flat.cut(make_tool(steps)), steps)
+            if out.isValid() and len(out.Solids) == len(shape.Solids):
+                return out
+    except Exception as e:
+        failed = e
+    # with closed bend ends each bend and wall is cut by itself, so bends whose flats lie on each other are both cut,
+    # and slanting bend ends through and through
+    try:
+        _flat, steps = _unfold_apart(shape, probes, fixed_point, [kfactor] * len(probes), True)
+        left, cutter, thickness = [], make_tool(steps), steps[0]["bend"].T
+        for metal, bend, placement in steps.parts:
+            body = cutter.copy()
+            body.transformShape(placement.inverse().toMatrix())
+            if bend is not None:
+                body = _wrapped_past(bend, body)
+            for piece in metal:
+                left += piece.cut(body).Solids if body and piece.distToShape(
+                    body if hasattr(body, "distToShape") else Part.makeCompound(body))[0] < TOL else [piece]
+        walls = [piece for metal, bend, _placement in steps.parts if bend is None for piece in metal]
+        apart = _no_crumbs(_without_tips(tidy(left[0].fuse(left[1:])), walls), thickness, 0.5)
+        if out is None or not out.Solids or apart.isValid() and 0 < len(apart.Solids) <= len(out.Solids):
+            out = apart
+    except Exception as e:
+        _fw_log("smunfold.py:cut_flat", e)
+        if out is None:
+            raise failed or e
+    return out
+
+
+def _without_tips(out, walls):
+    """out without the pieces that hold nothing of a wall: the tips a tear cuts loose from the bends are waste."""
+    solids = out.Solids
+    kept = [s for s in solids if any(s.common(w).Volume > 1e-6 for w in walls)] if len(solids) > 1 else solids
+    if not kept or len(kept) == len(solids):
+        return out
+    return kept[0] if len(kept) == 1 else Part.makeCompound(kept)
+
+
+def _wrapped_past(bend, solid, d=0.01):
+    """The solids a body on the flat becomes round the bend, a little thicker than the sheet and as long as the body."""
+    a, b = (min(bend.t0, bend.t1) - bend.Ro - bend.T, max(bend.t0, bend.t1) + bend.Ro + bend.T)
+    corner = bend.C + bend.a * a + bend.e0 * bend.Ri
+    slab = Part.Face(Part.makePolygon([corner, corner + bend.a * (b - a), corner + bend.a * (b - a) + bend.d0 * bend.L,
+                                       corner + bend.d0 * bend.L, corner])).extrude(bend.e0 * bend.T)
+    fat = copy.copy(bend)
+    fat.Ri, fat.Ro = max(bend.Ri - d, 0.0), bend.Ro + d
+    return [w for s in _solids(slab.common(solid)) for w in _wrapped(fat, s)]
+
+
 def fold_back(steps, pieces):
     """Material in the flat shape -> folded, through the steps in reverse."""
+    if isinstance(steps, _Apart):
+        out = []
+        for r in pieces:
+            for flat, bend, placement in steps.zones:
+                for c in _shared(r, flat):
+                    c.transformShape(placement.inverse().toMatrix())
+                    out.extend(_wrapped(bend, c) if bend is not None else [c])
+        return out
     for step in reversed(steps):
         bend, inv = step["bend"], step["M"].inverse().toMatrix()
         out = []
         for r in pieces:
-            out.extend(_solids(r.common(step["A"])))
+            out.extend(_shared(r, step["A"]))
             for b in step["B"]:
-                for c in _solids(r.common(b)):
+                for c in _shared(r, b):
                     c.transformShape(inv)
                     out.append(c)
-            for s in _solids(r.common(step["strip"])):
-                level = (bend.C + bend.e0 * (bend.Ri + bend.T / 2)).dot(bend.e0)
-                wires = s.slice(bend.e0, level)
-                if not wires:
-                    continue
-                face = Part.makeFace(wires, "Part::FaceMakerBullseye")
-                face.translate(bend.e0 * -(bend.T / 2))
-                for f in face.Faces:
-                    out.extend(_solids(wrap(bend, f)))
+            for s in _shared(r, step["strip"]):
+                out.extend(_wrapped(bend, s))
         pieces = out
     return pieces
 
 
 def fold_back_added(steps, pieces):
     """Material added on the flat shape moves with the side it stands on (on a strip it is left out)."""
+    if isinstance(steps, _Apart):
+        out = []
+        for r in pieces:
+            _flat, bend, placement = min(steps.zones, key=lambda z: r.distToShape(z[0])[0])
+            if bend is None:
+                r = r.copy()
+                r.transformShape(placement.inverse().toMatrix())
+                out.append(r)
+        return out
     for step in reversed(steps):
         inv = step["M"].inverse().toMatrix()
         out = []
@@ -390,12 +694,28 @@ def fold(folded, flat, current, steps):
         back = fold_back_added(steps, added)
         if back:
             out = out.fuse(back, 1e-5)
-    out = out.removeSplitter()
-    return out.Solids[0] if len(out.Solids) == 1 else out
+    return _no_crumbs(tidy(out), steps[0]["bend"].T if steps else 0.0)
+
+
+def _no_crumbs(out, thickness, size=0.05):
+    """out without crumbs: a cut that meets a hole in the bend leaves one where their two unrolled edges differ by a
+    hair."""
+    solids = out.Solids
+    if len(solids) > 1 and thickness:
+        biggest, crumb = max(s.Volume for s in solids), size * thickness ** 3
+        kept = [s for s in solids if s.Volume == biggest or s.Volume > crumb]
+        if len(kept) < len(solids):
+            solids = kept
+            out = kept[0] if len(kept) == 1 else Part.makeCompound(kept)
+    return solids[0] if len(solids) == 1 else out
 
 
 def point_back(steps, p):
     """A point of the flat shape -> folded."""
+    if isinstance(steps, _Apart):
+        _flat, bend, placement = min(steps.zones, key=lambda z: z[0].distToShape(Part.Vertex(p))[0])
+        p = placement.inverse().multVec(p)
+        return bend.to_folded(p) if bend is not None else p
     for step in reversed(steps):
         bend = step["bend"]
         if step["A"].isInside(p, TOL, True):
@@ -462,17 +782,37 @@ def _body_of(obj):
     return next((p for p in obj.InList if p.TypeId == "PartDesign::Body"), None)
 
 
-def _kfactor(body):
+def _kfactor(body, shape=None):
     root = smflatten.root(body) if body is not None else None
     from . import smbendtable
     try:
-        return smbendtable.k_of(root, body.Shape) if root is not None else 0.5
+        return smbendtable.k_of(root, shape or body.Shape) if root is not None else 0.5
     except ValueError:
         return float(getattr(root, "SWKFactor", 0.5))
 
 
+def _factors(obj, shape):
+    """The K-Factor of each bend the Unfold obj lays flat, as in the Flat-Pattern: the part's as it is now, or the
+    one of the flange's own Custom Bend Allowance. The strip was as long as if every bend had the K-Factor the part
+    had when the Unfold was made."""
+    body = _body_of(obj)
+    k = _kfactor(body, shape)
+    if abs(k - obj.KFactor) > 1e-12:
+        obj.KFactor = k
+    own, found = smflatten._custom_k(body, k, shape), [find_bend(shape, p) for p in obj.BendPoints]
+    return [own.bend(f) if f is not None else k for f in found]
+
+
 _LAST = None        # the open Unfold/Fold PropertyManager
 _STEPS = {}         # (document, Unfold name) -> the steps of its last unfold, for Fold
+
+
+def _follow(obj):
+    """The fixed face and an Unfold's bends follow an edit before the feature."""
+    from . import pointrefs
+    pointrefs.follow(obj, obj.BaseFeature, "FixedPoint", "face")
+    if "BendPoints" in obj.PropertiesList:
+        pointrefs.follow(obj, obj.BaseFeature, "BendPoints", "bend")
 
 
 class SWUnfold:
@@ -490,23 +830,26 @@ class SWUnfold:
         base = obj.BaseFeature
         if base is None:
             raise ValueError("Unfold: needs a sheet metal part")
-        from . import pointrefs        # the fixed face and the bends follow an edit before the unfold
-        pointrefs.follow(obj, base, "FixedPoint", "face")
-        pointrefs.follow(obj, base, "BendPoints", "bend")
+        from . import simplefeature        # take: a part begun on the Front Plane has a Placement, the step gets it too
+        _follow(obj)
         shape = base.Shape.copy()
         if not obj.BendPoints:
             _STEPS[(obj.Document.Name, obj.Name)] = []
-            obj.Shape = shape
+            simplefeature.take(obj, shape)
             return
-        flat, steps = unfold(shape, obj.BendPoints, obj.FixedPoint, obj.KFactor)
+        flat, steps = unfold(shape, obj.BendPoints, obj.FixedPoint, _factors(obj, shape))
         _STEPS[(obj.Document.Name, obj.Name)] = steps
-        obj.Shape = flat
+        simplefeature.take(obj, flat)
 
     def steps(self, obj):
         key = (obj.Document.Name, obj.Name)
         if key not in _STEPS:
             self.execute(obj)
         return _STEPS[key]
+
+    def onDocumentRestored(self, obj):
+        from . import pointrefs
+        pointrefs.restored(obj, _follow)
 
     def dumps(self):
         return None
@@ -529,25 +872,29 @@ class SWFold:
         unf, base = obj.Unfold, obj.BaseFeature
         if unf is None or base is None or unf.BaseFeature is None:
             raise ValueError("Fold: needs an Unfold before it")
-        from . import pointrefs
-        pointrefs.follow(obj, base, "FixedPoint", "face")
+        from . import simplefeature        # take: a part begun on the Front Plane has a Placement, the step gets it too
+        _follow(obj)
         current = base.Shape.copy()
         if not obj.Bends:
-            obj.Shape = current
+            simplefeature.take(obj, current)
             return
         steps = unf.Proxy.steps(unf)
         result = fold(unf.BaseFeature.Shape.copy(), unf.Shape.copy(), current, steps)
         # bends of the Unfold left out stay flat
-        keep = [p for n, p in zip(unf.Bends, unf.BendPoints) if n not in obj.Bends]
+        keep = [(p, s["bend"].K) for n, p, s in zip(unf.Bends, unf.BendPoints, steps) if n not in obj.Bends]
         if keep:
-            result, _steps = unfold(result, keep, unf.FixedPoint, unf.KFactor)
+            result, _steps = unfold(result, [p for p, _k in keep], unf.FixedPoint, [k for _p, k in keep])
         # a different fixed face: that face stays where it is in the flat shape
         if obj.FixedFace and obj.FixedFace != unf.FixedFace and keep == []:
             # the face at the fixed point (the name was the flat shape's when picked: an edit renumbers it)
             from .smnormalcut import face_at
             i = face_at(current, obj.FixedPoint) if obj.FixedPoint.Length > 1e-12 else None
             result = _hold(result, current, "Face%d" % (i + 1) if i is not None else obj.FixedFace, steps)
-        obj.Shape = result
+        simplefeature.take(obj, result)
+
+    def onDocumentRestored(self, obj):
+        from . import pointrefs
+        pointrefs.restored(obj, _follow)
 
     def dumps(self):
         return None
@@ -802,6 +1149,8 @@ class UnfoldPanel:
         return point_back(self._steps(), p)
 
     def _picked(self, doc_name, name, sub, at):
+        from . import smedgegeom
+        at = smedgegeom.click(doc_name, name, sub, at)
         try:
             Gui.Selection.clearSelection()
         except Exception as _fw_err:

@@ -56,6 +56,8 @@ def _rebuild(rec, geo):
     t, v = rec["type"], rec["value"]
     F, FP, S, SP, T, TP = rec["a"]
     F, S, T = geo(F), geo(S), geo(T)
+    if t in ("Tangent", "Perpendicular", "Angle") and S != UNDEF != T and FP == SP == 0 != TP:   # held at a point of T
+        return Sketcher.Constraint(t + "ViaPoint", F, S, T, TP, *([v] if t == "Angle" else []))
     if t == "Coincident":
         args = (F, FP, S, SP)
     elif t == "PointOnObject":
@@ -319,7 +321,9 @@ class LibraryRow:
 
     def execute(self, obj):
         base = obj.BaseFeature
-        obj.Shape = base.Shape.copy() if base is not None and not base.Shape.isNull() else obj.Shape
+        if base is not None and not base.Shape.isNull():
+            from . import simplefeature
+            simplefeature.take(obj, base.Shape.copy())     # with its Placement: a part begun on the Front Plane was turned
 
     def onDocumentRestored(self, obj):
         obj.Proxy = self
@@ -800,7 +804,8 @@ if App.GuiUp:
             self._timer = QtCore.QTimer(self.form)
             self._timer.setSingleShot(True)
             self._timer.setInterval(120)
-            self._timer.timeout.connect(self.draw_preview)
+            from . import safetimer
+            self._timer.timeout.connect(safetimer.calm(self.draw_preview))
             for t in (self.loc_table, self.dim_table):
                 t.itemChanged.connect(self._later)
             self.override.toggled.connect(self._later)
@@ -836,7 +841,7 @@ if App.GuiUp:
             except Exception as error:
                 App.Console.PrintLog("FreeCAD: library feature preview: %s\n" % error)
                 return
-            body_shape = self.body.Shape
+            body_shape = self.body.Tip.Shape            # as the solids: in the body's own coordinates
             faces, kinds = [], set()
             for kind, solid in solids:
                 try:
@@ -851,15 +856,18 @@ if App.GuiUp:
                 return
             try:
                 from . import filletpm, pmpreview
-                self.overlay = filletpm.Overlay()
+                self.overlay = filletpm.Overlay(self.body.Tip)
                 self.overlay.show_preview(faces, sections=False)
                 kind = "cut" if kinds == {"cut"} else "boss"
+                paint = pmpreview.Preview
+                look = type("Look", (), {"overlay": self.overlay, "_style_nodes": paint._style_nodes,
+                                         "_sw_edges": paint._sw_edges})()
                 if kind == "cut":
-                    pmpreview.Preview._see_through(self)          # see-through, in place: the cut features' look
-                pmpreview.Preview._colour(self, kind)
+                    paint._see_through(look)    # see-through, in place: the cut features' look
+                paint._colour(look, kind, None)
             except Exception as error:
                 App.Console.PrintLog("FreeCAD: library feature preview: %s\n" % error)
-                self.overlay = None
+                self.clear_preview()            # (a layer that is only let go of stayed in the view for good)
 
         def clear_preview(self):
             self._shown = []

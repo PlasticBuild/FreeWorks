@@ -264,15 +264,80 @@ def _names(data, start, end):
     return plain, plain, plain is None or plain.startswith("RD")
 
 
-def read_dimensions(definition, keywords_xml, skipped=None):
+def shown_value(rec):
+    """How SOLIDWORKS writes the value itself: (number, what follows it, (upper, lower) limits written small), from the
+    displayed text without the texts before, after, above and below. "69.00 h8" with 0.00 over -0.05: ("69.00", "h8",
+    ("0.00", "-0.05")). (None, "", None) when the text does not tell."""
+    t = (rec.get("text") or "").strip()
+    for part, cut in (("above", str.startswith), ("prefix", str.startswith), ("below", str.endswith), ("suffix", str.endswith)):
+        own = (rec.get(part) or "").strip()
+        if own:
+            if not cut(t, own):
+                return None, "", None
+            t = (t[len(own):] if cut is str.startswith else t[:-len(own)]).strip()
+    stacks = _STACK.findall(t)
+    limits = tuple("".join(s[k].strip() for s in stacks) for k in (0, 1)) if stacks else None
+    m = _VALUE.fullmatch(_STACK.sub(" ", t).strip())
+    return (m.group(1), m.group(2) or "", limits) if m else (None, "", None)
+
+
+_STACK = re.compile(r"<STACK[^>]*>(.*?)<OVER>(.*?)</STACK>")
+_VALUE = re.compile(r"\(?((?:\d+[ -])?\d+/\d+|\d*[.,]?\d+)(?:<MOD-DEG>|\u00b0)?\s*"
+                    r"([A-Za-z]{1,2}\d{1,2}(?:\s*/\s*[A-Za-z]{1,2}\d{1,2})?|MIN|MAX)?\s*\)?")
+
+
+SHAPES = {"radial": ("radius", "diameter"), "chamfer": ("other", "other")}      # (a row of ordinates: exact.ordinates)
+
+
+def _objects(data, objects, sheet_of_view, skipped):
+    """read_dimensions for dimension objects found by walking the drawing (swfiles.slddrw.walked.dimensions)."""
+    out = []
+    for i, o in enumerate(objects):
+        body, end, shape = o["body"], o["end"], o["shape"]
+        x, y, z = struct.unpack_from("<3d", data, body + HEAD + 4)
+        back = _backup(data, body + HEAD + 28, end) or o.get("own")
+        if back is None:
+            if skipped is not None:
+                skipped.append("A dimension at %.1f, %.1f mm is not shown: %s"
+                               % (x * 1000, y * 1000, _why_not(data, body + HEAD + 28, end)))
+            continue
+        name, full, driven = _names(data, body + HEAD + 28, back["offset"])
+        if abs(x) + abs(y) < 1e-9 and not o.get("hidden"):          # (else a line across the drawing to the sheet's corner)
+            if skipped is not None:
+                skipped.append("Dimension %s (%s) has no place on the sheet in the file and is not shown"
+                               % (name or "Dim%d" % (i + 1), (back["text"] or "%g mm" % (back["value"] * 1000)).strip()))
+            continue
+        small, big = SHAPES.get(shape, (shape, shape))
+        number, follows, limits = shown_value(back)
+        out.append({
+            "number": number, "follows": follows, "limits": limits,
+            "brackets": o.get("brackets", False), "no_value": o.get("no_value", False),
+            "name": name or "Dim%d" % (i + 1), "full_name": full, "cls": o["cls"], "class_ref": None,
+            "kind": big if "<MOD-DIAM>" in back["prefix"] + back["text"] else small,
+            "value": back["value"], "driven": bool(driven), "text": back["text"].strip(),
+            "prefix": back["prefix"], "text_xy": (x, y), "text_z": z, "view": o["view"],
+            "sheet": sheet_of_view.get(o["view"]), "entities": [], "offset": body, "label_offset": body + HEAD + 4,
+            "length": back["offset"] - body, "ends": o["ends"], "as_length": o.get("as_length", False),
+            "hide": o.get("hidden", False), "dangling": o.get("dangling", False),
+            **({"row": o["row"]} if o.get("row") else {}), **({"other_ends": o["other_ends"]} if o.get("other_ends") else {}),
+            **({"tolerance": back["tolerance"]} if back.get("tolerance") else {}),
+            **{k: back[k] for k in ("suffix", "above", "below") if back.get(k)},
+        })
+    return out
+
+
+def read_dimensions(definition, keywords_xml, skipped=None, objects=None):
     """Every displayed dimension -> list of dicts (see module doc). ``skipped`` (a list, optional) gets one plain
-    sentence for every dimension-shaped object that is NOT returned (fidelity R1/R2), so open can warn."""
+    sentence for every dimension-shaped object that is NOT returned (fidelity R1/R2), so open can warn. ``objects``:
+    the dimension objects, when the drawing could be walked (they need not be found by their shape then)."""
     data = definition
     if not data or len(data) < 64:
         raise DimensionError("Definition stream is empty or truncated")
     sheets = _views(keywords_xml) if keywords_xml else []
     view_names = [v for _, vs in sheets for v in vs]
     sheet_of_view = {v: s for s, vs in sheets for v in vs}
+    if objects is not None:
+        return _objects(data, objects, sheet_of_view, skipped)
     starts = _view_starts(data, view_names)
     heads = find_heads(data)
     out = []

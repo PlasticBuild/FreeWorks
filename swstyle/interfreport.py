@@ -16,6 +16,7 @@ Off by default: User parameter:BaseApp/Preferences/Mod/FreeWorks/InterferenceSav
 InterferencePM. No restart. interferencepm adds the button when this is on.
 """
 
+from . import viewpixel
 import datetime
 import os
 import tempfile
@@ -58,7 +59,8 @@ def table(found, ignored_keys=(), show_ignored=False, unit="mm"):
         if ign and not show_ignored:
             continue
         name = "Interference%d" % (k + 1) + (" (Ignored)" if ign else "")
-        vol = "Coincident" if f["coincident"] else "%.2f%s^3" % (f["volume"], unit)
+        about = "about " if f.get("common") is not None and f["common"].isNull() else ""
+        vol = "Coincident" if f["coincident"] else "%s%.2f%s^3" % (about, f["volume"], unit)
         rows.append((k, [name, f["labels"][0], f["labels"][1], vol]))
     return rows
 
@@ -222,13 +224,14 @@ def _picture(panel, k):
             return None
         panel._show(k)
         try:
-            view.fitAll()
+            viewpixel.fit(view)
         except Exception:
             pass
         fd, tmp = tempfile.mkstemp(suffix=".png")
         os.close(fd)
         try:
-            view.saveImage(tmp, PIC_W, PIC_H, "White")
+            from . import viewpicture
+            viewpicture.save(view, tmp, PIC_W, PIC_H, "White")
             with open(tmp, "rb") as f:
                 data = f.read()
         finally:

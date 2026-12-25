@@ -9,6 +9,7 @@ from pathlib import Path, PureWindowsPath
 from struct import pack, unpack_from
 from time import monotonic
 
+from . import fcsheets
 from .native_drawing_copy_refs import _CLASSES, _path, _wide, _write_wide
 from .native_drawing_radius_records import radius_annotation_slot
 from .sldtree.archive import read_classes
@@ -533,7 +534,7 @@ def open_drawing(path, model, data, drawing_snapshot=None, *, top=None, projecte
         page = doc.addObject("TechDraw::DrawPage", "Sheet")
         page.Label, page.Scale = data.sheet, data.sheet_scale
         template = doc.addObject("TechDraw::DrawSVGTemplate", "DrawingTemplate")
-        template.Template = str(Path(App.getResourceDir()) / "Mod/TechDraw/Templates/ISO/A4_Landscape_blank.svg")
+        template.Template = fcsheets.stock("ISO/A4_Landscape_blank.svg")
         page.Template = template
         if top is not None:
             bound = body.Shape.optimalBoundingBox(False, False)

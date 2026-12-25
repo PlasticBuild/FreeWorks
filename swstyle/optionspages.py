@@ -174,6 +174,7 @@ STORE = "Options"          # Mod/FreeWorks/Options: the settings FreeCAD has no 
 
 # (page, text) -> the drop-down's choices, SolidWorks' wording
 CHOICES = {
+    ("Mates", "Default misalignment"): ("Align first concentric mate", "Align second concentric mate", "Symmetric"),
     ("Units", "Decimal rounding"): ("Round half away from zero", "Round half towards zero", "Round half to even",
                                     "Truncate without rounding"),
     ("Drawings/Display Style", "Display style"): ("Wireframe", "Hidden lines visible", "Hidden lines removed",
@@ -657,9 +658,13 @@ class Radio(Setting):
         self.reset_to = reset_to        # fh236: the value Reset... puts back (None: Reset leaves it)
 
     def reset(self):
-        if self.reset_to is None:
+        value = self.reset_to
+        if value is None:
+            from . import optionsfactory
+            value = optionsfactory.FACTORY.get(self.key, ("", None))[1]
+        if value is None or self.value() == value:
             return False
-        self.set(self.reset_to)
+        self.set(value)
         return True
 
     def widget(self):
@@ -745,6 +750,54 @@ class Combo(Setting):
         if self.changed():
             self.write(self.value())
             self.loaded = self.value()
+
+
+class PaperSize(Combo):
+    """A list of paper sizes with one more, named own, that shows a width and a height in mm to fill in."""
+
+    def __init__(self, key, text, papers, size_keys, own, size, tip=""):
+        super().__init__(key, text, papers + [(own, own)], self._read, self._write, tip)
+        self.size_keys, self.own, self.size = size_keys, own, size
+
+    def _read(self):
+        return (_sa_get("s", self.key, self.choices[0][1]),) + tuple(
+            _sa_get("f", key, size) for key, size in zip(self.size_keys, self.size))
+
+    def _write(self, value):
+        _sa_set("s", self.key)(value[0])
+        for key, size in zip(self.size_keys, value[1:]):
+            _sa_set("f", key)(size)
+
+    def widget(self):
+        row = super().widget()
+        self.sizes = []
+        for key, text in zip(self.size_keys, ("Width", "Height")):
+            box = QtWidgets.QDoubleSpinBox()
+            box.setObjectName("SWNumber_" + key)
+            box.setRange(10, 5000)
+            box.setDecimals(1)
+            box.setPrefix(text + " ")
+            box.setSuffix(" mm")
+            row.layout().insertWidget(row.layout().count() - 1, box)
+            self.sizes.append(box)
+        self.box.currentIndexChanged.connect(lambda _i: self._follow())
+        return row
+
+    def _follow(self):
+        for box in self.sizes:
+            box.setVisible(self.box.currentText() == self.own)
+
+    def value(self):
+        return (super().value(),) + tuple(box.value() for box in self.sizes)
+
+    def load(self):
+        name, *sizes = self._read()
+        names = [v for _t, v in self.listed]
+        self.box.setCurrentIndex(names.index(name) if name in names else 0)
+        for box, size in zip(self.sizes, sizes):
+            box.setValue(size)
+        self._follow()
+        self.loaded = self.value()
 
 
 class NumberFn(Number):
@@ -2163,7 +2216,7 @@ def doc_value(doc, page, text, default=None):
 # document's own (inches in an IPS part), as SolidWorks shows them
 LENGTH_ROWS = {"Arrow width", "Arrow length", "Arrow length with extension", "Leader length", "Bent leader length",
                "Offset from model", "Offset between dimensions", "Maximum arc radius", "Position tolerance",
-               "Profile tolerance", "Primary datums, tolerance", "Block tolerance, length"}
+               "Profile tolerance", "Primary datums, tolerance", "Block tolerance, length", "Maximum deviation"}
 ANGLE_ROWS = {"Leader snap angle", "Block tolerance, angle", "Angle"}
 
 
@@ -2475,16 +2528,16 @@ def _general():
                    tip="Linear and Circular Pattern > Instances to Vary: right-click an instance's marker > Modify "
                        "Instance... moves or turns it, or changes its depth and size, on its own"),
             BoolFn("FwLoftConnectorChains", "Enable more than one loft connector per profile",
-                   *_fw_bool("FwLoftConnectorChains", False),
+                   *_fw_bool("FwLoftConnectorChains", True),
                    tip="Loft and Lofted Surface > Connectors: pick a corner on each profile, then another on each: the loft is "
                        "cut there and the pieces between connectors match, also between profiles with "
                        "different numbers of edges"),
             BoolFn("FwLoftGuideTangency", "Enable loft guide tangency type",
-                   *_fw_bool("FwLoftGuideTangency", False),
+                   *_fw_bool("FwLoftGuideTangency", True),
                    tip="Loft and Lofted Surface > Guide Curves: Guide 1..4 tangency type (Normal To Profile, "
                        "Direction Vector, Tangency To Face) for how the loft leaves each guide curve"),
             BoolFn("FwProjectedCurveDirection", "Enable Projected Curve projection direction",
-                   *_fw_bool("FwProjectedCurveDirection", False),
+                   *_fw_bool("FwProjectedCurveDirection", True),
                    tip="Projected Curve > Sketch on faces: a Projection direction box (a line, edge, plane or flat "
                        "face) to project along instead of normal to the sketch"),
             BoolFn("FwIntersectionCurve3D", "Enable Intersection Curve with no sketch open",
@@ -2580,40 +2633,41 @@ def _sketch():
             L("Enable spline tangency and curvature handles", True),
             Bool(SK_GENERAL, "BSplineControlPolygonVisible", False, "Show spline control polygon by default",
                  "Splines show the lines between their control points when a sketch opens"),
-            Bool(SK_GENERAL, "FwSplineAddControls", False, "Add tangency and curvature controls on 2D splines",
+            Bool(SK_GENERAL, "FwSplineAddControls", True, "Add tangency and curvature controls on 2D splines",
                  "Add Tangency Control and Add Curvature Control put a spline point with a driving handle where "
                  "you click, the shape kept; off: they insert a knot as before"),
-            Bool(SK_GENERAL, "FwDimRightClickLock", False, "Right-click locks dimension orientation",
+            Bool(SK_GENERAL, "FwDimRightClickLock", True, "Right-click locks dimension orientation",
                  "While Smart Dimension places a linear or angle dimension, a right-click keeps it horizontal, "
-                 "vertical, aligned or at the angle shown; then move the text and click to place it"),
-            Bool(SK_GENERAL, "FwDimSecondArcCondition", False, "First and second arc condition for dimensions between circles",
+                 "vertical, aligned or at the angle shown; then move the text and click to place it. A second "
+                 "right-click unlocks it"),
+            Bool(SK_GENERAL, "FwDimSecondArcCondition", True, "First and second arc condition for dimensions between circles",
                  "The Dimension PropertyManager's Leaders tab sets the centre, near side (Min) or far side (Max) "
                  "of each circle of a dimension between two circles or arcs"),
-            Bool(SK_GENERAL, "FwDimFitTolerances", False, "Fit tolerances for sketch dimensions",
+            Bool(SK_GENERAL, "FwDimFitTolerances", True, "Fit tolerances for sketch dimensions",
                  "The Dimension PropertyManager's Tolerance/Precision offers Fit, Fit with tolerance and "
                  "Fit (tolerance only), with Classification, Hole Fit and Shaft Fit (ISO 286)"),
-            Bool(SK_GENERAL, "FwPowerTrimShiftExtend", False, "Shift + Power trim extends entities",
+            Bool(SK_GENERAL, "FwPowerTrimShiftExtend", True, "Shift + Power trim extends entities",
                  "Trim Entities, Power trim: hold Shift while dragging across lines and arcs to extend them "
                  "to the next entity instead of trimming them"),
-            Bool(SK_GENERAL, "FwFullyDefineEllipses", False, "Fully Define Sketch defines ellipses",
+            Bool(SK_GENERAL, "FwFullyDefineEllipses", True, "Fully Define Sketch defines ellipses",
                  "Fully Define Sketch also sets an ellipse's major axis horizontal, vertical or at its angle, "
                  "and dimensions its major and minor axes"),
-            Bool(SK_GENERAL, "FwFullyDefineSplines", False, "Fully Define Sketch defines splines",
+            Bool(SK_GENERAL, "FwFullyDefineSplines", True, "Fully Define Sketch defines splines",
                  "Fully Define Sketch also fixes a spline's control point weights and dimensions the control "
                  "points"),
             Bool(SK_GENERAL, "FwDetachKeepsTangency", False, "Detach Segment on Drag keeps Tangent and Perpendicular",
                  "With Detach Segment on Drag, a segment pulled loose keeps its Tangent or Perpendicular relation to "
                  "the entity it was joined to; only the shared end point goes"),
-            Bool(SK_GENERAL, "FwMalformedNotSolved", False, "Relations the solver cannot apply show as Not Solved",
+            Bool(SK_GENERAL, "FwMalformedNotSolved", True, "Relations the solver cannot apply show as Not Solved",
                  "Display/Delete Relations lists a relation FreeCAD reports as malformed (for example On a model "
                  "edge seen end-on) as Not Solved, in red, and under Overdefining/Not Solved"),
-            Bool(SK_GENERAL, "FwPolygonEditPlaced", False, "Polygon Sides change the polygon just placed",
+            Bool(SK_GENERAL, "FwPolygonEditPlaced", True, "Polygon Sides change the polygon just placed",
                  "In the Polygon PropertyManager, Sides and Inscribed/Circumscribed circle redraw the polygon "
                  "just placed, until New Polygon or the next polygon is started"),
             Bool(SK_GENERAL, "FwLineCloseKeepsTool", True, "Line tool stays on after a closed profile",
                  "Closing a profile with the Line tool ends only the chain: the tool stays on and the next "
                  "click starts a new profile (Esc or Select ends it)"),
-            Bool(SK_GENERAL, "FwDynamicMirrorSymbols", False, "Dynamic Mirror shows symmetry symbols",
+            Bool(SK_GENERAL, "FwDynamicMirrorSymbols", True, "Dynamic Mirror shows symmetry symbols",
                  "While Dynamic Mirror is on, two short ticks across each end of the mirror line show it"),
             Bool(SK_GENERAL, "FwTrimClosestDragExtends", False, "Trim to closest: drag extends entities",
                  "In Trim to closest, press on a line or arc and drag past its end: it extends to the closest "
@@ -2621,16 +2675,16 @@ def _sketch():
             Bool(SK_GENERAL, "FwRotateFollowPointer", False, "Rotate Entities follows the pointer",
                  "Rotate Entities: after the center of rotation, the entities turn with the pointer and a click "
                  "sets the angle (typing an angle still works)"),
-            Bool(SK_GENERAL, "FwSplineCurvatureControl", False, "Spline radius of curvature at spline points",
+            Bool(SK_GENERAL, "FwSplineCurvatureControl", True, "Spline radius of curvature at spline points",
                  "The spline's Parameters show the Radius of curvature at the spline point; typing one sets it "
                  "on both sides of the point (its handle lengths change)"),
-            Bool(SK_GENERAL, "FwPatternDeletedInstances", False, "Deleted sketch pattern instances are skipped",
+            Bool(SK_GENERAL, "FwPatternDeletedInstances", True, "Deleted sketch pattern instances are skipped",
                  "Delete an instance of a Linear or Circular Sketch Pattern and Edit Pattern lists it in "
                  "Instances to Skip instead of making it again"),
-            Bool(SK_GENERAL, "FwArcMidpointRelation", False, "Midpoint relation for a point and an arc",
+            Bool(SK_GENERAL, "FwArcMidpointRelation", True, "Midpoint relation for a point and an arc",
                  "Add Relations offers Midpoint for a sketch point and an arc: the point stays at the middle "
                  "of the arc"),
-            Bool(SK_GENERAL, "FwDimConcentricCircles", False, "Dimension between concentric circles",
+            Bool(SK_GENERAL, "FwDimConcentricCircles", True, "Dimension between concentric circles",
                  "Smart Dimension on two concentric circles or arcs gives the distance between them "
                  "(the difference of the radii)"),
             L("Ghost image on drag", True),
@@ -3261,7 +3315,6 @@ def _import():
                   lambda: stored("Import", "Solid and Surface", "Try forming solid(s)"),
                   lambda v: set_stored("Import", "Solid and Surface", v),
                   "How the surfaces of an imported file are joined", reset_to="Try forming solid(s)"),
-            L("B-Rep mapping", False),
         ]),
         ("Mesh body options", [
             L("Import as", "Graphics Body"),
@@ -3337,13 +3390,14 @@ class CheckCombo(Setting):
             self.loaded = self.value()
 
 
-SHARED_CURVES = "3D curves and faces (IGES and STEP)"
+SHARED_CURVES = "3D curves and faces"        # IGES: STEP has its own rows
 OUTPUT_CS_BOX = "Output coordinate system"     # fh237: SolidWorks' last row of IGES, STEP and STL/3MF
 EXPORT_FORMATS = (("IGES 5.3", ("IGES solid/surface features", SHARED_CURVES, "IGES assembly structure", OUTPUT_CS_BOX)),
-                  ("STEP", ("STEP", SHARED_CURVES, OUTPUT_CS_BOX)), ("VRML", ("VRML",)),
-                  ("STL/3MF/AMF", ("STL/3MF/AMF", "3MF", OUTPUT_CS_BOX)),
-                  ("PDF", ("PDF",)), ("TIF/JPG/PNG", ("TIF/JPG/PNG", "Print capture")), ("DXF/DWG", ("DXF/DWG",)),
-                  ("SOLIDWORKS Part", ("SOLIDWORKS Part",)))
+                  ("STEP", ("STEP", OUTPUT_CS_BOX)), ("VRML", ("VRML",)),
+                  ("STL/3MF/AMF", ("STL/3MF/AMF", "3MF", "AMF", OUTPUT_CS_BOX)),
+                  ("PLY", ("PLY", OUTPUT_CS_BOX)),
+                  ("PDF", ("PDF", "PDF of a drawing")), ("TIF/JPG/PNG", ("TIF/JPG/PNG", "Print capture")), ("DXF/DWG", ("DXF/DWG",)),
+                  ("IFC", ("Output as", "IFC4 Export / Save", OUTPUT_CS_BOX)), ("SOLIDWORKS Part", ("SOLIDWORKS Part",)), ("Part from assembly", ("Part from assembly",)))
 EXPORT_WHEN = {"Print capture": ("ImageOutput", "Print capture")}
 
 
@@ -3369,10 +3423,14 @@ def _export():
             CheckCombo("IGESWireframe", "IGES wireframe (3D curves):", [("B-Splines (type 126)", 126)],
                        lambda: (_fw().GetBool("IGESWireframe", False), 126),
                        lambda v: _fw().SetBool("IGESWireframe", bool(v[0])), "The model's edges written as B-spline curves"),
+            Combo(_sa().IGES_SURFACE_AS, "Surface representation/System preference:",
+                  [(n, n) for n in _sa().IGES_REPRESENTATIONS],
+                  lambda: _sa_get("s", _sa().IGES_SURFACE_AS, "STANDARD"), _sa_set("s", _sa().IGES_SURFACE_AS),
+                  "STANDARD: planes, revolved surfaces and splines. NURBS: every surface is a spline surface (type 128)"),
         ]),
         ("STEP", _step_scheme_rows() + [   # exportopts-1119: off writes the shapes without their colours
             L("Export face/edge properties", True),
-        ]),
+        ] + _step_rows()),
         (SHARED_CURVES, [
             L("Export 3D Curve features", True),
             L("Export sketch entities", False),
@@ -3391,7 +3449,31 @@ def _export():
                   part_save_version.default_choice, part_save_version.set_default_choice,
                   "The default file version for SOLIDWORKS Part Save As"),
         ]),
-    ] + _mesh_export() + _output_cs_rows() + _other_export()
+    ] + _mesh_export() + _ifc_rows() + _output_cs_rows() + _other_export() + _assembly_part_rows()
+
+
+def _ifc_rows():
+    """SOLIDWORKS' IFC page. Its OmniClass and Uniclass2015 rows need the tables of those codes and are left out."""
+    from . import ifcout as I
+    return [
+        ("Output as", [
+            Combo("IFCUnit", "Units:", list(I.UNITS), I.unit, I.set_unit, "The unit the IFC file's numbers are in"),
+            BoolFn(I.PROPERTIES, "Custom Properties", lambda: _sa_get("b", I.PROPERTIES, False), _sa_set("b", I.PROPERTIES),
+                   "The custom properties of the part, or of each component's own file"),
+            BoolFn(I.MASS, "Material and Mass Properties", lambda: _sa_get("b", I.MASS, False), _sa_set("b", I.MASS),
+                   "The material, surface area, volume and mass of each body"),
+        ]),
+        ("IFC4 Export / Save", [
+            Radio(I.EXACT, "", [("BREP", True), ("Tessellation", False)], lambda: _sa_get("b", I.EXACT, True),
+                  _sa_set("b", I.EXACT), "BREP: exact faces. Bodies that other programs would read wrong are written as "
+                  "triangles. IFC 2x3 has triangles only", reset_to=True),
+        ]),
+    ]
+
+
+def _assembly_part_rows():
+    from . import asmaspart
+    return asmaspart.option_rows()
 
 
 def _output_cs_choices():
@@ -3414,6 +3496,19 @@ def _output_cs_rows():
     ])]
 
 
+def _step_rows():
+    """STEP's own rows: they were IGES' before, so one page changed the other."""
+    try:
+        S = _sa()
+    except Exception as _fw_err:
+        _fw_log("optionspages.py:_step_rows", _fw_err)
+        return []
+    return [Radio(S.STEP_WIRE, "Geometry", list(S.STEP_GEOMETRY), lambda: _sa_get("b", S.STEP_WIRE, False),
+                  _sa_set("b", S.STEP_WIRE), "Solids and surfaces, or only their edges", reset_to=False)] + [
+        BoolFn(key, text, lambda key=key: S.step_option(key), _sa_set("b", key), S.STEP_TIPS.get(key, ""))
+        for key, text, _d in S.STEP_ROWS]
+
+
 def _step_scheme_rows():
     """stepopts94: SolidWorks' STEP Output as: AP203 / AP214 / AP242 (the ones this FreeCAD writes)."""
     try:
@@ -3426,7 +3521,7 @@ def _step_scheme_rows():
     if len(have) < 2:
         return []           # one STEP type only: nothing to pick
     return [Radio("ExportStepScheme", "Output as", [(names[w], w) for w in have], S.step_scheme, S.set_step_scheme,
-                  "The STEP application protocol written")]
+                  "The STEP application protocol written", reset_to="step214")]
 
 
 def _other_export():
@@ -3435,11 +3530,12 @@ def _other_export():
         S = _sa()
     except Exception:
         return []
+    from . import pictureout as P
     papers = [(n, n) for n, _w, _h in S.PAPERS]
     return [
         ("VRML", [
             Combo(S.VRML_UNIT, "Output units", [(n, n) for n, _s in S.VRML_UNITS],
-                  lambda: _sa_get("s", S.VRML_UNIT, "Millimeters"), _sa_set("s", S.VRML_UNIT),
+                  lambda: _sa_get("s", S.VRML_UNIT, S.VRML_UNIT_DEFAULT), _sa_set("s", S.VRML_UNIT),
                   "The unit the VRML file's numbers are in"),
             BoolFn(S.VRML_SINGLE, "Save all components of an assembly in one file",
                    lambda: _sa_get("b", S.VRML_SINGLE, True), _sa_set("b", S.VRML_SINGLE),
@@ -3448,24 +3544,38 @@ def _other_export():
         ("PDF", [
             BoolFn(S.PDF_COLOR, "Export PDF in color", lambda: _sa_get("b", S.PDF_COLOR, True),
                    _sa_set("b", S.PDF_COLOR), "Off: the model is written in shades of gray"),
-            BoolFn(S.PDF_HEADER, "Print header (document name and date)", lambda: _sa_get("b", S.PDF_HEADER, True),
+            BoolFn(S.PDF_HEADER, "Print header (document name and date)", lambda: _sa_get("b", S.PDF_HEADER, False),
                    _sa_set("b", S.PDF_HEADER)),
             Combo(S.PDF_PAPER, "Paper size", papers, lambda: _sa_get("s", S.PDF_PAPER, "A4"),
                   _sa_set("s", S.PDF_PAPER), "The sheet the part or assembly is put on (landscape)"),
         ]),
+        ("PDF of a drawing", _drawing_pdf_rows()),
         ("TIF/JPG/PNG", [
             Combo(S.IMG_TYPE, "Image type", [(n, n) for n in S.IMAGE_TYPES],
                   lambda: _sa_get("s", S.IMG_TYPE, "RGB"), _sa_set("s", S.IMG_TYPE),
                   "Color, shades of gray, or black and white only"),
             Radio(S.IMG_OUTPUT, "Output", [(n, n) for n in S.IMAGE_OUTPUTS],
                   lambda: _sa_get("s", S.IMG_OUTPUT, "Screen capture"), _sa_set("s", S.IMG_OUTPUT),
-                  "Screen capture: the graphics area's size. Print capture: the paper size at the DPI below"),
+                  "Screen capture: the graphics area's size. Print capture: the paper size at the DPI below",
+                  reset_to="Screen capture"),
+            BoolFn(P.NO_BACKGROUND, "Remove background", lambda: _sa_get("b", P.NO_BACKGROUND, False),
+                   _sa_set("b", P.NO_BACKGROUND),
+                   "PNG and TIF: nothing behind the model or on the sheet. JPG and Black and White: white"),
+            Combo(P.TIF_COMPRESSION, "TIF compression", lambda: [(n, n) for n in P.tif_choices()],
+                  lambda: _sa_get("s", P.TIF_COMPRESSION, P.TIF_DEFAULT), _sa_set("s", P.TIF_COMPRESSION),
+                  "Group 4 Fax is for Black and White: other pictures get LZW"),
+            NumberFn(P.JPEG_QUALITY, "JPEG quality", "%", 1, 100, lambda: _sa_get("i", P.JPEG_QUALITY, P.JPEG_DEFAULT),
+                     _sa_set("i", P.JPEG_QUALITY), 0, "Less gives a smaller file and a rougher picture"),
+            Radio(S.IMG_SHEETS, "Multiple sheet drawing", [(x, x) for x in _dx().IMAGE_SHEETS],
+                  lambda: _sa_get("s", S.IMG_SHEETS, _dx().IMAGE_SHEETS[0]), _sa_set("s", S.IMG_SHEETS),
+                  "Which sheets of a drawing are written. The first picture gets the name you type, the others that name and "
+                  "the sheet's", reset_to=_dx().IMAGE_SHEETS[0]),
         ]),
         ("Print capture", [
             NumberFn(S.IMG_DPI, "DPI", "dpi", 50, 1200, lambda: _sa_get("i", S.IMG_DPI, 300),
                      _sa_set("i", S.IMG_DPI), 0, "Dots per inch of the picture"),
-            Combo(S.IMG_PAPER, "Paper size", papers, lambda: _sa_get("s", S.IMG_PAPER, "A4"),
-                  _sa_set("s", S.IMG_PAPER), "The picture is this sheet (landscape) at the DPI"),
+            PaperSize(S.IMG_PAPER, "Paper size", papers, (P.PAPER_WIDTH, P.PAPER_HEIGHT), P.USER_PAPER, P.USER_SIZE,
+                      "A model's picture is this sheet at the DPI. A drawing's is its own sheet"),
         ]),
     ]
 
@@ -3506,23 +3616,29 @@ def _mesh_export():
     except Exception:
         return []
     units = [(n, n) for n, _s in S.STL_UNITS]
+    ply = S.PLY_KEYS
     return [
         ("STL/3MF/AMF", [
             Radio(S.STL_BINARY, "Output as", [("Binary", True), ("ASCII", False)],
                   lambda: _sa_get("b", S.STL_BINARY, True), _sa_set("b", S.STL_BINARY),
-                  "STL files are written as binary or as text"),
+                  "STL files are written as binary or as text", reset_to=True),
             Combo(S.STL_UNIT, "Unit", units, lambda: _sa_get("s", S.STL_UNIT, "Millimeters"),
                   _sa_set("s", S.STL_UNIT), "The units the STL file's numbers are in"),
             Radio(S.STL_RESOLUTION, "Resolution", [("Coarse", "Coarse"), ("Fine", "Fine"), ("Custom", "Custom")],
                   lambda: _sa_get("s", S.STL_RESOLUTION, "Fine"), _sa_set("s", S.STL_RESOLUTION),
-                  "How finely the faces are cut into triangles (Custom: the deviation and angle below)"),
+                  "How finely the faces are cut into triangles (Custom: the deviation and angle below)", reset_to="Fine"),
             NumberFn(S.STL_DEVIATION, "Deviation", "mm", 0.0001, 100.0,
                      lambda: _sa_get("f", S.STL_DEVIATION, 0.05), _sa_set("f", S.STL_DEVIATION), 4,
                      "Custom resolution: the most a triangle may be off the face"),
             NumberFn(S.STL_ANGLE, "Angle", "deg", 0.5, 90.0,
                      lambda: _sa_get("f", S.STL_ANGLE, 10.0), _sa_set("f", S.STL_ANGLE), 1,
                      "Custom resolution: the most the normals of neighboring triangles may turn"),
-            BoolFn(S.STL_INFO, "Show STL info before file saving", lambda: _sa_get("b", S.STL_INFO, False),
+            BoolFn(S.STL_FACET, "Define Maximum Facet Size", lambda: _sa_get("b", S.STL_FACET, False),
+                   _sa_set("b", S.STL_FACET)),
+            NumberFn(S.STL_FACET_SIZE, "Maximum Size", "mm", 0.01, 100000.0,
+                     lambda: _sa_get("f", S.STL_FACET_SIZE, S.STL_FACET_DEFAULT), _sa_set("f", S.STL_FACET_SIZE), 3,
+                     "With Define Maximum Facet Size: the longest side a triangle may have"),
+            BoolFn(S.STL_INFO, "Show STL info before file saving", lambda: _sa_get("b", S.STL_INFO, True),
                    _sa_set("b", S.STL_INFO)),
             BoolFn(S.STL_PREVIEW, "Preview before saving file", lambda: _sa_get("b", S.STL_PREVIEW, False),
                    _sa_set("b", S.STL_PREVIEW), indent=True),
@@ -3535,10 +3651,30 @@ def _mesh_export():
             Combo(S.TMF_UNIT, "Unit", [(n, n) for n, *_r in S.TMF_UNITS],
                   lambda: _sa_get("s", S.TMF_UNIT, "Millimeters"), _sa_set("s", S.TMF_UNIT),
                   "The unit written in the 3MF file"),
-            BoolFn(S.TMF_MATERIALS, "Include materials", lambda: _sa_get("b", S.TMF_MATERIALS, True),
+            BoolFn(S.TMF_MATERIALS, "Include materials", lambda: _sa_get("b", S.TMF_MATERIALS, False),
                    _sa_set("b", S.TMF_MATERIALS)),
-            BoolFn(S.TMF_APPEARANCES, "Include appearances", lambda: _sa_get("b", S.TMF_APPEARANCES, True),
+            BoolFn(S.TMF_APPEARANCES, "Include appearances", lambda: _sa_get("b", S.TMF_APPEARANCES, False),
                    _sa_set("b", S.TMF_APPEARANCES)),
+        ]),
+        ("AMF", [BoolFn(key, text, lambda key=key, on=on: _sa_get("b", key, on), _sa_set("b", key))
+                 for key, text, on in S.AMF_ROWS]),
+        ("PLY", [
+            Radio(ply["binary"], "Output as", [("Binary", True), ("ASCII", False)],
+                  lambda: _sa_get("b", ply["binary"], True), _sa_set("b", ply["binary"]),
+                  "PLY files are written as binary or as text", reset_to=True),
+            Combo(ply["unit"], "Unit", units, lambda: _sa_get("s", ply["unit"], "Millimeters"),
+                  _sa_set("s", ply["unit"]), "The units the PLY file's numbers are in"),
+            Radio(ply["resolution"], "Resolution", [("Coarse", "Coarse"), ("Fine", "Fine"), ("Custom", "Custom")],
+                  lambda: _sa_get("s", ply["resolution"], "Fine"), _sa_set("s", ply["resolution"]),
+                  "How finely the faces are cut into triangles (Custom: the deviation and angle below)", reset_to="Fine"),
+            NumberFn(ply["deviation"], "Deviation", "mm", 0.0001, 100.0,
+                     lambda: _sa_get("f", ply["deviation"], 0.05), _sa_set("f", ply["deviation"]), 4,
+                     "Custom resolution: the most a triangle may be off the face"),
+            NumberFn(ply["angle"], "Angle", "deg", 0.5, 90.0,
+                     lambda: _sa_get("f", ply["angle"], 10.0), _sa_set("f", ply["angle"]), 1,
+                     "Custom resolution: the most the normals of neighboring triangles may turn"),
+            BoolFn(S.PLY_APPEARANCES, "Include appearances", lambda: _sa_get("b", S.PLY_APPEARANCES, True),
+                   _sa_set("b", S.PLY_APPEARANCES)),
         ]),
     ]
 
@@ -3551,6 +3687,20 @@ def _dxf():
 def _dx():
     from . import drawexport
     return drawexport
+
+
+def _drawing_pdf_rows():
+    """The PDF rows of a drawing: the ones its Save As Options keep (drawexport)."""
+    def row(key, text, option, name, tip=""):
+        return BoolFn(key, text, lambda: _dx().options()[option], lambda v: _dx().set_pdf_options(**{name: v}), tip)
+    return [
+        row("PdfColor", "Export PDF in color", "pdf_color", "color", "Off: everything on the sheet is black"),
+        row("PdfHighQuality", "High quality lines", "pdf_high", "high", "Off: a smaller file with coarser lines"),
+        row("PdfHeaderFooter", "Print header/footer", "pdf_hf", "header_footer", "Those of File > Print"),
+        row("PdfPrinterLineWeights", "Use specified printer line weights", "pdf_weights", "printer_weights",
+            "The widths of File > Print > Line Weights"),
+        row("PdfBookmarks", "Include bookmarks", "pdf_marks", "bookmarks", "The sheets and their views as bookmarks of the PDF"),
+    ]
 
 
 def _dxf_rows():
@@ -3568,9 +3718,9 @@ def _dxf_rows():
         Combo("DxfVersion", "Version", [(v, v) for v in versions], lambda: o("version"),
               lambda v: _dx().set_dxf_options(version=v), "The AutoCAD version of the DXF/DWG files written"),
         Radio("DxfFont", "Fonts", [("TrueType", "TrueType"), ("AutoCAD STANDARD", "AutoCAD STANDARD")],
-              lambda: o("font"), lambda v: _dx().set_dxf_options(font=v), "The font of the drawings' text"),
+              lambda: o("font"), lambda v: _dx().set_dxf_options(font=v), "The font of the drawings' text", reset_to="TrueType"),
         Radio("DxfLineStyles", "Line styles", [(x, x) for x in styles], lambda: o("line_styles"),
-              lambda v: _dx().set_dxf_options(line_styles=v), "The line types of hidden and center lines"),
+              lambda v: _dx().set_dxf_options(line_styles=v), "The line types of hidden and center lines", reset_to=styles[0]),
         BoolFn("DxfScale11", "Scale output 1:1", lambda: o("scale11"),
                lambda v: _dx().set_dxf_options(scale11=v), "Drawings are written at full size, not at the sheet's scale"),
         BoolFn("DxfMergeEnds", "End points merge: Enable merging", lambda: o("merge"),
@@ -3579,11 +3729,14 @@ def _dxf_rows():
                  lambda v: _dx().set_dxf_options(merge_distance=v), decimals=4, needs="DxfMergeEnds"),
         Radio("DxfSplines", "Splines", [("Export all splines as splines", "Splines"),
                                         ("Export all splines as polylines", "Polylines")],
-              lambda: o("splines"), lambda v: _dx().set_dxf_options(splines=v), "How curves are written"),
+              lambda: o("splines"), lambda v: _dx().set_dxf_options(splines=v), "How curves are written", reset_to="Splines"),
         BoolFn("DxfViewsAsBlocks", "Export drawing views as blocks", lambda: o("views_blocks"),
                lambda v: _dx().set_dxf_options(views_blocks=v), "Each drawing view's lines go in a block of its own"),
+        BoolFn("DxfHiddenLayers", "Export entities on hidden layers", lambda: o("hidden_layers"),
+               lambda v: _dx().set_dxf_options(hidden_layers=v),
+               "What is on a layer that is off goes out on that layer, which is off in the file as well"),
         Radio("DxfSheets", "Multiple sheet drawing", [(x, x) for x in _dx().DXF_SHEETS], lambda: o("dxf"),
-              lambda v: _dx().set_options(dxf=v), "Which sheets of a drawing are written"),
+              lambda v: _dx().set_options(dxf=v), "Which sheets of a drawing are written", reset_to=_dx().DXF_SHEETS[0]),
     ]
 
 
@@ -3994,6 +4147,10 @@ SUB_PAGES = {
                     ("Flat Pattern Sketch Color", "#000000"), ("Bounding Box", "#808080"))),
                     ("Bend notes", (("Display sheet metal bend notes", True), ("Bend note style",
                     "Above Bend Line"))), (None, (("Simplify bends", True), ("Corner treatment", True),
+                    ("Show form tool punches when flattened", True), ("Show form tool profiles when flattened", False),
+                    ("Show form tool centers when flattened", False),
+                    ("Show sheet metal gusset profiles when flattened", False),
+                    ("Show sheet metal gusset centers when flattened", False),
                     ("Show fixed face", False), ("Show grain direction", False))),
                     # SolidWorks 2025 (smedgeflange.py: Edit Flange Profile sketches come fully defined)
                     ("Edge Flange Options", (("Automatically add Flange Length dimensions to flange profiles",
@@ -4244,4 +4401,7 @@ def document_pages(base=()):
         # an assembly's Document Properties have no Material Properties, Sheet Metal MBD, Sheet Metal
         # or Weldments pages in SolidWorks
         pages = [p for p in pages if p[0] not in ASSEMBLY_HIDDEN]
+        LM = _doc_later("Mates")
+        pages.insert(-1, ("Mates", [("Misaligned concentric mates", [LM("Default misalignment", "Align first concentric mate"),
+                                                                     LM("Maximum deviation", 12.7)])], None, []))
     return pages

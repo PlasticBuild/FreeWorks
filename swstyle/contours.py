@@ -33,12 +33,16 @@ def _fw_log(site, err):
         return
 
 import math
+import re
 import FreeCAD as App
 import FreeCADGui as Gui
 import Part
 from PySide import QtCore, QtGui, QtWidgets
 
+from . import asmincontext
+from . import otherbody
 from . import pmfields
+from . import safetimer
 
 V = App.Vector
 TYPES = ("PartDesign::Pad", "PartDesign::Pocket", "PartDesign::Revolution", "PartDesign::Groove")
@@ -205,6 +209,36 @@ def _needs_contours(picks, feature, sketch):
     return bool(not picks and (not feature.isValid() or crossing(sketch)) and regions(sketch))
 
 
+def _wire_open(sketch):
+    """True when the sketch's edges are not all closed loops: FreeCAD then makes nothing of it ("Wire is not closed")."""
+    ends = {}
+    for edge in _local(sketch).Edges:
+        if edge.isClosed():
+            continue
+        for v in (edge.Vertexes[0], edge.Vertexes[-1]):
+            key = (round(v.X, 5), round(v.Y, 5))
+            ends[key] = ends.get(key, 0) + 1
+    return any(n != 2 for n in ends.values())
+
+
+def quiet_start(native, sketches):
+    """An Extrude or Cut starts from a sketch that needs a contour pick. FreeCAD computes it before our page is there to
+    ask, each time with a red "Wire is not closed" in the Report view and the notification area. SolidWorks only asks for
+    the contour, so errors stay out of those until the command has run (the log file keeps them). Not for Revolve:
+    revolveaxis holds errors back there itself, and of two holders the last one to let go leaves them switched off."""
+    if native not in ("PartDesign_Pad", "PartDesign_Pocket") or len(sketches) != 1 or safetimer.rebuilding():
+        return
+    from . import revolvepm
+    try:
+        if not _wire_open(sketches[0]) or not regions(sketches[0]):
+            return
+        owner = object()
+        revolvepm._quiet(owner, True)
+        QtCore.QTimer.singleShot(0, lambda: revolvepm._quiet(owner, False))
+    except Exception as _fw_err:
+        _fw_log("contours.py:quiet start", _fw_err)
+
+
 def region_at(faces, point):
     """The smallest face holding point (a local point, z = 0), or None."""
     hits = [f for f in faces if f.isInside(V(point.x, point.y, 0), 1e-6, True)]
@@ -277,8 +311,25 @@ def _parse(pick):
     return "C", rest
 
 
-def picked_faces(sketch, picks):
-    """[face] the picks make, in the sketch's own plane."""
+def _without_loose_lines(face):
+    """An area without the lines that end inside it: extruded, they stayed in the solid as inner faces."""
+    if all(e.Orientation in ("Forward", "Reversed") for e in face.Edges):
+        return face
+    try:
+        wires = []
+        for wire in face.Wires:
+            edges = [e for e in wire.Edges if e.Orientation in ("Forward", "Reversed")]
+            wires += [Part.Wire(group) for group in Part.sortEdges(edges)]
+        clean = Part.makeFace(wires, "Part::FaceMakerBullseye").Faces
+        if len(clean) == 1 and abs(clean[0].Area - face.Area) <= 1e-6 * max(face.Area, 1.0):
+            return clean[0]
+    except Exception as _fw_err:
+        _fw_log("contours.py:loose lines", _fw_err)
+    return face
+
+
+def picked_faces(sketch, picks, clean=True):
+    """[face] the picks make, in the sketch's own plane. clean: without the lines that end inside a picked area."""
     faces = regions(sketch)
     out = []
     wires = []
@@ -292,6 +343,8 @@ def picked_faces(sketch, picks):
             wire = contour_of(sketch, value)
             if wire is not None:
                 wires.append(wire)
+    if clean:
+        out = [_without_loose_lines(f) for f in out]
     if wires:
         try:
             out.append(Part.makeFace(wires, "Part::FaceMakerBullseye"))
@@ -300,13 +353,22 @@ def picked_faces(sketch, picks):
     return out
 
 
-def _merged(faces):
+def _merged(faces, over=False):
+    """over: they may lie over each other (the walls of two contours side by side). Left in pieces, FreeCAD lost some of
+    them or made a broken solid; a profile object from an older file keeps them, for its faces keep their numbers."""
     if not faces:
         return Part.Shape()
     if len(faces) == 1:
         return faces[0]
+    if over:
+        faces = [f.reversed() if f.normalAt(0, 0).z < 0 else f for f in faces]      # only such ones are merged
     total = sum(f.Area for f in faces)
     fused = faces[0].fuse(faces[1:])
+    if over:
+        whole = _in_one_piece(fused.Faces)
+        if whole is not None:
+            return whole
+        total = sum(f.Area for f in fused.Faces)
     shape = fused
     try:
         refined = fused.removeSplitter()
@@ -319,6 +381,34 @@ def _merged(faces):
     except Exception as _fw_err:
         _fw_log("contours.py:201", _fw_err)
     return Part.makeCompound(shape.Faces) if len(shape.Faces) > 1 else shape.Faces[0]
+
+
+def _in_one_piece(faces):
+    """Pieces that share edges as one face each. None when that does not come out right."""
+    groups = []
+    for face in faces:
+        group, keys = [face], {e.hashCode() for e in face.Edges}
+        for other in [g for g in groups if keys & g[1]]:
+            groups.remove(other)
+            group, keys = other[0] + group, keys | other[1]
+        groups.append((group, keys))
+    out = []
+    try:
+        for group, _keys in groups:
+            merged = Part.Shell(group).removeSplitter().Faces if len(group) > 1 else group
+            for face in merged:
+                if not face.isValid():          # the lines still know the planes of the pieces: new ones
+                    face = Part.makeFace([Part.Wire([Part.Edge(e.Curve, e.FirstParameter, e.LastParameter)
+                                                     for e in w.OrderedEdges]) for w in face.Wires],
+                                         "Part::FaceMakerBullseye").Faces[0]
+                out.append(face.reversed() if face.normalAt(0, 0).z < 0 else face)
+    except Exception as _fw_err:
+        _fw_log("contours.py:in one piece", _fw_err)
+        return None
+    area = sum(f.Area for f in faces)
+    if not all(f.isValid() for f in out) or abs(sum(f.Area for f in out) - area) > 1e-6 * max(area, 1.0):
+        return None
+    return Part.makeCompound(out) if len(out) > 1 else out[0]
 
 
 def _from_boundary(fused, total):
@@ -442,21 +532,28 @@ def _rounded(wire, radius, left_d, right_d):
         return wire
 
 
-def thin_faces(wires, kind, t1, t2, reverse, part="wall", fillet=0.0):
+def thin_faces(wires, kind, t1, t2, reverse, part="wall", fillet=0.0, own=True):
     """[face] the thin wall of each wire (in its plane, z = 0). With Cap ends the solid is the
     whole outer face (part="outer") less a cavity of the inner face (part="inner"). fillet: the
-    Auto-fillet corners radius of an open chain (0: sharp corners)."""
+    Auto-fillet corners radius of an open chain (0: sharp corners). own: False for a wall saved
+    before thinwall made those that FreeCAD's offset cannot."""
+    from . import thinwall
     out_d, in_d = _sides(kind, t1, t2, reverse)
     out = []
     for wire in wires:
         if fillet > 0 and not wire.isClosed():
             wire = _rounded(wire, fillet, out_d, in_d)
-        if wire.isClosed():
+        if own and (wire.isClosed() or part != "inner") and thinwall.for_pieces(wire):
+            out += thinwall.faces(wire, out_d, in_d, part)
+        elif wire.isClosed():
             face = Part.Face(wire)
             if face.normalAt(0, 0).z < 0:
                 face.reverse()
             outer = face.makeOffset2D(out_d, join=2) if out_d > 0 else face
-            inner = face.makeOffset2D(-in_d, join=2) if in_d > 0 else face
+            try:
+                inner = face.makeOffset2D(-in_d, join=2) if in_d > 0 else face
+            except Exception as _fw_err:
+                raise RuntimeError(thinwall.TOO_THICK) from _fw_err
             if part == "outer":
                 out += outer.Faces
             elif part == "inner":
@@ -474,6 +571,18 @@ def thin_faces(wires, kind, t1, t2, reverse, part="wall", fillet=0.0):
     return out
 
 
+def _reference_shape(obj, sub):
+    """The shape of a From reference (or its face or vertex sub) where it stands in the document, like the
+    sketch's global placement. Part.getShape leaves out the body and the groups the object stands in."""
+    shape = Part.getShape(obj, sub, needSubElement=True) if sub else Part.getShape(obj)
+    if hasattr(obj, "getGlobalPlacement") and not shape.isNull():
+        outer = obj.getGlobalPlacement().multiply(obj.Placement.inverse())
+        if not outer.isIdentity(1e-12):
+            shape = shape.copy()
+            shape.Placement = outer.multiply(shape.Placement)
+    return shape
+
+
 def _from_distance(sketch, opts):
     """How far along the sketch's normal the feature starts (SolidWorks' From)."""
     mode = getattr(opts, "From", "") or "Sketch Plane"
@@ -487,8 +596,7 @@ def _from_distance(sketch, opts):
     place = sketch.getGlobalPlacement()
     normal = place.Rotation.multVec(V(0, 0, 1))
     obj, subs = ref
-    shape = Part.getShape(obj, subs[0] if subs and subs[0] else "", needSubElement=True) if subs and subs[0] \
-        else Part.getShape(obj)
+    shape = _reference_shape(obj, subs[0] if subs else "")
     if mode == "Vertex":
         if not shape.Vertexes:
             raise RuntimeError("From Vertex needs a vertex")
@@ -496,7 +604,9 @@ def _from_distance(sketch, opts):
     face = _from_face(sketch, opts, shape)
     if face is not None:
         return 0.0              # profile_shape lays the profile onto the face itself
-    return (shape.Faces[0].CenterOfMass - place.Base).dot(normal)
+    # a flat face parallel to the sketch, measured on its plane: a reference plane's face has no end, and
+    # its centre of mass is a random huge number once it is turned
+    return (shape.Faces[0].Surface.Position - place.Base).dot(normal)
 
 
 def _from_face(sketch, opts, shape=None):
@@ -511,7 +621,7 @@ def _from_face(sketch, opts, shape=None):
         if not ref or ref[0] is None:
             return None
         obj, subs = ref
-        shape = Part.getShape(obj, subs[0], needSubElement=True) if subs and subs[0] else Part.getShape(obj)
+        shape = _reference_shape(obj, subs[0] if subs else "")
     faces = shape.Faces
     if not faces:
         raise RuntimeError("From Surface/Face/Plane needs a face or a plane")
@@ -530,6 +640,41 @@ def _from_face(sketch, opts, shape=None):
     return face
 
 
+def _within(face):
+    """Points all over the face."""
+    u0, u1, v0, v1 = face.ParameterRange
+    spots = [face.valueAt(u0 + (u1 - u0) * (i + 0.45) / 5, v0 + (v1 - v0) * (k + 0.55) / 5) for i in range(5) for k in range(5)]
+    return [p for p in spots if face.isInside(p, 1e-7, False)] or [face.CenterOfMass]
+
+
+def _over(face, shape, heights):
+    """The pieces of face straight above or below the flat shape, looked for layer by layer between the heights."""
+    faces = []
+    for low, high in zip(heights, heights[1:]):
+        prism = shape.extrude(V(0, 0, high - low))
+        prism.translate(V(0, 0, low))
+        faces += [f for f in face.common(prism).Faces if f.Area > 1e-9]
+    return faces
+
+
+def _missed(face, pieces):
+    """The heights where face lies over the middle of its pieces, when one of these places is in none of the pieces."""
+    if isinstance(face.Surface, Part.Plane):
+        return []
+    for piece in pieces:
+        spots = _within(piece)
+        p = spots[len(spots) // 2]
+        try:
+            hits = Part.Line(V(p.x, p.y, 0), V(p.x, p.y, 1)).intersect(face.Surface)[0]
+        except Exception:
+            continue                        # (the line lies in the surface)
+        hits = [V(h.X, h.Y, h.Z) for h in hits]
+        hits = [h for h in hits if face.isInside(h, 1e-6, False)]
+        if any(not any(f.isInside(h, 1e-4, True) for f in pieces) for h in hits):
+            return sorted(h.z for h in hits)
+    return []
+
+
 def _onto(sketch, shape, face):
     """The profile (flat, in the sketch's own coordinates) laid onto face along the sketch's normal:
     the part of the face straight above or below it."""
@@ -539,30 +684,84 @@ def _onto(sketch, shape, face):
     if not box.isValid() or box.ZLength < 0:
         raise RuntimeError("The From face has no size")
     low, high = box.ZMin - 1.0, box.ZMax + 1.0
-    prism = shape.extrude(V(0, 0, high - low))
-    prism.translate(V(0, 0, low))
-    piece = local.common(prism)
-    faces = [f for f in piece.Faces if f.Area > 1e-9]
+    faces = _over(local, shape, (low, high))
+    missed = _missed(local, faces)
+    if missed:              # FreeCAD can lose a piece of a round face, on a torus for example: in layers it finds it
+        faces = _over(local, shape, [low] + [(a + b) / 2.0 for a, b in zip(missed, missed[1:])] + [high])
+        if _missed(local, faces):
+            raise RuntimeError("The profile can't be laid onto the From face")
     if not faces:
         raise RuntimeError("The profile does not lie over the From face")
     if len(faces) > 1:
         # a face that wraps round (a cylinder) lies over the profile twice: keep the side the sketch
         # looks at (highest along its normal), piece by piece where the pieces do not overlap
-        kept, columns = [], []
+        kept, columns, covered = [], [], 0.0
         for f in sorted(faces, key=lambda f: -f.CenterOfMass.z):
-            if any(c.isInside(f.CenterOfMass, 1e-7, False) for c in columns):
-                continue        # under a piece already kept
-            col = f.extrude(V(0, 0, 2.0 * (high - low) + 2.0))
-            col.translate(V(0, 0, low - high - 1.0))
-            kept.append(f)
-            columns.append(col)
+            # (not only at its middle: the piece above may be split just there, by the seam of the cylinder)
+            under = [any(c.isInside(p, 1e-7, False) for c in columns) for p in _within(f)]
+            if any(under) and covered > shape.Area * (1.0 - 1e-3):
+                continue                    # the whole profile lies on the side already kept, but for strips beside it
+            if any(under):
+                rest = f.cut(columns)       # under pieces already kept
+                pieces = [r for r in rest.Faces if abs(r.extrude(V(0, 0, 1.0)).Volume) > 1e-3 * shape.Area]
+            else:
+                pieces = [f]
+            for piece in pieces:
+                col = piece.extrude(V(0, 0, 2.0 * (high - low) + 2.0))
+                col.translate(V(0, 0, low - high - 1.0))
+                kept.append(piece)
+                columns.append(col)
+                covered += abs(col.Volume) / (2.0 * (high - low) + 2.0)
         faces = kept
     laid = faces[0] if len(faces) == 1 else Part.makeCompound(faces)
     # the face must cover the whole profile: its shadow on the sketch plane is the profile's area
     shadow = sum(abs(f.extrude(V(0, 0, 1.0)).Volume) for f in faces)
     if shadow < shape.Area * (1.0 - 1e-2):      # (a curved face's volume is integrated: not exact)
         raise RuntimeError("The From face does not cover the whole profile")
+    if shadow > shape.Area * 1.05:              # twice over it, or a cut of the face that went wrong
+        raise RuntimeError("The profile can't be laid onto the From face")
     return laid
+
+
+_PIECE = re.compile(r"^(.*?)((?:;D[0-9a-f]+)+)(?=;|$)")
+
+
+def _pieces_named(shape):
+    """The pieces of one line or arc of the sketch have the same name, and FreeCAD tells them apart with a random number: another one at
+    every rebuild, so all that is picked on the walls they make was lost each time and had to be found again. Here they
+    are numbered along their line, with how many there are: the same names as long as it is cut into as many pieces."""
+    if not App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("PiecesKeepNames", True):
+        return
+    try:
+        count = {"Face": len(shape.Faces), "Edge": len(shape.Edges), "Vert": len(shape.Vertexes)}
+        table = [(element, name) for element, names in shape.ElementReverseMap.items()      # (it can name more than there are)
+                 if int(element.lstrip("FaceEdgVrtx")) <= count.get(element[:4], 0)
+                 for name in ([names] if isinstance(names, str) else names)]
+        groups = {}
+        for element, name in table:
+            found = _PIECE.match(name) if element[:4] in ("Edge", "Vert") else None
+            if found:                               # (each piece still has the whole line or circle under it)
+                at = shape.getElement(element).FirstParameter if element[:4] == "Edge" else 0.0
+                groups.setdefault((element[:4], found[1], re.sub(";D[0-9a-f]+(?=;|$)", "", name[found.end():])), []).append(
+                    (at, int(element.lstrip("EdgeVrtx")), found[0]))
+        news = {}
+        for (_kind, start, _rest), members in groups.items():
+            numbers, line, before = [], 0, None
+            for at, number, old in sorted(members):
+                line += before is None or at - before > 1e-6        # (the same piece can be there twice, on both sides)
+                numbers.append((line, number, old))
+                before = at
+            for number, (_line, _number, old) in enumerate(sorted(numbers), 1):
+                news[old] = "%s;_%x" % (start, len(members) * 256 + number)
+        if not news:
+            return
+        ways = re.compile("(?:%s)(?!;D|[0-9a-f])" % "|".join(re.escape(old) for old in sorted(news, key=len, reverse=True)))
+        changed = {ways.sub(lambda old: news[old[0]], name): element for element, name in table}
+        if len(changed) == len(table):              # (two of the same name would be told apart by chance again)
+            shape.ElementMap = {}
+            shape.ElementMap = changed
+    except Exception as err:
+        _fw_log("contours.py:pieces", err)
 
 
 def profile_shape(sketch, picks, opts=None, part=None, at=None):
@@ -573,7 +772,9 @@ def profile_shape(sketch, picks, opts=None, part=None, at=None):
     if part is None:
         part = "outer" if thin and getattr(opts, "CapEnds", False) else "wall"
     if picks:
-        faces = picked_faces(sketch, picks)
+        from . import contourfollow
+        picks = contourfollow.follow(opts, sketch, picks)       # the same areas after a change of the sketch
+        faces = picked_faces(sketch, picks, getattr(opts, CLEAN_AREAS, True))
         wires = [w for f in faces for w in f.Wires]
         if thin:
             wires += open_picked(sketch, picks)
@@ -589,14 +790,21 @@ def profile_shape(sketch, picks, opts=None, part=None, at=None):
                 except Exception:
                     faces = [Part.Face(w) for w in closed]
     if thin:
+        from . import thinwall
         rounds = float(getattr(opts, "FilletRadius", 0) or 0) if getattr(opts, "AutoFillet", False) else 0.0
         faces = thin_faces(wires, opts.ThinType or "One-Direction", float(opts.ThinT1), float(opts.ThinT2),
-                           bool(opts.ThinReverse), part, rounds)
-    shape = _merged(faces)
+                           bool(opts.ThinReverse), part, rounds, thinwall.own(opts))
+        if getattr(opts, ONE_WALL, False):      # facing the same way, both halves of a straight wall merge into one
+            faces = [f.reversed() if f.normalAt(0, 0).z < 0 else f for f in faces]
+    shape = _merged(faces, thinwall.own(opts) if thin else bool(picks) and getattr(opts, CLEAN_AREAS, True))
     if shape.isNull():
         return shape
     if picks and opts is not None and getattr(opts, "FlipSide", False):
         shape = _outside(sketch, shape)
+    elif flipped(opts):                         # no picks: Thin Feature or From with Flip side to cut
+        shape = _outside(sketch, shape)
+    if flipped(opts):
+        shape = _beside_axis(sketch, shape, faces, opts)
     d = _from_distance(sketch, opts) if opts is not None else 0.0
     start = _from_face(sketch, opts) if opts is not None and at is None else None
     if start is not None:
@@ -607,7 +815,7 @@ def profile_shape(sketch, picks, opts=None, part=None, at=None):
         shape.translate(V(0, 0, d))
     frame = _frame(sketch, getattr(opts, "AxisRef", "") if opts is not None else "")
     if frame.isIdentity():
-        shape.Placement = sketch.getGlobalPlacement().multiply(shape.Placement)
+        shape.Placement = _in_body(sketch, opts).multiply(shape.Placement)
     else:
         # the geometry itself in the frame's coordinates (a rigid transformShape only moves the
         # shape's location, and the object's Placement would then lose the frame)
@@ -615,24 +823,78 @@ def profile_shape(sketch, picks, opts=None, part=None, at=None):
         # (transformed with copy, not transformGeometry: that turned circles and arcs into
         # B-splines, so a revolved hole was no longer a true torus or cylinder and came out
         # 0.5-3 % off in volume)
-        shape.Placement = sketch.getGlobalPlacement().multiply(frame)
+        shape.Placement = _in_body(sketch, opts).multiply(frame)
+    _pieces_named(shape)
     return shape
+
+
+def _in_body(sketch, helper):
+    """The sketch's place in the body that uses the profile: PartDesign reads a profile's Placement there."""
+    body = helper.getParentGeoFeatureGroup() if hasattr(helper, "getParentGeoFeatureGroup") else None
+    if body is None:
+        body = sketch.getParentGeoFeatureGroup()
+    place = sketch.getGlobalPlacement()
+    return body.getGlobalPlacement().inverse().multiply(place) if body is not None else place
 
 
 def _outside(sketch, shape):
     """Flip side to cut with picked contours: a square larger than the part, less the picks."""
-    size = shape.BoundBox.DiagonalLength
-    body = _body(sketch)
-    try:
-        if body is not None and not body.Shape.isNull():
-            size = max(size, body.Shape.BoundBox.DiagonalLength)
-    except Exception as _fw_err:
-        _fw_log("contours.py:381", _fw_err)
     centre = shape.BoundBox.Center
-    r = size + 10.0
+    box = _part_box(sketch, shape)
+    # (the body's own shape is too small a measure: this cut has made it smaller)
+    from . import flipside
+    r = flipside.reach(max(abs(x - c) for x, c in ((box.XMin, centre.x), (box.XMax, centre.x), (box.YMin, centre.y),
+                                                   (box.YMax, centre.y))))
     square = Part.makePlane(2 * r, 2 * r, V(centre.x - r, centre.y - r, 0))
     out = square.cut(shape)
     return Part.makeCompound(out.Faces) if len(out.Faces) > 1 else out.Faces[0]
+
+
+def _beside_axis(sketch, shape, faces, opts):
+    """Flip side to cut in a Cut-Revolve: only the profile's side of the axis (FreeCAD cannot turn a face that
+    crosses it)."""
+    groove = next((o for o in opts.InList if o.TypeId == "PartDesign::Groove" and o.Profile[0] == opts), None)
+    if groove is None:
+        return shape
+    from . import flipside
+    line = flipside.axis_line(groove, sketch)
+    if line is None:
+        return shape
+    p, d = line
+    n = V(-d.y, d.x, 0)
+    if sum((f.CenterOfMass - p).dot(n) * f.Area for f in faces) < 0:
+        n = n * -1
+    box = shape.BoundBox
+    r = box.DiagonalLength + (box.Center - p).Length
+    corners = [p - d * r, p + d * r, p + d * r + n * r, p - d * r + n * r]
+    half = Part.Face(Part.makePolygon(corners + corners[:1]))
+    out = shape.common(half)
+    return Part.makeCompound(out.Faces) if len(out.Faces) > 1 else out.Faces[0]
+
+
+# FlipSide did nothing without picks up to 0.5.4. A profile object only gets it there when it is ticked from now on,
+# so that no saved part changes.
+FLIP_ALL = "FlipSideWithoutPicks"
+
+
+def flipped(opts):
+    """Flip side to cut is on and has an effect."""
+    return opts is not None and bool(getattr(opts, "FlipSide", False)) and \
+        bool(getattr(opts, "Picks", None) or getattr(opts, FLIP_ALL, False))
+
+
+def _part_box(sketch, shape):
+    """The box round shape and every solid of the sketch's body, in the sketch's coordinates."""
+    box = App.BoundBox(shape.BoundBox)
+    body = _body(sketch)
+    try:
+        inv = sketch.Placement.inverse().toMatrix()     # the features' shapes are in the body's coordinates
+        for o in (body.Group if body is not None else ()):
+            if o.isDerivedFrom("PartDesign::Feature") and not o.Shape.isNull() and o.Shape.Solids:
+                box.add(o.Shape.BoundBox.transformed(inv))
+    except Exception as _fw_err:
+        _fw_log("contours.py:part box", _fw_err)
+    return box
 
 
 def names(sketch, picks):
@@ -650,9 +912,16 @@ def names(sketch, picks):
 
 FROM_MODES = ("Sketch Plane", "Surface/Face/Plane", "Vertex", "Offset")
 THIN_TYPES = ("One-Direction", "Mid-Plane", "Two-Direction")
+# A wall on both sides of one straight line is two faces. A Revolve turned them into two solids that touch. Only a
+# Revolve that gets its profile object from now on has this mark: the merged wall numbers its faces differently, and a
+# saved part's fillets must not move to other edges.
+ONE_WALL = "WallInOnePiece"
+# A line that ends inside a picked area stayed in the solid as a loose inner face. A profile object from an older file
+# keeps it, so that the part's faces keep their numbers.
+CLEAN_AREAS = "AreasWithoutLooseLines"
 
 
-def options(obj):
+def options(obj, new=False):
     """Adds From and Thin Feature to a profile object (also to one from an older file)."""
     have = obj.PropertiesList
     for kind, name, group, tip in (
@@ -676,6 +945,11 @@ def options(obj):
              "The sketch's construction line (AxisN) a revolve turns about: this object's V axis")):
         if name not in have:
             obj.addProperty(kind, name, group, tip)
+    if CLEAN_AREAS not in have:
+        obj.addProperty("App::PropertyBool", CLEAN_AREAS, TITLE, "Lines that end inside a picked area are left out",
+                        8 | 16, False, True)
+        if new:
+            setattr(obj, CLEAN_AREAS, True)
     if not obj.From:
         obj.From = "Sketch Plane"
     if not obj.ThinType:
@@ -704,10 +978,14 @@ class SelectedContours:
         obj.addProperty("App::PropertyLink", "Sketch", TITLE, "The sketch the contours come from")
         obj.addProperty("App::PropertyStringList", "Picks", TITLE,
                         "R:x,y = the region around that sketch point; C:g<id> = the contour of that entity (geometry id; older files: C:EdgeN)")
-        options(obj)
+        options(obj, True)
+        from . import thinwall
+        thinwall.add_mark(obj, True)
 
     def execute(self, obj):
         if obj.Sketch is None:
+            if any(getattr(o, "Profile", None) and o.Profile[0] == obj for o in obj.InList):
+                raise RuntimeError("The sketch of this feature is missing.")
             return
         part = None
         if getattr(obj, "Thin", False) and getattr(obj, "CapEnds", False):
@@ -724,6 +1002,10 @@ class SelectedContours:
     def onDocumentRestored(self, obj):
         obj.Proxy = self
         options(obj)
+        from . import contourfollow, thinwall
+        contourfollow.remember(obj, self.__dict__.pop("from_file", None))
+        thinwall.add_mark(obj, False)
+        thinwall.remember(obj)
         try:        # contour picks from older files (EdgeN): keyed by the entity from now on
             picks = list(obj.Picks)
             new = [("C:" + stable_edge(obj.Sketch, p[2:])) if p.startswith("C:Edge") and obj.Sketch is not None else p
@@ -734,10 +1016,12 @@ class SelectedContours:
             _fw_log("contours.py:restore", _fw_err)
 
     def dumps(self):
-        return None
+        from . import contourfollow
+        return contourfollow.saved(self)
 
     def loads(self, state):
-        return None
+        if state:
+            self.from_file = state
 
 
 def _view_owner(view):
@@ -810,7 +1094,7 @@ class CapCavity:
         if src is None or pad is None or src.Sketch is None:
             return
         sketch = src.Sketch
-        place = sketch.getGlobalPlacement()
+        place = _in_body(sketch, obj)
         normal = place.Rotation.multVec(V(0, 0, 1))
         solid = Part.getShape(pad)
         if solid.isNull() or not solid.Vertexes:
@@ -869,8 +1153,8 @@ def caps_allowed(feature):
     return bool(wires) and all(w.isClosed() for w in wires)
 
 
-def _set_caps(feature, helper, on):
-    """Makes or removes the hidden cavity pocket of a thin extrude with Cap ends."""
+def _set_caps(feature, helper, on, kept=None):
+    """Makes or removes the hidden cavity pocket of a thin extrude with Cap ends. kept: the picks on it (thinpicks.Kept)."""
     pocket = cavity_of(feature)
     doc = feature.Document
     body = _body(feature)
@@ -882,6 +1166,9 @@ def _set_caps(feature, helper, on):
             for obj in (pocket, cav):
                 if body is not None:
                     body.removeObject(obj)
+            if kept is not None:
+                kept.give(feature)      # before FreeCAD empties the links to it
+            for obj in (pocket, cav):
                 doc.removeObject(obj.Name)
         return None
     if pocket is not None:
@@ -923,7 +1210,10 @@ def sketch_of(feature):
         return None
     if is_helper(profile):
         return profile.Sketch
-    return profile if profile.TypeId == SKETCH else None
+    if profile.TypeId != SKETCH:
+        return None
+    from . import flipside
+    return flipside.source_of(feature)      # Flip side to cut: the sketch its profile is made from
 
 
 def _body(obj):
@@ -1113,7 +1403,7 @@ def _parallel_plane(sketch, ref):
     obj, subs = ref
     sub = subs[0] if subs else ""
     try:
-        shape = Part.getShape(obj, sub, needSubElement=True) if sub else Part.getShape(obj)
+        shape = _reference_shape(obj, sub)
     except Exception:
         return False
     if not shape.Faces:
@@ -1244,9 +1534,18 @@ def set_options(feature, **values):
     """Changes the feature's Selected Contours, From or Thin Feature settings (picks=, From=,
     FromOffset=, FromRef=, Thin=, ThinType=, ThinT1=, ThinT2=, ThinReverse=). The profile object
     is made when a setting needs it and deleted when none does."""
-    sketch = sketch_of(feature)
-    if sketch is None:
+    if sketch_of(feature) is None:
         return None
+    from . import thinpicks
+    kept = thinpicks.switched(feature, helper_of(feature), cavity_of(feature), values, caps_allowed(feature))
+    helper = _set_options(feature, values, kept)
+    if kept is not None:
+        kept.give(cavity_of(feature) or feature)
+    return helper
+
+
+def _set_options(feature, values, kept):
+    sketch = sketch_of(feature)
     helper = helper_of(feature)
     doc = feature.Document
     if "picks" in values:
@@ -1271,18 +1570,23 @@ def set_options(feature, **values):
     current = {k: getattr(settings(feature), k, False) for k in ("Picks", "From", "Thin", "FlipSide")}
     current.update({k: v for k, v in values.items() if k in current})
     wanted = bool(current["Picks"]) or (current["From"] or "Sketch Plane") != "Sketch Plane" or \
-        bool(current["Thin"]) or (bool(current["FlipSide"]) and bool(current["Picks"]))
+        bool(current["Thin"]) or (helper is not None and bool(current["FlipSide"]))
+    if wanted and helper is None and feature.TypeId in ("PartDesign::Pocket", "PartDesign::Groove"):
+        from . import flipside
+        if flipside.helper_of(feature) is not None:     # flipped already: the new profile object does that too
+            flipside.set_flipped(feature, False)
+            values.setdefault("FlipSide", True)
     if not wanted:
         if helper is not None:
             _keep_thin(feature, helper, values)
-            _set_caps(feature, helper, False)
             feature.Profile = (sketch, [])
             _axis_to(feature, helper, sketch)
+            if cavity_of(feature) is not None:
+                feature.recompute()
+                _set_caps(feature, helper, False, kept)
             if not [o for o in helper.InList if o.TypeId != "PartDesign::Body"]:
-                body = _body(helper)
-                if body is not None:
-                    body.removeObject(helper)
-                doc.removeObject(helper.Name)
+                from . import spareprofile
+                spareprofile.remove(helper, feature)
         feature.recompute()
         return None
     if helper is None:
@@ -1293,6 +1597,10 @@ def set_options(feature, **values):
             helper.ViewObject.Visibility = False
         helper.Label = sketch.Label + " Selected Contours"
         helper.Sketch = sketch
+        if feature.TypeId == "PartDesign::Revolution":
+            helper.addProperty("App::PropertyBool", ONE_WALL, "Thin Feature",
+                               "Both sides of a straight thin wall are one face", 0, False, True)
+            setattr(helper, ONE_WALL, True)
         body = _body(sketch)
         if body is not None:
             body.insertObject(helper, sketch, True)
@@ -1302,6 +1610,10 @@ def set_options(feature, **values):
                     setattr(helper, key, value)
                 except Exception as _fw_err:                    # one bad value is skipped, Thin still goes on
                     _fw_log("contours.py:thin memo value", _fw_err)
+    if values.get("FlipSide") and FLIP_ALL not in helper.PropertiesList:
+        helper.addProperty("App::PropertyBool", FLIP_ALL, TITLE, "Flip side to cut works without picked contours too",
+                           0, False, True)
+        setattr(helper, FLIP_ALL, True)
     for key, value in values.items():
         if value is None and key == "FromRef":
             helper.FromRef = None
@@ -1313,7 +1625,7 @@ def set_options(feature, **values):
         _axis_to(feature, sketch, helper)
     feature.recompute()
     caps = bool(helper.Thin) and bool(helper.CapEnds) and caps_allowed(feature)
-    pocket = _set_caps(feature, helper, caps)
+    pocket = _set_caps(feature, helper, caps, kept)
     if pocket is not None:
         pocket.Profile[0].recompute()
         pocket.recompute()
@@ -1406,11 +1718,17 @@ class Contours(QtCore.QObject):
         self.hint.setWordWrap(True)
         self.hint.setObjectName(BOX + "Hint")
         lay.addWidget(self.hint)
+        # Edit Feature: a sketch the person has on the screen stays there after the page closes
+        self.shown_before = _editing_existing(feature) and bool(sketch_of(feature).ViewObject.Visibility)
         self.header.toggled.connect(self.opened)
         self.box.destroyed.connect(lambda *a, s=self: s.closed())
         self.fill()
         sketch = sketch_of(feature)
-        waiting = _needs_contours(self.picks, feature, sketch)
+        if not self.picks and safetimer.rebuilding():
+            waiting = False         # looked at when FreeCAD is done (see draw)
+            QtCore.QTimer.singleShot(0, self._look_again)
+        else:
+            waiting = _needs_contours(self.picks, feature, sketch)
         self.header.setChecked(bool(self.picks or waiting))
         self.opened(self.header.isChecked())
         if not self.header.isChecked() and _no_body(feature) and App.GuiUp:
@@ -1418,6 +1736,14 @@ class Contours(QtCore.QObject):
             # FreeCAD hides it, and with no preview the view went blank (tester run 3)
             self.sketch_was = sketch.ViewObject.Visibility
             sketch.ViewObject.Visibility = True
+
+    def _look_again(self):
+        """Opens the box when the sketch needs a pick, for a page that was put together inside FreeCAD's own preview."""
+        feature, sketch = self.feature(), self.sketch()
+        if feature is None or sketch is None or self.picks or self.header.isChecked():
+            return
+        if _needs_contours(self.picks, feature, sketch):
+            self.header.setChecked(True)
 
     # -- state
     def feature(self):
@@ -1513,7 +1839,9 @@ class Contours(QtCore.QObject):
         """The panel went away (OK or Cancel)."""
         self._unlisten()
         self._clear_overlay()
-        QtCore.QTimer.singleShot(0, self._settle)
+        # (a lambda: the timer keeps no reference to this object, the last one goes with the panel, and a bound method
+        # of an object that is gone is never called. The sketch then stayed shown after OK)
+        QtCore.QTimer.singleShot(0, lambda: self._settle())
 
     def _settle(self):
         sketch = self.sketch()
@@ -1522,7 +1850,7 @@ class Contours(QtCore.QObject):
         feature = self.feature()
         try:
             # kept: the sketch goes back under the feature, hidden; cancelled new feature: shown
-            sketch.ViewObject.Visibility = feature is None
+            sketch.ViewObject.Visibility = feature is None or self.shown_before
         except Exception as _fw_err:
             _fw_log("contours.py:998", _fw_err)
 
@@ -1578,13 +1906,13 @@ class Contours(QtCore.QObject):
             return
         pick = None
         info = self.view.getObjectInfo((int(pos[0]), int(pos[1])))
-        if info and info.get("Object") == sketch.Name and str(info.get("Component", "")).startswith("Edge"):
+        if info and info.get("Object") == sketch.Name and info.get("Document", self.doc) == self.doc and str(info.get("Component", "")).startswith("Edge"):
             # an open line is a contour only for a Thin Feature (SolidWorks); otherwise a click near it
             # picks the region under the pointer
             if contour_of(sketch, info["Component"], open_ok=self._thin_on()) is not None:
                 pick = "C:" + stable_edge(sketch, info["Component"])
         if pick is None:
-            hit = _ray_hit(self.view, pos, sketch.getGlobalPlacement())
+            hit = _ray_hit(self.view, pos, asmincontext.placed(sketch))
             if hit is not None and region_at(regions(sketch), hit) is not None:
                 pick = "R:%.6g,%.6g" % (hit.x, hit.y)
         if pick is None:
@@ -1622,12 +1950,18 @@ class Contours(QtCore.QObject):
         self._clear_overlay()
         if not self.header.isChecked() or not self.picks:
             return
+        if safetimer.rebuilding():
+            # FreeCAD turns the event loop inside its own preview and rebuilds, and the page is dressed there too. The
+            # areas are a shape operation: started there it waits for FreeCAD's progress lock, and FreeCAD stands still
+            # for good. safetimer holds this call until that work is done.
+            QtCore.QTimer.singleShot(0, self.draw)
+            return
         sketch = self.sketch()
         if sketch is None:
             return
         try:
             shape = _merged(picked_faces(sketch, self.picks))
-            shape.Placement = sketch.getGlobalPlacement()
+            shape.Placement = asmincontext.placed(sketch)       # in an edited part, where the component sits
         except Exception:
             return
         if shape.isNull():
@@ -1676,8 +2010,12 @@ def _length_box(parent, name, value, low=0.0):
     box.setRange(low, 1e6)
     box.setDecimals(2)
     box.setSuffix(" mm")
-    box.setValue(value)
     box.setKeyboardTracking(False)
+    # In the part's unit first, so that the box keeps the value it is given: rounded to two decimals, a wall of
+    # 1/16 in was saved as 1.59 mm as soon as anything else on the page was changed.
+    from . import pmlength
+    pmlength.convert(box)
+    box.setValue(value)
     return box
 
 
@@ -1803,9 +2141,10 @@ class FromBox(_Part):
 
     def _show_ref(self, ref):
         if ref and ref[0] is not None:
-            sub = ref[1][0] if ref[1] and ref[1][0] else ""
+            picked = otherbody.source(ref[0])
+            sub = ref[1][0] if ref[1] and ref[1][0] and not otherbody.is_plane(picked) else ""
             from . import pmboxes
-            self.ref.setText(pmboxes.sw_name(("%s of %s" % (sub, ref[0].Label)) if sub else ref[0].Label))      # pick-450: SolidWorks' Face<1>
+            self.ref.setText(pmboxes.sw_name(("%s of %s" % (sub, picked.Label)) if sub else picked.Label))      # pick-450: SolidWorks' Face<1>
         else:
             self.ref.clear()
 
@@ -1899,10 +2238,15 @@ class FromBox(_Part):
         QtCore.QTimer.singleShot(0, lambda: self._take(mode, ref))
 
     def _take(self, mode, ref):
+        obj, sub = otherbody.here(self.feature(), ref[0], ref[1][0])
+        if obj is None:
+            Gui.Selection.clearSelection()
+            return
         self._show_ref(ref)
         self._want_pick = False
         self._unlisten()            # the box is filled: the next pick belongs to the next box
-        self.change(From=mode, FromRef=ref)
+        self.change(From=mode, FromRef=(obj, [sub]))
+        otherbody.tidy(self.feature())
         try:
             Gui.Selection.clearSelection()
         except Exception as _fw_err:
@@ -2068,7 +2412,17 @@ class ThinBox(_Part):
         if made:
             # dressed before the rebuild: FreeCAD's rebuild pumps events and would paint it undressed
             _dress_now(self.box)
-        _thin_label(self.feature(), self.on.isChecked())
+        feature = self.feature()
+        if feature is None or _edited() is not feature:
+            return
+        # Thin controls can be the first edit. Start the native task's undo
+        # group before changing either the label or the linked profile.
+        # The task itself commits on OK and aborts on Cancel.
+        doc = feature.Document
+        if (not App.getActiveTransaction() and not doc.HasPendingTransaction
+                and not doc.getBookedTransactionID()):
+            doc.openTransaction("Edit " + feature.Label)
+        _thin_label(feature, self.on.isChecked())
         if self.body is None:
             # never opened: only Thin itself changes; the other settings stay as saved
             self.change(Thin=self.on.isChecked())
@@ -2115,6 +2469,11 @@ def _form_of(view):
     forms = [w for w in target.findChildren(QtWidgets.QWidget) if isinstance(w, QtWidgets.QWidget)    # not a stale layout-item wrapper
              and w.layout() is not None and w.parentWidget() is not None and w.parentWidget().parentWidget() is target]
     return forms[0] if forms else None
+
+
+def _editing_existing(feature):
+    from . import propertymanager
+    return propertymanager._editing_existing(feature)
 
 
 def install(view):

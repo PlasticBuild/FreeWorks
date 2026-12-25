@@ -29,7 +29,9 @@ import FreeCADGui as Gui
 import Part
 from PySide import QtCore, QtWidgets
 
+from . import elementrefs
 from . import naming
+from . import ownframe
 from . import pmboxes
 
 COMMAND = "SWStyle_MidSurface"
@@ -174,8 +176,8 @@ def knit(mids, solid, margin):
                 piece = clipped
         faces.extend(piece.common(solid).Faces)
     shell = Part.makeShell(faces)
-    shell.sewShape(1e-6)
-    return shell
+    from . import sewtol
+    return sewtol.sew(shell, 1e-6)
 
 
 def find_pairs(solid, threshold):
@@ -230,11 +232,67 @@ def resolve(solid, names, hints):
     return out
 
 
+def _followed(obj, source):
+    """Pairs names faces as text: the names follow a change of the solid (elementrefs), so that a pair stays on its own
+    wall when that moves to where another one was. True when every name was followed up to now; a new pick still goes
+    by the place of its faces."""
+    recorded = list(getattr(obj, elementrefs.NAMES, []))
+    links = elementrefs._flat(getattr(obj, elementrefs.LINK, []))
+    now = dict(zip(recorded, links)) if len(recorded) == len(links) else {}
+    text = lambda name: "%s:%s" % (source.Name, name)
+
+    for k, pair in enumerate(obj.Pairs, 1):
+        if any("?" in now.get(text(name), (None, ""))[1] for name in pair.split(",")):
+            raise RuntimeError("A face of pair %d is gone, or is cut in two. Edit the feature, remove the pair and pick "
+                               "its faces again." % k)
+    known = all(text(name) in now for _source, name in _faces(obj))
+    _follow(obj)
+    return known
+
+
+def _faces(obj):
+    return [(obj.Source, name) for name in dict.fromkeys(name for pair in obj.Pairs for name in pair.split(","))]
+
+
+def _follow(obj):
+    def apply(moved):
+        obj.Pairs = [",".join(moved.get((obj.Source.Name, name), name) for name in pair.split(",")) for pair in obj.Pairs]
+    elementrefs.follow(obj, lambda: _faces(obj), apply)
+
+
+def _forget(obj, pairs=()):
+    """Follows only the faces that pairs still name: a face picked anew can have the number of a lost one."""
+    if elementrefs.LINK not in obj.PropertiesList:
+        return
+    recorded = list(getattr(obj, elementrefs.NAMES))
+    links = elementrefs._flat(getattr(obj, elementrefs.LINK))
+    used = {name for pair in pairs for name in pair.split(",")}
+    kept = [(text, link) for text, link in zip(recorded, links) if text.partition(":")[2] in used]
+    if len(kept) != len(recorded) or len(links) != len(recorded):
+        setattr(obj, elementrefs.LINK, [link for _text, link in kept])
+        setattr(obj, elementrefs.NAMES, [text for text, _link in kept])
+
+
 def _close(face, hint):
     return (face.CenterOfMass - App.Vector(*hint[0])).Length < 1e-6 and _normal(face).dot(App.Vector(*hint[1])) > 0.999
 
 
+def _own_hints(obj):
+    """Hints hold places in the mid-surface's own coordinates (ownframe). An earlier version kept them in its
+    source's container's: they are taken over once."""
+    move = ownframe.carried_over(obj)
+    if move is None or not obj.Hints:
+        return
+    try:
+        obj.Hints = json.dumps([[[list(move.multVec(App.Vector(*centre))), list(move.Rotation.multVec(App.Vector(*normal)))]
+                                 for centre, normal in pair] for pair in json.loads(obj.Hints)])
+    except ValueError as error:
+        _fw_log("midsurface.py:hints", error)
+
+
 class MidSurface:
+    FRAME_FROM = ("Source",)
+
     def __init__(self, obj):
         obj.addProperty("App::PropertyLinkGlobal", "Source", "Mid-Surface", "The thin solid")
         obj.addProperty("App::PropertyStringList", "Pairs", "Mid-Surface", "Face pairs, as \"Face2,Face5\"")
@@ -248,6 +306,7 @@ class MidSurface:
                         "they meet, and knit them")
         obj.Knit = True
         self.extra(obj)
+        ownframe.mark(obj)
         obj.Proxy = self
 
     @staticmethod
@@ -259,14 +318,23 @@ class MidSurface:
             obj.addProperty("App::PropertyString", "Hints", "Mid-Surface", "Where each pair's faces were (JSON)")
             obj.setEditorMode("Hints", 2)
 
+    def mustExecute(self, obj):
+        return ownframe.left_behind(obj)
+
+    @ownframe.worked
     def execute(self, obj):
         self.extra(obj)
         if obj.Source is None or (not obj.Pairs and not obj.FindPairs):
+            _forget(obj)
             obj.Shape = Part.Shape()
             return
-        solid = Part.getShape(obj.Source)
+        _own_hints(obj)
+        solid = ownframe.shape(obj.Source)
         if obj.FindPairs:
+            _forget(obj)
             names = ["Face%d,Face%d" % (i + 1, j + 1) for i, j in find_pairs(solid, obj.Threshold.Value)]
+        elif _followed(obj, obj.Source) and solid.ElementMapSize:
+            names = list(obj.Pairs)
         else:
             names = resolve(solid, list(obj.Pairs), obj.Hints)
         if names != list(obj.Pairs):
@@ -280,13 +348,15 @@ class MidSurface:
         mids = [mid_face(a, b, obj.Position) for a, b in faces]
         if obj.Knit:
             margin = max(thickness(a, b) for a, b in faces) * 2 + 1.0
-            obj.Shape = knit(mids, solid, margin)
+            ownframe.put(obj, knit(mids, solid, margin))
         else:
-            obj.Shape = Part.makeCompound(mids)
+            ownframe.put(obj, Part.makeCompound(mids))
 
     def onDocumentRestored(self, obj):
         self.extra(obj)
         obj.Proxy = self
+        if obj.Source is not None and not obj.FindPairs and not getattr(obj, elementrefs.NAMES, None):
+            _follow(obj)            # a file from before: its names count as they were saved
 
     def dumps(self):
         return None
@@ -477,6 +547,7 @@ class Panel:
             if row < len(hints):
                 del hints[row]
             self.obj.FindPairs = False
+            _forget(self.obj, pairs)
             self.obj.Hints = json.dumps(hints)
             self.obj.Pairs = pairs
             self.obj.Document.recompute()

@@ -75,10 +75,10 @@ def local_point(sketch, sub):
         p = Part.getShape(sketch, sub, needSubElement=True).Vertexes[0].Point
     except Exception:
         if sub.startswith("RootPoint"):
-            p = sketch.getGlobalPlacement().Base
+            p = sketch.Placement.Base
         else:
             return None
-    q = sketch.getGlobalPlacement().inverse().multVec(p)
+    q = sketch.Placement.inverse().multVec(p)       # its shape is in its body's own coordinates, not the document's
     return (q.x, q.y)
 
 

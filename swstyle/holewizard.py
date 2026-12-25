@@ -27,11 +27,13 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import weakref
+
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore
 
-from . import holespec, sketchstart
+from . import contextpick, holespec, sketchstart
 
 NATIVE = "PartDesign_Hole"
 SKETCH = "Sketcher::SketchObject"
@@ -44,6 +46,7 @@ _tickets = {}  # Disambiguate two visits to Positions on the same sketch.
 _specs = {}    # sketch name -> the Type tab's choices (SolidWorks order)
 _timer = None
 _choices = {}  # Options belong to the current new sketch, never to the saved hole type.
+_edits = {}    # sketch name -> holesession.Edit: the sketch belongs to a hole that is in the part already
 
 
 class _Choices:
@@ -67,19 +70,27 @@ def handles(native):
 
 
 def forget(name, sketch=None, keep_positions=False):
-    """Release only the page for this sketch. Type may return to the same positions."""
-    if sketch is None:
+    """Release only the page for this sketch. Type may return to the same positions.
+    Without a sketch: the red X in the corner of the view, which closes the one that is open."""
+    corner = sketch is None
+    if corner:
         sketch = _editing()
     if sketch is None or _targets.get(name) is not sketch:
         return
     if not keep_positions:
         sketchstart.positions(sketch, release=True)
-        _start.pop(sketch.Document.Name, None)
+        start = _start.pop(sketch.Document.Name, None)
+        if corner and start is not None and name not in _edits:
+            body = holespec._body_of(sketch)
+            QtCore.QTimer.singleShot(300, lambda: start.cancel(body))
     _tickets.pop(name, None)
     _pending.pop(name, None)
     _targets.pop(name, None)
     _specs.pop(name, None)
     _choices.pop(name, None)
+    edit = _edits.pop(name, None)
+    if edit is not None and not keep_positions:     # the red X in the corner of the view: the sketch is as it was
+        QtCore.QTimer.singleShot(300, edit.done)
 
 
 def run(native):
@@ -92,7 +103,7 @@ def run(native):
         gdoc = Gui.ActiveDocument
         if gdoc is not None and gdoc.getInEdit() is not None:
             return False
-        selection = Gui.Selection.getSelectionEx()
+        selection = contextpick.picks()
     except Exception:
         return False
     _clicks.clear()  # no face click survives a previous wizard
@@ -165,11 +176,14 @@ def _tangent_sketch(obj, sub):
     except Exception as _fw_err:
         _fw_log("holewizard.py:tangent-frame", _fw_err)
     doc = obj.Document
+    from . import editrescue
+    editrescue.arm()
     sketch = body.newObject("Sketcher::SketchObject", "Sketch")
     sketch.MapMode = "Deactivated"
     sketch.Placement = App.Placement(point, App.Rotation(App.Vector(0, 0, 1), normal))
     doc.recompute()
-    Gui.getDocument(doc.Name).setEdit(sketch.Name, 0)
+    from . import contextbar
+    contextbar.edit_in_place(sketch)
     return sketch
 
 
@@ -205,11 +219,47 @@ def type_pick(body, obj, sub):
     return None
 
 
+def _center_reference(sketch, obj, sub, local):
+    import Part
+    if sketch.MapMode != "FlatFace" or not sub.startswith("Face"):
+        return
+    shape = obj.Shape
+    face = shape.getElement(sub)
+    if face.countElement("Edge") != 1:
+        return
+    edge = face.Edges[0]
+    if not edge.isClosed() or not isinstance(edge.Curve, Part.Circle):
+        return
+    # A flat attachment fixes the plane only. Preserve a pick exactly at a round face's center.
+    world = holespec._plane(holespec._body_of(obj)).multVec(edge.CenterOfMass)
+    center = holespec._plane(sketch).inverse().multVec(world)
+    if (local - center).Length > 1e-6:
+        return
+    from .fwsketch import references, toolbase
+    if not toolbase.automatic_relations():
+        return
+    kind, number = shape.findSubShape(edge)
+    geo = references.add(sketch, obj, "Edge%d" % number) if kind == "Edge" and number > 0 else None
+    if geo is None:
+        raise ValueError("Select the circular face again to attach the hole center.")
+    return geo
+
+
+def _add_position(sketch, obj, sub, local):
+    import Part
+    geo = _center_reference(sketch, obj, sub, local)
+    index = sketch.addGeometry(Part.Point(App.Vector(local.x, local.y, 0)))
+    if geo is not None:
+        import Sketcher
+        if sketch.addConstraint(Sketcher.Constraint("Coincident", index, 1, geo, 3)) < 0:
+            raise ValueError("Could not attach the hole center.")
+
+
 def make_at_pick(body, obj, sub, point, spec):
     """Build an editable face-attached sketch and its hole as one native undo step."""
     import Part
     doc = body.Document
-    if doc != App.ActiveDocument or doc.HasPendingTransaction:
+    if not contextpick.in_front(doc) or doc.HasPendingTransaction:
         raise ValueError("Finish the current edit before creating the hole.")
     if obj.Document != doc or holespec._body_of(obj) != body:
         raise ValueError("Select a face on the current body.")
@@ -224,12 +274,11 @@ def make_at_pick(body, obj, sub, point, spec):
         local = holespec._plane(sketch).inverse().multVec(point)
         if abs(local.z) > 1e-3 or not sketch.isValid():
             raise ValueError("Select a point on a flat face.")
-        sketch.addGeometry(Part.Point(App.Vector(local.x, local.y, 0)))
+        _add_position(sketch, obj, sub, local)
         doc.recompute()
         hole = holespec.make(sketch, spec, in_transaction=True)
         if (hole is None or not hole.isValid() or hole.Shape.isNull()
-                or not body.Tip.isValid() or body.Tip.Shape.isNull()
-                or body.Tip.Shape.Volume >= obj.Shape.Volume):
+                or not body.Tip.isValid() or body.Tip.Shape.isNull() or not holespec.cuts(hole)):
             raise ValueError("The hole did not cut the part. Check the size, direction and position.")
         if not owner or transaction_id(doc) != owner:
             raise ValueError("The edit changed. Check the feature before trying again.")
@@ -242,17 +291,63 @@ def make_at_pick(body, obj, sub, point, spec):
     return hole
 
 
-def _first_point(obj, sub, sketch):
+def _drop_added(sketch, geometry, external):
+    """Take back what a refused first point added to the sketch."""
+    try:
+        for index in range(sketch.GeometryCount - 1, geometry - 1, -1):
+            sketch.delGeometry(index)
+        for index in range(_external_count(sketch) - 1, external - 1, -1):
+            sketch.delExternal(index)
+        sketch.Document.recompute()
+    except Exception as _fw_err:
+        _fw_log("holewizard.py:drop-added", _fw_err)
+
+
+def _external_count(sketch):
+    return len(sketch.ExternalGeo) - 2          # the two axes come first
+
+
+def _first_point(obj, sub, sketch, sketch_step=None):
+    """The first hole where the face was clicked. sketch_step: the undo step that made this sketch, which
+    FreeCAD 26.3 keeps open while the sketch is edited: the point goes into it, so one Undo takes both."""
     point = take_click(obj, sub)
     if point is None or sketchstart.positions(sketch) is None:
-        return
+        return True
+    doc = sketch.Document
+    owner = None
+    transaction_id = holespec.HoleSpecPanel._transaction_id
+    joined = bool(sketch_step) and transaction_id(doc) == sketch_step
+    before = (sketch.GeometryCount, _external_count(sketch))
     try:
-        import Part
+        if not joined and (doc.HasPendingTransaction or App.getActiveTransaction() is not None):
+            raise ValueError("Finish the current edit first.")
         local = sketch.getGlobalPlacement().inverse().multVec(point)
-        sketch.addGeometry(Part.Point(App.Vector(local.x, local.y, 0)))
-        sketch.Document.recompute()
+        if joined:
+            _add_position(sketch, obj, sub, local)
+            doc.recompute()
+            if not sketch.isValid() or sketch.solve() != 0:
+                raise ValueError("Check the sketch constraints.")
+            return True
+        doc.openTransaction("Hole position")
+        owner = transaction_id(doc)
+        if not owner:
+            raise ValueError("Could not start an undoable edit.")
+        _add_position(sketch, obj, sub, local)
+        doc.recompute()
+        if not sketch.isValid() or sketch.solve() != 0:
+            raise ValueError("Check the sketch constraints.")
+        if transaction_id(doc) != owner:
+            raise ValueError("The active edit changed.")
+        doc.commitTransaction()
+        return True
     except Exception as error:
-        App.Console.PrintLog("Hole Wizard first point: %s\n" % error)
+        if owner and transaction_id(doc) == owner:
+            doc.abortTransaction()
+            doc.recompute()
+        elif joined:
+            _drop_added(sketch, *before)
+        App.Console.PrintError("Hole Wizard: could not place the first point. Check the sketch and select the face again. %s\n" % error)
+        return False
 
 
 def finish_from_type(sketch, spec, options):
@@ -266,20 +361,29 @@ def finish_from_type(sketch, spec, options):
     _watch()
 
 
-def start_on_face(obj, sub, spec=None, options=None):
+def start_on_face(obj, sub, spec=None, options=None, start=None):
+    """The sketch for the hole's positions. options and start: from its Type page, when Positions was open before."""
     doc = obj.Document
     if doc is not App.ActiveDocument or doc.getObject(obj.Name) is not obj:
         return
     existing = obj.TypeId == SKETCH and not sub
     before = set() if existing else {o.Name for o in doc.Objects if o.TypeId == SKETCH}
-    if spec is not None and options is None:
-        _start[doc.Name] = len(doc.UndoNames)   # pkg463: the wizard's steps from here undo as one
+    if start is not None:
+        _start[doc.Name] = start
+    elif spec is not None and options is None:
+        _start.pop(doc.Name, None)
+        if not doc.HasPendingTransaction:
+            # pkg463: the wizard's steps from here undo as one, and Cancel takes them back
+            from . import holesession
+            _start[doc.Name] = holesession.New(doc, obj if existing else None)
     Gui.Selection.clearSelection()
     if doc is not App.ActiveDocument or doc.getObject(obj.Name) is not obj:
         return
+    idle = not doc.HasPendingTransaction and App.getActiveTransaction() is None
     if existing:
         # Positions with a sketch picked first: that sketch opens (its points are the holes)
-        Gui.getDocument(doc.Name).setEdit(obj.Name, 0)
+        from . import contextbar
+        contextbar.edit_in_place(obj)
     elif sketchstart._is_flat(obj, sub):
         Gui.Selection.addSelection(doc.Name, obj.Name, sub)
         Gui.runCommand("PartDesign_NewSketch", 0)
@@ -299,7 +403,12 @@ def start_on_face(obj, sub, spec=None, options=None):
             App.Console.PrintWarning("FreeCAD: could not identify the new hole sketch. The sketch was kept.\n")
             return
         sketchstart.remember_positions(sketch)
-        _first_point(obj, sub, sketch)
+        step = holespec.HoleSpecPanel._transaction_id(doc) if idle else None
+        if not _first_point(obj, sub, sketch, step):
+            sketchstart.positions(sketch, release=True)
+            if spec is not None and options is None:
+                _start.pop(doc.Name, None)
+            return
     elif options is None:
         # A later use of an existing sketch cannot inherit an abandoned wizard's Cancel.
         sketchstart.positions(sketch, release=True)
@@ -312,6 +421,30 @@ def start_on_face(obj, sub, spec=None, options=None):
             _choices[sketch.Name] = options if options is not None else _Choices()
         Gui.getMainWindow().statusBar().showMessage(
             "Hole Position: click once for each hole, then exit the sketch.", 8000)
+    _place(sketch, spec, ticket)
+
+
+def edit_positions(sketch, spec, edit):
+    """Positions of a hole that is in the part already: its sketch opens the same way, and edit (holesession.Edit) is told
+    when it closes. Returns whether it opened."""
+    from . import contextbar
+    contextbar.edit_in_place(sketch)
+    if _editing() is not sketch:
+        return False
+    name = sketch.Name
+    _pending[name], _targets[name], _specs[name], _edits[name] = sketch.Document.Name, sketch, spec, edit
+    ticket = _tickets[name] = object()
+    if spec.get("kind") in holespec.KINDS or spec.get("diameters"):
+        options = _choices[name] = _Choices()
+        # the ends of lines that are in the sketch without a hole on them stay without one
+        _position_plan(sketch, options=options)
+        options.skipped = {key for key, _point in options.rows if key[1]}
+    _place(sketch, spec, ticket)
+    return True
+
+
+def _place(sketch, spec, ticket):
+    """The Point tool and the page, once the sketch is open."""
     def start_point(name=sketch.Name):
         if _tickets.get(name) is ticket and _targets.get(name) is sketch and _editing() is sketch:
             Gui.runCommand("Sketcher_CreatePoint", 0)
@@ -333,79 +466,159 @@ def start_on_face(obj, sub, spec=None, options=None):
         QtCore.QTimer.singleShot(500, page)
 
 
-_start = {}     # pkg463: document name -> undo depth when the Hole Wizard's position sketch started
-_groups = {}    # document name -> {"hole", "extra", "state"}: the last Hole Wizard and its sketch steps
+_start = {}     # pkg463: document name -> holesession.New since the Hole Wizard's position sketch started
+_groups = {}    # document name -> {key: {"hole": key, "extra", "due", "mark"}}: the steps that are one to Undo
 
 
-def _one_step(doc, hole, extra):
-    """SolidWorks: one Undo takes the whole Hole Wizard back (the hole and its position sketch), one Redo
-    puts it all back. FreeCAD keeps the sketch's steps (new sketch, points, constraints) beneath the
-    Hole Wizard step; an Undo of the Hole Wizard step takes them back too."""
-    if extra <= 0 or not doc.UndoNames or doc.UndoNames[0] != "Hole Wizard":
-        _groups.pop(doc.Name, None)
-        return
-    _groups[doc.Name] = {"hole": hole.Name, "extra": extra, "state": "done"}
-    if not _observer:
-        _observer.append(_UndoWatch())
-        App.addDocumentObserver(_observer[0])
+def join_steps(doc, name, count):
+    """SolidWorks: one Undo takes the whole Hole Wizard back (the hole and its position sketch), one Redo puts it all back.
+    FreeCAD keeps the sketch's steps (new sketch, points, constraints) beneath the Hole Wizard step. The latest count steps,
+    all made on one page of the feature called name, are one step to Undo and Redo."""
+    mark = Mark(doc)
+    key = "%s:%d" % (name, id(mark))
+    groups = _groups.setdefault(doc.Name, {})
+    for gone in [k for k, group in groups.items() if group["mark"].lost]:
+        del groups[gone]
+    groups[key] = {"hole": key, "extra": count - 1, "due": None, "mark": mark}
 
 
+class Mark:
+    """A place in the document's Undo list. count: the steps made since, less than 0 when steps before it are undone.
+    lost: those were undone and others made instead. Counted from FreeCAD's own signals: its list is full after 50 steps,
+    then its length stays the same and the oldest name goes with each new one."""
+
+    def __init__(self, doc):
+        self.doc, self.count, self.lost = doc.Name, 0, False
+        self.saved = False              # nothing to save was there, and nothing but whole steps came since
+        try:
+            self.saved = not Gui.getDocument(doc.Name).Modified
+        except Exception as _fw_err:
+            _fw_log("holewizard.py:mark", _fw_err)
+        if self.saved:
+            _Beside.start()
+        _marks.add(self)
+        if not _observer:
+            _observer.append(_UndoWatch())
+            App.addDocumentObserver(_observer[0])
+
+
+def _move_marks(doc, by, new=False):
+    for mark in list(_marks):
+        if mark.doc == doc.Name:
+            mark.lost = mark.lost or new and mark.count < 0
+            mark.count += by
+
+
+_marks = weakref.WeakSet()
 _observer = []
 _busy = []
 
 
+def _halfway(group):
+    """Some of the steps that are one to Undo are undone now, and some are not."""
+    return not group["mark"].lost and 0 < -group["mark"].count <= group["extra"]
+
+
 def _queue_steps(doc, group, kind):
-    # A new edit or another undo may arrive before the event loop runs.
-    # Never apply the remainder of a group to a different history.
-    name = doc.Name
-    undo, redo = list(doc.UndoNames), list(doc.RedoNames)
-    group["state"] = "pending"
-    QtCore.QTimer.singleShot(0, lambda: _steps(doc, name, group, kind, undo, redo))
+    """After FreeCAD has finished its own step. Another Undo or Redo may come first: the last one tells which
+    way the rest goes, and how much is left is counted when it is done."""
+    waiting, group["due"] = group["due"], kind
+    if waiting is None:
+        name = doc.Name
+        QtCore.QTimer.singleShot(0, lambda: _steps(doc, name, group))
 
 
-def _steps(doc, name, group, kind, undo, redo):
-    if _groups.get(name) is not group:
+def _steps(doc, name, group):
+    kind, group["due"] = group["due"], None
+    if App.listDocuments().get(name) is not doc or _groups.get(name, {}).get(group["hole"]) is not group:
         return
+    moved = False
     _busy.append(1)
     try:
-        source, target = (undo, redo) if kind == "undo" else (redo, undo)
-        for _i in range(group["extra"]):
-            if (not source or App.listDocuments().get(name) is not doc
-                    or doc.HasPendingTransaction or list(doc.UndoNames) != undo
-                    or list(doc.RedoNames) != redo or _groups.get(name) is not group):
-                return
+        while _halfway(group) and not doc.HasPendingTransaction:
+            before = len(doc.UndoNames)
             doc.undo() if kind == "undo" else doc.redo()
-            target.insert(0, source.pop(0))
-        group["state"] = "undone" if kind == "undo" else "done"
+            if len(doc.UndoNames) == before:
+                break
+            moved = True
     except Exception as _fw_err:
         _fw_log("holewizard.py:one-step", _fw_err)
     finally:
         _busy.pop()
-        if group["state"] == "pending" and _groups.get(name) is group:
-            _groups.pop(name, None)
+    if not moved:
+        return
     try:
         doc.recompute()
     except Exception as _fw_err:
         _fw_log("holewizard.py:one-step-recompute", _fw_err)
 
 
+class _Beside:
+    """While a page is open in a file with nothing to save: what changes in it beside the Undo steps, or a save. Cancel
+    takes only the steps back, so then the file has something to save."""
+    _on = []
+
+    @classmethod
+    def start(cls):
+        if not cls._on:
+            cls._on.append(cls())
+            App.addDocumentObserver(cls._on[0])
+
+    def _seen(self, doc, step=False):
+        """step: it doesn't count when it is part of a step, an Undo or a rebuild."""
+        if step and (doc.HasPendingTransaction or doc.Transacting or doc.Recomputing):
+            return
+        saved = [mark for mark in _marks if mark.saved]
+        for mark in saved:
+            if mark.doc == doc.Name:
+                mark.saved = False
+        if not saved and _Beside._on == [self]:
+            _Beside._on.clear()
+            QtCore.QTimer.singleShot(0, lambda: App.removeDocumentObserver(self))
+
+    def slotChangedObject(self, obj, prop):
+        # not what FreeCAD works out: the shapes, and the places a sketch solves its points to
+        if prop.startswith("_") or prop in ("Visibility", "Shape", "AddSubShape", "PreviewShape", "SuppressedShape") \
+                or obj.TypeId == SKETCH and prop in ("Geometry", "Constraints", "ExternalGeo", "FullyConstrained", "InternalShape"):
+            return
+        self._seen(obj.Document, True)
+
+    def slotCreatedObject(self, obj):
+        self._seen(obj.Document, True)
+
+    def slotDeletedObject(self, obj):
+        self._seen(obj.Document, True)
+
+    def slotChangedDocument(self, doc, prop):
+        self._seen(doc, True)
+
+    def slotStartSaveDocument(self, doc, name):
+        self._seen(doc)
+
+
 class _UndoWatch:
+    def slotCommitTransaction(self, doc):       # only for a step that changed something
+        _move_marks(doc, 1, True)
+
     def slotUndoDocument(self, doc):
-        g = _groups.get(doc.Name)
-        if _busy or g is None or g["state"] != "done":
+        _move_marks(doc, -1)
+        if _busy:
             return
-        if not doc.RedoNames or doc.RedoNames[0] != "Hole Wizard" or doc.getObject(g["hole"]) is not None:
-            _groups.pop(doc.Name, None)     # another step was undone: the group is gone
-            return
-        _queue_steps(doc, g, "undo")
+        for group in list(_groups.get(doc.Name, {}).values()):
+            if _halfway(group):
+                _queue_steps(doc, group, "undo")
 
     def slotRedoDocument(self, doc):
-        g = _groups.get(doc.Name)
-        if _busy or g is None or g["state"] != "undone":
+        _move_marks(doc, 1)
+        if _busy:
             return
-        _queue_steps(doc, g, "redo")
+        for group in list(_groups.get(doc.Name, {}).values()):
+            if _halfway(group):
+                _queue_steps(doc, group, "redo")
 
     def slotDeletedDocument(self, doc):
+        for mark in [mark for mark in _marks if mark.doc == doc.Name]:
+            _marks.discard(mark)
         _groups.pop(doc.Name, None)
         _start.pop(doc.Name, None)
 
@@ -426,8 +639,26 @@ def _watch():
     if _timer is None:
         _timer = QtCore.QTimer()
         _timer.setInterval(250)
-        _timer.timeout.connect(_tick)
+        from . import safetimer
+        _timer.timeout.connect(safetimer.calm(_tick))
     _timer.start()
+
+
+CLOSING_LOOKS = 8       # looks (4 a second) at a sketch that is still closing before the wizard gives up
+_closing = {}           # sketch name -> looks so far
+
+
+def _still_closing(name, target, editing):
+    """The sketch was left, but its page or its undo step is not closed yet (a busy PC): look again, or the
+    holes just accepted would be dropped without a word."""
+    doc = App.listDocuments().get(_pending[name])
+    if (target is None or editing is not None or doc is None or doc is not App.ActiveDocument
+            or doc.getObject(name) is not target or _closing.get(name, 0) >= CLOSING_LOOKS):
+        return False
+    if not doc.HasPendingTransaction and App.getActiveTransaction() is None and not Gui.Control.activeDialog():
+        return False
+    _closing[name] = _closing.get(name, 0) + 1
+    return True
 
 
 def _tick():
@@ -439,13 +670,20 @@ def _tick():
         target = _targets.get(name)
         if target is not None and target is editing:
             continue
+        if _still_closing(name, target, editing):
+            continue
+        _closing.pop(name, None)
         doc_name = _pending.pop(name)
         doc = App.listDocuments().get(doc_name)
         _targets.pop(name, None)
         _tickets.pop(name, None)
         spec = _specs.pop(name, None)
         options = _choices.pop(name, None)
+        edit = _edits.pop(name, None)
         sketch = doc.getObject(name) if doc is not None else None
+        if edit is not None:
+            edit.closed(spec, options)
+            continue
         if (sketch is None or sketch is not target or doc != App.ActiveDocument
                 or editing is not None or doc.HasPendingTransaction):
             sketchstart.positions(target, release=True)
@@ -453,9 +691,10 @@ def _tick():
             continue
         entry = sketchstart.positions(sketch, release=True)
         if not sketch.Geometry:
-            if entry is not None:
+            start = _start.pop(doc_name, None)
+            if entry is not None and not (start is not None and start.cancel(holespec._body_of(sketch))
+                                          and doc.getObject(name) is None):
                 sketchstart.discard(entry[1])
-            _start.pop(doc_name, None)
             continue
         own = entry is not None
         if own and spec is not None:
@@ -471,9 +710,9 @@ def _tick():
             _fw_log("holewizard.py:244", _fw_err)
         if spec is not None:
             hole = holespec.make(sketch, spec)
-            base = _start.pop(doc.Name, None)
-            if hole is not None and base is not None:
-                _one_step(doc, hole, len(doc.UndoNames) - 1 - base)
+            start = _start.pop(doc.Name, None)
+            if hole is not None and start is not None:
+                start.made(hole)
             if hole is not None:
                 Gui.Selection.clearSelection()
             continue

@@ -45,10 +45,10 @@ def _new_doc(path):
 def save_external(asm, comp, path, new=None):
     """The virtual component's part into its own file at path; the component then links it.
     new: an empty document made for it before the step opened (else one is made here)."""
-    from . import asminsert
+    from . import asmcfginst, asmcutcfg, asmfeature, asminsert
     if not asminsert.is_virtual(comp):
         return None
-    inner = comp.LinkedObject
+    inner = asmcfginst.source(comp)     # the part itself: without this assembly's holes and cuts, with all its configurations
     name = os.path.splitext(os.path.basename(path))[0]
     if new is None or App.listDocuments().get(new.Name) is not new:
         new = _new_doc(path)
@@ -57,6 +57,8 @@ def save_external(asm, comp, path, new=None):
     copies = new.copyObject(inner, True)
     copy = copies[0] if isinstance(copies, (list, tuple)) else copies
     copy.Label = name
+    from . import material
+    material.bring_back(copy)
     if copy.ViewObject is not None:
         copy.ViewObject.Visibility = True
     new.recompute()
@@ -68,10 +70,21 @@ def save_external(asm, comp, path, new=None):
     new.saveAs(path)
     from . import asmpattern
     asmpattern.own_undo_after_step(new)     # pkg300
-    comp.LinkedObject = copy
+    # its other components (a copy made with Ctrl, those of a component pattern) show the file too, as in SOLIDWORKS:
+    # they were left without a part, and gone from the view, the mass and the exports
+    # (owner: the hidden link that has the configuration of a component with a cut is no component)
+    twins = [o for o in asm.Document.findObjects("App::Link") if o is not comp and asmcfginst.source(o) is inner
+             and asmcutcfg.owner(o) is o]
+    asmfeature.show_part(comp, copy)
     setattr(comp, asminsert.VIRTUAL_PROP, False)
     base, _, inst = comp.Label.rpartition("<")
     comp.Label = "%s<%s" % (name, inst) if base else name
+    for o in twins:
+        asmfeature.show_part(o, copy)
+        if asminsert.is_virtual(o):
+            setattr(o, asminsert.VIRTUAL_PROP, False)
+        o.Label = ac._instance(asm, name)
+    asmfeature.part_moved(asm, [comp] + twins)
     doc = asm.Document
     # the virtual copy left in the assembly goes, with what it held
     leftovers = [inner] + [o for o in getattr(inner, "OutListRecursive", []) if o.Document is doc]
@@ -80,9 +93,10 @@ def save_external(asm, comp, path, new=None):
     while grew:         # what hangs only on them goes too (a sketch's centerlines keep it otherwise)
         grew = False
         for o in doc.Objects:
-            if o is comp or o.Name in names or not o.OutList or o.hasExtension("App::GroupExtension"):
+            if o is comp or o in twins or o.Name in names or not o.OutList or o.hasExtension("App::GroupExtension"):
                 continue        # a folder that held only the part stays: it is the user's
-            if all(x.Name in names for x in o.OutList):
+            # (another file's part can have the same name: the cut body of a component that shows it went as well)
+            if all(x.Document is doc and x.Name in names for x in o.OutList):
                 names.insert(0, o.Name)
                 grew = True
     for name in names:
@@ -90,7 +104,7 @@ def save_external(asm, comp, path, new=None):
         if o is None or any(p is comp for p in o.InList):
             continue
         try:
-            if not [p for p in o.InList if p.Name not in names]:
+            if not [p for p in o.InList if p.Document is not doc or p.Name not in names]:
                 doc.removeObject(name)
         except Exception as _fw_err:
             _fw_log("asmsavepart.py:67", _fw_err)
@@ -111,7 +125,8 @@ class SaveAsDialog(QtWidgets.QDialog):
         self.table.setObjectName("FW_SavePartTable")
         self.table.setHorizontalHeaderLabels(["File Name", "Path"])
         self.table.horizontalHeader().setStretchLastSection(True)
-        start = os.path.dirname(asm.Document.FileName or "") or os.path.expanduser("~")
+        from . import asmcomp
+        start = asmcomp.browse_folder(asm.Document)
         for r, c in enumerate(self.comps):
             self.table.setItem(r, 0, QtWidgets.QTableWidgetItem(_part_name(c) + ".FCStd"))
             self.table.setItem(r, 1, QtWidgets.QTableWidgetItem(start))
@@ -133,7 +148,8 @@ class SaveAsDialog(QtWidgets.QDialog):
         lay.addWidget(buttons)
 
     def same_as_assembly(self):
-        folder = os.path.dirname(self.asm.Document.FileName or "")
+        from . import asmcomp
+        folder = asmcomp.browse_folder(self.asm.Document)
         for r in range(self.table.rowCount()):
             self.table.item(r, 1).setText(folder)
 
@@ -145,6 +161,7 @@ class SaveAsDialog(QtWidgets.QDialog):
 
     def _paths(self):
         """[(component, path)] as typed, or None when the user keeps the box to change a name."""
+        from . import asmcomp
         try:        # a name still being typed in its cell counts (OK clicked straight after typing)
             ed = self.table.focusWidget()
             if isinstance(ed, QtWidgets.QLineEdit) and self.table.state() == QtWidgets.QAbstractItemView.EditingState:
@@ -158,7 +175,7 @@ class SaveAsDialog(QtWidgets.QDialog):
                 name = _part_name(c)
             if not name.lower().endswith(".fcstd"):
                 name += ".FCStd"
-            folder = self.table.item(r, 1).text().strip() or os.path.dirname(self.asm.Document.FileName or "")
+            folder = self.table.item(r, 1).text().strip() or asmcomp.browse_folder(self.asm.Document)
             path = os.path.normpath(os.path.join(folder, name))
             open_doc = [d for d in App.listDocuments().values()
                         if d.FileName and os.path.normcase(os.path.normpath(d.FileName)) == os.path.normcase(path)]
@@ -217,6 +234,9 @@ def open_dialog(comps):
     if not comps:
         return None
     asm = ac.assembly_of(comps[0].Document)
+    comps = [c for c in comps if c in ac.components(asm)]       # (one in a subassembly is that one's)
+    if not comps:
+        return None
     box = SaveAsDialog(asm, comps)
     box.open()
     return box

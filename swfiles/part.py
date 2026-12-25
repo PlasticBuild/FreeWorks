@@ -11,6 +11,7 @@
 The document remembers where it came from (doc.Meta FreeWorksSource*), so Save can offer to
 write it back as a SolidWorks part.
 """
+import math
 import os
 
 import FreeCAD as App
@@ -21,14 +22,26 @@ from . import swapp
 
 TOLERANCE = 0.005        # share of the volume the rebuilt tree may differ by
 DETAIL_TOLERANCE = 0.02  # ... when only detail features (fillets, chamfers, threads) did not rebuild
-DETAIL_KINDS = ("fillet", "chamfer", "sweepthread", "thread", "cosmeticthread")
+DETAIL_KINDS = ("fillet", "chamfer", "sweepthread", "thread", "cosmeticthread", "engraved text")
 ACTIVE_CONFIGURATION = "FreeWorksActiveConfiguration"
 SKETCH_ONLY_SOURCE = "FreeWorksSketchOnlySource"
 SKETCH_ONLY_HORIZONTAL_DRIVER = "FreeWorksSketchOnlyHorizontalDriver"
+LINED_MATCH = 1e-3              # as close as two solids can be told apart along lines (overlap.py)
 SPARE_SKETCH_SOURCE = "FreeWorksSpareSketchSource"
 NOTICE_LIST_LIMIT = 12   # features named one by one in the open notice
 _not_rebuilt = {}        # document name -> log rows of features the last tree rebuild left out
+_asked_plain = set()     # names of documents whose part was asked for without its features (import_wait)
+_incomplete = {}         # document name -> names of its fillets that leave edges sharp the file has round
+_loose = {}              # document name -> (feature, sketch) of copies that don't follow their sketch (sketch_follow)
+_shape_off = {}          # document name -> how far its shape is off, when no feature is named for it (shapecheck)
 _closed_error = [None]   # why the last closed-solid check failed with an exception
+
+
+def _mixed_surfaces(bodies):
+    """A solids-only replacement cannot represent a separate open face body."""
+    shapes = [shape for _, shape, _ in bodies]
+    return (any(shape.Solids for shape in shapes)
+            and any(shape.Faces and not shape.Solids and not _closed(shape) for shape in shapes))
 
 
 def exact_bodies(path, *, use_bridge=True):
@@ -45,7 +58,7 @@ def exact_bodies(path, *, use_bridge=True):
         why = exc
     else:
         _closed_error[0] = None
-        if not use_bridge or all(_closed(shape) for _l, shape, _a in bodies) or not swapp.use_solidworks():
+        if not use_bridge or _mixed_surfaces(bodies) or all(_closed(shape) for _l, shape, _a in bodies) or not swapp.use_solidworks():
             return bodies
         check = "; the closed-solid check raised %s" % _closed_error[0] if _closed_error[0] else ""
         try:                    # a face decoded wrongly leaves an open shell: ask SolidWorks
@@ -186,6 +199,26 @@ def open_part(path, doc=None, read_tree=None, *, configuration=None, assembly_co
     """Opens the part in doc (a new document named after the file when None). Returns
     (doc, how) with how "tree" or "imported". notify (File > Open and Import) shows one
     notice when features were not rebuilt or the file holds data that is not read."""
+    from .import_wait import opening
+    from .openguard import Rebuilding
+    wanted = read_tree if read_tree is not None else params().GetBool("ReadFeatureTree", True)
+    wanted = bool(wanted) and os.path.splitext(path)[1].lower() == ".sldprt"
+    with Rebuilding(path, wanted) as guard, opening(os.path.basename(path), wanted and not assembly_context):
+        opened, how = _open_part(path, doc, False if guard.closed else read_tree, configuration, assembly_context, notify, guard)
+    attach_views(opened.Objects)
+    return opened, how
+
+
+def attach_views(objs):
+    """Give the Python features that have no view of their own FreeCAD's plain one. Until its Proxy is set, such a feature draws
+    nothing, and a body that ends with it is invisible."""
+    if App.GuiUp:
+        for obj in objs:
+            if "Python" in obj.TypeId and obj.isDerivedFrom("Part::Feature") and getattr(obj.ViewObject, "Proxy", 0) is None:
+                obj.ViewObject.Proxy = 0
+
+
+def _open_part(path, doc, read_tree, configuration, assembly_context, notify, guard):
     extension = os.path.splitext(path)[1].lower()
     active = None
     static_view = False
@@ -196,14 +229,21 @@ def open_part(path, doc=None, read_tree=None, *, configuration=None, assembly_co
         try:
             active = active_part_scope(path, configuration)
         except UnresolvedPartConfiguration as error:
-            if configuration is not None or assembly_context:
+            from .native_static_configuration import sole_saved_view, stored_view
+            if configuration is not None:
+                active = stored_view(error.data, configuration)
+            elif assembly_context:
                 raise
-            from .native_static_configuration import sole_saved_view
-            active = sole_saved_view(error.data)
+            else:
+                active = sole_saved_view(error.data)
             if active is None:
                 raise
             static_view = True
-            read_tree = False
+            # sole_saved_view names the configuration the part was saved in and the slot its history and solid are in:
+            # that history is rebuilt and compared like any other below (SyringePart1). A configuration asked for by
+            # name stays without one.
+            if configuration is not None or os.environ.get("FW_SAVED_VIEW_TREE", "1") == "0":
+                read_tree = False
         configuration = None
     archives = None
     if active is not None:
@@ -212,6 +252,8 @@ def open_part(path, doc=None, read_tree=None, *, configuration=None, assembly_co
     if read_tree is None:
         read_tree = params().GetBool("ReadFeatureTree", True)
     from .djb_import import NoBodyGeometry
+    from .import_wait import stage
+    stage("Reading the shape")
     try:
         bodies = (exact_bodies(path, use_bridge=use_bridge) if configuration is None
                   else configured_bodies(path, configuration, data=archives))
@@ -221,14 +263,27 @@ def open_part(path, doc=None, read_tree=None, *, configuration=None, assembly_co
             if sketch_doc is not None:
                 return sketch_doc, "tree"
         raise
-    if active is not None and not static_view and any(not _closed(shape) for _label,shape,_appearance in bodies):
+    faces_missing = getattr(bodies, "incomplete_import", False)
+    if faces_missing:
+        # Never accept an editable tree against a partial geometry reference.
+        read_tree = False
+    mixed = _mixed_surfaces(bodies)
+    if mixed:
+        # The sheets stay as they are stored. The solids beside them are rebuilt when the features of the file need no
+        # sheet but one an extrusion ends at (AX108B). The document is never written as a native part.
+        read_tree = (read_tree and extension == ".sldprt" and active is None and configuration is None
+                     and os.environ.get("FW_MIXED_TREE", "1") != "0")
+        every_body, bodies = bodies, [body for body in bodies if body[1].Solids]
+    if active is not None and not static_view and not mixed and any(not _closed(shape) for _label,shape,_appearance in bodies):
         raise ValueError("The saved active configuration has no supported closed solid")
     base = os.path.splitext(os.path.basename(path))[0]
     new_doc = doc is None
+    existing_bodies = set() if new_doc else {o.Name for o in doc.Objects if o.TypeId == "PartDesign::Body"}
     if doc is None:
         doc = App.newDocument(doc_name(base))
         doc.Label = base
     how = "imported"
+    ownership_issues = []
     upper_block_source = None
     cylinder_2022_source = None
     cylinder_2023_source = None
@@ -239,7 +294,8 @@ def open_part(path, doc=None, read_tree=None, *, configuration=None, assembly_co
     rebuilt_frame = False
     rebuilt_corners = False
     if read_tree:
-        using_api = use_bridge and swapp.use_solidworks()
+        stage("Reading the features")
+        using_api = use_bridge and not mixed and swapp.use_solidworks()
         if using_api:
             tree = read_feature_tree(path)
             if extension == ".sldprt" and (tree is None or not tree.get("features")):
@@ -247,7 +303,9 @@ def open_part(path, doc=None, read_tree=None, *, configuration=None, assembly_co
         if not using_api:
             from . import sldtree
             history_available = active is None or f"Contents/Config-{configuration}-ResolvedFeatures" in archives
-            tree = sldtree.read_tree(path, configuration=configuration) if history_available else None
+            tree = sldtree.read_tree(path, configuration=configuration, ownership_issues=ownership_issues) if history_available else None
+            if mixed and tree is not None and tree.get("needs_surfaces"):
+                tree = None
             if active is not None and tree is not None and not _configured_tree_supported(
                     tree,configuration,configuration_name,archives):
                 # Any other tree is admitted only for the configuration the part was saved in,
@@ -297,13 +355,13 @@ def open_part(path, doc=None, read_tree=None, *, configuration=None, assembly_co
                 exact_configuration=active is not None and not general_configuration,
                 assembly_context=assembly_context)):
             how = "tree"
-        elif using_api and extension == ".sldprt":
+        elif using_api and extension == ".sldprt" and doc.Name not in _asked_plain:
             from . import sldtree
-            recovered = sldtree.read_tree(path)
+            recovered = sldtree.read_tree(path, ownership_issues=ownership_issues)
             if (recovered and recovered.get("features") and not recovered.get("errors")
                     and rebuild_tree(doc, recovered, bodies, base, quiet=True, assembly_context=assembly_context)):
                 tree, using_api, how = recovered, False, "tree"
-        if how == "imported" and tree is not None and retry:
+        if how == "imported" and tree is not None and retry and doc.Name not in _asked_plain:
             try:                # the decoded shape may be wrong: check against SolidWorks' own
                 sw_bodies = solidworks_bodies(path)
             except Exception as exc:
@@ -314,8 +372,21 @@ def open_part(path, doc=None, read_tree=None, *, configuration=None, assembly_co
             elif not sw_bodies:
                 warn("%s: the feature tree did not rebuild; opened as an imported body" % base)
     if how == "imported":
-        add_imported(doc, bodies, base)
+        _hide_undisplayed(path, add_imported(doc, every_body if mixed else bodies, base), base)
+    elif mixed:
+        sheets = add_imported(doc, [body for body in every_body if not body[1].Solids], base)
+        _hide_undisplayed(path, [o for o in doc.Objects if o.TypeId == "PartDesign::Body"] + sheets, base)
     mark_source(doc, path, "sldprt", how)
+    if mixed:
+        doc.Meta = {**doc.Meta, "FreeWorksMixedSurfaces": "1"}
+        surface_notice = (("Open surface geometry" if how == "tree" else "Solid and open surface geometry")
+                          + " imported without feature history. "
+                          "Check the surfaces and save changes as a FreeCAD document.")
+        warn("%s: %s" % (base, surface_notice))
+    if ownership_issues:
+        doc.Meta = {**doc.Meta, "FreeWorksAmbiguousSketch": ownership_issues[0]}
+        warn("%s: %s Opened as an imported body. Native part save disabled." %
+             (base, ownership_issues[0]))
     if new_doc and rebuilt_member:
         native_straight_weldment.remember(doc, path)
     if new_doc and rebuilt_frame:
@@ -331,7 +402,7 @@ def open_part(path, doc=None, read_tree=None, *, configuration=None, assembly_co
                 save_guard.remember_document(doc)
         except Exception as exc:
             App.Console.PrintLog("SOLIDWORKS part: document fingerprint not stored (%s)\n" % exc)
-    if new_doc and len(bodies) == 1 and not static_view:
+    if new_doc and len(bodies) == 1 and not static_view and not mixed:
         mark_source_body(bodies[0], path)
         if (how == "tree" and not using_api and extension == ".sldprt" and active is None and tree
                 and any(f.get("sketch", {}).get("native_obround_drivers") for f in tree["features"])):
@@ -510,11 +581,52 @@ def open_part(path, doc=None, read_tree=None, *, configuration=None, assembly_co
             native_delete_patch.remember(doc,bodies[0],path)
     from . import sldmaterial
     sldmaterial.apply_from_file(doc, path, configuration_name if active is not None else None, archives)
+    if (how == "tree" and not using_api and not assembly_context and saved_view
+            and extension == ".sldprt" and not static_view and not _not_rebuilt.get(doc.Name)):
+        fresh = [o for o in bodies if o.Name not in existing_bodies]
+        if len(fresh) == 1:
+            from . import clean_selection
+            try:
+                if not new_doc:
+                    mark_source_body(fresh[0], path)
+                clean_selection.remember(fresh[0])
+            except Exception as exc:
+                App.Console.PrintLog("Selected part export unavailable (%s)\n" % exc)
+    guard.end()
+    from .import_wait import done
+    done()
+    if guard.closed:
+        from .openguard import notice
+        warn(notice(os.path.basename(path)))
     if notify and not assembly_context:
-        text = open_notice(path, how, _not_rebuilt.get(doc.Name, []) if how == "tree" else [])
+        if how == "tree" and read_tree:
+            text = outside_edges_notice(os.path.basename(path), doc, tree)
+            if text:
+                warn(text)
+        text = open_notice(path, how, _not_rebuilt.get(doc.Name, []) if how == "tree" else [],
+                           _incomplete.get(doc.Name, []) if how == "tree" else [],
+                           _shape_off.get(doc.Name) if how == "tree" else None,
+                           _loose.get(doc.Name, []) if how == "tree" else [])
+        plain = ""
+        if how == "imported" and extension == ".sldprt" and not mixed and not ownership_issues:
+            plain = (notice(os.path.basename(path)) if guard.closed
+                     else plain_body_notice(path, tree if read_tree else None, faces_missing, bool(bodies),
+                                            doc.Name in _asked_plain))
+        if plain:
+            text = plain + ("\n\n" + text.split("\n\n", 1)[1] if text else "")
+        if ownership_issues:
+            text = ownership_issues[0] + " Opened as an imported body. Native part save disabled. " + (text or "")
+        if mixed:
+            text = surface_notice + " " + (text or "")
+            if doc.Name in _asked_plain:
+                text = plain_body_notice(path, tree, False, asked=True) + " " + text
         if text:
             tell(text, icon="warning")
     _not_rebuilt.pop(doc.Name, None)
+    _incomplete.pop(doc.Name, None)
+    _shape_off.pop(doc.Name, None)
+    _loose.pop(doc.Name, None)
+    _asked_plain.discard(doc.Name)
     return doc, how
 
 
@@ -549,7 +661,29 @@ def unread_file_data(path):
     return found
 
 
-def open_notice(path, how, not_rebuilt):
+def outside_edges_notice(name, doc, tree):
+    """One line naming the sketches that SOLIDWORKS ties to edges outside them and that are not tied here,
+    or "" when there is none. Only those whose tie the file shows (sldtree/outside_edges.py)."""
+    wanted = {f["name"]: f["sketch"]["outside_edges"] for f in (tree or {}).get("features", [])
+              if f.get("type") == "ProfileFeature" and (f.get("sketch") or {}).get("outside_edges")}
+    sketches = [o for o in doc.Objects if o.isDerivedFrom("Sketcher::SketchObject")]
+    found = []
+    for wish, edges in wanted.items():
+        mine = [o for o in sketches if o.Label == wish or o.Label.startswith(wish + " (")]
+        if mine and not any(len(o.ExternalGeometry) >= edges for o in mine):    # none, or only some are tied
+            found.append(wish)
+    if not found:
+        return ""
+    shown = ", ".join(found[:NOTICE_LIST_LIMIT])
+    if len(found) > NOTICE_LIST_LIMIT:
+        shown += " and %d more" % (len(found) - NOTICE_LIST_LIMIT)
+    one = len(found) == 1
+    return ("%s: SOLIDWORKS ties %s to edges outside %s. Not all of that is read, so %s not follow when those "
+            "edges move: %s." % (name, "a sketch" if one else "%d sketches" % len(found), "it" if one else "them",
+                        "the sketch may" if one else "these sketches may", shown))
+
+
+def open_notice(path, how, not_rebuilt, incomplete=(), shape_off=None, loose=()):
     """The text of the open notice, or "" when there is nothing to tell."""
     name = os.path.basename(path)
     parts = []
@@ -561,6 +695,18 @@ def open_notice(path, how, not_rebuilt):
         parts.append("%s opened with its feature tree, but %s not rebuilt and %s missing from the model:\n%s" % (
             name, "1 feature was" if len(not_rebuilt) == 1 else "%d features were" % len(not_rebuilt),
             "is" if len(not_rebuilt) == 1 else "are", "\n".join(rows)))
+    if incomplete:
+        parts.append("%s%s in SOLIDWORKS than here: some edges could not be rounded and stay sharp." % (
+            " and ".join(incomplete), " rounds more edges" if len(incomplete) == 1 else " round more edges"))
+    if shape_off is not None:
+        parts.append("Its shape is not exactly the one saved in the file: %s. Compare it with the original before you "
+                     "make the part." % how_far(shape_off))
+    if loose:
+        rows = ["  %s does not change with %s" % row for row in loose[:NOTICE_LIST_LIMIT]]
+        if len(loose) > NOTICE_LIST_LIMIT:
+            rows.append("  ... and %d more" % (len(loose) - NOTICE_LIST_LIMIT))
+        parts.append("Some features have their own copy of the areas of a sketch, so changing that sketch leaves them as "
+                     "they are:\n%s" % "\n".join(rows))
     if os.path.splitext(path)[1].lower() == ".sldprt":
         data = unread_file_data(path)
         if data:
@@ -569,6 +715,38 @@ def open_notice(path, how, not_rebuilt):
     if parts and not not_rebuilt:
         parts.insert(0, "%s opened%s." % (name, " with its feature tree" if how == "tree" else " as an imported body"))
     return "\n\n".join(parts)
+
+
+def how_far(off):
+    """"up to 0.52 mm off, at Fillet7", for what shapecheck.difference found; two digits, rounded up."""
+    away, name = off
+    _text, factor, unit = App.Units.Quantity(1.0, App.Units.Length).getUserPreferred()     # not 21 micrometres
+    away /= factor
+    step = 10.0 ** (math.floor(math.log10(away)) - 1)
+    return "up to %g %s off%s" % (math.ceil(away / step - 1e-9) * step, unit, ", at %s" % name if name else "")
+
+
+def plain_body_notice(path, tree, faces_missing, body=True, asked=False):
+    """Why a part opens without its features, or "" when it has none or the person turned reading them off.
+    body: features can be added to it (open surfaces get no Body)."""
+    name = os.path.basename(path)
+    if faces_missing:
+        return ("%s opened as an imported body without its features, and the body is not complete: some of its faces "
+                "could not be read." % name)
+    if not params().GetBool("ReadFeatureTree", True):
+        return ""
+    if asked:
+        return ("%s opened as an imported body, because you stopped building its features. It has the saved shape. "
+                "Open the file again to build them." % name)
+    steps = None if tree is None else [
+        f for f in tree["features"] if f.get("kind") != "plane" and not str(f.get("type")).endswith("Folder")
+        and f.get("type") not in ("Attribute", "DetailCabinet", "MarkerHolder", "OriginProfileFeature")]
+    if steps is not None and all(f.get("kind") == "imported" or f.get("type") in (
+            "BaseBody", "MBimport", "ImportedBody", "Imported") for f in steps):
+        return ""                       # an imported body in SOLIDWORKS too
+    why = "could not be read" if steps is None else "could not be rebuilt to the shape saved in the file"
+    return ("%s opened as an imported body. Its features %s, so they are not shown. It has the saved shape%s."
+            % (name, why, ", and you can add new features to it" if body else ""))
 
 
 def read_feature_tree(path):
@@ -731,6 +909,15 @@ def _sewn_solid(shape):
     return None
 
 
+def _faces_outside_solids(shape):
+    """True for a decoded body with closed pieces and other faces beside them."""
+    try:
+        inside = sum(len(solid.Faces) for solid in shape.Solids)
+        return 0 < inside < len(shape.Faces)
+    except Exception:
+        return False
+
+
 def reference_shape(bodies):
     solids = []
     for _label, shape, _app in bodies:
@@ -743,17 +930,69 @@ def reference_shape(bodies):
     return solids[0] if len(solids) == 1 else Part.makeCompound(solids)
 
 
+def _require_slot_links(tree, rebuilt, before, reference=None):
+    """A static volume match cannot establish that both slot edits will propagate."""
+    features = tree["features"]
+    drivers = [row for row in features
+               if "width" in ((row.get("sketch") or {}).get("slot_driver") or {})]
+    if not drivers:
+        return
+    from . import converted_cap_link
+
+    stock_sk, _, driver, cut, cap, pad = [row for row in features if row["type"] != "RefPlane"]
+    if (drivers != [driver] or driver["sketch"]["slot_driver"].get("verified_cap") is not True
+            or cap["sketch"].get("converted_cap_source") != cut["name"]):
+        raise ValueError("Slot edge ownership is unresolved")
+
+    def profile(feature):
+        value = feature.Profile
+        return value[0] if isinstance(value, (list, tuple)) else value
+
+    slot, pocket, sketch, boss = [rebuilt.made[row["name"]] for row in (driver, cut, cap, pad)]
+    doc = rebuilt.body.Document
+    if any(obj.Document != doc or obj.Name in before or not obj.isValid()
+           for obj in (slot, pocket, sketch, boss)):
+        raise ValueError("Slot dependencies are missing or invalid")
+    if (rebuilt.body.Tip != boss or boss.TypeId != "PartDesign::Pad"
+            or profile(boss) != sketch or profile(pocket) != slot
+            or not slot.FullyConstrained or sketch.FwConvertedSupport != pocket
+            or not sketch.FwConvertedBindings or not getattr(sketch, "FwCapAssociation", "")):
+        raise ValueError("Slot rebuild did not retain the linked extrusion profile")
+    if ("Equations" in before or getattr(sketch, "FwSlotProfile", None) != slot
+            or not getattr(slot, "FwSlotEquations", None)):
+        raise ValueError("Missing slot equation ownership")
+    issue = converted_cap_link.validate(sketch)
+    if issue != "":
+        raise ValueError(issue or "Cannot verify the linked extrusion profile")
+    proof = driver["sketch"]["slot_driver"]
+    if "polygon_prisms" in proof or len(stock_sk["sketch"].get("dimensions", ())) == 6:
+        from .sldtree.polygon_slot import require_shape
+        require_shape(reference, proof["polygon_prisms"])
+        require_shape(boss.Shape, proof["polygon_prisms"])
+        if not abs(reference.common(boss.Shape).Volume-reference.Volume)<1e-6:
+            raise ValueError("Rebuilt polygon does not cover the source solids")
+
+
 def rebuild_tree(doc, tree, bodies, base, quiet=False, *, exact_configuration=False, assembly_context=False):
     """Rebuilds the SolidWorks tree in doc. True when it matches the exact solid; otherwise
     everything it made is removed again."""
     from . import rebuild_api
+    if tree.get("rim_history_unresolved"):
+        return False
     if any(f.get("revolution_axis_error") and not f.get("suppressed") for f in tree["features"]):
         # An exact solid can match even when it comes from a different sketch axis.
+        return False
+    if tree.get("unrepresented_variable_fillet"):
         return False
     terminal = tree["features"][-1] if tree["features"] else {}
     delete_mode = terminal.get("delete_face_mode") if terminal.get("kind") == "delete_patch" else None
     rollback = tree.get("native_rollback_tip")
     sheet = delete_mode == 0 and not rollback
+    if not sheet and any(_faces_outside_solids(shape) for _label, shape, _appearance in bodies):
+        # The reference would hold only the closed pieces, and a tree matching those hides the rest.
+        warn("%s: part of a body is not closed, so its feature tree could not be checked; "
+             "opened as an imported body" % base)
+        return False
     ref = (bodies[0][1] if len(bodies) == 1 else None) if sheet else reference_shape(bodies)
     if "forming_recipient" in tree:
         from . import editable_forming_recipient
@@ -771,6 +1010,9 @@ def rebuild_tree(doc, tree, bodies, base, quiet=False, *, exact_configuration=Fa
         with native_labels():
             r = rebuild_api.ApiRebuilder(tree, ref)
             r.run()
+            _require_slot_links(tree, r, before, ref)
+            from .annular_history import verify
+            verify(tree, r)
             if rollback:
                 tip = r.made[rollback]
                 end = r.body.Tip
@@ -780,7 +1022,7 @@ def rebuild_tree(doc, tree, bodies, base, quiet=False, *, exact_configuration=Fa
                 doc.recompute()
                 r.ref, r.ref_vol = ref, abs(ref.Volume)
         final = r.tip_shape()
-        err = float("inf") if sheet else r.mismatch(final)
+        err = float("inf") if sheet else r.final_mismatch(final)
         # A noisy intersection can exceed the smaller solid. The symmetric
         # difference cannot be less than the absolute volume difference.
         if not sheet and r.ref is not None and final is not None and not final.isNull():
@@ -793,7 +1035,10 @@ def rebuild_tree(doc, tree, bodies, base, quiet=False, *, exact_configuration=Fa
         # TOLERANCE, otherwise the exact solid opens, so that the faces the mates name are all there
         # (hook on 26.3: Chamfer3 not rebuilt, 1.26 % off, the bore Concentric2/6/9 use was gone).
         # FW_ASM_STRICT_TREE=0: the allowance applies inside assemblies too, as before
-        if not good and failed and err <= DETAIL_TOLERANCE * r.ref_vol and \
+        # a fillet or chamfer that OCC can't put on all of its edges is a detail that is missing too (forked Fillet1)
+        short = [row for row in r.log if row["status"] == "rebuilt" and row.get("partial")
+                 and str(row.get("kind", "")).lower() in DETAIL_KINDS]
+        if not good and (failed or short) and err <= DETAIL_TOLERANCE * r.ref_vol and \
                 all(str(row.get("kind", "")).lower() in DETAIL_KINDS for row in failed) and \
                 not (assembly_context and os.environ.get("FW_ASM_STRICT_TREE") != "0"):
             good = True
@@ -805,7 +1050,14 @@ def rebuild_tree(doc, tree, bodies, base, quiet=False, *, exact_configuration=Fa
 
             good = not failed and terminal["name"] in r.made and matches_result(final, ref, 2 if rollback else delete_mode)
         shells = [item for item in tree["features"] if item.get("kind") == "shell" and not item.get("suppressed")]
-        if any(not item.get("native_cylinder_shell") or item["name"] not in r.made for item in shells):
+        # ... but not a shell whose open faces and thickness the file gives. The limits above are enough for it: inward and
+        # outward walls have nothing in common (AX-122B: a fillet behind the shell is missing 13 of its 50 edges)
+        named = {row["feature"] for row in r.log if row["status"] == "rebuilt" and row.get("kind") == "shell" and row.get("named")}
+        # one with more than one thickness (D2 and so on: multi-thickness faces) is not made with them, so not that one
+        if shells and all(item["name"] in named and item["name"] in r.made and len(item.get("dimensions") or ()) < 2
+                          for item in shells):
+            good = good and final is not None and final.isValid()
+        elif any(not item.get("native_cylinder_shell") or item["name"] not in r.made for item in shells):
             # a shell OCC rebuilt (Thickness or tube bore) is kept only when the whole result is a strict match:
             # every shell made, nothing failed, valid, the same face count, volume within 1e-5 (drive shaft
             # plate, CrutchPart2: 0.0 % off but opened imported). FW_SHELL_STRICT=0: every such shell rejected
@@ -846,6 +1098,12 @@ def rebuild_tree(doc, tree, bodies, base, quiet=False, *, exact_configuration=Fa
             good = (not failed and terminal["name"] in r.made
                     and matches_boundary(final, ref, volume_tolerance=1e-4,
                                          area_tolerance=0.25, centroid_tolerance=0.002))
+            if (not good and not failed and terminal["name"] in r.made and final is not None and final.isValid()
+                    and not any("end_cap_owner" in item for item in tree["features"])):
+                # A corner of fillets that is patched in another way has other faces than the file's (saddle: 94 for
+                # 62, 0.003 % off). The measure along lines makes no boolean, so it can vouch for the solid as well.
+                lined = r._lined_err(final)
+                good = lined is not None and lined <= LINED_MATCH * r.ref_vol
         if tree.get("native_planar_split"):
             from .body_transform import matches_body_set
 
@@ -867,6 +1125,16 @@ def rebuild_tree(doc, tree, bodies, base, quiet=False, *, exact_configuration=Fa
             r.body.Tip = end
             end.Visibility = True
             doc.recompute()
+        if good and not exact_configuration:
+            from . import follow_faces
+            follow_faces.attach(r, tree)
+            from . import sketch_follow
+            _loose[doc.Name] = sketch_follow.attach(r.body)
+            try:
+                from . import edge_ties
+                edge_ties.tie(doc, tree, r)
+            except Exception as exc:
+                App.Console.PrintLog("Edge ties not made (%s)\n" % exc)
         if good and hasattr(r, "add_threads"):
             # threads go on last, once the check is done: a boolean of the modelled thread
             # against SolidWorks' own threaded shape can stall OpenCASCADE
@@ -884,10 +1152,31 @@ def rebuild_tree(doc, tree, bodies, base, quiet=False, *, exact_configuration=Fa
             doc.recompute()
             apply_appearance(r.body, bodies[0][2])
         _not_rebuilt[doc.Name] = list(failed)
+        named = r.incomplete_fillets(err)
+        if err > TOLERANCE * r.ref_vol:     # kept in spite of what is missing, so it is said
+            named += [row["feature"] for row in short if row["feature"] not in named]
+        _incomplete[doc.Name] = named
         msg("%s: opened with its feature tree (%d features%s)" % (
-            base, len(r.log), ", %d not rebuilt" % len(failed) if failed else ""))
+            base, len({row["feature"] for row in r.log}), ", %d not rebuilt" % len(failed) if failed else ""))
         for row in failed:
             msg("  %s: %s %s" % (row["feature"], row["status"], row.get("kind", "")))
+        if not sheet and not failed and not _incomplete[doc.Name]:
+            from . import shapecheck
+            off = shapecheck.difference(
+                final, r.ref, err, [o for o in r.body.Group if o.isDerivedFrom("PartDesign::Feature")])
+            sharp = sorted({row["feature"] for row in r.log if row["status"] == "rebuilt" and row.get("partial")
+                            and row.get("kind") == "fillet"})
+            if off is not None:
+                _incomplete[doc.Name] = sharp           # says more than a distance
+                if not sharp or (off[1] and off[1] not in sharp):
+                    _shape_off[doc.Name] = off
+        for name in _incomplete[doc.Name]:
+            msg("  %s: rounds fewer edges than in SOLIDWORKS" % name)
+        if _shape_off.get(doc.Name) is not None:
+            msg("  shape: not exactly as saved, %s" % how_far(_shape_off[doc.Name]))
+        for row in r.log:
+            if row["status"] == "kept suppressed":
+                msg("  %s: kept suppressed, because %s" % (row["feature"], row["reason"]))
         return True
     for name in [o.Name for o in doc.Objects if o.Name not in before]:
         try:
@@ -895,11 +1184,55 @@ def rebuild_tree(doc, tree, bodies, base, quiet=False, *, exact_configuration=Fa
         except Exception:
             pass
     pct = r.pct(err) if r is not None else None
-    if not quiet:               # quiet: the caller tries again against SolidWorks' own shape
-        reason = mismatch_reason or "%s %% off" % pct
+    if r is not None and getattr(r.__dict__.get("_wait"), "stopped", False):
+        _asked_plain.add(doc.Name)
+        msg("%s: opened as an imported body, because building its features was stopped" % base)
+    elif not quiet:             # quiet: the caller tries again against SolidWorks' own shape
+        reason = mismatch_reason or ("rebuild stopped" if pct is None else "%s %% off" % pct)
         warn("%s: the feature tree did not rebuild to the file's shape (%s); "
              "opened as an imported body" % (base, reason))
     return False
+
+
+def _hide_undisplayed(path, objects, base):
+    """Hide the surface bodies SOLIDWORKS keeps hidden.
+
+    A part stores its hidden bodies like the others, but its display mesh has no face on them.
+    Trusted only when the bodies left over fill the box of that mesh, so an old mesh hides nothing."""
+    sheets = [o for o in objects if not o.Shape.Solids]
+    if not sheets or len(sheets) == len(objects):
+        return []
+    from .sw2fc.loader import display_mesh
+    faces, box = display_mesh(path)
+    if not faces:
+        return []
+    size = sum((box[i + 3] - box[i]) ** 2 for i in range(3)) ** 0.5
+    near = 0.02 + 2e-4 * size
+
+    def drawn(shape):
+        around = App.BoundBox(shape.BoundBox)
+        around.enlarge(near)
+        for face in faces:
+            step = max(1, len(face) // 3 // 8) * 3
+            points = [App.Vector(*face[i:i + 3]) for i in range(0, len(face), step)]
+            if (all(around.isInside(p) for p in points)
+                    and all(Part.Vertex(p).distToShape(shape)[0] <= near for p in points)):
+                return True
+        return False
+
+    if len(faces) == sum(len(o.Shape.Faces) for o in objects if o not in sheets):
+        hidden = sheets                 # every face of the mesh is taken, also where a sheet lies on the solid
+    else:
+        hidden = [o for o in sheets if not drawn(o.Shape)]
+    boxes = [o.Shape.optimalBoundingBox(False, False) for o in objects if o not in hidden]
+    left = ([min(getattr(b, n) for b in boxes) for n in ("XMin", "YMin", "ZMin")]
+            + [max(getattr(b, n) for b in boxes) for n in ("XMax", "YMax", "ZMax")])
+    if not hidden or max(abs(a - b) for a, b in zip(left, box)) > 0.05 + 2e-3 * size:
+        return []
+    for o in hidden:
+        o.Visibility = False
+    msg("%s: %d surface bod%s hidden, as in the file" % (base, len(hidden), "y is" if len(hidden) == 1 else "ies are"))
+    return hidden
 
 
 def add_imported(doc, bodies, base):
@@ -908,6 +1241,8 @@ def add_imported(doc, bodies, base):
     for i, (label, shape, app) in enumerate(bodies, 1):
         open_shell = any(not shell.isClosed() for shell in shape.Shells)
         feat = doc.addObject("Part::Feature", "Imported%d" % i)
+        from .djb_import import mark_incomplete
+        mark_incomplete(feat, bodies)
         feat.Label = "Imported%d" % i
         feat.Shape = shape if open_shell else as_solid(shape)
         if open_shell or not feat.Shape.Solids:
@@ -915,6 +1250,7 @@ def add_imported(doc, bodies, base):
             continue
         body = doc.addObject("PartDesign::Body", "Body")
         body.Label = base if len(bodies) == 1 else label
+        mark_incomplete(body, bodies)
         body.BaseFeature = feat
         made.append((body, feat, app))
     doc.recompute()

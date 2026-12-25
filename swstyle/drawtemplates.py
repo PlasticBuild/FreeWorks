@@ -20,6 +20,7 @@ import os
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
+from swfiles import fcsheets
 
 TEMPLATE_TYPES = {"Part": ("Part Templates (*.FCStd)", ("FCStd",), "parttemplate"),
                   "Assembly": ("Assembly Templates (*.FCStd)", ("FCStd",), "asmtemplate"),
@@ -29,8 +30,8 @@ DETACHED = ("Detached Drawing (*.FCStd)", ("FCStd",), "detached")
 _DONE = []
 # SolidWorks: a drawing template saved without a sheet format (Sheet Format/Size: Display sheet format off, or a
 # custom size) opens the Sheet Format/Size box when a new drawing is made from it; one with a format does not.
-# Off (as shipped): a new drawing from a template keeps the template's sheet as it is, as before.
-TEMPLATE_NO_FORMAT_ASKS = False
+# Off: a new drawing from a template keeps the template's sheet as it is, as before.
+TEMPLATE_NO_FORMAT_ASKS = True
 
 
 def folder():
@@ -69,7 +70,8 @@ def install():
     def write(doc, path, writer, **options):
         if writer == DETACHED[2]:
             from . import drawmaint
-            return drawmaint.save_detached(doc, path)
+            with saveas._NoEdit():          # a copy: the open drawing does not ask to be saved
+                return drawmaint.save_detached(doc, path)
         return old_write(doc, path, writer, **options)
 
     def save_dialog(doc):
@@ -163,7 +165,7 @@ def has_format(page):
     except Exception as _fw_err:
         _fw_log("drawtemplates.py:has format", _fw_err)
         return True                                     # not known: leave the sheet alone
-    base = os.path.basename(str(path or ""))
+    base = fcsheets.name_of(str(path or ""))
     if not base:
         blank = True
     else:
@@ -327,7 +329,7 @@ _TD = "User parameter:BaseApp/Preferences/Mod/TechDraw/Files"
 
 def chosen_drawing_template():
     """The sheet format picked in Default Templates > Drawings, when it is there ("" = none picked)."""
-    path = _params().GetString(DEFAULT_PARAM, "")
+    path = fcsheets.moved(_params().GetString(DEFAULT_PARAM, ""))
     return path if path and os.path.isfile(path) else ""
 
 
@@ -344,7 +346,7 @@ def default_drawing_template():
         _fw_log("drawtemplates.py:default sheet", _fw_err)
         path = ""
     if not path:
-        path = App.ParamGet(_TD).GetString("TemplateFile", "")
+        path = fcsheets.moved(App.ParamGet(_TD).GetString("TemplateFile", ""))
     if not path:          # stock TechDraw's own default when its preference is blank
         for root in (App.getResourceDir(), os.path.join(App.getResourceDir(), "share")):
             p = os.path.join(root, "Mod", "TechDraw", "Templates", "Default_Template_A4_Landscape.svg")

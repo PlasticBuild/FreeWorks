@@ -85,8 +85,9 @@ def add_straight_slot(sketch, start, second, radius, centerpoint=None, construct
     cs.append(Sketcher.Constraint("Tangent", first + 1, I.START, first + 3, I.END))
     cs.append(Sketcher.Constraint("Equal", first, first + 1))
     since = len(sketch.Constraints)
-    sketch.addConstraint(cs)
     from . import helpers
+    helpers.name_slot_own(sketch, cs)
+    sketch.addConstraint(cs)
     helpers.hide_tool_relations(sketch, since)
     return first
 
@@ -133,6 +134,8 @@ def add_slot_dimensions(sketch, first, axis, start, second, radius):
             cs.append(Sketcher.Constraint("PointOnObject", outer, I.END, first + 1))
             cs.append(Sketcher.Constraint("PointOnObject", first, I.MID, outer))
             cs.append(Sketcher.Constraint("PointOnObject", first + 1, I.MID, outer))
+            from . import helpers
+            helpers.name_slot_own(sketch, cs)
             cs.append(Sketcher.Constraint("Distance", outer, n + 2 * radius))
         else:
             cs = [Sketcher.Constraint("Distance", axis, length(sub(second, start)))]
@@ -295,9 +298,11 @@ class SlotTool(SketchTool):
             return
         sug0, sug1 = list(self.sug[0]), list(self.sug[1])
         # as a line: Horizontal from the origin keeps the H, not the end's relation to the X axis
-        R.remove_redundant_hv(self.sketch, sug0, sug1, self.snapper.geometry)
+        R.remove_redundant_hv(self.sketch, sug0, sug1, self.snapper.geometry, self.start, self.second)
         align = [s for s in sug1 if s.type in ALIGNMENTS]
-        rest = [s for s in sug1 if s.type not in ALIGNMENTS]
+        # the centre line is what was drawn along the tangent: a Tangent on the cap pushed the circle away
+        tangents = [s for s in sug1 if s.type == "Tangent" and s.pos == I.NONE and s.geo >= 0]
+        rest = [s for s in sug1 if s.type not in ALIGNMENTS and s not in tangents]
         start, second, radius = self.start, self.second, self.radius
         centre = self.anchor if self.method == CENTERPOINT else None
         sk = self.sketch
@@ -320,6 +325,11 @@ class SlotTool(SketchTool):
             self.add_relations(rest, first + 1, I.MID)
             # alignments go to the side, not the cap; to the centerline as in SolidWorks (FwSlotAlignCenterline)
             self.add_relations(align, axis if align_on_centerline() else first + 2, I.NONE)
+            from .toolbase import automatic_relations
+            for s in tangents if automatic_relations() else ():
+                on_start = any(h.geo == s.geo and h.type in R.HOLDS for h in sug0)
+                via = ((first, I.MID) if centre is None else (first + 5, I.START)) if on_start else (first + 1, I.MID)
+                R.add_without_redundancy(sk, [R.Pending("Tangent", axis, I.NONE, s.geo, I.NONE, *via)])
             # Check a typed width before committing the document transaction.
             # The normal post-commit solve would be too late to retry it.
             if panel_width or self._panel_length:

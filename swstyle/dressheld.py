@@ -9,6 +9,10 @@ below their copy); this module only keeps those "?" picks OUT of the feature's B
 FwHeldRefs ("<position>\\t?Edge18"), so the feature builds on the others. The feature shows the red mark, a tooltip
 and a What's Wrong row ("built without ... : the pattern copy is gone").
 
+(0.5.5 reliable edits) The same for an edge or face an earlier edit took away, on no pattern copy: a pocket opened
+through the part's side has two uprights left of four, the fillet stays on those two ("built without 2 edges that are
+no longer in the model"), and the other two come back with the wall. SOLIDWORKS was measured doing this.
+
 persistrefs reads the feature's Base with the held picks back in their old positions (its memory is kept by position
 in that list), so a held pick comes back when its copy does (count back up, Undo) and the others keep their memory.
 A change of Base outside the guard that adds or removes picks (a new selection in the dialog) is the user's: the held
@@ -42,7 +46,13 @@ def on():
 
 def is_dressup(obj, prop="Base"):
     try:
-        return prop == "Base" and obj.TypeId in _KINDS
+        if prop != "Base":
+            return False
+        if obj.TypeId == "PartDesign::FeaturePython":
+            # FreeWorks' own Shell: also built on the open faces that are left. By its properties: while a file is
+            # being saved it has no Proxy
+            return {"MultiFaces", "MultiValues", "Reversed"} <= set(obj.PropertiesList)
+        return obj.TypeId in _KINDS
     except Exception:
         return False
 
@@ -79,7 +89,7 @@ def _set(obj, marks):
             if not marks:
                 return
             obj.addProperty("App::PropertyStringList", PROP, "Base",
-                            "Picks on a pattern copy that is gone: the feature is built without them (FreeWorks)")
+                            "Edges or faces that are gone from the model: the feature is built without them (FreeWorks)")
             try:
                 obj.setEditorMode(PROP, 2)
             except Exception:
@@ -156,12 +166,31 @@ def split(obj, target, subs, recs=None):
     return keep
 
 
+def renamed(obj, names):
+    """obj's Base went from one step to another as it is ({old name: new name}): the held picks stay held."""
+    p = _parse(obj)
+    if p is not None and p[0] in names:
+        _set(obj, ["#target\t%s" % names[p[0]] if m.startswith("#target\t") else m for m in _marks(obj)])
+
+
 def text(obj):
     hs = held(obj)
     if not hs:
         return ""
-    return "built without %s: the pattern copy %s on is gone" % (
-        ", ".join(s.lstrip("?") for _i, s in hs), "they were" if len(hs) > 1 else "it was")
+    from . import persistrefs
+    recs = {i: r for i, r in held_recs(obj).items() if not persistrefs.copy_is_there(obj.Document, r)}
+    copy = [s.lstrip("?") for i, s in hs if i in recs]
+    gone = [s.lstrip("?") for i, s in hs if i not in recs]
+    out = []
+    if copy:
+        out.append("built without %s: the pattern copy %s on is gone" % (
+            ", ".join(copy), "they were" if len(copy) > 1 else "it was"))
+    if gone:
+        # (0.5.5 reliable edits) SOLIDWORKS builds the rest and warns when an earlier edit takes an edge or face away
+        kind = "face" if gone[0].startswith("Face") else "edge"
+        out.append("built without %s that %s no longer in the model. Edit the feature to pick again" % (
+            "%d %ss" % (len(gone), kind) if len(gone) > 1 else "1 %s" % kind, "are" if len(gone) > 1 else "is"))
+    return "; ".join(out)
 
 
 def _patch():

@@ -31,6 +31,7 @@ from . import unitbox    # number boxes that take units and arithmetic (SolidWor
 
 from . import contextbar, dimtools, relationspm, sketchtoolpm
 from . import geomkeep
+from .fwsketch import helpers
 
 
 def _is_line(geometry, g):
@@ -46,6 +47,7 @@ def find_polygon(sketch, line, geometry=None):
         geometry = sketch.Geometry
     if not _is_line(geometry, line):
         return None
+    hidden = helpers.helper_ids(sketch, geometry)       # a freed polygon's sides are held to a hidden circle
     on_circle, tangent = {}, {}
     for c in sketch.Constraints:
         if c.Type == "PointOnObject" and 0 <= c.Second < len(geometry) and sketch.getConstruction(c.Second) \
@@ -58,7 +60,7 @@ def find_polygon(sketch, line, geometry=None):
                     tangent.setdefault(a, set()).add(b)
     for table, mode in ((on_circle, "circumscribed"), (tangent, "inscribed")):
         for circle, lines in table.items():
-            if line in lines and len(lines) >= 3:
+            if line in lines and len(lines) >= 3 and circle not in hidden:
                 return circle, _ordered(sketch, sorted(lines)), mode
     return None
 
@@ -144,7 +146,11 @@ def rebuild(sketch, circle, sides, n, mode, angle_deg, construction=False):
     even = mode == "inscribed" and n % 2 == 0
     for k in range(1, n - 1 if even else n):
         cons.append(C("Equal", new[0], new[k]))
+    since = len(sketch.Constraints)
     sketch.addConstraint(cons)
+    from .fwsketch import polygon
+    if polygon.sw_rows():
+        polygon.name_pattern(sketch, range(since, len(sketch.Constraints)))     # listed as a drawn polygon
     if even:
         sketch.setVirtualSpace(sketch.addConstraint(C("Angle", new[0], new[1], 2 * math.pi / n)), True)
     sketch.solve()

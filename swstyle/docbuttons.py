@@ -677,6 +677,15 @@ def _iv(value):
         return int(getattr(value, "value", 0))
 
 
+def _hold_sheet(sub):
+    """A drawing sheet keeps its middle when its window changes size. FreeCAD keeps the place under the mouse instead,
+    and as long as the mouse has not moved over a new window it takes the sheet's corner for that place: a drawing
+    opened with the pointer over the work area could come up with its sheet out of sight."""
+    for v in sub.findChildren(QtWidgets.QGraphicsView):
+        if v.resizeAnchor() == QtWidgets.QGraphicsView.AnchorUnderMouse:
+            v.setResizeAnchor(QtWidgets.QGraphicsView.AnchorViewCenter)
+
+
 def _theme_titles():
     """darktitle-1121: every document window in the work area draws its title bar with _TitleStyle, and a restored
     window's title bar is kept below the CommandManager tabs."""
@@ -691,6 +700,7 @@ def _theme_titles():
     for sub in area.subWindowList():
         if not sub.property("fw_title_style"):
             sub.setProperty("fw_title_style", True)
+            _hold_sheet(sub)            # before setStyle: that resizes the window
             sub.setStyle(st)
             sub.update()
         if not sub.isVisible() or sub.isMaximized() or sub.isMinimized() or area.viewMode() != QtWidgets.QMdiArea.SubWindowView:

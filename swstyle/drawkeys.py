@@ -23,17 +23,49 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import contextlib
+
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
 from . import drawings as D
+from . import drawcrop
+from . import drawleaderstay
+from . import drawlinedel
 
 Qt = QtCore.Qt
 PARAM = "User parameter:BaseApp/Preferences/Mod/FreeWorks/Drawings"
+CAPTION = 65548              # QGraphicsItem.type() of TechDraw's caption text, in the middle of every view and symbol. An
+#                              empty one is 0.8 x 8 mm (only its margins, 8 units wide) and took the press there.
 CLIP = {"doc": None, "names": []}
 HISTORY = {}                 # id(page view) -> [(transform, h scroll, v scroll)]
+OWN_DRAG = ("TechDraw::DrawViewDimension", "TechDraw::DrawViewBalloon")     # TechDraw drags these in an undo step
 SKIP = ("TechDraw::DrawPage", "TechDraw::DrawSVGTemplate", "TechDraw::DrawParametricTemplate")
+
+
+@contextlib.contextmanager
+def own_step(doc, name):
+    """An Undo step of the sheet's own. The step of a PropertyManager open beside the sheet (the picked item's) goes on
+    after it, so what is changed there next can be undone and its Cancel does not reach this one."""
+    before = App.getActiveTransaction()
+    doc.openTransaction(name)
+    try:
+        yield
+    finally:
+        doc.commitTransaction()
+        if before and Gui.Control.activeDialog():
+            doc.openTransaction(before[0])
+
+
+def _moved(objs):
+    """The open page of a moved item shows its new place."""
+    panel = D.picked_pm()
+    if panel is not None and D.PICKED[1] in objs and hasattr(panel, "_show_xy"):
+        same = D._fields(panel) == D.PICKED[2]
+        panel._show_xy()
+        if same:
+            D.PICKED[2] = D._fields(panel)
 
 
 def increment():
@@ -92,11 +124,18 @@ def dependents(objs, page):
             if d in items and d not in out:
                 out.append(d)
     # SolidWorks: a view's balloons, view label and area hatch go with it; FreeWorks' balloons and labels name
-    # their view (SWView / SWHatchView) instead of linking it, so InList misses them (bug hunt round 15)
+    # their view (SWView / SWHatchView / SWAttachedTo) instead of linking it, so InList misses them (bug hunt round 15)
     names = {o.Name for o in out if _is_view(o)}
     for d in items:
-        if d not in out and (getattr(d, "SWView", "") in names or getattr(d, "SWHatchView", "") in names):
+        if d not in out and (getattr(d, "SWView", "") in names or getattr(d, "SWHatchView", "") in names
+                             or getattr(d, "SWAttachedTo", "") in names
+                             or any(getattr(d, p, "") in names for p in ("SWCutHatchOf", "SWCutLineOf", "SWDetailCircleOf",
+                                                                         "SWDepthLineOf", "SWScopeOverlayOf", "SWGraphicOverlayOf",
+                                                                         "SWDetailProfileOf", "SWDetailLeaderOf",
+                                                                         "SWDetailJaggedOf", "SWBrokenLineOf"))):
             out.append(d)
+    from . import drawtabletags
+    out += [m for t in objs for m in drawtabletags.marks_of(t) if m not in out]      # a table's tags and origin
     try:
         from . import drawpalette as DP
         if getattr(DP, "ALT_MANAGE", False):      # a view's alternate positions go with it (SolidWorks)
@@ -161,17 +200,64 @@ def confirm_views(objs, page):
     return keep
 
 
+def _cut_lines(gone):
+    """The lines that the offset and aligned sections in gone cut along, that no other view uses."""
+    return [w for w in dict.fromkeys(getattr(o, "CuttingToolWireObject", None) for o in gone)
+            if w is not None and w.TypeId == "Part::Feature" and w.Name.startswith("SectionProfile") and all(u in gone for u in w.InList)]
+
+
+def _twins(gone):
+    """The hidden views, and what they are made from, that sections in gone with a depth or a scope are cut from."""
+    from . import drawviews as DV
+    twins = [b for b in dict.fromkeys(getattr(o, "BaseView", None) for o in gone)
+             if getattr(b, "SWDepthTwinOf", "") and b not in gone and all(u in gone or u.TypeId == "TechDraw::DrawPage" for u in b.InList)]
+    out, todo = [], twins + [o for o in gone if getattr(o, "SWScopeOverlayOf", "")]
+    while todo:
+        o = todo.pop(0)
+        if o not in out and o not in gone:
+            out.insert(0, o)
+        todo += [b for b in list(getattr(o, "Source", None) or []) + list(getattr(o, "Base", None) or [])
+                 if DV.is_drawing_shape(b) and all(u in gone or u in out or u is o for u in b.InList)]
+    return out
+
+
+def from_menu():
+    """Edit > Delete, or the Delete key in the tree, with views or annotations picked: as Delete on the sheet. (FreeCAD's own
+    takes a view without its dimensions and hatches, which then lie on the sheet for nothing.) True when it was done or
+    cancelled."""
+    if Gui.ActiveDocument is None:
+        return False
+    sel = Gui.Selection.getSelectionEx(Gui.ActiveDocument.Document.Name)
+    page = D.page_of(sel[0].Object) if sel and sel[0].Object.isDerivedFrom("TechDraw::DrawView") else None
+    items = picked(page) if page is not None else []
+    if not items or len(items) != len(sel):
+        return False
+    if Gui.Control.activeDialog() and not D.VIEW_PM and D.picked_pm() is None:      # a command's page holds an open step, and may
+        # need the view. (The page of the picked item itself does not count.)
+        from . import confirmdelete
+        return confirmdelete._never(confirmdelete.T_PAGE_OPEN)
+    delete(page, items)
+    return True
+
+
 def delete(page, objs=None, ask=True):
+    lines = drawlinedel.picked(page.Document) if objs is None else []   # center marks, centerlines, sketch entities
     objs = picked(page) if objs is None else objs
     if objs and ask:
         objs = confirm_views(objs, page)
-    if not objs:
+        if objs is None:                        # Cancel: nothing goes
+            return False
+    if not objs and not lines:
         return False
     doc = page.Document
+    D.end_picked()                              # the page of an item that goes
     gone = dependents(objs, page)
+    gone = _twins(gone) + gone
+    gone = _cut_lines(gone) + gone              # (deleted from the end: a section goes before its line)
     doc.openTransaction("Delete")
     try:
         Gui.Selection.clearSelection()
+        drawlinedel.take_off([(v, tags) for v, tags in lines if v not in gone])
         # dependents first, so nothing is left pointing at a removed view
         for o in reversed(gone):
             try:
@@ -186,28 +272,26 @@ def delete(page, objs=None, ask=True):
 
 
 def nudge(page, dx, dy, objs=None):
-    """Move the picked items by (dx, dy) mm on the sheet (locked ones stay)."""
+    """Move the picked items by (dx, dy) mm on the sheet. Locked ones stay, and so do the dimensions whose place is an
+    expression of their view's (ordinate, chamfer, arc length)."""
     objs = picked(page) if objs is None else objs
-    objs = [o for o in objs if not getattr(o, "LockPosition", False) and hasattr(o, "X")]
+    objs = [o for o in objs if not getattr(o, "LockPosition", False)]
+    objs = [o for o in dict.fromkeys(map(drawcrop.mover, objs)) if not getattr(o, "LockPosition", False) and hasattr(o, "X") and
+            not any(p in ("X", "Y") for p, _e in o.ExpressionEngine)]
     if not objs:
         return False
     doc = page.Document
-    doc.openTransaction("Move")
-    try:
+    held = drawleaderstay.hold(objs)
+    with own_step(doc, "Move"):
         for o in objs:
             try:
                 o.X = float(o.X) + dx
                 o.Y = float(o.Y) + dy
             except Exception as _fw_err:
                 _fw_log("drawkeys.py:131", _fw_err)
-    except BaseException:
-        try:
-            doc.abortTransaction()
-        except Exception:
-            pass
-        raise
-    doc.commitTransaction()
+        drawleaderstay.put(held)
     doc.recompute()
+    _moved(objs)
     return True
 
 
@@ -222,8 +306,9 @@ NOT_COPIED = ("Proxy", "ExpressionEngine", "Label", "Visibility")
 def snapshot(o):
     """What a cut item needs to be made again: its type, Python class and properties."""
     props = []
+    crop = drawcrop.is_crop(o)
     for name in o.PropertiesList:
-        if name in NOT_COPIED:
+        if name in NOT_COPIED or crop and name == "Views":
             continue
         try:
             props.append((name, o.getTypeIdOfProperty(name), o.getGroupOfProperty(name),
@@ -232,6 +317,7 @@ def snapshot(o):
             _fw_log("drawkeys.py:155", _fw_err)
     proxy = getattr(o, "Proxy", None)
     return {"type": o.TypeId, "name": o.Name, "label": o.Label, "props": props,
+            "views": [v.Name for v in o.Views] if crop else [],
             "proxy": type(proxy) if proxy is not None and not isinstance(proxy, (str, bytes)) else None,
             "vproxy": type(o.ViewObject.Proxy) if getattr(o, "ViewObject", None) is not None and
             getattr(o.ViewObject, "Proxy", None) is not None else None}
@@ -260,7 +346,7 @@ def remake(doc, snap):
 
 
 def copy(page, objs=None):
-    objs = picked(page) if objs is None else objs
+    objs = drawcrop.whole(picked(page) if objs is None else objs)
     CLIP["doc"] = page.Document.Name if objs else None
     CLIP["names"] = [o.Name for o in objs]
     CLIP["snaps"] = [snapshot(o) for o in objs]
@@ -289,39 +375,82 @@ def paste_from(page, at=None):
         return []
     objs = [src.getObject(n) for n in CLIP.get("names") or []]
     views = [o for o in objs if o is not None and o.isDerivedFrom("TechDraw::DrawViewPart")]
+    lone = [o for o in views if getattr(o, "BaseView", None) is not None and o.BaseView not in views]
+    if lone:                                    # it is cut from that view: a view of the same name here is another one
+        _tell("%s needs the view it is taken from: copy both." % ", ".join(o.Label for o in lone))
+        views = [o for o in views if o not in lone]
     if not views:
         return []
+    from . import drawattach, drawbrokenlines, drawdetailcircle, drawhalfcut, drawviewbodies
     doc = page.Document
     at = at if at is not None else _pointer(page)
+    D.end_picked()                              # the pasted items are picked next
     doc.openTransaction("Paste")
     made = []
     try:
-        first = (float(views[0].X), float(views[0].Y))
+        lead = drawcrop.mover(views[0])
+        first = (float(lead.X), float(lead.Y))
         ox, oy = (at[0] - first[0], at[1] - first[1]) if at is not None else (0.0, 0.0)
-        for o in views:
-            c = doc.copyObject(o, False)
+        views = drawcrop.whole(views)
+        copies = doc.copyObject(views, False)       # together: a section goes to the copy of its view
+        for o, c in zip(views, copies if isinstance(copies, (list, tuple)) else [copies]):
+            if not o.isDerivedFrom("TechDraw::DrawViewPart"):       # a crop, its mask or its outline
+                page.addView(c)
+                made.append(c)
+                continue
             from . import drawviews as DV
-            src_shapes = DV.xsource(o) or list(getattr(o, "Source", []) or [])
+            src_shapes = drawviewbodies.sources_in(doc, list(o.XSource or []) or list(getattr(o, "Source", []) or []))
             try:
                 c.Source = []
                 D.link_source(c, src_shapes)    # the same model, linked from this drawing's file
             except Exception as _fw_err:
                 _fw_log("drawkeys.py:232", _fw_err)
             page.addView(c)
-            c.X, c.Y = float(o.X) + ox, float(o.Y) + oy
             made.append(c)
+        drawattach.own_names([(o.Name, c) for o, c in zip(views, made)], foreign=True)      # first: an aligned view stays
+        drawcrop.rejoin(made)
+        for o, c in zip(views, made):
+            if drawcrop.is_part(c):
+                if not drawcrop.crop_name(c):
+                    c.X, c.Y = o.X, o.Y             # its place in the crop
+                continue
+            c.X, c.Y = float(o.X) + ox, float(o.Y) + oy
+        drawhalfcut.pasted(page, list(zip(views, made)))
+        drawdetailcircle.pasted(page, list(zip(views, made)))
+        drawbrokenlines.pasted(page, list(zip(views, made)))
     finally:
         doc.commitTransaction()
     doc.recompute()
+    _pick(made)
+    return made
+
+
+def _pick(made):
+    """The pasted items picked (of a cropped view the view, as a click on it does)."""
     Gui.Selection.clearSelection()
     for c in made:
-        Gui.Selection.addSelection(doc.Name, c.Name)
-    return made
+        if not (drawcrop.is_crop(c) or drawcrop.crop_name(c)):
+            Gui.Selection.addSelection(c.Document.Name, c.Name)
+
+
+def _tell(text):
+    Gui.getMainWindow().statusBar().showMessage(text, 8000)
+
+
+def _carry_leader(c, dx, dy):
+    """A pasted annotation's leader points go with it (they are kept as places on the sheet)."""
+    tip = getattr(c, "SWTip", None)
+    if tip is not None and getattr(tip, "z", -1) >= 0:
+        c.SWTip = App.Vector(tip.x + dx, tip.y + dy, 0)
+    drawleaderstay.carry(c, dx, dy)
+    from . import drawnoteleaders
+    drawnoteleaders.shift(c, dx, dy)
 
 
 def paste(page, at=None):
     """Copies of the clipboard's views and annotations on this sheet: the first one at the pointer (else 10 mm
     off the original); a dimension or balloon stays on its view, 5 mm off."""
+    from . import drawattach, drawbrokenlines, drawdetailcircle, drawhalfcut, drawviews as DV
     doc = page.Document
     if CLIP["doc"] != doc.Name:
         return paste_from(page, at)              # SolidWorks pastes views into another drawing too
@@ -329,35 +458,61 @@ def paste(page, at=None):
     if not snaps:
         return []
     at = at if at is not None else _pointer(page)
+    D.end_picked()                              # the pasted items are picked next
     doc.openTransaction("Paste")
     made = []
     try:
         first = None
-        for snap in snaps:
-            o = doc.getObject(snap["name"])
-            if o is not None and o.TypeId == snap["type"]:
-                c = doc.copyObject(o, False)
-            else:
-                o = c = remake(doc, snap)        # cut: made again from what was kept
+        origs = [doc.getObject(snap["name"]) for snap in snaps]
+        if all(o is not None and o.TypeId == snap["type"] for o, snap in zip(origs, snaps)):
+            made = doc.copyObject(origs, False)      # together: a copied view's dimensions go with the copy
+            made = list(made) if isinstance(made, (list, tuple)) else [made]
+        else:
+            for n, snap in enumerate(snaps):
+                if origs[n] is not None and origs[n].TypeId == snap["type"]:
+                    made.append(doc.copyObject(origs[n], False))
+                else:
+                    origs[n] = remake(doc, snap)     # cut: made again from what was kept
+                    made.append(origs[n])
+        for c in made:
             page.addView(c)
+        copies = {snap["name"]: c for snap, c in zip(snaps, made)}
+        for snap, c in zip(snaps, made):
+            for v in [copies[n] for n in snap["views"] if n in copies]:
+                if v not in c.Views:
+                    c.addView(v)                     # a crop made again
+        drawattach.own_names(list(copies.items()))   # first: an aligned view stays
+        drawcrop.rejoin(made)
+        for snap, o, c in zip(snaps, origs, made):
             on_view = o.TypeId in ("TechDraw::DrawViewDimension", "TechDraw::DrawViewBalloon")
             try:
-                if on_view:
-                    c.X, c.Y = float(o.X) + 5.0, float(o.Y) + 5.0
+                if drawcrop.is_part(c):
+                    if not drawcrop.crop_name(c):    # its place in the crop, as it was copied
+                        c.X, c.Y = next(p[4] for p in snap["props"] if p[0] == "X"), next(p[4] for p in snap["props"] if p[0] == "Y")
+                elif on_view:
+                    if not any(v in made for v in c.OutList):      # its view is not among the copies
+                        c.X, c.Y = float(o.X) + 5.0, float(o.Y) + 5.0
                 else:
                     if first is None:
                         first = (float(o.X), float(o.Y))
                     ox, oy = (at[0] - first[0], at[1] - first[1]) if at is not None else (10.0, -10.0)
                     c.X, c.Y = float(o.X) + ox, float(o.Y) + oy
+                    _carry_leader(c, ox, oy)
             except Exception as _fw_err:
                 _fw_log("drawkeys.py:276", _fw_err)
-            made.append(c)
+        for c in made:
+            if getattr(c, "SWAttachedTo", ""):
+                view = drawattach.attached_to(c)
+                if view is None or D.page_of(view) is not page:         # pasted on another sheet without its view
+                    view = DV.focus_view(page, (float(c.X), float(c.Y)), margin=0.0)
+                drawattach.attach(c, view)
+        drawhalfcut.pasted(page, list(zip(origs, made)))
+        drawdetailcircle.pasted(page, list(zip(origs, made)))
+        drawbrokenlines.pasted(page, list(zip(origs, made)))
     finally:
         doc.commitTransaction()
     doc.recompute()
-    Gui.Selection.clearSelection()
-    for c in made:
-        Gui.Selection.addSelection(doc.Name, c.Name)
+    _pick(made)
     return made
 
 
@@ -431,7 +586,7 @@ def _free(name):
                     return False        # Smart Dimension's own Esc: drop the picks, then end the tool
             except Exception as _fw_err:
                 _fw_log("drawkeys.py:_free", _fw_err)
-            if D.VIEW_PM and Gui.Control.activeDialog():
+            if (D.VIEW_PM and Gui.Control.activeDialog()) or D.picked_pm() is not None:
                 return True             # a picked item's PM (keys stay on the sheet): Esc drops the pick, which closes it
             return not Gui.Control.activeDialog()
         return not D.busy()
@@ -490,7 +645,7 @@ class SheetKeys(QtCore.QObject):
             if t not in (QtCore.QEvent.ShortcutOverride, QtCore.QEvent.KeyPress):
                 return False
             if obj is not QtWidgets.QApplication.focusWidget():
-                return False
+                return self.keep_lines(obj, event)
             page, gv = _sheet_for(obj)
             if page is None:
                 return False
@@ -500,7 +655,7 @@ class SheetKeys(QtCore.QObject):
                 return False
             name = _owned(event)
             if name is None or not _free(name):
-                return False
+                return self.keep_lines(obj, event)
             if name == "rebuild":
                 from . import drawdocprops
                 if not drawdocprops.held(page.Document):
@@ -513,6 +668,20 @@ class SheetKeys(QtCore.QObject):
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: sheet key: %s\n" % error)
             return False
+
+    def keep_lines(self, obj, event):
+        """True for a Delete key the add-on does not take (another panel is open) while cosmetic lines are picked:
+        FreeCAD's sheet would take the picked line off by itself, one line of a center mark, in no Undo step (it does
+        so on the ShortcutOverride that comes before the key press)."""
+        if event.key() != Qt.Key_Delete:
+            return False
+        page, gv = _sheet_for(obj)
+        if gv is None or obj not in (gv, gv.viewport()) or not drawlinedel.picked(page.Document, True):
+            return False
+        event.accept()
+        if D.busy():
+            Gui.getMainWindow().showMessage("Close the open panel to delete lines on the sheet.", 5000)
+        return True
 
     def over_event(self, gv, event):
         """Select over Geometry (T): the next drag draws a selection box even when it starts on a view or an
@@ -966,7 +1135,7 @@ class _Command:
             return False
         n = self.name
         if n in ("FreeWorks_DrawCut", "FreeWorks_DrawCopy", "FreeWorks_DrawDelete"):
-            return bool(picked(page))
+            return bool(picked(page)) or (n == "FreeWorks_DrawDelete" and bool(drawlinedel.picked(page.Document)))
         if n == "FreeWorks_DrawPaste":
             return CLIP["doc"] == page.Document.Name and bool(CLIP.get("snaps"))
         if n == "FreeWorks_DrawPreviousView":
@@ -1053,13 +1222,23 @@ def view_item_at(gv, pos):
     # gv.items(pos) holds the view's own item too (its group): QGraphicsItem.parentItem() is not used, as in
     # PySide 6.8 it hands the parent's wrapper to Python, which then deletes TechDraw's view item when the
     # wrapper goes (a view drag ended FreeCAD: "pure virtual method called", PC handcheck-viewalign-b 11-13)
+    passed = set()                      # annotations whose squares hold the point but that draw nothing there
     for it in gv.items(pos):
         try:
             name = it.data(1)
         except Exception:
             name = None
-        if name:
+        if name and str(name) not in passed:
             o = doc.getObject(str(name))
+            if o is not None and drawcrop.crop_name(o):
+                continue                    # the profile or outline of a crop: the view under it
+            if o is not None and o.TypeId == "TechDraw::DrawViewSymbol" and getattr(o, "SWAnnotation", ""):
+                # an annotation's square reaches as far as its leader: the drag takes what is drawn under the
+                # pointer, as a click does (drawselfilter)
+                from . import drawselfilter
+                if not drawselfilter.drawn_at(o, D.to_sheet(gv.mapToScene(pos))):
+                    passed.add(str(name))
+                    continue
             if o is not None and o.isDerivedFrom("TechDraw::DrawView") and o.TypeId not in SKIP and \
                     not o.isDerivedFrom("TechDraw::DrawViewDimension") and \
                     not o.isDerivedFrom("TechDraw::DrawViewBalloon") and \
@@ -1070,9 +1249,24 @@ def view_item_at(gv, pos):
     return None, None
 
 
+def hatched_view(o):
+    """The view of the area hatch o, else None."""
+    if getattr(o, "SWAnnotation", "") != "AreaHatch":
+        return None
+    view = o.Document.getObject(getattr(o, "SWHatchView", "") or "")
+    return view if view is not None and view.isDerivedFrom("TechDraw::DrawViewPart") else None
+
+
 def drag_target(o):
     """What a drag of view o moves, as SolidWorks: the view, or the whole projection group when it is the
-    group's front (anchor) view; with the axis a projected view keeps ("x", "y" or None)."""
+    group's front (anchor) view; with the axis a projected view keeps ("x", "y" or None). A cropped view: its crop. An area
+    hatch: the view that it lies in."""
+    view = hatched_view(o)
+    if view is not None:
+        return drag_target(view)
+    crop = drawcrop.mover(o)
+    if crop is not o:
+        return crop, None
     for g in o.InList:
         if g.TypeId == "TechDraw::DrawProjGroup":
             kind = str(getattr(o, "Type", ""))
@@ -1114,6 +1308,8 @@ class ViewDrag:
 
     def __init__(self):
         self.state = None
+        self.still = None            # the sheet's viewport, not drawn between the release and the drop
+        self.quiet = None            # (sheet view, names) of the squares that let this press through
         self.drop = QtCore.QTimer()
         self.drop.setSingleShot(True)
         self.drop.timeout.connect(self.end)
@@ -1149,21 +1345,35 @@ class ViewDrag:
                 if st["mode"] is None:
                     if (pt - st["press"]).manhattanLength() < self.THRESHOLD:
                         return False
+                    page = _page_of(st["gv"])
+                    st["steps"] = page.Document.UndoCount if page is not None else 0
+                    st["places"] = {o.Name: (float(o.X), float(o.Y)) for o in getattr(page, "Views", ())
+                                    if hasattr(o, "X")}
                     it = self.resolve()
+                    if st["mode"] == "still":
+                        return True
                     if it is None:
-                        self.state = None
+                        st["mode"] = "native"           # nothing of the add-on's: whatever TechDraw drags
                         return False
                     if not show_contents_while_dragging():
                         self.hide_contents(it)
                 if st["mode"] == "ours":
                     self.follow(event.globalPosition().toPoint())
                     return True
-                return False
+                return st["mode"] == "still"
             if t == QtCore.QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
+                if self.quiet is not None:
+                    QtCore.QTimer.singleShot(0, self.loud_squares)
                 if st["mode"] is None:
                     self.state = None           # a click: nothing moved
                 else:
                     self.drop.start(0)          # after TechDraw has had the release
+                    it = self.item() if st["mode"] == "ours" else None
+                    if it is not None:          # back where it was: TechDraw would make an Undo step of its own
+                        self.still = st["gv"].viewport()
+                        self.still.setUpdatesEnabled(False)
+                        it.setPos(st["start"])
+                        self.outlines(QtCore.QPointF(0, 0))
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: view drag: %s\n" % error)
             self.state = None
@@ -1171,11 +1381,16 @@ class ViewDrag:
 
     def press(self, viewport, event):
         """Only the press is noted here: no sheet item is touched before TechDraw has had the press (doing so
-        lost the pick of a view clicked inside its frame)."""
+        lost the pick of a view clicked inside its frame), unless it would go to the empty part of an annotation's
+        square."""
         gv = viewport.parent()
         if not isinstance(gv, QtWidgets.QGraphicsView):
             return
         pos = event.position().toPoint()
+        self.quiet_squares(gv, pos)
+        page = _page_of(gv)
+        if page is not None:
+            drawcrop.place(page)
         self.state = {"gv": gv, "name": None, "start": None, "press": pos, "gpress": event.globalPosition().toPoint(),
                       "obj": None, "axis": None, "mode": None, "hidden": None, "delta": QtCore.QPointF(0, 0)}
 
@@ -1189,7 +1404,11 @@ class ViewDrag:
         if it is None:
             return None
         target, axis = drag_target(o)
-        if getattr(target, "LockPosition", False) or getattr(o, "LockPosition", False):
+        hatch = hatched_view(o) is not None
+        if hatch:                           # back over its area: TechDraw moved it by the first pixels
+            it.setPos(float(o.X) * D.REZ, -float(o.Y) * D.REZ)
+        if getattr(target, "LockPosition", False) or not hatch and getattr(o, "LockPosition", False):
+            st["mode"] = "still" if hatch else None         # (a hatch does not leave its area)
             return None
         tit = _item_of(it, target.Name) or it
         st.update(name=str(tit.data(1)), obj=target, axis=axis)
@@ -1202,8 +1421,41 @@ class ViewDrag:
             moved = False
         st["start"] = QtCore.QPointF(tit.pos()) if not moved else \
             QtCore.QPointF(float(target.X) * D.REZ, -float(target.Y) * D.REZ)
-        st["mode"] = "native" if moved else "ours"
+        st["mode"] = "native" if moved and target.TypeId != "TechDraw::DrawViewSymbol" else "ours"
+        if drawcrop.is_crop(target):
+            drawcrop.place(_page_of(st["gv"]))      # TechDraw has moved the view in its frame by the first pixels
+            names = drawcrop.outlines(target)
+            st["with"] = {x.data(1): QtCore.QPointF(x.pos()) for x in st["gv"].scene().items() if x.data(1) in names}
         return tit
+
+    def quiet_squares(self, gv, pos):
+        """An annotation's square reaches as far as its leader: the squares that draw nothing at pos let the press
+        through to what is drawn there (a view, a dimension, another annotation) until the button is up."""
+        self.loud_squares()
+        page = _page_of(gv)
+        if page is None:
+            return
+        from . import drawselfilter
+        names = drawselfilter.empty_squares(page, D.to_sheet(gv.mapToScene(pos)))
+        for it in gv.items(pos):
+            if str(it.data(1) or "") in names:
+                it.setAcceptedMouseButtons(Qt.NoButton)
+            elif it.type() == CAPTION and it.boundingRect().width() <= 8.0:
+                it.setAcceptedMouseButtons(Qt.NoButton)
+        if names:
+            self.quiet = (gv, names)
+
+    def loud_squares(self):
+        """The squares take presses again."""
+        if self.quiet is None:
+            return
+        (gv, names), self.quiet = self.quiet, None
+        try:
+            for it in gv.scene().items():
+                if str(it.data(1) or "") in names:
+                    it.setAcceptedMouseButtons(Qt.AllButtons)
+        except RuntimeError as error:                   # the sheet was closed
+            _fw_log("drawkeys.py:loud_squares", error)
 
     def follow(self, gpt):
         st = self.state
@@ -1224,6 +1476,7 @@ class ViewDrag:
             return
         h, v = gv.horizontalScrollBar().value(), gv.verticalScrollBar().value()
         it.setPos(st["start"] + d)
+        self.outlines(d)
         gv.horizontalScrollBar().setValue(h)       # the sheet stays still under the pointer (the scene grows
         gv.verticalScrollBar().setValue(v)         # as the view nears its edge)
         if st["hidden"] is not None:
@@ -1231,6 +1484,13 @@ class ViewDrag:
             for c in it.childItems():
                 if c.data(0) != "SWDragFrame" and c.isVisible():
                     c.setVisible(False)
+
+    def outlines(self, d):
+        """A crop's profile mask and jagged outline, moved by d with it."""
+        starts = self.state.get("with")
+        for x in (self.state["gv"].scene().items() if starts else ()):
+            if x.data(1) in starts:
+                x.setPos(starts[x.data(1)] + d)
 
     def hide_contents(self, it):
         st = self.state
@@ -1246,7 +1506,18 @@ class ViewDrag:
         frame.setPen(pen)
         frame.setData(0, "SWDragFrame")
 
+    def let_go(self):
+        """The press that was noted went to a page that places something by clicks: nothing to drag."""
+        self.end(commit=False)
+        self.loud_squares()
+
     def end(self, commit=True):
+        still, self.still = self.still, None
+        try:
+            if still is not None:
+                still.setUpdatesEnabled(True)   # drawn again after the drop
+        except RuntimeError as error:           # the sheet was closed
+            _fw_log("drawkeys.py:drag end", error)
         st = self.state
         if not st:
             return
@@ -1270,29 +1541,58 @@ class ViewDrag:
                 # where the item was put, not X + the drag: TechDraw itself writes X/Y from a moved item on the
                 # release, and adding the drag on top of that landed the view twice as far (dragview off/on)
                 at = st["start"] + d
-                self.commit(st["obj"], dx, dy, (at.x() / D.REZ, -at.y() / D.REZ))
+                o, old = st["obj"], st["places"].get(st["obj"].Name)
+                if old is not None and (abs(float(o.X) - old[0]) > 1e-6 or abs(float(o.Y) - old[1]) > 1e-6):
+                    o.X, o.Y = old      # TechDraw wrote them in no undo step: Undo would bring the drop back
+                for v in o.Views if drawcrop.is_crop(o) else ():        # and the place of the view in its crop
+                    old = st["places"].get(v.Name)
+                    if old is not None and (abs(float(v.X) - old[0]) > 1e-6 or abs(float(v.Y) - old[1]) > 1e-6):
+                        v.X, v.Y = old
+                self.commit(o, dx, dy, (at.x() / D.REZ, -at.y() / D.REZ))
             elif it is not None:
                 it.setPos(st["start"])
+        elif commit:
+            self.native_done(st)
+
+    def native_done(self, st):
+        """TechDraw moved a view itself (a press on its frame) and wrote its X / Y in no undo step: the same move
+        again as one."""
+        page = _page_of(st["gv"])
+        if page is None or page.Document.UndoCount != st["steps"]:
+            return
+        for o in page.Views:
+            old = st["places"].get(o.Name)
+            if old is None or o.TypeId in OWN_DRAG:
+                continue
+            new = (float(o.X), float(o.Y))
+            if abs(new[0] - old[0]) > 1e-6 or abs(new[1] - old[1]) > 1e-6:
+                o.X, o.Y = old
+                self.commit(o, new[0] - old[0], new[1] - old[1], new)
+                return
 
     @staticmethod
     def commit(o, dx, dy, at=None):
+        from . import drawviewcmds
         doc = o.Document
         # SolidWorks drops a moved view at once: only its place changed, so its lines are not worked out again
         # (TechDraw marks the view to rebuild on any X/Y change; that hidden-line run took 0.8 s on a 50-part view)
         quiet = "Touched" not in o.State
+        before = App.getActiveTransaction()     # a PropertyManager open beside the sheet (picked with the press)
+        held = drawleaderstay.hold([o])
         doc.openTransaction("Move")
         try:
             for g in o.InList:
                 if g.TypeId == "TechDraw::DrawProjGroup" and getattr(g, "AutoDistribute", False):
                     g.AutoDistribute = False        # a projected view placed by hand stays where it is dropped
                     quiet = False
-            if at is not None:
-                o.X, o.Y = at
-            else:
-                o.X = float(o.X) + dx
-                o.Y = float(o.Y) + dy
+            drawviewcmds.put(o, at or (float(o.X) + dx, float(o.Y) + dy))
+            if drawleaderstay.put(held) or drawcrop.is_crop(o):
+                quiet = False
         finally:
             doc.commitTransaction()
+            if before:
+                doc.openTransaction(before[0])      # its own step goes on: its Cancel does not reach the move
+        _moved([o])
         if quiet:
             try:
                 o.purgeTouched()

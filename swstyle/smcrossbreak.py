@@ -69,7 +69,8 @@ def face_at(shape, p, normal=None):
             continue
         if normal is not None and abs(abs(f.normalAt(0, 0).dot(normal)) - 1) > 1e-7:
             continue
-        d = f.distToShape(vp)[0]
+        whole = Part.Face(f.OuterWire) if len(f.Wires) > 1 else f      # a hole made earlier can be right at the point
+        d = whole.distToShape(vp)[0]
         if d < 1e-4 and (best is None or d < best[0]):
             best = (d, i)
     return best[1] if best else None
@@ -102,18 +103,30 @@ class SWCrossBreak:
         base = obj.BaseFeature
         if base is None:
             raise ValueError("Cross Break: needs a sheet metal part")
+        from . import simplefeature        # take: a part begun on the Front Plane has a Placement, the step gets it too
         shape = base.Shape.copy()
         if obj.Face:
+            _follow(obj)
             i = face_at(shape, obj.FacePoint, obj.FaceNormal)
             if i is None or rectangle(shape.Faces[i]) is None:
                 raise ValueError(MESSAGE)
-        obj.Shape = shape
+        simplefeature.take(obj, shape)
+
+    def onDocumentRestored(self, obj):
+        from . import pointrefs
+        pointrefs.restored(obj, _follow)
 
     def dumps(self):
         return None
 
     def loads(self, state):
         return None
+
+
+def _follow(obj):
+    """The picked face follows an edit before the cross break."""
+    from . import pointrefs
+    pointrefs.follow(obj, obj.BaseFeature, "FacePoint", "face", "FaceNormal", "Face")
 
 
 def is_cross_break(obj):
@@ -207,13 +220,28 @@ def profile(obj, face_name):
     sk.AttachmentSupport = [(base, face_name)]
     sk.MapMode = "FlatFace"
     sk.recompute()
-    inv = sk.getGlobalPlacement().inverse()
+    inv = sk.Placement.inverse()        # the corners are in the body's own coordinates
     sk.deleteAllGeometry()
+    while sk.ExternalGeometry:
+        sk.delExternal(0)
     for line in diagonals([inv.multVec(c) for c in corners]):
         line.StartPoint = V(line.StartPoint.x, line.StartPoint.y, 0)
         line.EndPoint = V(line.EndPoint.x, line.EndPoint.y, 0)
         sk.addGeometry(line)
+    _tie(sk, base, [corners[k] for k in (0, 2, 1, 3)])
     return sk
+
+
+def _tie(sk, base, ends):
+    """The ends of the two lines (line 1's, then line 2's) stay on the face's corners when the part changes size."""
+    import Sketcher
+    try:
+        for k, p in enumerate(ends):
+            name = next("Vertex%d" % i for i, v in enumerate(base.Shape.Vertexes, 1) if (v.Point - p).Length < 1e-6)
+            sk.addExternal(base.Name, name)
+            sk.addConstraint(Sketcher.Constraint("Coincident", k // 2, k % 2 + 1, -len(sk.ExternalGeo), 1))
+    except Exception as _fw_err:
+        _fw_log("smcrossbreak.py:tie", _fw_err)
 
 
 def _colour(sk, colour):
@@ -300,6 +328,8 @@ class Panel:
             QtCore.QTimer.singleShot(0, lambda: self._picked(doc, name, sub, at))
 
     def _picked(self, doc_name, name, sub, at):
+        from . import smedgegeom
+        at = smedgegeom.click(doc_name, name, sub, at)
         try:
             Gui.Selection.clearSelection()
         except Exception as _fw_err:

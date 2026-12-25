@@ -104,9 +104,10 @@ def make(asm, ref1, ref2, r1=1.0, r2=1.0, reverse=False, references=("", ""), jo
         _store(joint, {"r1": r1, "r2": r2, "reverse": reverse},
                _local(asm, joint, 0, ref1[0]), _local(asm, joint, 1, ref2[0]))
     else:
+        same = reference_names(joint) == (references[0] or "", references[1] or "")
         setattr(joint, REF_PROP, [references[0] or "", references[1] or ""])
         z = _zeros(joint)
-        if z is None:
+        if z is None or not same:       # the zeros are places in the reference components: nothing may jump
             rezero(asm, joint)
             z = _zeros(joint)
         _store(joint, {"r1": r1, "r2": r2, "reverse": reverse}, *z)

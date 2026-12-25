@@ -606,8 +606,8 @@ class _Manager:
         target = leaf
         if whole == "feature":
             try:
-                from .contextbar import owner_feature
-                target = owner_feature(leaf, element) or leaf
+                from .contextbar import picked_feature
+                target = picked_feature(leaf, element) or leaf
             except Exception:
                 target = leaf
             if target.isDerivedFrom("PartDesign::Body"):

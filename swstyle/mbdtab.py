@@ -144,10 +144,12 @@ def _save_views(doc, items):
 
 
 def _picture(width=160, height=120):
-    path = os.path.join(tempfile.mkdtemp(), "view.png")
-    Gui.ActiveDocument.ActiveView.saveImage(path, width, height, "Current")
-    with open(path, "rb") as f:
-        return base64.b64encode(f.read()).decode("ascii")
+    from . import viewpicture
+    with tempfile.TemporaryDirectory(prefix="fw_view_", ignore_cleanup_errors=True) as folder:
+        path = os.path.join(folder, "view.png")
+        viewpicture.save(Gui.ActiveDocument.ActiveView, path, width, height, "Current")
+        with open(path, "rb") as f:
+            return base64.b64encode(f.read()).decode("ascii")
 
 
 def display_states(doc):
@@ -320,12 +322,14 @@ def publish_pdf(doc, path, width=1600, height=1000):
                 writer.newPage()
             if rec is not None:
                 activate(doc, rec["name"])
-            img = os.path.join(tempfile.mkdtemp(), "page.png")
-            Gui.ActiveDocument.ActiveView.saveImage(img, width, height, "White")
+            from . import viewpicture
+            with tempfile.TemporaryDirectory(prefix="fw_view_", ignore_cleanup_errors=True) as folder:
+                img = os.path.join(folder, "page.png")
+                viewpicture.save(Gui.ActiveDocument.ActiveView, img, width, height, "White")
+                pic = G.QImage(img)
             area = painter.viewport()
             w, h = area.width(), area.height()
             block = int(h * 0.12)
-            pic = G.QImage(img)
             target = QtCore.QRect(0, 0, w, h - block - int(h * 0.2))
             scaled = pic.scaled(target.size(), QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation)
             painter.drawImage(QtCore.QPoint((w - scaled.width()) // 2, 0), scaled)
@@ -358,46 +362,19 @@ def publish_pdf(doc, path, width=1600, height=1000):
     return pages
 
 
+def step242_objects(doc):
+    """What Save As would write as STEP: the bodies of a part, or the assembly once (its components were written
+    a second time beside it)."""
+    from . import saveas
+    return saveas.whole(doc, "step242")
+
+
 def publish_step242(doc, path):
-    """Publish STEP 242: the bodies to a STEP file in the AP242 schema."""
-    import ImportGui
-    import Part
-    keys = ("User parameter:BaseApp/Preferences/Mod/Part/STEP", "User parameter:BaseApp/Preferences/Mod/Import/hSTEP",
-            "User parameter:BaseApp/Preferences/Mod/Import")
-    before = [App.ParamGet(k).GetString("Scheme", "") for k in keys]
-    for k in keys:
-        App.ParamGet(k).SetString("Scheme", "AP242DIS")
-    try:
-        bodies = [o for o in doc.Objects if o.TypeId == "PartDesign::Body" and not o.Shape.isNull()] or \
-            [o for o in doc.Objects if not mbd.is_pmi(o) and isinstance(getattr(o, "Shape", None), Part.Shape)
-             and o.Shape.Solids and not [p for p in o.InList if not mbd.is_pmi(p) and p.isDerivedFrom("Part::Feature")]]
-        ImportGui.export(bodies, path)
-    finally:
-        for k, v in zip(keys, before):
-            App.ParamGet(k).SetString("Scheme", v or "AP214IS")
-        _reset_scheme()
-        for k, v in zip(keys, before):
-            if not v:
-                App.ParamGet(k).RemString("Scheme")
-    return path
-
-
-def _reset_scheme():
-    """FreeCAD keeps the last STEP schema it wrote: one throwaway export puts the user's back."""
-    import ImportGui
-    import Part
-    tmp = App.newDocument("FWStepReset", hidden=True)
-    try:
-        o = tmp.addObject("Part::Feature", "Box")
-        o.Shape = Part.makeBox(1, 1, 1)
-        path = os.path.join(tempfile.mkdtemp(), "reset.step")
-        ImportGui.export([o], path)
-        try:
-            os.remove(path)
-        except OSError as _fw_err:
-            _fw_log("mbdtab.py:334", _fw_err)
-    finally:
-        App.closeDocument(tmp.Name)
+    """Publish STEP 242: the whole model to one STEP file in the AP242 schema."""
+    from . import saveas
+    if not step242_objects(doc):
+        raise RuntimeError("The document has no body to publish.")
+    return saveas.write_one(doc, path, "step242")
 
 
 def compare(a, b):
@@ -733,6 +710,9 @@ if Gui is not None:
             App.Console.PrintMessage("Publish to 3D PDF: %d page(s) in %s\n" % (n, p))
 
     def _publish_step():
+        from . import exportguard
+        if exportguard.blocked("Publish STEP 242", step242_objects(_doc())):
+            return
         p = _ask_path("Publish STEP 242", "STEP (*.step *.stp)", ".step")
         if p:
             publish_step242(_doc(), p)

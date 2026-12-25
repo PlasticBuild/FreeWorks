@@ -20,15 +20,31 @@ from .config_sketches import annotate_legacy_features as annotate_legacy_config_
 from .features_2025 import annotate as annotate_features_2025
 from .planes_2025 import face_sketches, fix_local_origins
 from .frames import read_sketch_frames
+from .held_records import with_held_records
 from .keywords import read_history
+from .native_kinds import to_english
+from .ownership import AmbiguousOwnership, check_history, check_origins
+from .later_mirrors import add_later_mirrors
 from .legacy_markers import read_legacy_sketches
 from .model import SketchRecord, error as diagnostic
 from .normalize import build_tree
 from .operations import read_operation_properties
 from .raw_array_sketches import read_raw_array_sketches
 from .selections import read_dressup_references
+from .bodies_made import annotate_bodies_made, annotate_own_bodies
+from .named_faces import annotate_named_faces
+from .named_planes import annotate_named_planes
+from .named_sketches import annotate_named_sketches
+from .native_helix import annotate as annotate_helixes
+from .native_thread import annotate as annotate_threads
+from .stored_frames import annotate as annotate_stored_frames
+from .open_faces import annotate_drafted_faces, annotate_open_faces
+from .full_round import annotate_full_rounds
+from .outside_edges import annotate as annotate_outside_edges
+from .picked_areas import annotate_picked_areas
 from .sketch_markers import read_marker_sketches
 from .slot_bores import annotate_slot_bores
+from .unused_segments import as_construction
 
 
 MAX_FILE_SIZE = 512 * 1024 * 1024
@@ -102,7 +118,8 @@ def decode_composed_body_streams(streams, *, allow_copy=False):
 def _segment_key(segment: dict) -> tuple:
     def canonical(value):
         if isinstance(value, dict):
-            return tuple(sorted((key, canonical(item)) for key, item in value.items() if key != "index"))
+            return tuple(sorted((key, canonical(item)) for key, item in value.items()
+                                if key not in ("index", "native_id", "native_twins", "unused")))
         if isinstance(value, (list, tuple)):
             return tuple(canonical(item) for item in value)
         if isinstance(value, float):
@@ -130,7 +147,7 @@ def _merge_sketches(*groups: list[SketchRecord]) -> list[SketchRecord]:
                 item["index"] = len(target.points)
                 target.points.append(item)
             for segment in source.segments:
-                if (group_index > 0 and already_has_geometry and segment.get("construction")
+                if (group_index > 0 and already_has_geometry and (segment.get("construction") or segment.get("unused"))
                         and segment["index"] not in slot_axes):
                     continue
                 key = _segment_key(segment)
@@ -139,6 +156,12 @@ def _merge_sketches(*groups: list[SketchRecord]) -> list[SketchRecord]:
                     item["index"] = len(target.segments)
                     target.segments.append(item)
                     seen[key] = item["index"]
+                else:                                   # the same curve once more
+                    twin = target.segments[seen[key]]
+                    if segment.get("native_id"):        # keep its number too
+                        twin.setdefault("native_twins", []).append(segment["native_id"])
+                    if not segment.get("unused"):
+                        twin.pop("unused", None)
                 index_map[segment["index"]] = seen[key]
             for slot in source.slots:
                 if all(i in index_map for i in slot["boundary"]):
@@ -159,6 +182,8 @@ def _merge_sketches(*groups: list[SketchRecord]) -> list[SketchRecord]:
             target.dimensions.extend(source.dimensions)
             target.warnings.extend(source.warnings)
             target.corner_on_origin |= source.corner_on_origin
+    for sketch in merged.values():
+        as_construction(sketch.segments)
     return [merged[key] for key in sorted(merged)]
 
 
@@ -184,6 +209,7 @@ def _read(path: str, configuration: int | None = None) -> dict | None:
         return tree
     errors: list[dict] = []
     raw = read_history(streams, errors)
+    claims = check_history(raw)
     if not raw:
         return None
     names = []
@@ -195,17 +221,28 @@ def _read(path: str, configuration: int | None = None) -> dict | None:
     dressups = {}
     version = _body_version(streams)
     resolved = _resolved_features(streams, configuration)
+    held_names = []
+    if resolved is not None:
+        try:
+            resolved, held_names = with_held_records(streams, resolved, raw)
+            streams[resolved[0]] = resolved[1]
+        except Exception as exc:            # without it those features have no records, as before
+            _log(f"records of {os.path.basename(source)!r}: {type(exc).__name__}: {exc}")
     if resolved is None:
         errors.append(diagnostic("Contents", "no ResolvedFeatures stream is present"))
     else:
         stream_name, payload = resolved
         try:
-            names = read_names(payload)
+            names = held_names or read_names(payload)
+            to_english(raw, names, payload)
+            if claims:
+                check_origins(payload, names, claims)
             scalars = read_scalars(payload, names, sw_version=version)
             operation_errors = []
             operations = read_operation_properties(
                 payload, names, operation_errors, sw_version=_version(streams)
             )
+            add_later_mirrors(payload, names, raw, operations, scalars)
             axis_points = {point for operation in operations.values()
                            for point in operation.get("revolution_axis_points", ())}
             stock_axis_points = {point: coordinates for operation in operations.values()
@@ -224,12 +261,20 @@ def _read(path: str, configuration: int | None = None) -> dict | None:
 
                 read_loft(payload, raw, names, scalars, sketches, frames, operations, release=version)
             errors.extend(operation_errors)
-            dressups = read_dressup_references(streams, names, errors, resolved=resolved)
+            dressups = read_dressup_references(
+                streams, names, errors, resolved=resolved,
+                kinds={item["name"]: item["kind"].lower() for item in raw if item.get("kind") in ("Fillet", "Chamfer")})
+        except AmbiguousOwnership:
+            raise
         except Exception as exc:
             errors.append(diagnostic(stream_name, f"native record decode stopped: {type(exc).__name__}: {exc}"))
     tree = build_tree(
         os.path.basename(source), raw, names, scalars, sketches, frames, operations, errors, dressups
     )
+    # Normalization groups constant and variable fillets. Keep an explicit
+    # veto until an editable radius law can be reconstructed and verified.
+    if any(f.get("kind") == "VarFillet" and not f.get("suppressed") for f in raw):
+        tree["unrepresented_variable_fillet"] = True
     annotate_blind_cut_suppression(tree, raw, streams, resolved, names, version)
     annotate_extrude_draft(tree, version)
     annotate_config_sketches(tree, streams, version)
@@ -239,11 +284,37 @@ def _read(path: str, configuration: int | None = None) -> dict | None:
         configs_2025 = None
     if configs_2025 is not None:
         configs_2025.annotate(tree, streams, version)
+    data = resolved[1] if resolved else b""
+    for what, annotate, given in (("open faces", annotate_open_faces, (data, names, scalars)),
+                                  ("drafted faces", annotate_drafted_faces, (names,)),
+                                  ("full rounds", annotate_full_rounds, (data, names, scalars)),
+                                  ("bodies made", annotate_bodies_made, (data, names)),
+                                  ("mirror planes", annotate_named_planes, (data, names)),
+                                  ("faces by their maker", annotate_named_faces, (data, names)),
+                                  ("picked areas", annotate_picked_areas, (data, names)),
+                                  ("outside edges", annotate_outside_edges, (data, names))):
+        try:
+            annotate(tree, *given)
+        except Exception as exc:            # without one of them the old choice stays, never without the tree
+            _log(f"{what} of {os.path.basename(source)!r}: {type(exc).__name__}: {exc}")
     annotate_legacy_config_sketches(tree, streams, version)
     annotate_legacy_config_features(tree, streams, version)
     annotate_features_2025(tree, raw, version)
+    try:
+        annotate_named_sketches(tree, data, names, raw)
+    except Exception as exc:                # without it the profiles are guessed or missing, never without the tree
+        _log(f"sketches named by lofts and sweeps of {os.path.basename(source)!r}: {type(exc).__name__}: {exc}")
     fix_local_origins(tree, version)
     face_sketches(tree, resolved[1] if resolved else None, names, version)
+    if resolved:
+        try:
+            annotate_stored_frames(tree, resolved[1], names)
+        except Exception as exc:            # without it a sketch stays where it was placed
+            _log(f"places of sketches in {os.path.basename(source)!r}: {type(exc).__name__}: {exc}")
+    try:
+        annotate_helixes(tree, data, names, raw)
+    except Exception as exc:                # without it such a sweep isn't rebuilt, never the tree
+        _log(f"helixes of {os.path.basename(source)!r}: {type(exc).__name__}: {exc}")
     if version == 18000 and resolved:
         from .stored_relations import annotate as annotate_stored_relations
         annotate_stored_relations(tree, resolved[1], names)
@@ -328,6 +399,11 @@ def _read(path: str, configuration: int | None = None) -> dict | None:
         return None
     if not annotate_body_combine(tree, raw, history, names, version):
         return None
+    if history:
+        try:
+            annotate_own_bodies(tree, history, names)
+        except Exception as exc:            # without it the Combine may lack a body, never the tree
+            _log(f"own bodies of {os.path.basename(source)!r}: {type(exc).__name__}: {exc}")
     annotate_cylindrical_wrap(tree, raw, history, names, raw_array_sketches, version)
     annotate_linear_grid(tree, raw, history, names, version)
     config_objects = streams.get("Contents/CnfgObjs", b"")
@@ -393,11 +469,25 @@ def _read(path: str, configuration: int | None = None) -> dict | None:
 
         if stored_sketch_frames.enabled():
             stored_sketch_frames.annotate(tree, resolved[1], names)
+        stored_sketch_frames.annotate_faces(tree, resolved[1], names)
         from . import composed_sketch_frames
 
         if composed_sketch_frames.enabled():
             composed_sketch_frames.annotate(tree, resolved[1], names)
         composed_sketch_frames.annotate_shift(tree, resolved[1], names)
+        from . import stored_planes
+
+        if stored_planes.enabled():
+            stored_planes.annotate(tree, resolved[1], names)
+        try:
+            annotate_threads(tree, resolved[1], names, raw)     # they need the places of their planes
+        except Exception as exc:            # without it a Thread is missing in the tree, never the tree itself
+            _log(f"threads of {os.path.basename(source)!r}: {type(exc).__name__}: {exc}")
+        if b"moThicken_c" in resolved[1]:
+            tree["needs_surfaces"] = True       # a Thicken stands on a surface body, which isn't rebuilt
+        from . import sketch_text
+
+        sketch_text.annotate(tree, resolved[1], names)
     from . import sketch_dim_axes
 
     if sketch_dim_axes.enabled():
@@ -415,7 +505,23 @@ def _read(path: str, configuration: int | None = None) -> dict | None:
             pass
     from .open_profile_parent import annotate as annotate_open_profile_parent
 
+    if version == 17000 and resolved:
+        from . import pattern_rim
+        pattern_rim.annotate(tree,resolved[1],names)
+        from .. import annular_history
+        annular_history.annotate(tree, streams)
+        from . import converted_cap
+        try:
+            converted_cap.annotate(tree, resolved[1], names)
+        except (KeyError, ValueError, IndexError, TypeError):
+            pass
     annotate_open_profile_parent(tree)
+    if version == 17000 and resolved and b"moCutThin_c" in resolved[1]:
+        from .two_wall import annotate as annotate_two_wall
+        annotate_two_wall(tree, raw, resolved[1], names, scalars, operations)
+    if resolved:
+        from . import stored_dims
+        stored_dims.complete(tree, raw, resolved[1], names)
     return tree if tree["features"] else None
 
 
@@ -428,7 +534,7 @@ def _fillet_edges_on() -> bool:
         return False
 
 
-def read_tree(path: str, *, configuration: int | None = None) -> dict | None:
+def read_tree(path: str, *, configuration: int | None = None, ownership_issues=None) -> dict | None:
     """Read a FeatureManager tree from a .sldprt file's bytes alone.
 
     Bad and unsupported files return ``None``. Partially decoded files return a
@@ -441,6 +547,11 @@ def read_tree(path: str, *, configuration: int | None = None) -> dict | None:
         if isinstance(tree, dict) and _fillet_edges_on():
             tree.setdefault("source_path", os.fspath(path))   # filletedges r1: stored faces for fwedges
         return tree
+    except AmbiguousOwnership as exc:
+        if ownership_issues is not None:
+            ownership_issues.append(str(exc))
+        _log(str(exc))
+        return None
     except Exception as exc:
         _log(f"{os.fspath(path)!r}: {type(exc).__name__}: {exc}")
         return None

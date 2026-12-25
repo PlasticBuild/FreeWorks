@@ -18,10 +18,10 @@ import Part
 from .build import Log, build_all
 
 
-from .loader import ConversionError, load_transmit  # noqa: F401  (re-exported)
+from .loader import ConversionError, load_transmit, separate_bodies  # noqa: F401  (re-exported)
 
 
-def convert(path, verbose=False, sew_tolerance=0.01, keep_duplicates=False):
+def convert(path, verbose=False, sew_tolerance=0.01, keep_duplicates=False, all_bodies=True):
     """Return (list of (label, shape, kind), log).
 
     Bodies that exactly duplicate another body (same place, same shape) are
@@ -35,6 +35,8 @@ def convert(path, verbose=False, sew_tolerance=0.01, keep_duplicates=False):
     apps = list(builder.appearances)
     apps += [None] * (len(bodies) - len(apps))
     items = [(shape, k, app) for (shape, k, _), app in zip(bodies, apps)]
+    if all_bodies:
+        items += _other_stored_bodies(path, items, builder.stats, log, sew_tolerance)
     if not keep_duplicates:
         items = _drop_duplicate_bodies(items, log)
     base = os.path.splitext(os.path.basename(path))[0]
@@ -50,6 +52,40 @@ def convert(path, verbose=False, sew_tolerance=0.01, keep_duplicates=False):
 
 # colour was never painted.
 _SW_DEFAULT_RGB = (202, 209, 238)
+
+
+def _box(items):
+    boxes = [shape.optimalBoundingBox(False, False) for shape, _k, _app in items]   # BoundBox holds a spline's poles
+    return ([min(getattr(b, n) for b in boxes) for n in ("XMin", "YMin", "ZMin")]
+            + [max(getattr(b, n) for b in boxes) for n in ("XMax", "YMax", "ZMax")])
+
+
+def _other_stored_bodies(path, items, stats, log, sew_tolerance):
+    """Bodies the file stores in further sections beside the one in `items` (loader.separate_bodies).
+
+    Taken only when all of them together fill the box SOLIDWORKS last displayed; a file
+    without a display mesh cannot be checked, so its bodies are shown with a warning."""
+    rest, shown = separate_bodies(path)
+    if not rest:
+        return []
+    more = []
+    for t in rest:
+        built, builder = build_all(t, log=log, sew_tolerance=sew_tolerance)
+        apps = list(builder.appearances) + [None] * len(built)
+        more += [(shape, k, app) for (shape, k, _), app in zip(built, apps)]
+        for name, count in builder.stats.items():
+            stats[name] = stats.get(name, 0) + count
+    if not more:
+        return []
+    if shown is None:
+        log.warn("the part is stored as %d separate bodies; all are shown" % (len(items) + len(more)))
+        return more
+    allowed = 0.05 + 2e-3 * sum((shown[i + 3] - shown[i]) ** 2 for i in range(3)) ** 0.5
+    if max(abs(a - b) for a, b in zip(_box(items + more), shown)) > allowed:
+        log.warn("%d more stored bodies do not fit the size this part was last displayed at; "
+                 "only the first is shown" % len(more))
+        return []
+    return more
 
 
 def _painted_faces(app):
@@ -72,9 +108,15 @@ def _same_body(a, b):
         return False
     if abs(a.Area - b.Area) > 1e-4 * max(a.Area, 1e-9):
         return False
+    # Separate sheet bodies can have identical bounds and area but different
+    # trims or references. Only compare volumes for solid bodies.
+    if not a.Solids or not b.Solids:
+        # Equal topology includes placement and orientation. Identical geometry
+        # alone need not mean two independent sheet references are one body.
+        return a.isEqual(b)
     va, vb = abs(a.Volume), abs(b.Volume)
     if va < 1e-9 or vb < 1e-9:
-        return True                       # sheets: matching box, faces and area
+        return False
     if abs(va - vb) > 1e-4 * va:
         return False
     try:

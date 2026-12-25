@@ -302,10 +302,11 @@ def delete_custom(s, key):
 
 def _operations(doc, obj, s):
     """[(key, operation, quantity, minutes, fixed cost)] for the method."""
-    from . import evaltools
+    from . import evaltools, exactmass
     shape = obj.Shape
-    vol = shape.Volume / 1000.0                     # cm^3
-    area = shape.Area / 100.0                       # cm^2
+    volume, area = exactmass.total(shape)
+    vol = volume / 1000.0                           # cm^3
+    area = area / 100.0                             # cm^2
     method = s["method"]
     ops = [("setup", "Setup (per lot)", 1, 0.0, s["setup"] / max(1, s["lot"]))]
     if method == "Machining":
@@ -337,7 +338,7 @@ def _operations(doc, obj, s):
         bb = shape.BoundBox
         tool = 800.0 + bb.XLength * bb.YLength * bb.ZLength / 1000.0 * 1.5
         ops.append(("tool", "Pattern and core box (tooling)", 1, 0.0, tool / max(1, s["quantity"])))
-        mass = shape.Volume * 1e-9 * density(doc, s["material"])
+        mass = volume * 1e-9 * density(doc, s["material"])
         ops.append(("pour", "Molding and pouring", 1, 1.0 + mass * 0.6, 0.0))
         ops.append(("fettle", "Fettling and cleaning", 1, 1.5 + area * 0.01, 0.0))
     elif method == "Plastic":
@@ -353,18 +354,19 @@ def _operations(doc, obj, s):
 
 
 def material_kg(doc, obj, s):
+    from . import exactmass
     shape = obj.Shape
     dens = density(doc, s["material"])
     if s["method"] == "Machining":
         v = stock(shape, s["stock"], s["extra"])[0]
     elif s["method"] == "Sheet Metal":
-        v = shape.Volume * 1.15                    # nesting scrap
+        v = exactmass.volume(shape) * 1.15         # nesting scrap
     elif s["method"] == "Casting":
-        v = shape.Volume * 1.3                     # gates and risers
+        v = exactmass.volume(shape) * 1.3          # gates and risers
     elif s["method"] == "Plastic":
-        v = shape.Volume * 1.05                    # runners
+        v = exactmass.volume(shape) * 1.05         # runners
     else:
-        v = shape.Volume * 1.1                     # supports
+        v = exactmass.volume(shape) * 1.1          # supports
     return v * 1e-9 * dens
 
 

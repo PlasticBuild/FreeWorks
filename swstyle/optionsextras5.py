@@ -11,8 +11,6 @@ starts Magnified Selection).
 Spin Box Increments: Time increments (the step of time boxes: motion study, timeline).
 Messages: Display (potential) circular references in equations: "Equation dialog and FeatureManager"
 marks features whose equations refer to each other in the tree.
-Import: B-Rep mapping (on: re-importing a file over a part keeps the features built on it, the
-imported body is replaced in place).
 """
 
 _FW_SEEN = set()
@@ -33,6 +31,9 @@ def _fw_log(site, err):
     except Exception:
         return
 
+from . import viewpixel
+import time
+
 import FreeCAD as App
 
 try:
@@ -49,7 +50,6 @@ TOUCH = ("Touch", "Automatically pop up Selection tool while hunting for precise
 TIME_STEP = ("Spin Box Increments", "Time increments", "0.10s")
 CIRCULAR = ("Messages/Errors/Warnings", "Display circular references in equations", "In equation dialog only")
 POTENTIAL = ("Messages/Errors/Warnings", "Display potential circular references", "In equation dialog only")
-BREP_MAP = ("Import", "B-Rep mapping", False)
 TREE = "Equation dialog and FeatureManager"
 
 _state = {"observer": None, "overlay": None, "busy": False, "touch": None}
@@ -193,7 +193,7 @@ def _hidden_edge(obj, sub, pnt, reach=6.0):
         shape = obj.Shape
         face = shape.getElement(sub)
         own = {e.hashCode() for e in face.Edges}
-        click = view.getPointOnViewport(App.Vector(*pnt))
+        click = viewpixel.on_screen(view, App.Vector(*pnt))
     except Exception:
         return None
     best, name = reach, None
@@ -205,7 +205,7 @@ def _hidden_edge(obj, sub, pnt, reach=6.0):
         except Exception:
             continue
         for k in range(len(pts) - 1):
-            a, b = view.getPointOnViewport(pts[k]), view.getPointOnViewport(pts[k + 1])
+            a, b = viewpixel.on_screen(view, pts[k]), viewpixel.on_screen(view, pts[k + 1])
             d = _seg_dist(click, a, b)
             if d < best:
                 best, name = d, "Edge%d" % i
@@ -405,58 +405,6 @@ class _Touch(QtCore.QObject if Gui is not None else object):
             _fw_log("optionsextras5.py:402", _fw_err)
 
 
-# ---------------------------------------------------------------- B-Rep mapping
-def remap_import(old_obj, new_shape):
-    """B-Rep mapping on: a re-imported shape replaces the imported body in place, so what was
-    built on it (features, sketches, mates) stays on the same object."""
-    if not _kept(BREP_MAP):
-        return False
-    try:
-        old_obj.Shape = new_shape
-        old_obj.touch()
-        old_obj.Document.recompute()
-        return True
-    except Exception:
-        return False
-
-
-def _wrap_reimport():
-    """Import over a document that already holds a part from the same file: with B-Rep mapping on
-    the new shape goes into the old object (the features keep their base), as SolidWorks maps it."""
-    import importlib
-    try:
-        mod = importlib.import_module("ImportGui")
-    except Exception:
-        return
-    old = getattr(mod, "insert", None)
-    if old is None or getattr(old, "_fw_opt5", False):
-        return
-
-    def insert(path, doc_name=None, *args, _old=old, **kw):
-        import os
-        doc = App.getDocument(doc_name) if doc_name else App.ActiveDocument
-        before = set(o.Name for o in doc.Objects) if doc is not None else set()
-        result = _old(path, doc_name, *args, **kw) if doc_name else _old(path, *args, **kw)
-        if doc is None or not _kept(BREP_MAP):
-            return result
-        stem = os.path.splitext(os.path.basename(path))[0]
-        new = [o for o in doc.Objects if o.Name not in before and hasattr(o, "Shape")]
-        olds = [o for o in doc.Objects if o.Name in before and getattr(o, "Label", "").startswith(stem)
-                and o.TypeId == "Part::Feature"]
-        for n, o in zip(new, olds):
-            if remap_import(o, n.Shape):
-                try:
-                    doc.removeObject(n.Name)
-                except Exception as _fw_err:
-                    _fw_log("optionsextras5.py:448", _fw_err)
-        return result
-    insert._fw_opt5 = True
-    try:
-        mod.insert = insert
-    except Exception as _fw_err:
-        _fw_log("optionsextras5.py:454", _fw_err)
-
-
 # ---------------------------------------------------------------- View > Transitions
 TRANSITIONS = {"Off": 0, "Slow": 600, "Medium": 300, "Fast": 150}
 HIDE_SHOW = ("View", "Hide/show component", "Fast")
@@ -487,71 +435,87 @@ def fading():
     return bool(_FADES)
 
 
-def fade(objs, hide, ms, done=None):
-    """Hides (or shows) components with a fade over ms, as SolidWorks' transitions; 0 = at once."""
+def _put(obj, on):
+    obj.ViewObject.Visibility = on
+
+
+class _Look:
+    """How one object is drawn during a fade. Only the picture: the document has its end state from the start (so Undo
+    has its step), and a component's part keeps its own Transparency (every other instance faded with it)."""
+
+    def __init__(self, obj):
+        from pivy import coin
+        self.obj, self.root, self.switch = obj, obj.ViewObject.RootNode, obj.ViewObject.SwitchNode
+        self.was, self.gone = self.switch.whichChild.getValue(), None
+        self.look = coin.SoMaterial()
+        for field in ("ambientColor", "diffuseColor", "specularColor", "emissiveColor", "shininess"):
+            getattr(self.look, field).setIgnored(True)
+        self.look.setOverride(True)
+
+    def start(self, hide):
+        self.set(0.0 if hide else 0.9)
+        self.root.insertChild(self.look, 0)
+        if hide:                        # still drawn, though it is hidden already
+            self.gone = self.switch.whichChild.getValue()
+            self.switch.whichChild.setValue(self.was)
+
+    def set(self, transparency):
+        self.look.transparency.setValue(transparency)
+
+    def end(self):
+        at = self.root.findChild(self.look)
+        if at >= 0:
+            self.root.removeChild(at)
+        try:
+            hidden = not self.obj.ViewObject.Visibility
+        except (ReferenceError, RuntimeError, AttributeError):
+            return                      # its document closed during the fade
+        if self.gone is not None and hidden:        # (shown again meanwhile, by Undo: it stays)
+            self.switch.whichChild.setValue(self.gone)
+
+
+def fade(objs, hide, ms, done=None, put=_put):
+    """Hides (or shows) components with a fade over ms, as SolidWorks' transitions; 0 = at once. put(object, shown)
+    hides or shows one."""
     settle()
     objs = [o for o in objs if getattr(o, "ViewObject", None) is not None]
-    if ms <= 0 or not objs:
-        for o in objs:
-            o.ViewObject.Visibility = not hide
+    looks = []
+    for o in objs:
+        try:
+            look = _Look(o) if ms > 0 else None
+        except Exception as _fw_err:
+            look = None                 # nothing of it to draw: no fade
+            _fw_log("optionsextras5.py:fade", _fw_err)
+        put(o, not hide)
+        if look is not None:
+            look.start(hide)
+            looks.append(look)
+    if not looks:
         if done:
             done()
         return
-    start = []          # kept by place, not by o.Name: a closed document leaves the objects deleted
-    for o in objs:
-        t = getattr(o.ViewObject, "Transparency", None)
-        start.append(t if isinstance(t, int) else None)
-        if not hide:
-            if start[-1] is not None:
-                o.ViewObject.Transparency = 90
-            o.ViewObject.Visibility = True
-    steps = max(2, ms // 30)
-    state = {"i": 0}
+    began = time.monotonic()
     timer = QtCore.QTimer()
 
-    def _alive(o):
-        try:
-            return o.Document is not None and o.Name is not None and o.ViewObject is not None
-        except (ReferenceError, RuntimeError, AttributeError):
-            return False
-
-    def _finish():
+    def end_now():
+        if end_now not in _FADES:
+            return
+        _FADES.remove(end_now)
         timer.stop()
         if _state.get("fade") is timer:
             _state.pop("fade", None)
-        if end_now in _FADES:
-            _FADES.remove(end_now)
+        for look in looks:
+            look.end()
+        if done:
+            done()
 
     def tick():
-        live = [(o, t0) for o, t0 in zip(objs, start) if _alive(o)]
-        if not live:
-            _finish()       # the document closed during the fade: nothing left to fade
+        k = (time.monotonic() - began) * 1000.0 / ms
+        if k >= 1.0:
+            end_now()
             return
-        state["i"] += 1
-        k = state["i"] / float(steps)
-        for o, t0 in live:
-            if t0 is None:
-                continue
-            try:
-                o.ViewObject.Transparency = int(t0 + (90 - t0) * k) if hide else int(90 + (t0 - 90) * k)
-            except Exception as _fw_err:
-                _fw_log("optionsextras5.py:535", _fw_err)
-        if state["i"] >= steps:
-            _finish()
-            for o, t0 in live:
-                try:
-                    if hide:
-                        o.ViewObject.Visibility = False
-                    if t0 is not None:
-                        o.ViewObject.Transparency = t0
-                except Exception as _fw_err:
-                    _fw_log("optionsextras5.py:545", _fw_err)
-            if done:
-                done()
-    def end_now():
-        if timer.isActive():
-            state["i"] = steps - 1
-            tick()
+        for look in looks:
+            look.set(0.9 * k if hide else 0.9 * (1.0 - k))
 
     timer.timeout.connect(tick)
     _FADES.append(end_now)
@@ -569,7 +533,7 @@ def _wrap_transitions():
                 ms = _ms(HIDE_SHOW)
                 if ms <= 0:
                     return _old(comp)
-                fade([comp], asmmenu.shown(comp), ms)
+                fade([comp], asmmenu.shown(comp), ms, put=lambda o, _on: _old(o))
             hide_show._fw_opt5 = True
             asmmenu.hide_show = hide_show
     except Exception as error:
@@ -675,5 +639,4 @@ def install():
         QtWidgets.QApplication.instance().installEventFilter(touch)
     _state["touch"] = touch
     _startq().later(4500, _wrap_tree)
-    _startq().later(1000, _wrap_reimport)
     _startq().later(3000, _wrap_transitions)

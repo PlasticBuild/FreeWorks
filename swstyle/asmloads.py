@@ -601,7 +601,7 @@ class _Panel:
         pass
 
     def _observe(self):
-        Gui.Selection.addObserver(self)
+        Gui.Selection.addObserver(self, 0)      # 0: the pick as the assembly sees it, not as the part's own file does
 
     def _close(self):
         try:

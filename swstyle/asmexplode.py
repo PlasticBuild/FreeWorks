@@ -33,6 +33,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import contextlib
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
@@ -118,15 +119,16 @@ def holder(obj):
 
 
 def _frame(obj):
-    """The placement obj's own Placement is measured in (its subassembly's, else the assembly's)."""
+    """The placement obj's own Placement is measured in (its subassembly's, and that of each one around it, else the
+    assembly's)."""
     h = holder(obj)
     if h is None:
         return App.Placement()
     try:
-        g = h.getSubObject(obj.Name + ".", retType=3)
-        return g.multiply(obj.Placement.inverse())
+        g = h.getSubObject(obj.Name + ".", retType=3).multiply(obj.Placement.inverse())
     except Exception:
-        return App.Placement(h.Placement)
+        g = App.Placement(h.Placement)
+    return _frame(h).multiply(g)
 
 
 def gplacement(obj):
@@ -135,6 +137,22 @@ def gplacement(obj):
 
 def set_gplacement(obj, plc):
     obj.Placement = _frame(obj).inverse().multiply(plc)
+
+
+def _shape(obj):
+    """obj's shape where its Placement has it. A rigid subassembly's own Shape is one rebuild behind."""
+    if not ac.is_subassembly(obj):
+        return obj.Shape
+    import Part
+    from . import asmsubcut
+    out = []
+    for part in asmsubcut.shown_parts(obj):
+        shape = getattr(part.getLinkedObject(True), "Shape", None)
+        if shape is not None and not shape.isNull():
+            shape = shape.copy()
+            shape.Placement = part.Placement.multiply(shape.Placement)
+            out.append(shape)
+    return Part.makeCompound(out) if out else obj.Shape
 
 
 def gbox(obj):
@@ -147,7 +165,7 @@ def gbox(obj):
                 out.add(b)
         return out
     try:
-        bb = obj.Shape.BoundBox
+        bb = _shape(obj).BoundBox
     except Exception:
         return App.BoundBox()
     if not bb.isValid():
@@ -169,7 +187,7 @@ def movers(comp):
     """What moves when comp moves: a flexible subassembly's own parts (FreeCAD places them in
     the assembly then), else comp itself."""
     if ac.is_flexible(comp):
-        return ac.sub_components(comp) or [comp]
+        return ac.sub_items(comp) or [comp]
     return [comp]
 
 
@@ -192,11 +210,11 @@ def display_name(obj):
 
 
 def nested_parts(asm):
-    """Every part inside the assembly's subassemblies."""
+    """Every part inside the assembly's subassemblies, with the thread marks: all that movers() moves has to come back."""
     out = []
     for c in ac.components(asm):
         if ac.is_subassembly(c):
-            out += [o for o in ac.sub_components(c)]
+            out += ac.sub_items(c)
     return out
 
 
@@ -470,6 +488,13 @@ def collapse(asm, view):
     asm.Document.recompute()
 
 
+def _looks_only(asm, view, comps=()):
+    """Exploding is a look, no change that wants a rebuild: saving asked for one each time."""
+    group = next((o for o in view.InList if o.TypeId == "Assembly::ViewGroup"), None)
+    for obj in [asm] + list(comps) + [view] + list(view.Group) + ([group] if group is not None else []):
+        obj.purgeTouched()
+
+
 def explode(asm, view):
     """Mated positions kept, then every step applied in order."""
     _props(view)
@@ -485,8 +510,7 @@ def explode(asm, view):
     view.FwExploded = True
     # no recompute: the assembly would solve its mates again and pull the components back
     # (SolidWorks' exploded view leaves the mates alone until Collapse)
-    for obj in [asm] + comps:
-        obj.purgeTouched()
+    _looks_only(asm, view, comps)
     _keep(asm, view, comps)
 
 
@@ -518,22 +542,58 @@ def _views_of(doc):
         yield view
 
 
+def _rebuilt_with(doc):
+    """doc and the exploded assemblies that FreeCAD works out together with it, a drawing's or a top assembly's: it solves
+    their mates then and tells no observer about them. Free parts turned from where the exploded view shows them."""
+    others = {dname for dname, _v in EXPLODED if dname != doc.Name and dname in App.listDocuments()}
+    if not others:
+        return [doc]
+    try:
+        with_it = {d.Name for d in doc.getDependentDocuments()}
+    except Exception:           # a file it needs is not open
+        with_it = set()
+    return [doc] + [App.getDocument(name) for name in sorted(others & with_it)]
+
+
 class _Rebuild:
     def slotBeforeRecomputeDocument(self, doc):
+        for one in _rebuilt_with(doc):
+            self._mated(one, one is not doc)
+
+    def slotRecomputedDocument(self, doc):
+        for one in _rebuilt_with(doc):
+            if one is doc:
+                self._exploded(one)
+            else:
+                from . import cleanopen
+                with cleanopen.unchanged(one):
+                    self._exploded(one)
+
+    def _mated(self, doc, quietly):
         try:
             asm = ac.assembly_of(doc)
             for view in _views_of(doc):
                 if asm is None or EXPLODED.get((doc.Name, view.Name)):
                     continue
-                for name, plc in zip(view.FwBaseNames, view.FwBasePlacements):
-                    obj = doc.getObject(name)
-                    if obj is not None and not obj.Placement.isSame(plc, 1e-9):
-                        obj.Placement = plc
+                from . import cleanopen
+                with cleanopen.unchanged(doc) as changed:
+                    for name, plc in zip(view.FwBaseNames, view.FwBasePlacements):
+                        obj = doc.getObject(name)
+                        if obj is not None and not obj.Placement.isSame(plc, 1e-9):
+                            touched = "Touched" in obj.State
+                            obj.Placement = plc
+                            if quietly and not touched:
+                                obj.purgeTouched()
+                    if quietly:
+                        from . import scenestamp
+                        scenestamp.forget_places(doc)       # the drawing reads them now
+                    else:
+                        changed.append(view)
                 EXPLODED[(doc.Name, view.Name)] = True
         except Exception as error:
             App.Console.PrintLog("FreeCAD: exploded view before rebuild: %s\n" % error)
 
-    def slotRecomputedDocument(self, doc):
+    def _exploded(self, doc):
         try:
             asm = ac.assembly_of(doc)
             for view in _views_of(doc):
@@ -547,8 +607,7 @@ class _Rebuild:
                     apply_steps(asm, view)
                 except Exception as error:
                     App.Console.PrintWarning("FreeCAD: explode: %s\n" % error)
-                for obj in [asm] + comps:
-                    obj.purgeTouched()
+                _looks_only(asm, view, comps)
                 _redraw_lines(asm, view)
         except Exception as error:
             App.Console.PrintLog("FreeCAD: exploded view after rebuild: %s\n" % error)
@@ -586,6 +645,42 @@ class _Rebuild:
 SAVING = {}
 
 
+def apart(asm):
+    """The view that is exploded at this moment, or None: also while a rebuild has put the mated positions back."""
+    view = exploded_view(asm)
+    return None if view is None or EXPLODED.get((asm.Document.Name, view.Name)) else view
+
+
+def homes(asm):
+    """{component name: mated placement} while a view is exploded, else {}: the components do not stand there now."""
+    view = apart(asm)
+    return {} if view is None else dict(zip(view.FwBaseNames, view.FwBasePlacements))
+
+
+@contextlib.contextmanager
+def mated(asm):
+    """The components at their mated positions, for what is worked out from them; exploded again after it."""
+    home = homes(asm)
+    if not home:
+        yield
+        return
+    key, was = (asm.Document.Name, exploded_view(asm).Name), []
+    EXPLODED[key] = True
+    try:
+        for name, plc in home.items():
+            obj = asm.Document.getObject(name)
+            if obj is not None and not obj.Placement.isSame(plc, 1e-9):
+                was.append((obj, App.Placement(obj.Placement), "Touched" in obj.State))
+                obj.Placement = plc
+        yield
+    finally:
+        for obj, plc, touched in was:
+            obj.Placement = plc
+            if not touched:
+                obj.purgeTouched()
+        EXPLODED[key] = False
+
+
 def _redraw_lines(asm, view):
     """The explode lines were rebuilt with the components at their mated positions (the rebuild
     solves from there): drawn again to the exploded ones, or they shrank to nothing."""
@@ -607,11 +702,12 @@ def _reopened(doc):
             if not is_exploded(view) or (doc.Name, view.Name) in EXPLODED:
                 continue        # exploded in this session already (a new file saved, then exploded)
             comps = ac.components(asm) + nested_parts(asm)
-            view.FwBaseNames = [c.Name for c in comps]
-            view.FwBasePlacements = [c.Placement for c in comps]
-            apply_steps(asm, view)
-            for obj in [asm] + comps:
-                obj.purgeTouched()
+            from . import cleanopen
+            with cleanopen.unchanged(doc):          # shown as it was saved: no edit of the file
+                view.FwBaseNames = [c.Name for c in comps]
+                view.FwBasePlacements = [c.Placement for c in comps]
+                apply_steps(asm, view)
+                _looks_only(asm, view, comps)
             _keep(asm, view, comps)
     except Exception as error:
         App.Console.PrintLog("FreeCAD: exploded view on open: %s\n" % error)
@@ -1383,7 +1479,8 @@ def edit_view(view):
 def patch_view_provider():
     cv = _cv()
     cls = cv.ViewProviderExplodedView
-    if getattr(cls, "_fw_explode", False):
+    from . import fcupdate
+    if getattr(cls, "_fw_explode", False) or not fcupdate.fits("Double-click on an exploded view opens its page"):
         return
 
     def doubleClicked(self, vobj):

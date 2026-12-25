@@ -41,28 +41,32 @@ def decimals():
 
 
 def _driven_by_expression(sketch):
-    out = set()
+    """{index: False for a value of the configuration table, else True}"""
+    out = {}
     try:
+        from . import configmanager
         names = {c.Name: i for i, c in enumerate(sketch.Constraints) if c.Name}
-        for path, _expr in sketch.ExpressionEngine:
+        for path, expr in sketch.ExpressionEngine:
+            equation = not configmanager.is_link(sketch.Document, expr)
             m = re.match(r"\.?Constraints\[(\d+)\]$", path)
             if m:
-                out.add(int(m.group(1)))
+                out[int(m.group(1))] = equation
                 continue
             m = re.match(r"\.?Constraints\.(.+)$", path)
             if m and m.group(1) in names:
-                out.add(names[m.group(1)])
+                out[names[m.group(1)]] = equation
     except Exception as _fw_err:
         _fw_log("dimtext.py:expressions", _fw_err)
     return out
 
 
 def text_for(old, kind, equation, places=None):
-    """The SolidWorks text for FreeCAD's label text old ("" = leave it)."""
+    """The SolidWorks text for FreeCAD's label text old ("" = leave it). equation: True, None for no expression, or False
+    for a value of the configuration table, which gets no sigma."""
     if not old or "=" in old:
         return ""          # FreeCAD's "name = value" display: the user asked for names
     new = old
-    if equation or _MARK.search(new):
+    if equation is not None or _MARK.search(new):
         new = _MARK.sub("", new)
         places = decimals() if places is None else places
         m = _NUMBER.search(new)
@@ -72,7 +76,7 @@ def text_for(old, kind, equation, places=None):
                 new = new[:m.start()] + ("%.*f" % (places, value)) + new[m.end():]
             except ValueError:
                 pass
-        if not new.lstrip("(").startswith(SIGMA):
+        if equation is not False and not new.lstrip("(").startswith(SIGMA):
             lead = "(" if new.startswith("(") else ""
             new = lead + SIGMA + new[len(lead):]
     if kind == "Diameter":
@@ -109,7 +113,7 @@ def paint(view, sketch):
                 continue
             old = strings[0]
             old = old.getString() if hasattr(old, "getString") else str(old)
-            new = text_for(old, c.Type, i in eq, places)
+            new = text_for(old, c.Type, eq.get(i), places)
             if new:
                 strings.setValue(new)
                 painted[i] = new

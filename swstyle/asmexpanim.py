@@ -287,7 +287,8 @@ class AnimationController(QtWidgets.QWidget):
         for i in range(frames):
             self.set_time(i / float(FPS))
             name = os.path.join(folder, "%s%04d.png" % (os.path.basename(stem), i))
-            gview.saveImage(name, width, height, "Current")
+            from . import viewpicture
+            viewpicture.save(gview, name, width, height, "Current")
             pngs.append(name)
         if avi:
             try:

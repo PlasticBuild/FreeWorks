@@ -15,10 +15,14 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import math
+
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
+from . import cosmeticsafe
+from . import drawcrop
 from . import drawings as D
 from . import drawviews as DV
 
@@ -47,11 +51,10 @@ def model_centre_on_sheet(v):
     x0, y0 = D.view_position(v)
     k = DV.view_scale(v)
     d, x, y = D.view_frame(v)
-    c = DV.model_centre(v)
+    c = DV.placed_centre(v)
     u, w = c.dot(x) * k, c.dot(y) * k
     r = float(getattr(v, "Rotation", 0) or 0)
     if r:                       # a turned view (an Auxiliary View, Rotate View) turns its model about the view's centre
-        import math
         cr, sr = math.cos(math.radians(r)), math.sin(math.radians(r))
         u, w = u * cr - w * sr, u * sr + w * cr
     return x0 - u, y0 - w
@@ -68,10 +71,11 @@ def align(view, target, axis, by="Center"):
         p, q = model_centre_on_sheet(view), model_centre_on_sheet(target)
     else:
         p, q = view_centre(view), view_centre(target)
+    o = drawcrop.mover(view)
     if axis == "Horizontal":
-        view.Y = float(view.Y) + (q[1] - p[1])
+        o.Y = float(o.Y) + (q[1] - p[1])
     else:
-        view.X = float(view.X) + (q[0] - p[0])
+        o.X = float(o.X) + (q[0] - p[0])
     install_alignment()
     _prop(view, "SWAlignedTo", doc="the view this one is aligned with")
     _prop(view, "SWAlignment", doc="Horizontal/Vertical by Center/Origin")
@@ -102,9 +106,31 @@ def default_parent(view):
 
 # SolidWorks keeps a section view cut by an angled line (and an auxiliary view) in line with its parent along the
 # arrows: it slides only that way and follows the parent; Default Alignment puts it back on that line. On: so here.
-# Off (as shipped): an angled section view is free, and Default Alignment lines such views up across or down.
-ALIGN_ALONG_ARROWS = False
+# Off: an angled section view is free, and Default Alignment lines such views up across or down.
+ALIGN_ALONG_ARROWS = True
 SECTION_TYPES = ("TechDraw::DrawViewSection", "TechDraw::DrawComplexSection")
+
+
+PARENT_TURN = "SWParentTurn"
+
+
+def note_turn(view, parent):
+    """Keeps how far parent is turned on the sheet while view is made from it. The two are kept in line by that: a parent that
+    is turned later leaves its views where they are."""
+    from . import drawannot
+    turn = drawannot.shown_turn(parent)
+    if PARENT_TURN not in view.PropertiesList:
+        if not turn:
+            return
+        view.addProperty("App::PropertyFloat", PARENT_TURN, "FreeCAD", "how far the view this one was made from was turned")
+        view.setPropertyStatus(PARENT_TURN, "Hidden")
+    setattr(view, PARENT_TURN, turn)
+
+
+def _parent_frame(parent, view):
+    """(direction to the viewer, sheet right, sheet up) of parent, turned as it was when view was made from it."""
+    from . import drawannot
+    return drawannot.turned_frame(parent, float(getattr(view, PARENT_TURN, 0.0) or 0.0))
 
 
 def _along_arrows(view, parent):
@@ -122,7 +148,7 @@ def _axis_of(view, parent):
     try:
         dv = App.Vector(view.Direction)
         dv.normalize()
-        pd, px, py = D.view_frame(parent)
+        pd, px, py = _parent_frame(parent, view)
         if abs(dv.dot(px)) > 0.999:
             return "Horizontal"
         if abs(dv.dot(py)) > 0.999:
@@ -189,7 +215,7 @@ def alignment_of(view):
         return (parent, "Along", "Origin") if _along(view, parent) is not None else None
     try:
         dv = App.Vector(view.Direction)
-        pd, px, py = D.view_frame(parent)
+        pd, px, py = _parent_frame(parent, view)
         dv.normalize()
         if abs(dv.dot(pd)) > 1e-6:
             return None                             # not looking across the parent (an iso, a detail...)
@@ -208,7 +234,7 @@ def _along(view, target):
     try:
         dv = App.Vector(view.Direction)
         dv.normalize()
-        pd, px, py = D.view_frame(target)
+        pd, px, py = _parent_frame(target, view)
         if abs(dv.dot(pd)) > 1e-6:
             return None
         n = (dv.dot(px), dv.dot(py))
@@ -218,19 +244,34 @@ def _along(view, target):
         return None
 
 
+def _runs_with(view, target):
+    """True when what lies across view's arrows in target lies the same way in view: an auxiliary view is turned for that. A
+    section along a slanted line stands upright beside it and an aligned section is unfolded: the model's origin in such a
+    view says nothing about its line, so they are put in line by their centres."""
+    if getattr(view, "ProjectionStrategy", "Offset") != "Offset":
+        return False
+    _d, x, _y = D.view_frame(view)
+    _pd, px, py = D.view_frame(target)
+    r = math.radians(float(getattr(view, "Rotation", 0) or 0) - float(getattr(target, "Rotation", 0) or 0))
+    return math.hypot(x.dot(px) - math.cos(r), x.dot(py) - math.sin(r)) < 1e-3
+
+
 def _mirrored(view, target, axis):
     """True when view runs the other way along the aligned axis (a section seen from the far side): the model
     origins of the two are not opposite each other, so the views are kept in line by their centres."""
     try:
         i = 2 if axis == "Horizontal" else 1
-        return D.view_frame(view)[i].dot(D.view_frame(target)[i]) < -0.5
+        return D.view_frame(view)[i].dot(_parent_frame(target, view)[i]) < -0.5
     except Exception:
         return False
 
 
 def _offset(view, target, axis, by):
+    from . import drawviewbodies
     if by == "Origin" and not _mirrored(view, target, axis):
         p, q = model_centre_on_sheet(view), model_centre_on_sheet(target)
+    elif by == "Origin" and (drawviewbodies.partial(view) or drawviewbodies.partial(target)):
+        p, q = D.view_position(view), D.view_position(target)       # as with all bodies: they keep their places
     else:
         p, q = view_centre(view), view_centre(target)
     return (q[1] - p[1]) if axis == "Horizontal" else (q[0] - p[0])
@@ -246,13 +287,15 @@ def keep_aligned(view):
         n = _along(view, target)
         if n is None:
             return False
-        p, q = model_centre_on_sheet(view), model_centre_on_sheet(target)
+        side_by_side = _runs_with(view, target)
+        p, q = (model_centre_on_sheet(view), model_centre_on_sheet(target)) if side_by_side else (view_centre(view), view_centre(target))
         perp = (-n[1], n[0])
         t = (p[0] - q[0]) * perp[0] + (p[1] - q[1]) * perp[1]       # off the line through the parent's origin
         if abs(t) < 1e-7:
             return False
-        view.X = float(view.X) - t * perp[0]
-        view.Y = float(view.Y) - t * perp[1]
+        o = drawcrop.mover(view)
+        o.X = float(o.X) - t * perp[0]
+        o.Y = float(o.Y) - t * perp[1]
         return True
     try:
         delta = _offset(view, target, axis, by)
@@ -260,8 +303,8 @@ def keep_aligned(view):
         return False
     if abs(delta) < 1e-7:
         return False
-    prop = "Y" if axis == "Horizontal" else "X"
-    setattr(view, prop, float(getattr(view, prop)) + delta)
+    prop, o = "Y" if axis == "Horizontal" else "X", drawcrop.mover(view)
+    setattr(o, prop, float(getattr(o, prop)) + delta)
     return True
 
 
@@ -278,6 +321,18 @@ def aligned_to(target):
             if a is not None and a[0] is target:
                 out.append(v)
     return out
+
+
+def put(view, at):
+    """Puts view at at (its X and Y), as near as its alignment lets it. Both values at once: an angled view is put in line with
+    its parent after each change, so between the two it would slide away from where it is wanted."""
+    before, _AlignObserver.busy = _AlignObserver.busy, True
+    try:
+        view.X, view.Y = at
+    finally:
+        _AlignObserver.busy = before
+    if _ALIGN_OBS:
+        _ALIGN_OBS[0].slotChangedObject(view, "Y")
 
 
 class _AlignObserver:
@@ -300,9 +355,14 @@ class _AlignObserver:
                 return
             if obj.TypeId == "TechDraw::DrawProjGroupItem":
                 return                          # TechDraw keeps a projection group's views in line itself
-            if not (obj.isDerivedFrom("TechDraw::DrawViewPart") or getattr(obj, "SWAlignedTo", "")):
-                return                          # dimensions, notes...: nothing is aligned with them
-            _AlignObserver.pending.setdefault(doc.Name, set()).add(obj.Name)
+            if drawcrop.is_crop(obj):
+                moved = {v.Name for v in obj.Views}
+            elif not (obj.isDerivedFrom("TechDraw::DrawViewPart") or getattr(obj, "SWAlignedTo", "")) or \
+                    drawcrop.mover(obj) is not obj:
+                return                          # dimensions, notes...: nothing is aligned with them; a place in a crop
+            else:
+                moved = {obj.Name}
+            _AlignObserver.pending.setdefault(doc.Name, set()).update(moved)
         except Exception:
             return
         try:
@@ -433,7 +493,7 @@ def tangent_mode(v):
 # that uses its parent's style shows its parent's tangent edges: it takes them when it is made, and changing the
 # parent's tangent edges changes theirs (and their children's in turn). A view whose style was set on its own keeps
 # its own. Off: a new view takes System Options' tangent edges and a parent's change stays on the parent.
-TANGENT_FOLLOWS_PARENT = False
+TANGENT_FOLLOWS_PARENT = True
 _TANGENT_BUSY = []
 
 
@@ -513,7 +573,9 @@ def _set_tangent_edges(v, mode):
     v.SWTangentEdges = mode
     v.SmoothVisible = mode == "Visible"          # With Font: TechDraw's own smooth lines give way to ours
     font_tangents(v, mode == "With Font")
-    v.recompute()
+    from . import drawnothingleft, tdclose
+    tdclose.finish()
+    drawnothingleft.redraw(v)
 
 
 TANGENT_STYLE = 5          # TechDraw line style: dash-dot-dot (SolidWorks' tangent edge font is Phantom)
@@ -527,7 +589,7 @@ def _tangent_lines(v):
     for o in DV.source_shapes(v):
         try:
             if not o.Shape.isNull():
-                shapes.append(o.Shape)
+                shapes.append(DV.placed_shape(o))
         except Exception as _fw_err:
             _fw_log("drawviewcmds.py:326", _fw_err)
     if not shapes:
@@ -584,11 +646,7 @@ def font_tangents(v, on=True):
         _prop(v, "SWTangentFont", doc="the Line Font the tangent lines were drawn in (style|weight)")
         v.SWTangentFont = "%d|%g" % (int(style), float(weight))
     _prop(v, "SWTangentCosmetics", "App::PropertyStringList", "the tangent edge lines (With Font)")
-    for tag in list(v.SWTangentCosmetics or []):
-        try:
-            v.removeCosmeticEdge(tag)
-        except Exception as _fw_err:
-            _fw_log("drawviewcmds.py:360", _fw_err)
+    cosmeticsafe.drop_edges(v, list(v.SWTangentCosmetics or []))
     tags = []
     if on and style:                         # Line Font NoLine: no tangent lines
         for pts in _tangent_lines(v):
@@ -625,17 +683,12 @@ def open_model(v):
     srcs = DV.source_shapes(v)
     if not srcs:
         return None
-    doc = srcs[0].Document
-    mdi = Gui.getMainWindow().findChild(QtWidgets.QMdiArea)
-    for sw in (mdi.subWindowList() if mdi else []):
-        try:
-            if doc.Label in sw.windowTitle() or doc.Name in sw.windowTitle():
-                mdi.setActiveSubWindow(sw)
-                App.setActiveDocument(doc.Name)
-                return doc
-        except Exception as _fw_err:
-            _fw_log("drawviewcmds.py:415", _fw_err)
-            continue
+    show_model_window(srcs[0].Document)
+    return srcs[0].Document
+
+
+def show_model_window(doc):
+    """doc's own 3D window in front, made first for a part loaded only for the drawing. True when it is."""
     try:
         App.setActiveDocument(doc.Name)
         # FreeCADGui has no activateDocument: the AttributeError sent every part loaded only for
@@ -649,14 +702,15 @@ def open_model(v):
                 gd.createView("Gui::View3DInventor")
             except Exception:
                 Gui.runCommand("Std_ViewCreate", 0)
-            Gui.setActiveDocument(doc.Name)
-        else:
-            gd.activeView()
+        # by its document: a title can name it too ("Bracket Drawing" is not Bracket's window)
+        Gui.getMainWindow().setActiveWindow(gd.mdiViewsOfType("Gui::View3DInventor")[0])
+        Gui.setActiveDocument(doc.Name)
+        return True
     except Exception as _fw_err:
         _fw_log("drawviewcmds.py:416", _fw_err)
         from . import fwtell
         fwtell.tell("Could not open a window for the model.", _fw_err)
-    return doc
+    return False
 
 
 HIDDEN_STYLE = 2           # TechDraw line style: dashed (SolidWorks' hidden line font)
@@ -667,7 +721,7 @@ def _frame_shape(v, shapes):
     import Part
     d, x, y = D.view_frame(v)
     whole = Part.makeCompound(shapes) if len(shapes) > 1 else shapes[0]
-    c = DV.model_centre(v)
+    c = DV.placed_centre(v)
     m = App.Matrix(x.x, x.y, x.z, 0, y.x, y.y, y.z, 0, d.x, d.y, d.z, 0, 0, 0, 0, 1)
     out = []
     for sh in shapes:
@@ -728,11 +782,7 @@ def show_hidden_edges(v, names):
     from . import drawannot as DA
     _prop(v, "SWShowHiddenOf", "App::PropertyStringList", "Show Hidden Edges: the components")
     _prop(v, "SWHiddenOfCosmetics", "App::PropertyStringList", "the hidden lines shown (Show Hidden Edges)")
-    for tag in list(v.SWHiddenOfCosmetics or []):
-        try:
-            v.removeCosmeticEdge(tag)
-        except Exception as _fw_err:
-            _fw_log("drawviewcmds.py:491", _fw_err)
+    cosmeticsafe.drop_edges(v, list(v.SWHiddenOfCosmetics or []))
     v.SWShowHiddenOf = list(names)
     tags = []
     seen = set()
@@ -754,9 +804,9 @@ def show_hidden_edges(v, names):
 
 
 # SolidWorks' Drawing View Properties > Hide/Show Components (assembly views): every component of the assembly, the
-# ticked ones hidden in this view and the views drawn from it (the assembly itself is not changed). Off (as shipped):
+# ticked ones hidden in this view and the views drawn from it (the assembly itself is not changed). Off:
 # no tab; components are hidden with the view right-click as before.
-VIEW_HIDE_COMPONENTS = False
+VIEW_HIDE_COMPONENTS = True
 
 
 def hide_show_rows(v):
@@ -809,8 +859,8 @@ def set_hidden_components(v, names):
 # SolidWorks' Hide Behind Plane (assembly drawing views): the components behind a plane (a model plane, or the
 # view's own plane through the model's centre), moved by Distance and turned by Flip direction, are hidden in the view
 # and the views drawn from it; "Partially behind" also hides the ones the plane cuts. Reached from Hide/Show
-# Components (Hide Behind Plane...) and the FreeWorks_DrawHideBehindPlane command. Off (as shipped): neither.
-HIDE_BEHIND_PLANE = False
+# Components (Hide Behind Plane...) and the FreeWorks_DrawHideBehindPlane command. Off: neither.
+HIDE_BEHIND_PLANE = True
 VIEW_PLANE = "View plane"
 
 
@@ -972,9 +1022,9 @@ class HideBehindPlaneDialog(QtWidgets.QDialog):
 
 # SolidWorks' Drawing View Properties of an assembly view: Configuration information (the in-use or a named
 # configuration), Display State and Show in exploded or model break state, as in the Drawing View PM. On: the dialog
-# has them for assembly views and OK puts the view (and the views drawn from it) on them. Off (as shipped): an
+# has them for assembly views and OK puts the view (and the views drawn from it) on them. Off: an
 # assembly view's dialog has none of them (the PM does).
-ASM_VIEW_PROPERTIES = False
+ASM_VIEW_PROPERTIES = True
 
 
 def asm_choice(start, named, config, active, state, exploded_on, exploded_name):
@@ -1043,7 +1093,7 @@ class ViewPropertiesDialog(QtWidgets.QDialog):
             it.setCheckState(QtCore.Qt.Checked if c["name"] in on else QtCore.Qt.Unchecked)
             self.hidden_list.addItem(it)
         hl.addWidget(self.hidden_list)
-        self.hide_list = None
+        self.hide_list = self.body_list = None
         if VIEW_HIDE_COMPONENTS:
             self.hide_tab(tabs)
         bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel, self)
@@ -1060,6 +1110,8 @@ class ViewPropertiesDialog(QtWidgets.QDialog):
             _fw_log("drawviewcmds.py:hide tab", _fw_err)
             got = None
         if got is None:
+            from . import drawviewbodies
+            self.body_list = drawviewbodies.add_tab(self, tabs)
             return None
         rows, hidden = got
         cp = QtWidgets.QWidget()
@@ -1122,7 +1174,7 @@ class ViewPropertiesDialog(QtWidgets.QDialog):
         self.cfg_list = QtWidgets.QComboBox(box)
         self.cfg_list.setObjectName("SWViewConfigList")
         self.cfg_list.addItems(names)
-        named = bool(cur) and cur != active
+        named = bool(cur)
         self.cfg_list.setCurrentText(cur if named else active)
         (self.cfg_named if named else self.cfg_in_use).setChecked(True)
         from . import drawlive as DL
@@ -1210,6 +1262,10 @@ class ViewPropertiesDialog(QtWidgets.QDialog):
     def accept(self):
         v = self.view
         doc = v.Document
+        from . import drawviewbodies
+        if self.body_list is not None and not drawviewbodies.ticked_off(self.body_list):
+            QtWidgets.QMessageBox.information(self, "Drawing View Properties", drawviewbodies.LAST)
+            return
         doc.openTransaction("Drawing View Properties")
         try:
             try:
@@ -1222,7 +1278,7 @@ class ViewPropertiesDialog(QtWidgets.QDialog):
                     from . import drawpartcfg as PC
                     want = self.cfg_list.currentText() if self.cfg_named.isChecked() else ""
                     _d, cur = PC.view_configuration(v)
-                    if (want or "") != (cur if cur != PC.configurations(self.cfg_doc)[1] else ""):
+                    if (want or "") != cur:
                         PC.apply_view(v, want)
                 if self.name.text().strip():
                     v.Label = self.name.text().strip()
@@ -1244,6 +1300,8 @@ class ViewPropertiesDialog(QtWidgets.QDialog):
                     show_hidden_edges(v, names)
                 if VIEW_HIDE_COMPONENTS and getattr(self, "hide_list", None) is not None:
                     set_hidden_components(v, self.hidden_ticked())
+                if self.body_list is not None:
+                    drawviewbodies.show(v, drawviewbodies.ticked_off(self.body_list), keep=False)
             except Exception as error:
                 App.Console.PrintWarning("FreeCAD: View Properties: %s\n" % error)
         except BaseException:
@@ -1418,7 +1476,7 @@ class HideShowEdgesPanel(D._Panel):
 
     def sheet_click(self, p):
         from . import drawviews as DV, drawannot as DA
-        v = DV.view_at(self.page, p)
+        v = DV.any_view_at(self.page, p)
         if v is None:
             self.say("Click an edge inside a drawing view.")
             return True

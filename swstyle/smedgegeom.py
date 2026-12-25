@@ -4,6 +4,9 @@
 - Flange Position Bend from Virtual Sharp and Tangent to Bend (an Offset wall at the offset they give);
 - Angle from a face, Perpendicular to face (SheetMetal's own reference angle covers Parallel to face);
 - Flange Length Up To Vertex, Perpendicular to flange plane or Parallel to base flange;
+- Flange Length Up To Edge And Merge, a wall to another body of the part (smedgemerge; not SheetMetal's build);
+- Flange Position Offset: Blind, Up To Vertex, Up To Surface, Offset From Surface, measured from where the
+  chosen position puts the flange;
 - Edit Flange Profile: the flange's outline drawn in a sketch on the flange's outer face.
 - Trim side bends: the wall's build cuts back the bends beside the new flange (the side bends) along with
   the sheet; that is Trim side bends on. Off, the default for a new flange as in SolidWorks, puts that
@@ -28,10 +31,14 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import contextlib
 import math
 
 import FreeCAD as App
 import Part
+
+from . import smedgemerge
+from .facemerge import tidy
 
 V = App.Vector
 TOL = 1e-6
@@ -40,7 +47,16 @@ PROPS = {
     "SWLengthEnd": ("App::PropertyString", "Blind"),
     "SWLengthVertex": ("App::PropertyLinkSub", None),
     "SWVertexMode": ("App::PropertyString", "Perpendicular to flange plane"),
+    "SWMergeEdge": ("App::PropertyLinkSub", None),
     "SWPosition": ("App::PropertyString", ""),
+    # Offset: how far the flange stands off its position (SWOffsetFrom). A flange made before these were there
+    # has its Offset in SheetMetal's own offset only, which starts from Bend Outside.
+    "SWOffsetOn": ("App::PropertyBool", False),
+    "SWOffsetFrom": ("App::PropertyString", "Material Inside"),
+    "SWOffsetEnd": ("App::PropertyString", "Blind"),
+    "SWOffsetDistance": ("App::PropertyDistance", None),
+    "SWOffsetReverse": ("App::PropertyBool", False),
+    "SWOffsetRef": ("App::PropertyLinkSubGlobal", None),
     "SWTear": ("App::PropertyString", "Rip"),
     "SWProfile": ("App::PropertyLink", None),
     "SWTrimSideBends": ("App::PropertyBool", False),
@@ -50,7 +66,9 @@ PROPS = {
 }
 LIVE = "SWSideBendsLive"     # set on flanges made since Trim side bends works: older ones keep their trimmed shape
 TRIMMED = "SWTrimmedShape"   # the flange's shape without the side bends' material kept (by it or before it)
+CLEARS = "SWOwnCutsOnly"      # set on flanges and hems made since they cut what is in their way, all of it and nothing else
 VIRTUAL_SHARP, TANGENT = "Bend from Virtual Sharp", "Tangent to Bend"
+OFFSET_ENDS = ("Blind", "Up To Vertex", "Up To Surface", "Offset From Surface")
 PARALLEL_BASE = "Parallel to base flange"
 
 
@@ -109,19 +127,130 @@ def before(fp):
             except Exception:
                 fp.RelativeAngleToRef = 90.0
         fp.SupplAngleRef = False
-    if fp.SWPosition in (VIRTUAL_SHARP, TANGENT):
-        angle = float(fp.angle)
-        if fp.AngleFaceReference is not None:
-            try:
-                angle = ref_angle(fp) + float(fp.RelativeAngleToRef)
-            except Exception as _fw_err:
-                _fw_log("smedgegeom.py:117", _fw_err)
-        rt = float(fp.radius) + thickness(fp)
+    if getattr(fp, "SWOffsetOn", False):
         fp.BendType = "Offset"
-        if fp.SWPosition == TANGENT:
-            fp.offset = -rt
+        fp.offset = offsets(fp)[0]
+    elif fp.SWPosition in (VIRTUAL_SHARP, TANGENT):
+        fp.BendType = "Offset"
+        fp.offset = position_offset(fp, fp.SWPosition)
+
+
+def position_offset(fp, position):
+    """Where a Flange Position puts the start of the bend, from the edge (SheetMetal's offset)."""
+    r = float(fp.radius)
+    if position == "Bend Outside":
+        return 0.0
+    if position == "Material Outside":
+        return -r
+    rt = r + thickness(fp)
+    if position != VIRTUAL_SHARP:       # Material Inside, Tangent to Bend
+        return -rt
+    angle = float(fp.angle)
+    if fp.AngleFaceReference is not None:
+        try:
+            angle = ref_angle(fp) + float(fp.RelativeAngleToRef)
+        except Exception as _fw_err:
+            _fw_log("smedgegeom.py:117", _fw_err)
+    return -rt * math.tan(math.radians(min(max(angle, 0.0), 178.0) / 2.0))
+
+
+def _body_placement(obj):
+    obj = real(obj)
+    for o in obj.InList:
+        if o.TypeId == "PartDesign::Body" and obj in o.Group:
+            return o.getGlobalPlacement()
+    try:
+        return obj.getGlobalPlacement() * obj.Placement.inverse()
+    except Exception:
+        return App.Placement()
+
+
+def to_body(fp, obj):
+    """The placement that takes obj's shape, or its own placement, into the coordinates of fp's body."""
+    return _body_placement(fp).inverse() * _body_placement(obj)
+
+
+def click(doc_name, name, sub, at):
+    """Where an element was clicked, on the element and in the coordinates of its own shape. A click comes in the
+    document's coordinates, which are not the part's own when its body or a group round it was moved or turned, and
+    on a curved element it lies on the drawn facets, a little off. A point that is not near the element (nothing was
+    clicked: a selection made by name has the origin) stays off it, so the tool can use its own default."""
+    if at is None:
+        return None
+    try:
+        obj = App.getDocument(doc_name).getObject(name)
+        here = _body_placement(obj)
+        points = [at] if here.isIdentity() else [here.inverse().multVec(at), at]
+        element = obj.Shape.getElement(sub)
+        found = [element.distToShape(Part.Vertex(p))[:2] for p in points]
+        near = min(found, key=lambda f: f[0])
+        return near[1][0][0] if near[0] <= 0.02 * element.BoundBox.DiagonalLength + 1e-3 else points[0]
+    except Exception as _fw_err:
+        _fw_log("smedgegeom.py:click", _fw_err)
+        return at
+
+
+def part_of(shape, face):
+    """The numbers of the shape's faces that a picked face is only a part of: on the preview a flat face is smaller
+    where the new feature has already changed it."""
+    if face.Surface.TypeId != "Part::GeomPlane" or not face.Vertexes:
+        return []
+    return [i for i, f in enumerate(shape.Faces, 1) if f.Area > face.Area and f.Surface.TypeId == face.Surface.TypeId
+            and all(f.distToShape(v)[0] < 1e-6 for v in face.Vertexes)]
+
+
+def reference(fp, link):
+    """The picked vertex, face or plane as a shape in the flange's own body (it may be in another body)."""
+    obj, subs = link[0], [s for s in (link[1] or []) if s]
+    shape = getattr(obj, "Shape", None)
+    if subs:
+        shape = shape.getElement(subs[0])
+    elif shape is None or shape.isNull():
+        shape = Part.Plane(obj.Placement.Base, obj.Placement.Rotation.multVec(V(0, 0, 1))).toShape()
+    move = to_body(fp, obj)
+    if not move.isSame(App.Placement(), 1e-9):
+        shape = shape.copy()
+        shape.transformShape(move.toMatrix(), True)
+    return shape
+
+
+def offsets(fp):
+    """Offset: SheetMetal's offset for each edge, from where the position puts the flange."""
+    base, subs = _base(fp)
+    at = position_offset(fp, fp.SWOffsetFrom)
+    side = -1.0 if fp.SWOffsetReverse else 1.0
+    dist = float(fp.SWOffsetDistance)
+    if fp.SWOffsetEnd == "Blind" or not fp.SWOffsetRef or fp.SWOffsetRef[0] is None:
+        return [at + (side * dist if fp.SWOffsetEnd == "Blind" else 0.0)] * len(subs)
+    ref = reference(fp, fp.SWOffsetRef)
+    out = []
+    for sub in subs:
+        edge, face = _engine().smEdge(sub, base.Shape)[:2]
+        start, n = edge.CenterOfMass, face.normalAt(0, 0)
+        if ref.ShapeType == "Vertex":
+            d = (ref.Point - start).dot(n)
         else:
-            fp.offset = -rt * math.tan(math.radians(min(max(angle, 0.0), 178.0) / 2.0))
+            d = _along(start, n, ref.Faces[0])
+            if fp.SWOffsetEnd == "Offset From Surface":
+                d -= side * dist * (1.0 if d >= 0 else -1.0)
+        out.append(at + d)
+    return out
+
+
+def _along(start, n, face):
+    """How far the face is from start along n (a flat face goes on past its edges)."""
+    surf = face.Surface
+    if surf.TypeId == "Part::GeomPlane":
+        k = n.dot(surf.Axis)
+        if abs(k) > 1e-6:
+            return (surf.Position - start).dot(surf.Axis) / k
+    else:
+        far = 2.0 * (face.BoundBox.DiagonalLength + face.BoundBox.Center.distanceToPoint(start)) + 1.0
+        hits = face.common(Part.makeLine(start - n * far, start + n * far)).Vertexes
+        hits = hits or face.section(Part.makeLine(start - n * far, start + n * far)).Vertexes
+        if hits:
+            return min(((v.Point - start).dot(n) for v in hits), key=abs)
+    raise ValueError("Offset: the picked face isn't in the way the flange is offset. Pick another face or plane.")
 
 
 # ---------------------------------------------------------------- the flange's frame
@@ -159,7 +288,7 @@ def frame(fp, only=None):
         w = q - p
         return w - axis * w.dot(axis)
 
-    def tangent_planes(shape):
+    def tangent_planes(shape, near=1e-5):
         out = []
         for f in shape.Faces:
             if f.Surface.TypeId != "Part::GeomPlane":
@@ -172,10 +301,11 @@ def frame(fp, only=None):
                 n = n if dist > 0 else n * -1
                 # the cylinder touches the face itself, not only its plane
                 touch = Part.Line(p + n * ro, p + n * ro + axis).toShape(-1e4, 1e4)
-                if f.distToShape(touch)[0] < 1e-5:
+                if f.distToShape(touch)[0] < near:
                     out.append((f, n))
         return out
-    bases = tangent_planes(base.Shape)
+    # a flange offset outward starts that far from the base's face
+    bases = tangent_planes(base.Shape, 1e-5 + max(float(fp.offset) if fp.BendType == "Offset" else 0.0, 0.0))
     if not bases:
         raise ValueError("The base's face at the bend wasn't found.")
     walls = [x for x in tangent_planes(fp.Shape) if all(abs(x[1].dot(n)) < 0.9999 for _f, n in bases)]
@@ -203,8 +333,7 @@ def _tip(only, u):
 def up_to_vertex(fp, build):
     """Sets the length so the flange ends at the vertex: on the plane through it square to the flange
     (Perpendicular to flange plane) or parallel to the base (Parallel to base flange)."""
-    obj, names = fp.SWLengthVertex
-    target = obj.Shape.getElement(names[0]).Point
+    target = reference(fp, fp.SWLengthVertex).Point
     only = flange_only(fp)
     pl, nb, _len, _flat = frame(fp, only)
     u = nb * -1 if fp.SWVertexMode == PARALLEL_BASE else pl.Rotation.multVec(V(0, 1, 0))
@@ -292,7 +421,7 @@ def apply_profile(fp, build):
     keep.transformShape(pl.toMatrix(), True)
     waste = only.cut(keep)
     if waste.Volume > 1e-9:
-        fp.Shape = fp.Shape.cut(waste).removeSplitter()
+        fp.Shape = tidy(fp.Shape.cut(waste))
 
 
 def after(fp, build):
@@ -312,6 +441,46 @@ def mark_live(obj, trim="SWTrimSideBends"):
     setattr(obj, LIVE, True)
     if trim in obj.PropertiesList:
         setattr(obj, trim, False)
+
+
+def sheet_sides(obj):
+    """with sheet_sides(obj): while obj is built, a new flange or hem leaves the sheet's other sides alone. The SheetMetal
+    add-on's own engine, when that is installed, doesn't know this."""
+    known = getattr(_engine(), "smSheetSides", None)
+    return known(obj) if known else contextlib.nullcontext()
+
+
+def mark_clears(obj):
+    """This flange or hem cuts back what lies over the sheet in its way (see clear_way), and leaves the sheet's other
+    sides alone (see smSheetSides in SheetMetal's wall build)."""
+    if CLEARS not in obj.PropertiesList:
+        obj.addProperty("App::PropertyBool", CLEARS, "FreeCAD", "Cuts all that is in its way, and nothing else")
+        obj.setEditorMode(CLEARS, 2)
+    if not getattr(obj, CLEARS):
+        setattr(obj, CLEARS, True)
+
+
+def settings(obj):
+    """What a page can change of obj, for page_changed()."""
+    def plain(v):
+        if isinstance(v, (bool, int, str)):
+            return v
+        if isinstance(v, (tuple, list)):
+            return tuple(plain(x) for x in v)
+        if isinstance(v, App.DocumentObject):
+            return v.Name
+        value = getattr(v, "Value", v)
+        return round(value, 6) if isinstance(value, float) else None
+    return {} if obj is None else {
+        name: plain(getattr(obj, name)) for name in obj.PropertiesList if name not in ("Label", "Label2", "Visibility", CLEARS)}
+
+
+def page_changed(panel, obj):
+    """The open page changed a value of obj, or obj is new. An older flange that is only opened and closed with OK keeps its
+    shape. The page sets opened_as = settings(obj) when it opens on one."""
+    was = getattr(panel, "opened_as", None)
+    now = settings(obj) if was else {}
+    return not was or any(now.get(name) != value for name, value in was.items())
 
 
 def trimmed_shape(obj):
@@ -374,7 +543,7 @@ def with_kept(shape, kept):
     if not kept:
         return shape
     try:
-        out = shape.fuse(kept).removeSplitter()
+        out = tidy(shape.fuse(kept))
     except Exception:
         return shape
     if len(out.Solids) != 1 or not out.isValid():
@@ -458,7 +627,7 @@ def put_back_side_bends(shape, base_shape, edges, gap, reach):
     if not keep:
         return shape
     try:
-        out = shape.fuse(keep).removeSplitter()
+        out = tidy(shape.fuse(keep))
     except Exception:
         return shape
     if len(out.Solids) != 1 or not out.isValid():
@@ -484,6 +653,98 @@ def keep_side_bends(fp):
     fp.Shape = put_back_side_bends(fp.Shape, base.Shape, edges, gap, 3 * (float(fp.radius) + thk) + gap)
 
 
+def _touching(a, b, but=()):
+    """How much of the shapes a and b lies face to face, without the faces of a that have one of the edges but."""
+    area = 0.0
+    box = b.BoundBox
+    box.enlarge(1e-4)
+    for f in a.Faces:
+        if but and any(e.isSame(x) for e in but for x in f.Edges):
+            continue
+        if f.Surface.TypeId != "Part::GeomPlane" or not box.intersect(f.BoundBox):
+            continue
+        for g in b.Faces:
+            if g.Surface.TypeId == "Part::GeomPlane" and abs(f.Surface.Axis.dot(g.Surface.Axis)) > 1 - 1e-9 \
+                    and abs((g.CenterOfMass - f.CenterOfMass).dot(f.Surface.Axis)) < 1e-5:
+                area += f.common(g).Area
+    return area
+
+
+MANY = 40           # faces of a sheet from which on the walls just built are looked for in a part of it (_new_walls)
+
+
+def _new_walls(base_shape, result, edges, room):
+    """What the build has added to base_shape. On a sheet with many holes comparing the two whole takes a second, so
+    only a box round the new edges is looked at."""
+    if len(base_shape.Faces) > MANY:
+        def at(v):
+            return round(v.X, 5), round(v.Y, 5), round(v.Z, 5)
+        known = {at(v) for v in base_shape.Vertexes}
+        box = App.BoundBox()
+        for e in edges:
+            box.add(e.BoundBox)
+        for e in result.Edges:
+            new = [v for v in e.Vertexes if at(v) not in known]
+            if len(new) == len(e.Vertexes):
+                box.add(e.BoundBox)
+            else:                       # a side of the sheet that was cut back, or one that runs on into the new wall
+                for v in new:
+                    box.add(v.Point)
+        box.enlarge(room)
+        part = Part.makeBox(box.XLength, box.YLength, box.ZLength, App.Vector(box.XMin, box.YMin, box.ZMin))
+        result, base_shape = result.common(part), base_shape.common(part)
+    return [s for s in result.cut(base_shape).Solids if s.Volume > 1e-6]
+
+
+def clear_way(base_shape, result, edges, thk, radius):
+    """base_shape with the leg of a hem (or another wall that comes back over the sheet) cut short where the wall just
+    built runs into it, as far as the sheet and the hem's bend were cut, or a bend radius past the wall when it leans
+    over the sheet; None when nothing is in the way. The two were joined into one piece there, metal in metal, and could
+    not be unfolded any more."""
+    new = _new_walls(base_shape, result, edges, radius + 2 * thk)
+    if not any(_touching(base_shape, n, edges) > 1e-6 for n in new):
+        return None                     # nearly always: the wall meets the part at its own edge only
+    bends = bend_pieces(base_shape)
+    if not bends:
+        return None
+    walls = [w for w in base_shape.cut(bends).Solids if w.Volume > 1e-6]
+    out = base_shape
+    for e in edges:
+        a, b = e.Vertexes[0].Point, e.Vertexes[-1].Point
+        d = (b - a).normalize()
+        mid = Part.Vertex(e.CenterOfMass)
+        sheet = next((w for w in walls if w.distToShape(mid)[0] < 1e-6), None)
+        near = [f for f in (sheet.Faces if sheet else []) if f.Surface.TypeId == "Part::GeomPlane"
+                and abs(f.Surface.Axis.dot(d)) < 1e-9 and f.distToShape(mid)[0] < 1e-6]
+        if len(near) < 2:
+            continue
+        top = max(near, key=lambda f: f.Area)
+        up = top.normalAt(0, 0)
+        back = up.cross(d)              # from the edge into the sheet
+        if back.dot(top.CenterOfMass - e.CenterOfMass) < 0:
+            back = back * -1.0
+        gone = [v.Point for s in base_shape.cut(result).Solids for v in s.Vertexes
+                if -thk - 1e-6 < (v.Point - a).dot(up) < 1e-6 and -1e-6 < (v.Point - a).dot(d) < (b - a).Length + 1e-6]
+        cut = max([(p - a).dot(back) for p in gone] or [0.0])
+        for w in walls + bends:
+            if w is sheet or not any(_touching(w, n) > 1e-6 for n in new):
+                continue
+            if w in bends and not any(_touching(w.common(result), n) > 1e-6 for n in new):
+                continue                # the build has cut this bend back far enough
+            high = [(v.Point - a).dot(up) for v in w.Vertexes]
+            size = 2 * base_shape.BoundBox.DiagonalLength + 10.0
+            layer = _slab(a + up * min(high), up, max(high) - min(high), size)
+            deep = [(v.Point - a).dot(back) for n in new for v in n.common(layer).Vertexes]
+            far = max(cut, max(deep or [0.0]) + max(radius, thk / 10.0))
+            if far <= 1e-6 or min((v.Point - a).dot(back) for v in w.Vertexes) > far - 1e-6:
+                continue
+            out = out.cut(w.common(_slab(a + back * far, back * -1.0, size, size)))
+    if out is base_shape:
+        return None
+    out = tidy(out)
+    return out.Solids[0] if len(out.Solids) == 1 and out.isValid() else None
+
+
 class on_trimmed:
     """While the wall builds: its base shows its trimmed shape (the side bend material it kept taken off)
     and the wall's edges are named in it; afterwards both are as they were. .kept is that material."""
@@ -493,6 +754,7 @@ class on_trimmed:
         self.base, self.subs = _base(fp)
         self.kept = kept_material(self.base) if self.base is not None else []
         self.swapped = False
+        self.names = self.subs
 
     def __enter__(self):
         if not self.kept:
@@ -503,10 +765,27 @@ class on_trimmed:
             self.kept = []
             return self
         self.full = full.copy()
-        self.base.Shape = trimmed
-        self.fp.baseObject = (self.base, subs)
-        self.swapped = True
+        self._show(trimmed, subs)
         return self
+
+    def _show(self, shape, subs):
+        self.base.Shape = shape
+        self.fp.baseObject = (self.base, subs)
+        self.swapped, self.names = True, subs
+
+    def clear(self, result):
+        """Takes away what is in the way of the wall just built (result). True when it has to be built again."""
+        shape = self.base.Shape
+        edges = [shape.getElement(s) for s in self.names if s.startswith("Edge")]
+        edges = [e for e in edges if e.Curve.TypeId == "Part::GeomLine"]
+        out = clear_way(shape, result, edges, thickness(self.fp), float(self.fp.radius)) if edges else None
+        subs = out and remap(shape, out, self.names)
+        if not subs:
+            return False
+        if not self.swapped:
+            self.full = shape.copy()
+        self._show(out, subs)
+        return True
 
     def __exit__(self, *exc):
         if self.swapped:
@@ -520,15 +799,18 @@ class on_trimmed:
         return False
 
 
-def edge_lengths(fp):
-    """Multi-length flange: [(edge name, length)] when it is on and the lengths differ, else None."""
-    if not getattr(fp, "SWMultiLength", False):
-        return None
+def edge_groups(fp):
+    """[(edge name, length, offset)] when the edges' lengths (Multi-length flange) or offsets (Offset up to a
+    vertex or face) differ, else None."""
     _b, subs = _base(fp)
-    subs = [x for x in subs if x.startswith("Edge")]
-    vals = list(getattr(fp, "SWEdgeLengths", []) or [])
-    out = [(sub, vals[i] if i < len(vals) and vals[i] > 0 else float(fp.length)) for i, sub in enumerate(subs)]
-    if len(out) < 2 or len({round(v, 9) for _s, v in out}) < 2:
+    n = len(subs)
+    lengths = [float(fp.length)] * n
+    if getattr(fp, "SWMultiLength", False) and fp.SWProfile is None and fp.SWLengthEnd != "Up To Vertex":
+        vals = list(getattr(fp, "SWEdgeLengths", []) or [])
+        lengths = [vals[i] if i < len(vals) and vals[i] > 0 else lengths[i] for i in range(n)]
+    offs = offsets(fp) if getattr(fp, "SWOffsetOn", False) else [float(fp.offset)] * n
+    out = [(s, a, b) for s, a, b in zip(subs, lengths, offs) if s.startswith("Edge")]
+    if len(out) < 2 or len({(round(a, 6), round(b, 6)) for _s, a, b in out}) < 2:
         return None
     return out
 
@@ -547,7 +829,7 @@ def _same_edge(shape, edge):
     d = d * (1.0 / n)
     best, length = None, 0.0
     for i, e in enumerate(shape.Edges, 1):
-        if e.Curve.TypeId != "Part::GeomLine":
+        if e.Degenerated or e.Curve.TypeId != "Part::GeomLine":
             continue
         ok = True
         for v in (e.Vertexes[0].Point, e.Vertexes[-1].Point):
@@ -572,15 +854,16 @@ class _Base:
 
 class _Wall:
     """The wall as one build of a Multi-length flange sees it: its own base (the shape built so far),
-    edges and length; the shape it builds is kept here, and nothing is written to the document."""
+    edges, length and offset; the shape it builds is kept here, and nothing is written to the document."""
 
-    _OWN = ("baseObject", "length", "Shape", "LengthList", "bendAList")
+    _OWN = ("baseObject", "length", "offset", "Shape", "LengthList", "bendAList")
 
-    def __init__(self, fp, base, names, length):
+    def __init__(self, fp, base, names, length, offset):
         d = self.__dict__
         d["_fp"] = fp
         d["baseObject"] = (base, list(names))
         d["length"] = App.Units.Quantity(float(length), App.Units.Length)
+        d["offset"] = App.Units.Quantity(float(offset), App.Units.Length)
         d["Shape"] = None
 
     def __getattr__(self, name):
@@ -594,31 +877,83 @@ class _Wall:
 
 
 def build_multi_length(fp, build, groups):
-    """Each group of edges (same length) built in turn, the next on what the last one built. The
+    """Each group of edges (same length and offset) built in turn, the next on what the last one built. The
     builds run on a stand-in of the wall (_Wall) whose base shows the shape built so far, so the
     document's objects are not changed while it builds; the wall gets the last shape."""
     base, subs = _base(fp)
     shape = base.Shape.copy()
-    edges = {sub: shape.getElement(sub) for sub, _l in groups}
+    edges = {sub: shape.getElement(sub) for sub, _l, _o in groups}
     order = []
-    for sub, val in groups:
+    for sub, val, off in groups:
         for g in order:
-            if abs(g[0] - val) < 1e-9:
+            if abs(g[0] - val) < 1e-9 and abs(g[2] - off) < 1e-6:
                 g[1].append(sub)
                 break
         else:
-            order.append((val, [sub]))
-    for k, (val, names) in enumerate(order):
+            order.append((val, [sub], off))
+    for k, (val, names, off) in enumerate(order):
         if k:
             names = [_same_edge(shape, edges[n]) for n in names]
             if None in names:
-                raise RuntimeError("Multi-length flange: an edge could not be found after the flange beside it")
-        wall = _Wall(fp, _Base(base, shape), names, val)
+                raise RuntimeError("Edge-Flange: an edge could not be found after the flange beside it")
+        wall = _Wall(fp, _Base(base, shape), names, val, off)
         build(wall)
         if wall.Shape is None:
-            raise RuntimeError("Multi-length flange: a length could not be built")
+            raise RuntimeError("Edge-Flange: the flange on one of the edges could not be built")
         shape = wall.Shape.copy()
     fp.Shape = shape
+
+
+STAGE = "SWStage"
+
+
+class Staged:
+    """A sheet metal feature while it builds: a shape it writes on the way to the last one is kept in a hidden property,
+    not in Shape. Each new Shape makes FreeCAD look again for the faces and edges that later features have picked on it,
+    by their names, which each write makes longer, and else by their place. Between the first and the last write a face
+    that had moved was not found by its name, and the one now in its place was taken (two walls that move by as much as
+    they are apart). Read back from a property the names come out as they always were, so older files keep their picks."""
+
+    def __init__(self, fp):
+        self.__dict__.update(_fp=fp, _last=None, _read=False)
+
+    def __getattr__(self, name):
+        d = self.__dict__
+        if name == "Shape" and d["_last"] is not None:
+            fp = d["_fp"]
+            if not d["_read"]:
+                if STAGE not in fp.PropertiesList:      # not saved, not shown
+                    fp.addProperty("Part::PropertyPartShape", STAGE, "FreeCAD", "The shape while it is built", 2 | 4 | 8)
+                setattr(fp, STAGE, d["_last"])
+                d["_read"] = True
+            return getattr(fp, STAGE)
+        return getattr(d["_fp"], name)
+
+    def __setattr__(self, name, value):
+        if name == "Shape":
+            self.__dict__.update(_last=value, _read=False)
+        else:
+            setattr(self.__dict__["_fp"], name, value)
+
+    def finish(self):
+        """The last shape written becomes the feature's own."""
+        if self.__dict__["_last"] is not None:
+            self.__dict__["_fp"].Shape = self.__dict__["_last"]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        fp = self.__dict__["_fp"]
+        self.__dict__.update(_last=None, _read=False)
+        if STAGE in fp.PropertiesList:
+            setattr(fp, STAGE, Part.Shape())
+        return False
+
+
+def real(fp):
+    """The feature itself, also when it is given as it stands while it builds (Staged)."""
+    return fp.__dict__["_fp"] if isinstance(fp, Staged) else fp
 
 
 _patched = {}
@@ -632,24 +967,51 @@ def patch():
     _patched["execute"] = cls.execute
 
     def execute(self, fp, original=_patched["execute"]):
+        with sheet_sides(fp):
+            return build_wall(self, fp, original)
+
+    def build_wall(self, fp, original):
         if "SWPosition" not in fp.PropertiesList:
             return original(self, fp)
-        with on_trimmed(fp) as built:
-            before(fp)
-            groups = edge_lengths(fp)
-            if groups and fp.SWProfile is None:
-                build_multi_length(fp, lambda wall: original(self, wall), groups)
-            else:
-                original(self, fp)
-            if fp.SWProfile is not None or (fp.SWLengthEnd == "Up To Vertex" and fp.SWLengthVertex is not None):
+        if smedgemerge.is_on(fp):
+            try:
+                fp.Shape = smedgemerge.build(fp)
+            except ValueError as e:
+                raise RuntimeError(str(e))
+            if getattr(fp, LIVE, False):
+                remember_trimmed(fp, fp.Shape)
+            return None
+        with Staged(fp) as now, on_trimmed(fp) as built:
+            def build():
+                groups = edge_groups(fp)
+                if groups:
+                    build_multi_length(now, lambda wall: original(self, wall), groups)
+                else:
+                    original(self, now)
+            try:
+                before(fp)
                 try:
-                    after(fp, lambda: original(self, fp))
-                except ValueError as e:
-                    raise RuntimeError(str(e))
-            wall = fp.Shape
-            keep_side_bends(fp)
+                    build()
+                except Exception:
+                    if getattr(fp, "SWOffsetOn", False) and offsets(fp)[0] < position_offset(fp, fp.SWOffsetFrom) - 1e-9:
+                        raise ValueError("Offset: the sheet isn't long enough for the flange to move back that far.")
+                    raise
+                shaped = fp.SWProfile is not None or (fp.SWLengthEnd == "Up To Vertex" and fp.SWLengthVertex is not None)
+                if shaped:
+                    after(now, build)
+                for _i in range(3):     # with the leg gone the wall can still meet the hem's bend
+                    if not getattr(fp, CLEARS, False) or not built.clear(now.Shape):
+                        break
+                    build()
+                    if shaped:
+                        after(now, build)
+            except ValueError as e:
+                raise RuntimeError(str(e))
+            wall = now.Shape
+            keep_side_bends(now)
+            whole = now.Shape
         if getattr(fp, LIVE, False):
             remember_trimmed(fp, wall)      # the wall as built on the trimmed base
-        fp.Shape = with_kept(fp.Shape, built.kept)
+        fp.Shape = with_kept(whole, built.kept)
         return None
     cls.execute = execute

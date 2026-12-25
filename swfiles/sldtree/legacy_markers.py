@@ -27,6 +27,7 @@ import struct
 from typing import Any
 
 from .model import NameRecord, SketchRecord, error as diagnostic
+from .unused_segments import mark_unused
 
 __all__ = ["read_legacy_sketches"]
 
@@ -159,7 +160,7 @@ def _point_coordinates(payload: bytes, offset: int) -> tuple[float, float, float
     return x, y, 0.0
 
 
-def _sketch_at(payload: bytes, heads: list[int], first: int) -> _RecordList | None:
+def _sketch_at(payload: bytes, heads: list[int], first: int, *, point_test=_point_record) -> _RecordList | None:
     head = heads[first]
     header = head - 14
     if header < 0 or head < 4:
@@ -179,7 +180,7 @@ def _sketch_at(payload: bytes, heads: list[int], first: int) -> _RecordList | No
     points = tuple(heads[first:first + count])
     if len(set(points)) != count:
         return None
-    if not all(_point_record(payload, point) or _external_record(payload, point)
+    if not all(point_test(payload, point) or _external_record(payload, point)
                or _inactive_point_slot(payload, point) for point in points):
         return None
     run = []
@@ -194,7 +195,7 @@ def _sketch_at(payload: bytes, heads: list[int], first: int) -> _RecordList | No
     return _RecordList(head, points, curves)
 
 
-def _raw_sketch_at(payload: bytes, heads: list[int], first: int) -> _RecordList | None:
+def _raw_sketch_at(payload: bytes, heads: list[int], first: int, *, point_test=_point_record) -> _RecordList | None:
     head = heads[first]
     header = head - 14
     if header < 0 or head < 4:
@@ -213,7 +214,7 @@ def _raw_sketch_at(payload: bytes, heads: list[int], first: int) -> _RecordList 
         return None
     points = tuple(heads[first:first + count])
     if not all(
-        _point_record(payload, point) or _external_record(payload, point) or _placeholder_record(payload, point)
+        point_test(payload, point) or _external_record(payload, point) or _placeholder_record(payload, point)
         for point in points
     ):
         return None
@@ -503,6 +504,8 @@ def read_legacy_sketches(
                 segment = kept.get(offset)
             if segment is not None:
                 segment["index"] = len(sketch.segments)
+                segment["native_id"] = _u32(payload, offset - 8)
+                mark_unused(segment, payload, offset)
                 sketch.segments.append(segment)
             if warning is not None:
                 sketch.warnings.append(f"legacy-curve at {offset}: {warning}")

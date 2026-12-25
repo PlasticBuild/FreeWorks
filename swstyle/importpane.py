@@ -32,7 +32,7 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
-from . import paths
+from . import paths, viewpixel
 
 Qt = QtCore.Qt
 PARAM_BACKGROUND = "ImportModelBackground"
@@ -242,7 +242,7 @@ class ImportQueue(QtCore.QObject):
             gdoc = Gui.getDocument(doc.Name)
             if gdoc is not None and gdoc.ActiveView is not None:
                 gdoc.ActiveView.viewIsometric()
-                gdoc.ActiveView.fitAll()
+                viewpixel.fit(gdoc.ActiveView)
         except Exception as _fw_err:
             _fw_log("importpane.py:246", _fw_err)
         notify("%s imported" % os.path.basename(job["path"]), doc.Name)

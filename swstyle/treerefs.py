@@ -96,17 +96,25 @@ def _made_by(obj, linked):
 
 
 def parents(obj):
-    return _once(_made_by(obj, _linked_parents(obj)))
+    from . import wedelete
+    return _once(wedelete.in_tree(_made_by(obj, _linked_parents(obj)), obj))
 
 
 def children(obj):
+    from . import wedelete
+    if wedelete.can_ask(obj):           # its bodies are other objects after each change
+        return [o for o, used in wedelete.children(obj) if used is obj]
+    return _once(wedelete.in_tree(_children(obj), obj))
+
+
+def _children(obj):
     users = [o for o in getattr(obj, "InList", []) if o.TypeId not in SKIP_TYPES and o is not obj and refers(o, obj)]
     try:
         from . import suppress
         users += [o for o in suppress._children(obj) if o not in users and o.TypeId not in SKIP_TYPES and o is not obj]
     except Exception:
-        return _once(users)
-    return _once(o for o in users if obj in _made_by(o, _linked_parents(o)))
+        return users
+    return [o for o in users if obj in _made_by(o, _linked_parents(o))]
 
 
 class Arrows(QtWidgets.QWidget):

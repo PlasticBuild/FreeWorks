@@ -66,6 +66,18 @@ def _modified(docs=None):
     return out
 
 
+def _with_users(changed, docs=None):
+    """changed, and the files among docs that use one of them. FreeCAD marks a file as changed when a file it links
+    to is saved: an assembly around the sub-assembly of a changed part was not listed, and Save All then saved the
+    part and left the assembly open."""
+    if not changed:
+        return changed
+    ids = {id(d) for d in changed}
+    return changed + [d for d in _live_targets(docs) if id(d) not in ids and d.FileName
+                      and Gui.getDocument(d.Name) is not None
+                      and any(id(x) in ids for x in d.getDependentDocuments() if x is not d)]
+
+
 def _name(doc):
     return os.path.basename(doc.FileName) if doc.FileName else doc.Label
 
@@ -359,7 +371,8 @@ def _save(doc):
             QtWidgets.QMessageBox.warning(Gui.getMainWindow(), "Save", filecmds.read_only_message(doc))
             return False
         if doc.FileName:
-            from . import swsave
+            from . import pagesave, swsave
+            pagesave.before_save(doc)       # as File > Save: a page is open, so its feature is made as OK would
             swsave._check_reference_retry(doc)
             reviewed = _ReviewedFiles()
             if not reviewed.record(doc) or not rebuild_first(doc):  # closesave-050: the same rebuild questions as File > Save
@@ -450,6 +463,49 @@ def _riders(doc):
     except Exception as _fw_err:
         _fw_log("closeprompt.py:riders", _fw_err)
         return []
+
+
+_leaving = []
+
+
+def leaving(doc):
+    """True while doc's last window closes and all was asked: FreeCAD brings that file to the front first, and an
+    assembly that rebuilt itself then was changed again, so FreeCAD asked a second time (asmlarge.switch_to)."""
+    return any(d is doc for d in _leaving)
+
+
+def _leave(doc):
+    _leaving.append(doc)
+    QtCore.QTimer.singleShot(0, _leaving.clear)
+
+
+def _go_with(doc, riders):
+    """The riders close with doc. FreeCAD closes a file that nothing uses any more by itself, but the one it takes
+    for the next active file gets a window when no other file has one, and stayed open."""
+    if not riders:
+        return
+    owner, left = (doc.Name, doc), [(d.Name, d) for d in reversed(riders)]
+
+    def close(tries=0):
+        try:
+            live = App.listDocuments()
+            if live.get(owner[0]) is owner[1]:
+                if tries < 100:                 # its window is still closing
+                    QtCore.QTimer.singleShot(20, lambda: close(tries + 1))
+                return
+            for name, d in left:                # what uses a file first, then the file
+                live = App.listDocuments()
+                if live.get(name) is not d or any(
+                        o is not d and d in o.getDependentDocuments() for o in live.values()):
+                    continue
+                gui = Gui.getDocument(name)
+                if gui is None or gui.Modified:
+                    continue                    # changed after the question was answered: never without asking
+                App.closeDocument(name)
+        except Exception as _fw_err:
+            _fw_log("closeprompt.py:riders left", _fw_err)
+
+    QtCore.QTimer.singleShot(0, close)
 
 
 def _kept_loaded(doc):
@@ -668,9 +724,12 @@ class _DiscardWatch:
     """One short-lived observer for edits made after a file is listed."""
 
     def __init__(self):
+        from . import safetimer
         self.before = {}
         self.changed = set()
         self.exiting = None
+        self.work = safetimer.OWN_WORK
+        self.depth = self.work[0]
 
     @staticmethod
     def _markers(doc):
@@ -682,6 +741,8 @@ class _DiscardWatch:
         self.before[id(doc)] = self._markers(doc)
 
     def slotChangedObject(self, obj, *args):
+        if self.work[0] > self.depth:
+            return      # FreeWorks' own work behind the box (center marks of a new view, the sheet tick): no edit
         try:
             # resetEdit restores sketch visibility and notifies the
             # containing group. Keep listening for real nested edits.
@@ -745,7 +806,7 @@ def _settle_watched(docs, watch):
         return answer, selected
 
     edits = _edit_plan(docs)
-    changed = _modified(docs)
+    changed = _with_users(_modified(docs), docs)
     chosen = []
     if changed:
         answer, ticked = decide(changed)
@@ -948,7 +1009,8 @@ def _drawing_of_sheet(sub, any_sheet=False):
         if page is None:
             return None
         doc = page.Document
-        if any(o.isDerivedFrom("Part::Feature") for o in doc.Objects):
+        from . import sheetopen
+        if not sheetopen.only_drawing(doc):
             return None
         # dpage r2: the original count, behind dead_sheet_open() (getPage() of a removed sheet's window crashes);
         # it also works on FreeCAD 26.3, where sheet scenes cannot be read from Python
@@ -1011,9 +1073,27 @@ def _undo_count(doc):
         return None
 
 
+_GOING = {}             # id of a drawing whose close was answered -> (drawing, its undo count then, its _EditWatch)
+
+
+def going(doc):
+    """The drawing doc closes as soon as the window of its sheet has: nothing is left to close or ask."""
+    return id(doc) in _GOING and _GOING[id(doc)][0] is doc
+
+
+def _only_sheet_hidden(doc):
+    """Closing its sheet's window hid the sheet, and FreeCAD marked the answered drawing as changed: it is not."""
+    if going(doc):
+        _doc, undo, watch = _GOING[id(doc)]
+        gdoc = Gui.getDocument(doc.Name)
+        if gdoc is not None and gdoc.Modified and not watch.edited and undo is not None and _undo_count(doc) == undo:
+            gdoc.Modified = False
+
+
 def _close_drawing_left(name, drawing, binding, undo=None, watch=None, whole=False):
     """After its last sheet window closed: the drawing document goes too (already asked about)."""
     edited = watch.done() if watch is not None else None
+    _GOING.pop(id(drawing), None)
     try:
         if (QtCore.QCoreApplication.closingDown()
                 or App.listDocuments().get(name) is not drawing
@@ -1027,6 +1107,8 @@ def _close_drawing_left(name, drawing, binding, undo=None, watch=None, whole=Fal
             return                      # another binding after the prompt
         if gdoc.Modified:
             if undo is None or _undo_count(drawing) != undo or edited is not False:
+                from . import sheetopen
+                sheetopen.stay(drawing)
                 return                  # another edit after the prompt
             gdoc.Modified = False       # dpage r2: only the sheet's hiding changed it; answered in the prompt
         App.closeDocument(name)
@@ -1129,6 +1211,9 @@ class _CloseFilter(QtCore.QObject):
                     # changed again after the prompt; only a new undo step counts as another edit
                     undo = _undo_count(drawing)
                     watch = _EditWatch(drawing)
+                    if going(drawing):
+                        _GOING[id(drawing)][2].done()       # another of its sheets' windows
+                    _GOING[id(drawing)] = drawing, undo, watch
                     def after_window(*args):
                         QtCore.QTimer.singleShot(0, lambda: _close_drawing_left(name, drawing, binding, undo, watch, whole))
                     obj.destroyed.connect(after_window)
@@ -1140,10 +1225,16 @@ class _CloseFilter(QtCore.QObject):
                 return True
             if doc is not None and last and _kept_loaded(doc):
                 return False
-            if doc is not None and last and not settle(_riders(doc) + [doc]):
+            if doc is not None:
+                _only_sheet_hidden(doc)
+            riders = _riders(doc) if doc is not None and last else []
+            if doc is not None and last and not settle(riders + [doc]):
                 event.ignore()
                 _called_off()
                 return True
+            _go_with(doc, riders)
+            if doc is not None and last:
+                _leave(doc)
         except Exception as error:
             # A prompt or owner lookup failed. Letting this event through
             # could strand work whose only file is a private holding copy.
@@ -1182,3 +1273,6 @@ def install():
     if area is not None:
         area.subWindowActivated.connect(_watch)
     _watch()
+    from . import rebuildsave, sheetopen
+    rebuildsave.install()
+    sheetopen.install()

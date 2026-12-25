@@ -139,7 +139,7 @@ def set_fixed(asm, comp, on):
 
 
 def _alias(prefix, obj):
-    return (prefix + configs._safe(obj.Name))[:60]
+    return configs.alias_of(obj, prefix)
 
 
 def has_value(joint):
@@ -196,6 +196,11 @@ def now_value(obj, kind):
     if kind == "dispstate":
         return display_state(obj)
     return str(_mate_value(obj))
+
+
+def text_of(kind, value):
+    """value as its cell takes it: a name (of a configuration, a display state) stays text, 001 is no 1."""
+    return cm.words(value) if kind in ("config", "dispstate") else value
 
 
 def stored(t, obj, kind, name):
@@ -294,9 +299,9 @@ def set_specific(comp, kind, value, scope="this"):
     want = str(value) if kind == "config" else ("1" if value else "0")
     if t is not None:
         alias = _alias({"config": CFG, "exclude": EXCLUDE, "flex": FLEX}[kind], comp)
-        configs.ensure_column(t, alias, now())
+        configs.ensure_column(t, alias, text_of(kind, now()))
         names = configs._scope(t, scope)
-        configs.set_cell(t, alias, want, names)
+        configs.set_cell(t, alias, text_of(kind, want), names)
         if t.active() not in names:
             return False
     if now() == want:
@@ -559,9 +564,9 @@ class ModifyConfigurations(QtWidgets.QDialog):
                 alias = _alias(PREFIX[kind], obj)
                 if self.grid.isColumnHidden(c) and configs.column_of(t, alias) is None:
                     continue            # a parameter not shown is not configured (SolidWorks 2026)
-                configs.ensure_column(t, alias, now_value(obj, kind))
+                configs.ensure_column(t, alias, text_of(kind, now_value(obj, kind)))
                 for r, name in enumerate(self.names):
-                    configs.set_cell(t, alias, self.value(r, c), [name])
+                    configs.set_cell(t, alias, text_of(kind, self.value(r, c)), [name])
             if kind_has_comp(self.cols):
                 configs.apply_assembly(doc)
             else:

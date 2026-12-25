@@ -36,6 +36,7 @@ from . import naming, smflatten
 from .smbaseflange import _box, _spin
 from .smedgeflange import error_label
 from .smunfold import _DeleteKey, _icon, _list
+from .facemerge import tidy
 
 COMMAND = "SWStyle_SMRip"
 TITLE = "Rip"
@@ -99,7 +100,7 @@ def tool(shape, edge, gap, direction=0):
         # an inside corner edge: work from the outside corner, along its whole length
         n1, n2 = n1 * -1, n2 * -1
         a = a + n1 * t1 + n2 * t2
-        outer = next((e for e in shape.Edges if e.Curve.TypeId == "Part::GeomLine"
+        outer = next((e for e in shape.Edges if not e.Degenerated and e.Curve.TypeId == "Part::GeomLine"
                       and abs(abs(e.tangentAt(e.FirstParameter).dot(u)) - 1) < 1e-9
                       and e.distToShape(Part.Vertex(a))[0] < 1e-6), None)
         if outer is not None:
@@ -112,6 +113,8 @@ def tool(shape, edge, gap, direction=0):
     if direction == 0:
         w = (p_in - p_out).normalize()
         s = u.cross(w).normalize()
+        # far enough for both sides of the slot to come out of the walls: a wide slot in thin walls left ridges inside
+        e = max([e] + [1.01 * gap / 2 * abs(s.dot(n) / w.dot(n)) for n in (n1, n2)])
         return _slab(p_out - s * (gap / 2) - w * big, u, s, w, length, gap, (p_in - p_out).Length + big + e)
     keep, cut, tk, tc = (n1, n2, t1, t2) if direction == 1 else (n2, n1, t2, t1)
     q = a - keep * tk
@@ -125,7 +128,7 @@ def rip(shape, edges, gap, directions, rounds=()):
         out = out.cut(tool(shape, e, gap, d))
     for edge_point, ref, angle, offset in rounds:
         out = out.cut(round_tool(shape, edge_point, ref, gap, angle, offset))
-    return out.removeSplitter()
+    return tidy(out)
 
 
 # ---------------------------------------------------------------- round walls (SolidWorks 2024)
@@ -137,7 +140,7 @@ def _round_face(shape, p):
     vp = Part.Vertex(p)
     best = None
     for e in shape.Edges:
-        if e.Curve.TypeId == "Part::GeomLine":
+        if e.Degenerated or e.Curve.TypeId == "Part::GeomLine":
             continue
         d = e.distToShape(vp)[0]
         if d > 1e-4:
@@ -200,7 +203,7 @@ def edge_at(shape, p):
     vp = Part.Vertex(p)
     best = None
     for i, e in enumerate(shape.Edges, 1):
-        if e.Curve.TypeId != "Part::GeomLine":
+        if e.Degenerated or e.Curve.TypeId != "Part::GeomLine":
             continue
         d = e.distToShape(vp)[0]
         if d < 1e-4 and (best is None or d < best[0]):
@@ -210,6 +213,13 @@ def edge_at(shape, p):
 
 # ================================================================ feature
 _LAST = None        # the open Rip PropertyManager
+
+
+def _follow(obj):
+    """The picked edges follow an edit before the rip."""
+    from . import pointrefs
+    pointrefs.follow(obj, obj.BaseFeature, "EdgePoints", "edge")
+    pointrefs.follow(obj, obj.BaseFeature, "RoundEdgePoints", "anyedge")
 
 
 class SWRip:
@@ -225,19 +235,20 @@ class SWRip:
 
     def onDocumentRestored(self, obj):
         _round_props(obj)
+        from . import pointrefs
+        pointrefs.restored(obj, _follow)
 
     def execute(self, obj):
         base = obj.BaseFeature
         if base is None:
             raise ValueError("Rip: needs a part to rip")
+        from . import simplefeature        # take: a part begun on the Front Plane has a Placement, the step gets it too
         _round_props(obj)
-        from . import pointrefs        # the picked edges follow an edit before the rip
-        pointrefs.follow(obj, base, "EdgePoints", "edge")
-        pointrefs.follow(obj, base, "RoundEdgePoints", "anyedge")
+        _follow(obj)
         shape = base.Shape.copy()
         rounds = round_rips(obj)
         if not obj.EdgePoints and not rounds:
-            obj.Shape = shape
+            simplefeature.take(obj, shape)
             return
         edges = []
         for p in obj.EdgePoints:
@@ -246,7 +257,7 @@ class SWRip:
                 raise ValueError("Rip: a picked edge is gone; edit the feature and pick it again")
             edges.append(shape.getElement(name))
         dirs = list(obj.Directions) + [0] * (len(edges) - len(obj.Directions))
-        obj.Shape = rip(shape, edges, float(obj.Gap), dirs, rounds)
+        simplefeature.take(obj, rip(shape, edges, float(obj.Gap), dirs, rounds))
 
     def dumps(self):
         return None
@@ -398,6 +409,8 @@ class Panel:
         self.keys = _DeleteKey(self)
         self.edges.installEventFilter(self.keys)
         self._fill()
+        if round_rips(obj) and self.edges.currentRow() < 0:      # an edit opens with its Rip Position, Angle and Offset
+            self.edges.setCurrentRow(len(obj.Edges))
         self._report()
         Gui.Selection.clearSelection()
         Gui.Selection.addObserver(self)
@@ -514,13 +527,15 @@ class Panel:
         try:
             v = obj.Shape.getElement(sub)
             p = v.Point
-            if obj.TypeId.startswith("Sketcher::"):
-                p = obj.getGlobalPlacement().multVec(obj.Placement.inverse().multVec(p))
+            from . import smedgegeom
+            p = smedgegeom.to_body(self.obj, obj).multVec(p)        # a sketch point may be outside the part's body
         except Exception:
             return
         self.set_position(p)
 
     def _picked(self, doc_name, name, sub, at):
+        from . import smedgegeom
+        at = smedgegeom.click(doc_name, name, sub, at)
         try:
             Gui.Selection.clearSelection()
         except Exception as _fw_err:

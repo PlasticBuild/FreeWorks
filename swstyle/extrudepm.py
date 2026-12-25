@@ -18,6 +18,7 @@ drag arrows on the preview.
 
 install(view) is idempotent; pmfields.install calls it on every refresh of the panel.
 """
+from . import viewpixel
 from . import editobj
 
 _FW_SEEN = set()
@@ -32,11 +33,13 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import sys
+
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
-from . import instant3d
+from . import bossthrough, draftends, instant3d, throughboth
 from . import pmfields, pmvalues
 
 Qt = QtCore.Qt
@@ -524,6 +527,9 @@ def _flip_side(view, length):
             box.blockSignals(False)
     box.toggled.connect(toggled)
     _place_after(length, box, align_field=length.objectName() == "lengthEdit")
+    sheet_metal = sys.modules.get(__package__ + ".smextrude")       # there once the sheet metal engine is loaded
+    if sheet_metal is not None:
+        sheet_metal.install(pocket, box)        # Normal cut
     # FreeCAD's Cancel on an edit does not undo the profile change: put it back as it was
     was = flipside.is_flipped(pocket)
     doc_name, name = pocket.Document.Name, pocket.Name
@@ -575,9 +581,11 @@ class DraftRow(QtCore.QObject):
         self.angle = QtWidgets.QDoubleSpinBox(self.box)
         self.angle.setObjectName("SWStyle_DraftAngle%d" % n)
         self.angle.setRange(0.0, 89.99)
-        self.angle.setDecimals(2)
+        self.angle.setDecimals(8)       # what it keeps; pmlength shows the document's decimals
         self.angle.setSuffix("°")
         self.angle.setKeyboardTracking(False)
+        from . import pmlength
+        pmlength.convert_angle(self.angle)
         self.angle.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
         self.outward = QtWidgets.QCheckBox("Draft outward", self.box)
         self.outward.setObjectName("SWStyle_DraftOutward%d" % n)
@@ -585,7 +593,7 @@ class DraftRow(QtCore.QObject):
         lay.addWidget(self.angle, 0, 1)
         lay.setColumnStretch(1, 1)
         lay.addWidget(self.outward, 1, 1)
-        value = self._native()
+        value = self._value()
         self.on.setChecked(abs(value) > 1e-9)
         self.angle.setValue(abs(value) if abs(value) > 1e-9 else 1.0)    # SolidWorks offers 1 deg
         self.outward.setChecked(value > 1e-9)
@@ -595,6 +603,8 @@ class DraftRow(QtCore.QObject):
         self.outward.toggled.connect(self._changed)
         _place_after(taper, self.box)
         self.label = label
+        draftends.listen(self._moved)
+        self.destroyed.connect(lambda *a, call=self._moved: draftends.unlisten(call))
         self.tidy()
 
     def tidy(self):
@@ -606,14 +616,30 @@ class DraftRow(QtCore.QObject):
             if w is not None and _alive(w) and not w.isHidden():
                 w.hide()
         feat = _edited()
-        shown = self.n == 1 or (feat is not None and getattr(feat, "SideType", "") == "Two sides")
+        shown = self.n == 1 or (feat is not None and getattr(feat, "SideType", "") == "Two sides"
+                                and not throughboth.is_on(feat) and not bossthrough.both(feat))
         pmfields.set_shown(self.box, shown)
 
-    def _native(self):
+    def _value(self):
+        """The saved draft: FreeCAD's field, or draftends' own for an End Condition FreeCAD does not taper."""
+        feat = _edited()
+        if feat is not None and feat.TypeId in TYPES and not draftends.plain(feat, self.n):
+            return draftends.angle(feat, self.n)
         try:
             return float(self.taper.property("rawValue"))
         except Exception:
             return 0.0
+
+    def _moved(self, feat):
+        """Another End Condition: draftends moved the draft, and FreeCAD's hidden field shows its property again
+        (without its signal: the page is in the middle of the change and rebuilds the feature itself)."""
+        if not _alive(self.taper) or feat != _edited():
+            return
+        was = self.taper.blockSignals(True)
+        try:
+            self.taper.setProperty("rawValue", float(getattr(feat, draftends.TAPERS[self.n - 1]).Value))
+        finally:
+            self.taper.blockSignals(was)
 
     def _enable(self):
         # NO DEAD CONTROLS: with draft off the angle and Draft outward are not shown (not greyed);
@@ -628,7 +654,14 @@ class DraftRow(QtCore.QObject):
         if not _alive(self.taper):
             return
         a = self.angle.value() if self.on.isChecked() else 0.0
-        self.taper.setProperty("rawValue", a if self.outward.isChecked() else -a)
+        a = a if self.outward.isChecked() else -a
+        feat = _edited()
+        if feat is None or feat.TypeId not in TYPES or draftends.plain(feat, self.n) or not draftends.enabled():
+            self.taper.setProperty("rawValue", a)
+            return
+        draftends.set_angle(feat, a, self.n)
+        self._moved(feat)
+        feat.recompute()            # FreeCAD's field would do it: the preview follows
 
 
 class ReverseButton(QtCore.QObject):
@@ -675,6 +708,13 @@ def _hide_native_extras(view):
     overlay = view.findChild(QtWidgets.QCheckBox, "showTransparentPreviewCheckBox")
     if overlay is not None and overlay.isVisible():
         overlay.hide()      # FreeCAD 1.1 Revolve's own "Show preview overlay": SolidWorks has none (revolvepm drives it)
+    operation = view.findChild(QtWidgets.QComboBox, "comboOperation")
+    if operation is not None and operation.currentIndex() == 0:
+        # FreeCAD 26.3's Subtraction / Common on a cut: SolidWorks has none (Flip side to cut). A cut that is set to
+        # Common keeps the list, so that it can be set back.
+        for w in (operation, view.findChild(QtWidgets.QLabel, "labelOperation")):
+            if w is not None:
+                w.hide()
     final = view.findChild(QtWidgets.QCheckBox, "showFinalCheckBox")
     if final is not None:
         # the whole Preview box: SolidWorks previews all the time
@@ -700,8 +740,10 @@ def _profile_centre(feature):
         centre = face.CenterOfMass if face is not None else shape.BoundBox.Center
     except Exception:
         return None, None
-    normal = sketch.getGlobalPlacement().Rotation.multVec(App.Vector(0, 0, 1))
-    return App.Vector(centre), normal
+    from . import asmincontext
+    place = asmincontext.placed(sketch)         # the sketch's shape is in its body's frame, the arrows in the model's
+    centre = place.multVec(sketch.Placement.inverse().multVec(App.Vector(centre)))
+    return centre, place.Rotation.multVec(App.Vector(0, 0, 1))
 
 
 class PMArrow(instant3d._Instant3D):
@@ -734,7 +776,8 @@ class PMArrow(instant3d._Instant3D):
             return
         mode = getattr(feat, "SideType", "One side")
         kind = feat.Type if self.side == 1 else getattr(feat, "Type2", "Length")
-        if kind not in ("Length", "Dimension") or (self.side == 2 and mode != "Two sides"):
+        if kind not in ("Length", "Dimension") or (self.side == 2 and mode != "Two sides") \
+                or bossthrough.has(feat, self.side):
             self.clear()
             return
         out = normal * (1 if feat.TypeId == "PartDesign::Pad" else -1)
@@ -823,8 +866,8 @@ class PMArrow(instant3d._Instant3D):
     def tip_on_screen(self):
         _, _, base, direction, _ = self.target
         end = base + direction * (self.drag["shift"] if self.drag else 0.)
-        return (self.view.getPointOnScreen(end - direction * self._extent()),
-                self.view.getPointOnScreen(end + direction * (.52 * self.length)))
+        return (viewpixel.on_screen(self.view, end - direction * self._extent()),
+                viewpixel.on_screen(self.view, end + direction * (.52 * self.length)))
 
     def _set_hover(self, on):
         if self.parts is None or on == self.hover:
@@ -992,6 +1035,34 @@ def startup():
     """FreeCAD 1.1's own drag handles (gizmos) are replaced by the SolidWorks arrows: off while
     FreeWorks runs (read when a panel opens, so set at start-up); restore() puts them back."""
     try:
+        from . import uptoends
+        uptoends.install()      # Up To Surface, Next and Body end on their faces (before the draft is made)
+    except Exception as _fw_err:
+        _fw_log("extrudepm.py:uptoends", _fw_err)
+    try:
+        from . import nextside2
+        nextside2.install()     # Up To Next in Direction 2 for a ring over a hole
+    except Exception as _fw_err:
+        _fw_log("extrudepm.py:nextside2", _fw_err)
+    try:
+        from . import nextfill
+        nextfill.install()      # Up To Next follows an uneven part
+    except Exception as _fw_err:
+        _fw_log("extrudepm.py:nextfill", _fw_err)
+    try:
+        from . import otherbody
+        otherbody.install()     # after an Undo the copies of picks in another body read them again
+    except Exception as _fw_err:
+        _fw_log("extrudepm.py:otherbody", _fw_err)
+    try:
+        bossthrough.install()   # Through All on a boss follows the part
+    except Exception as _fw_err:
+        _fw_log("extrudepm.py:bossthrough", _fw_err)
+    try:
+        draftends.install()     # Draft with every End Condition
+    except Exception as _fw_err:
+        _fw_log("extrudepm.py:draftends", _fw_err)
+    try:
         from . import flipside
         flipside.install()      # flipped cuts follow their sketches in parts opened later
     except Exception as _fw_err:
@@ -1026,7 +1097,8 @@ def _looks_flat(feat):
     """A sketch seen face-on, or edge-on after FreeCAD restored the prior view."""
     try:
         profile = feat.Profile[0] if isinstance(feat.Profile, (list, tuple)) else feat.Profile
-        normal = profile.getGlobalPlacement().Rotation.multVec(App.Vector(0, 0, 1))
+        from . import asmincontext
+        normal = asmincontext.placed(profile).Rotation.multVec(App.Vector(0, 0, 1))
         look = App.Vector(*Gui.ActiveDocument.ActiveView.getViewDirection())
         cosine = normal.dot(look)
         if feat.TypeId == "PartDesign::Pocket" and abs(cosine) > 0.999:
@@ -1040,17 +1112,19 @@ def _profile_in_view(feat):
     """True when the whole profile sketch shows in the 3D view."""
     try:
         profile = feat.Profile[0] if isinstance(feat.Profile, (list, tuple)) else feat.Profile
+        profile = getattr(profile, "SWFlipSource", None) or profile      # not the square outside a flipped cut
         box = profile.Shape.BoundBox
         if not box.isValid():
             return True
         view = Gui.ActiveDocument.ActiveView
         w, h = view.getSize()
         # Shape bounds include the sketch placement but not parent placements.
-        parent = profile.getGlobalPlacement().multiply(profile.Placement.inverse())
+        from . import asmincontext
+        parent = asmincontext.placed(profile).multiply(profile.Placement.inverse())
         for x in (box.XMin, box.XMax):
             for y in (box.YMin, box.YMax):
                 for z in (box.ZMin, box.ZMax):
-                    px, py = view.getPointOnViewport(parent.multVec(App.Vector(x, y, z)))
+                    px, py = viewpixel.on_screen(view, parent.multVec(App.Vector(x, y, z)))
                     if not (0 <= px <= w and 0 <= py <= h):
                         return False
         return True
@@ -1071,26 +1145,23 @@ def _frame_depth(feat, opening_cut=False):
         box = (feat.BaseFeature.Shape if opening_cut else feat.Shape).BoundBox
         if not box.isValid() or min(w, h) <= 0:
             return
-        parent = feat.getParentGeoFeatureGroup()
-        place = App.Placement()
-        while parent is not None:
-            place = parent.Placement.multiply(place)
-            parent = parent.getParentGeoFeatureGroup()
+        from . import asmincontext
+        place = asmincontext.placed(feat).multiply(feat.Placement.inverse())
         corners = [place.multVec(App.Vector(x, y, z))
                    for x in (box.XMin, box.XMax) for y in (box.YMin, box.YMax)
                    for z in (box.ZMin, box.ZMax)]
-        projected = [view.getPointOnViewport(pt)[:2] for pt in corners]
+        projected = [viewpixel.on_screen(view, pt)[:2] for pt in corners]
         if all(0 <= x <= w and 0 <= y <= h for x, y in projected):
             return
         cam = view.getCameraNode()
         if not hasattr(cam, "height"):
-            view.fitAll()
+            viewpixel.fit(view)
             return
         # Fit the actual extrusion. ViewFit can still be measuring the
         # hidden sketch or an earlier preview while the editor is active.
         center = place.multVec(box.Center)
         relative = [view.getCameraOrientation().inverted().multVec(pt - center) for pt in corners]
-        extent = max(max(abs(pt.y), abs(pt.x) * h / w) for pt in relative)
+        extent = max(max(abs(pt.y) / h, abs(pt.x) / w) for pt in relative) * viewpixel.across(w, h)
         direction = App.Vector(*view.getViewDirection())
         view.stopAnimating()
         cam.position.setValue(*tuple(center - direction * cam.focalDistance.getValue()))
@@ -1127,7 +1198,7 @@ def _fit(view):
         except Exception as error:
             _fw_log("extrudepm.py:fit page", error)
         return
-    view.fitAll()
+    viewpixel.fit(view)
 
 
 def turn_trimetric(feat):

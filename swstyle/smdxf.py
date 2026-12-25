@@ -41,7 +41,7 @@ import FreeCADGui as Gui
 import Part
 from PySide import QtCore, QtGui, QtWidgets
 
-from . import paths, smflatten
+from . import paths, smcopies, smflatten
 from .smbaseflange import _box
 from .smedgeflange import _radio, error_label
 from .smunfold import _DeleteKey, _icon, _list
@@ -68,31 +68,84 @@ TOL = 1e-6
 
 
 # ================================================================ the flat pattern
-def flat(body):
+def flat(body, marks=None):
     """(flat shape, bend lines, the flat face on the fixed face's plane) of a sheet metal part, as
-    Flatten makes them."""
+    Flatten makes them. With a list for marks the shape has its forming tools' punches, and the lines that Flatten shows
+    for forming tools and gussets are added to the list."""
     base = smflatten.root(body)
     own = smflatten.own_flat(base)
     if own is not None:
         shape, folds, face = own
         return shape, (Part.makeCompound(folds) if folds else None), face
-    tip = smflatten._without_welds(body, body.Tip)
-    face = smflatten.fixed_face(base, tip) if base is not None else None
-    if face is None:
-        raise ValueError("The part has no fixed face to flatten from")
-    from . import smbendtable, smflatdisplay
-    k = smbendtable.k_of(base, tip.Shape)
-    # through smflatdisplay: the bundled unfolder tries again when the SheetMetal add-on's fails
-    shape, folds, _n, _name, err, _s, _o = smflatdisplay.unfold("_dxf", {1: k}, tip, face, "ansi")
-    if shape is None:
-        raise ValueError("The part does not unfold (error %s)" % err)
     fp = smflatten.flat_pattern(body)
+    try:
+        shape, folds, plane, name, tip, k = smflatten.lay(body, fp, "_dxf")
+    except ValueError as e:
+        raise ValueError(str(e)[:1].upper() + str(e)[1:])
     if fp is not None:
         from . import smcornertrim
         shape = smcornertrim.apply_all(fp, shape)
-    plane = tip.Shape.getElement(face)
-    name = smflatten._plane_face(shape, plane.normalAt(0, 0), plane.CenterOfMass)
-    return shape, folds, shape.getElement(name)
+    level = smflatten._plane_face(shape, plane.normalAt(0, 0), plane.CenterOfMass)
+    face = _seen(shape, shape.getElement(level))
+    if marks is not None:
+        shape, lines = smflatten.formed(body, shape, tip, name, k)
+        marks += lines + smflatten.gusset_marks(body, tip, name, k)
+    return shape, folds, face
+
+
+def _seen(shape, face):
+    """face, the fixed side of the flat, with what lies deeper than it: a vent's ribs or the floor of a pocket. The
+    DXF cut them away."""
+    n, point = face.normalAt(0, 0), face.Vertexes[0].Point
+    deeper = [f for f in shape.Faces if f.Surface.TypeId == "Part::GeomPlane" and not f.isSame(face)
+              and f.normalAt(0, 0).dot(n) > 1 - 1e-9]
+    if not deeper:
+        return face
+    up = []
+    for f in deeper:
+        f = f.copy()
+        f.translate(n * (point - f.Vertexes[0].Point).dot(n))
+        up.append(f)
+    both = face.multiFuse(up).removeSplitter()
+    if len(both.Faces) > 1:
+        # a wall with a draft stands between them: seen from above it covers the gap
+        edges = [e for f in deeper for e in f.Edges]
+        walls = [f for f in shape.Faces if not f.isSame(face) and not any(f.isSame(g) for g in deeper)
+                 and any(e.isSame(g) for e in f.Edges for g in edges) and _faces(f, n)]
+        both = face.multiFuse(up + [w for w in (_pressed(f, n, point) for f in walls) if w is not None]).removeSplitter()
+    return both.Faces[0] if len(both.Faces) == 1 else face
+
+
+def _faces(f, n):
+    """The leaning face f is seen when one looks against n."""
+    a, b, c, d = f.ParameterRange
+    return f.normalAt((a + b) / 2, (c + d) / 2).dot(n) > 1e-6
+
+
+def _pressed(f, n, point):
+    """The leaning face f laid into the plane through point square to n. None when an edge is neither straight nor
+    level."""
+    edges = []
+    for e in f.Edges:
+        if e.Degenerated or e.isSeam(f):
+            continue
+        a, b = e.FirstParameter, e.LastParameter
+        at = [e.valueAt(a + (b - a) * k / 8.0) for k in range(9)]
+        up = [(p - point).dot(n) for p in at]
+        flat = [p - n * h for p, h in zip(at, up)]
+        if max(up) - min(up) < 1e-7:
+            e = e.copy()
+            e.translate(n * -up[0])
+            edges.append(e)
+        elif all(p.distanceToLine(at[0], at[-1] - at[0]) < 1e-7 for p in at):
+            if (flat[-1] - flat[0]).Length > 1e-7:
+                edges.append(Part.makeLine(flat[0], flat[-1]))
+        else:
+            return None
+    try:
+        return Part.makeFace([Part.Wire(group) for group in Part.sortEdges(edges)], "Part::FaceMakerBullseye")
+    except Exception:
+        return None
 
 
 def _rotation(x, z):
@@ -103,17 +156,21 @@ def _rotation(x, z):
 
 def frame(body, face):
     """The drawing's placement on the flat face: as the Base Flange's sketch was drawn, else the fixed
-    face seen from outside with X along the global X axis."""
+    face seen from outside with X along the global X axis. Always seen from the fixed face's own side, as the
+    drawing's Flat pattern view and its UP / DOWN bend notes are."""
     base = smflatten.root(body)
     n = face.normalAt(0, 0)
     point = face.Vertexes[0].Point
     sketch = getattr(base, "BendSketch", None)
     if sketch is not None:
-        pl = sketch.getGlobalPlacement()
+        # in the part's own coordinates, as the face is: a moved or turned part gives the drawing of the unmoved one
+        pl = body.getGlobalPlacement().inverse().multiply(sketch.getGlobalPlacement())
         z = pl.Rotation.multVec(V(0, 0, 1))
         if abs(abs(z.dot(n)) - 1) < 1e-7:
             origin = pl.Base + z * (point - pl.Base).dot(z)
-            return App.Placement(origin, pl.Rotation)
+            # a sketch that faces the other way: turn over about its X, or the DXF is the mirror image of the drawing
+            rot = pl.Rotation if z.dot(n) > 0 else pl.Rotation.multiply(App.Rotation(V(1, 0, 0), 180))
+            return App.Placement(origin, rot)
     x = V(1, 0, 0) if abs(n.x) < 0.9 else V(0, 1, 0)
     return App.Placement(point, _rotation(x, n))
 
@@ -268,12 +325,10 @@ def footprints(body, flat_shape, face, test):
     level = point.dot(n)
     mid = level - t / 2 if flat_shape.isInside(point - n * (t / 2), 1e-6, True) else level + t / 2
     out = []
-    for o in body.Group:
-        if not test(o) or o.BaseFeature is None or "Invalid" in o.State or o.Shape.isNull():
-            continue
+    for o, at, _by in smcopies.standing(body, test):
         try:
             base, made = baked(o.BaseFeature.Shape), baked(o.Shape)
-            changed = [x for x in (made.cut(base), base.cut(made)) if x.Volume > 1e-9]
+            changed = [smcopies.put(x, at) for x in (made.cut(base), base.cut(made)) if x.Volume > 1e-9]
         except Exception as _fw_err:
             _fw_log("smdxf.py:278", _fw_err)
             continue
@@ -638,13 +693,14 @@ def write(path, ents, doc=None):
             fh.write(dxf_text(ents))
         return path
     import tempfile
-    tmp = os.path.join(tempfile.mkdtemp(prefix="fw_dxf_"), "part.dxf")
-    with open(tmp, "w", newline="\r\n") as fh:
-        fh.write(dxf_text(ents))
     ver = o.get("version") if (later or merge > 0) and o.get("version") else \
         ("R12" if version() == "R12" else "2000-2002")
-    drawdxf.convert(tmp, path, version=ver, scale=1.0 / size, splines=splines_as_splines(), merge=merge / size,
-                    units=units)
+    with tempfile.TemporaryDirectory(prefix="fw_dxf_", ignore_cleanup_errors=True) as folder:
+        tmp = os.path.join(folder, "part.dxf")
+        with open(tmp, "w", newline="\r\n") as fh:
+            fh.write(dxf_text(ents))
+        drawdxf.convert(tmp, path, version=ver, scale=1.0 / size, splines=splines_as_splines(), merge=merge / size,
+                        units=units)
     return path
 
 
@@ -827,6 +883,7 @@ class Panel:
         global _LAST
         _LAST = self
         self.body, self.path = body, path
+        self.objs = [body]          # start_part: every body the file is made of
         # dxf90: Save As DXF of any part (SolidWorks' DXF/DWG Output for a part that is not sheet metal:
         # Faces/loops/edges and Annotation views only)
         self.sheet = body is not None and body.TypeId == "PartDesign::Body" and smflatten.root(body) is not None
@@ -990,6 +1047,17 @@ class Panel:
     def addSelection(self, doc, name, sub, point):
         QtCore.QTimer.singleShot(0, lambda: self._picked(doc, name, sub, point))
 
+    def _in_part(self, obj, item):
+        """A picked entity in the part's own coordinates, which the drawing is made in: the Flat-Pattern stands where
+        the part was moved or turned to."""
+        holder = obj.getGlobalPlacement().multiply(obj.Placement.inverse())
+        at = self.body.getGlobalPlacement().inverse().multiply(holder)
+        if at.isIdentity(1e-12):
+            return item
+        item = item.copy()
+        item.Placement = at.multiply(item.Placement)
+        return item
+
     def _picked(self, doc, name, sub, point):
         try:
             Gui.Selection.clearSelection()
@@ -998,7 +1066,7 @@ class Panel:
         obj = App.getDocument(doc).getObject(name)
         if obj is None or not sub:
             return
-        item = obj.Shape.getElement(sub)
+        item = self._in_part(obj, obj.Shape.getElement(sub))
         w = self.active
         if w is self.faces and sub.startswith("Face"):
             self.picks["faces"].append(item.copy())
@@ -1061,7 +1129,9 @@ class Panel:
         Gui.Control.closeDialog()
 
     def accept(self):
+        from . import exportguard
         try:
+            exportguard.require(self.objs, rebuild=False)
             files = self.drawing()
         except Exception as error:
             self.error.setText(str(error))
@@ -1104,6 +1174,8 @@ def start(path=None):
             return None
         if not path.lower().endswith(".dxf"):
             path += ".dxf"
+    from . import exportguard
+    exportguard.fresh([body])
     panel = Panel(body, path)
     Gui.Control.showDialog(panel)
     return panel
@@ -1125,8 +1197,11 @@ def start_part(doc, path, objs):
             body = None
     if body is None or body.Document is not doc:
         body = next((o for o in objs if o.TypeId == "PartDesign::Body"), None) or objs[0]
+    from . import exportguard
+    exportguard.fresh(list(objs) + [body])
     shape = Part.makeCompound([o.Shape for o in objs]) if len(objs) > 1 else None
     panel = Panel(body, path, shape)
+    panel.objs = list(objs)
     Gui.Control.showDialog(panel)
     return panel
 

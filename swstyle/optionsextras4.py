@@ -377,6 +377,11 @@ def apply_import():
     _param("Mod/Import").SetBool("UseLinkGroup", bool(_kept(INTERCONNECT)))
 
 
+def keeps_structure():
+    """False: a STEP assembly opens as one part (Enable 3D Interconnect off)."""
+    return bool(_kept(INTERCONNECT))
+
+
 def knit_imported(objs):
     """Solid and Surface: sheets from an import knit into one shell, then a solid where it closes."""
     import Part
@@ -390,7 +395,9 @@ def knit_imported(objs):
             if shape.isNull() or shape.Solids or not shape.Faces:
                 continue
             sewn = shape.copy()
-            sewn.sewShape()
+            from . import optionsextras2, sewtol
+            was = optionsextras2.face_looks([obj])
+            sewn = sewtol.sew(sewn)
             if mode.startswith("Try"):
                 shells = sewn.Shells
                 solids = []
@@ -400,6 +407,7 @@ def knit_imported(objs):
                 if solids:
                     sewn = solids[0] if len(solids) == 1 else Part.makeCompound(solids)
             obj.Shape = sewn
+            optionsextras2.keep_looks(obj, was)
             done += 1
         except Exception as _fw_err:
             _fw_log("optionsextras4.py:292", _fw_err)

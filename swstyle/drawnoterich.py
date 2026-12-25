@@ -12,11 +12,12 @@ the wordwrap's breaks too (each line closes the runs still open and the next ope
 no width when the note's border and wrap are measured. A note with marks is drawn the same way with the switch
 off (only the buttons go), so it never shows the marks as text.
 
-Off by default until the PC check passes: Preferences parameter "NoteRichText" (Mod/FreeWorks/Drawings) = True,
+On by default. Switch: Preferences parameter "NoteRichText" (Mod/FreeWorks/Drawings) = True,
 read when the Note PM opens. install() (drawannot calls it when it loads) wraps drawannot.note_svg,
 drawannot._text_width and NotePanel.build.
 """
 
+import inspect
 import re
 
 import FreeCAD as App
@@ -46,7 +47,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -135,6 +136,7 @@ def install(DA):
         if text and any(c in text for c in MARKS):
             text = strip_marks(text)
         return _width0(text, *a, **kw)
+    note_svg.__signature__ = inspect.signature(svg0)     # redraw_note passes on the options it lists
     DA.note_svg, DA._text_width = note_svg, _text_width
     P = DA.NotePanel
     build0 = P.build

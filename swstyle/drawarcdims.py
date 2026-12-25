@@ -6,11 +6,11 @@ worked-out dimension texts (drawdimpm.refresh_dimensions calls refresh()).
 Before this the Min/Max value was written once, when the condition was set, and then kept as fixed text: move a
 hole or change its diameter and the dimension went on showing the old number.
 
-Off by default until the PC check passes: Preferences parameter "ArcConditionFollowsModel"
+On by default. Switch: Preferences parameter "ArcConditionFollowsModel"
 (Mod/FreeWorks/Drawings) = True.
 
-A dimension that also has worked-out text options of its own (tolerance, dual, override units: SWDimOptions) is
-left as it is here: refresh_dimensions already writes those, and the two texts are not combined (as before).
+The dimension's own text options (tolerance, dual, override units: SWDimOptions) are written with it: drawdimpm.apply
+takes the worked-out value where it would take TechDraw's.
 """
 
 import FreeCAD as App
@@ -32,15 +32,15 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
 
 def conditions(dim):
-    """[first, second] arc conditions of dim, or None when it has none set (Center|Center or no property)."""
+    """[first, second] arc conditions of dim, or None when it has none set (no property, or Center|Center measured by TechDraw)."""
     conds = (getattr(dim, "SWArcCondition", "") or "").split("|")
-    if len(conds) < 2 or all(c == "Center" for c in conds[:2]):
+    if len(conds) < 2 or (all(c == "Center" for c in conds[:2]) and not getattr(dim, "SWArcText", "")):
         return None
     return conds[:2]
 
@@ -55,7 +55,7 @@ def refresh(doc):
         if dim.TypeId != "TechDraw::DrawViewDimension":
             continue
         conds = conditions(dim)
-        if conds is None or DP.options_of(dim):
+        if conds is None or getattr(dim, "SWArcTangent", ""):       # drawarcext's: TechDraw measures it
             continue
         try:
             before = dim.FormatSpec

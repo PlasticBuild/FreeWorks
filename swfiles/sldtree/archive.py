@@ -11,6 +11,7 @@ import struct
 import unicodedata
 
 from .model import NameRecord, ScalarRecord
+from .tree_places import with_tree_places
 
 __all__ = ["read_names", "read_scalars", "read_classes"]
 
@@ -131,7 +132,7 @@ def read_names(payload: bytes) -> list[NameRecord]:
         if any(unicodedata.category(character) == "Cc" for character in value):
             continue
         records.append(NameRecord(offset, value, _object_id(payload, end + 8)))
-    return records
+    return with_tree_places(payload, records)
 
 
 def read_classes(payload: bytes) -> list[tuple[int, str]]:

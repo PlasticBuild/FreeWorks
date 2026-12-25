@@ -25,9 +25,12 @@ def _fw_log(site, err):
 import FreeCAD as App
 import Part
 
+from . import bodynames, viewpixel
+from . import ownframe
 from . import simplefeature as sf
 from . import surfacefeatures as surf
 from .simplefeature import Field
+from .facemerge import tidy
 
 try:
     import FreeCADGui as Gui
@@ -79,8 +82,9 @@ def _picked_on(obj, solid):
     return out
 
 
-def _solid_of(obj):
-    shape = Part.getShape(obj) if obj is not None else Part.Shape()
+def _solid_of(obj, line=None):
+    """The part's solid, in the coordinates of the Parting Line line (else of the feature being worked out)."""
+    shape = ownframe.shape(obj, line) if obj is not None else Part.Shape()
     if shape.isNull() or not shape.Solids:
         raise RuntimeError("Pick the part (a body with a solid)")
     return shape.Solids[0] if len(shape.Solids) == 1 else shape
@@ -131,7 +135,7 @@ def parting_edges(obj):
     """The part's edges on the parting line: the picked ones, else those Parting Line Analysis finds,
     with the split-face curves when Split faces is on."""
     held = _part_of(obj)
-    solid = _solid_of(held)
+    solid = _solid_of(held, obj)
     if held is obj.Part:
         picked = [e for _, e in sf.elements(obj, "Edges") if e.ShapeType == "Edge"]
     else:
@@ -167,6 +171,15 @@ def _drop_draft():
             _fw_log("molds.py:120", _fw_err)
 
 
+def _pull_on_part(obj):
+    """The pull of a Parting Line for the Draft Analysis window: in the coordinates of the part's own shape, and
+    without Reverse (the window applies that itself)."""
+    pull = _pull(obj) * (-1 if getattr(obj, "Reverse", False) else 1)
+    if obj.Part is None:
+        return pull
+    return ownframe.holder(obj.Part).inverse().multiply(ownframe.own(obj)).Rotation.multVec(pull)
+
+
 def _draft_in_page(obj):
     """SolidWorks shows the draft colours while the Parting Line page stays open: the Draft Analysis
     tool can't open its own page over it, so its window does the colouring unseen; a second click,
@@ -177,7 +190,7 @@ def _draft_in_page(obj):
     from . import evalpm
     from PySide import QtCore
     w = evalpm.DraftWindow()
-    w.pull = _pull(obj) * (-1 if getattr(obj, "Reverse", False) else 1)
+    w.pull = _pull_on_part(obj)
     if hasattr(w, "reverse"):
         w.reverse.setChecked(bool(getattr(obj, "Reverse", False)))
     if hasattr(w, "direction"):
@@ -206,7 +219,7 @@ def _show_draft(obj):
     from PySide import QtWidgets
     for w in QtWidgets.QApplication.allWidgets():
         if w.objectName() in ("SWDraftAnalysis", "Draft Analysis") and hasattr(w, "angle") and hasattr(w, "pull"):
-            w.pull = _pull(obj) * (-1 if getattr(obj, "Reverse", False) else 1)   # the window applies Reverse itself
+            w.pull = _pull_on_part(obj)
             if hasattr(w, "reverse"):
                 w.reverse.setChecked(bool(getattr(obj, "Reverse", False)))
             if hasattr(w, "direction"):
@@ -314,12 +327,13 @@ def add_selected_edges(obj):
     if Gui is None or obj.Part is None:
         return 0
     pairs = _edge_pairs(obj)
-    solid = _solid_of(obj.Part)
+    solid = _solid_of(obj.Part, obj)
     added = 0
     for sel in Gui.Selection.getSelectionEx(obj.Document.Name):
-        for sub, shape in zip(sel.SubElementNames, sel.SubObjects):
-            if shape.ShapeType != "Edge":
+        for sub in sel.SubElementNames:
+            if not sub.startswith("Edge"):
                 continue
+            shape = ownframe.shape(sel.Object, obj).getElement(sub)
             k = next((i for i, e in enumerate(solid.Edges, 1) if _same_edge(e, shape)), None)
             if k is None:
                 continue
@@ -338,7 +352,7 @@ def next_edge(obj):
     one most side-on to the pull). Returns its name or None."""
     if obj.Part is None:
         return None
-    solid = _solid_of(obj.Part)
+    solid = _solid_of(obj.Part, obj)
     pairs = _edge_pairs(obj)
     names = [e for _o, e in pairs]
     chosen = []
@@ -381,7 +395,7 @@ def zoom_to_edges(obj):
     """SolidWorks' Zoom to selection: the view fits the edges in the box."""
     if Gui is None or Gui.ActiveDocument is None:
         return False
-    solid = _solid_of(_part_of(obj)) if obj.Part is not None else None
+    solid = _solid_of(_part_of(obj), obj) if obj.Part is not None else None
     edges = []
     for _o, n in _edge_pairs(obj):
         try:
@@ -390,7 +404,7 @@ def zoom_to_edges(obj):
             _fw_log("molds.py:342", _fw_err)
     if not edges:
         return False
-    box = Part.makeCompound(edges).BoundBox
+    box = ownframe.moved(Part.makeCompound(edges), ownframe.own(obj)).BoundBox
     box.enlarge(max(box.DiagonalLength * 0.1, 1.0))
     view = Gui.ActiveDocument.ActiveView
     try:
@@ -400,13 +414,11 @@ def zoom_to_edges(obj):
         coords.point.setValues(0, 2, [[box.XMin, box.YMin, box.ZMin], [box.XMax, box.YMax, box.ZMax]])
         sep.addChild(coords)
         sep.addChild(coin.SoPointSet())
-        viewer = view.getViewer()
-        region = viewer.getSoRenderManager().getViewportRegion()
-        view.getCameraNode().viewAll(sep, region)
+        view.getCameraNode().viewAll(sep, coin.SbViewportRegion(100, 100))      # right for every shape of view (viewpixel.fit)
         return True
     except Exception as error:
         App.Console.PrintLog("FreeCAD: Zoom to selection: %s\n" % error)
-        view.fitAll()
+        viewpixel.fit(view)
         return False
 
 
@@ -474,7 +486,7 @@ def _shut_off(obj, base):
     line = _line_of(obj)
     if line is None:
         return None, None
-    solid = _solid_of(_part_of(line))
+    solid = _solid_of(_part_of(line), line)
     pull = _pull(line)
     # Reset All Patch Types: a new choice there clears the loops set one by one
     reset = getattr(obj, "PatchType", "All Contact")
@@ -935,7 +947,7 @@ def _tooling_split(obj, base):
     psurf = obj.PartingSurface
     if line is None or psurf is None:
         return None, None
-    solid = _solid_of(_part_of(line))
+    solid = _solid_of(_part_of(line), line)
     pull = _pull(line)
     place = _frame(pull)
     inverse = place.inverse()
@@ -963,9 +975,9 @@ def _tooling_split(obj, base):
                            float(obj.Draft1) if getattr(obj, "DraftOn1", False) else 0.0,
                            float(obj.Draft2) if getattr(obj, "DraftOn2", False) else 0.0)
     block = block.transformed(place.toMatrix())
-    knives = list(Part.getShape(psurf).Faces)
+    knives = list(ownframe.shape(psurf).Faces)
     if obj.ShutOff is not None:
-        knives.extend(Part.getShape(obj.ShutOff).Faces)
+        knives.extend(ownframe.shape(obj.ShutOff).Faces)
     # the parting surface must reach the block's sides: carry it on as a flat plane at the parting level
     plane_point = place.multVec(V(0, 0, level))
     big = Part.Plane(plane_point, pull).toShape(-1e4, 1e4, -1e4, 1e4)
@@ -1014,7 +1026,7 @@ def _tooling_split(obj, base):
         core, cavity = sides(knives + [big])
     if not core or not cavity:
         raise RuntimeError("The parting surface does not split the block in two")
-    fuse = lambda ps: ps[0] if len(ps) == 1 else ps[0].fuse(ps[1:]).removeSplitter()
+    fuse = lambda ps: ps[0] if len(ps) == 1 else tidy(ps[0].fuse(ps[1:]))
     core, cavity = fuse(core), fuse(cavity)
     gap = float(obj.Separation)
     if gap > 0:
@@ -1025,7 +1037,7 @@ def _tooling_split(obj, base):
     text = "Core %.0f mm³, cavity %.0f mm³" % (core.Volume, cavity.Volume)
     if obj.Info != text:
         obj.Info = text
-    return Part.makeCompound(kept), None
+    return bodynames.compound(kept), None
 
 
 def _auto_depths(obj, up, down, need_up, need_down):
@@ -1056,7 +1068,7 @@ def _sketch_level(obj, inverse):
     sketch = getattr(obj, "BlockSketch", None)
     if sketch is None:
         return None
-    wires = [w for w in Part.getShape(sketch).Wires if w.isClosed()]
+    wires = [w for w in ownframe.shape(sketch).Wires if w.isClosed()]
     if not wires:
         return None
     flat = max(wires, key=lambda x: x.BoundBox.DiagonalLength).copy()
@@ -1069,7 +1081,7 @@ def _block_outline(obj, place, inverse, box, margin, level):
     (as SolidWorks draws it on the parting plane), else the part's footprint plus the margin."""
     sketch = getattr(obj, "BlockSketch", None)
     if sketch is not None:
-        wires = [w for w in Part.getShape(sketch).Wires if w.isClosed()]
+        wires = [w for w in ownframe.shape(sketch).Wires if w.isClosed()]
         if not wires:
             raise RuntimeError("The block sketch needs a closed profile")
         flat = max(wires, key=lambda x: x.BoundBox.DiagonalLength).copy()
@@ -1091,7 +1103,7 @@ def _interlock(psurf, place, inverse, level, angle, height):
     key into each other. (band, the flat surface past it) in world terms, or None."""
     import math
     try:
-        shell = Part.getShape(psurf)
+        shell = ownframe.shape(psurf)
         free = [e for e in shell.Edges if len(shell.ancestorsOfType(e, Part.Face)) == 1]
         loops = [Part.Wire(g) for g in Part.sortEdges(free)]
         outer = max((w for w in loops if w.isClosed()), key=lambda w: w.BoundBox.DiagonalLength)
@@ -1160,10 +1172,10 @@ def _core(obj, base):
     split, sketch = obj.ToolingSplit, obj.Sketch
     if split is None or sketch is None:
         return None, None
-    tooling = Part.getShape(split)
+    tooling = ownframe.shape(split)
     if tooling.isNull() or not tooling.Solids:
         raise RuntimeError("Pick a Tooling Split")
-    wires = [w for w in Part.getShape(sketch).Wires if w.isClosed()]
+    wires = [w for w in ownframe.shape(sketch).Wires if w.isClosed()]
     if not wires:
         raise RuntimeError("The sketch needs a closed profile")
     profile = Part.Face(wires[0]) if len(wires) == 1 else Part.makeFace(wires, "Part::FaceMakerBullseye")
@@ -1227,7 +1239,7 @@ def _core(obj, base):
                 source.ViewObject.Visibility = False
         except Exception as _fw_err:
             _fw_log("molds.py:1069", _fw_err)
-    return Part.makeCompound(kept + cores), None
+    return bodynames.compound(kept + cores), None
 
 
 CORE = sf.Spec(
@@ -1291,7 +1303,7 @@ def _held_shape(obj):
     """The part a mold feature is made from, as it was when its Parting Line was made."""
     line = obj if "Part" in obj.PropertiesList else getattr(obj, "PartingLine", None)
     held = _part_of(line) if line is not None else None
-    return Part.getShape(held) if held is not None else None
+    return ownframe.shape(held, line) if held is not None else None
 
 
 # The body link alone changes whenever anything later in the body does: the key holds the part as the

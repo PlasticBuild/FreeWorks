@@ -12,7 +12,7 @@ sheet tick sees it. When the view's scale changes, the outline is scaled by as m
 arc size and line (Revision Cloud PM settings, else Document Properties), and put back over its area. A cloud on
 the sheet (not attached to a view), or one made before its outline was kept, is left as it is.
 
-Off by default until the PC check passes: Preferences parameter "RevisionCloudViewScale" (Mod/FreeWorks/Drawings)
+On by default. Switch: Preferences parameter "RevisionCloudViewScale" (Mod/FreeWorks/Drawings)
 = True, read live. install() (drawannot calls it when it loads) wraps drawattach.follow_scale (the sheet tick's
 scale step).
 """
@@ -41,7 +41,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -110,7 +110,7 @@ def follow_cloud(DA, s):
     draw(DA, s, scaled(geom, k / k0))
     s.SWCloudK = k
     if "SWAttachAt" in s.PropertiesList:
-        s.SWAttachAt = App.Vector(float(v.X), float(v.Y), 0)
+        s.SWAttachAt = App.Vector(x0, y0, 0)
     return True
 
 

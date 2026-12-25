@@ -36,8 +36,9 @@ def _binary_rows(streams, legacy):
         # added and removed (here 11..19), not 0..count-1. Later versions number the slots in order.
         archive.check(name and (stored == slot or legacy and stored not in rows and (not rows or stored > max(rows)))
                       and recent in (0, 1), "Invalid named configuration header")
-        archive.expect(b"\xff\xff\xff\xff")
-        stale, = archive.fields("<I")
+        # -1, or the slot a derived configuration belongs to (a weldment's "As welded" under "As machined")
+        parent, stale = archive.fields("<iI")
+        archive.check(parent == -1 or parent in rows, "Unknown parent configuration")
         archive.check(stale in (0, 1), "Unknown native rebuild flag")
         archive.check(archive.wide() == "" and archive.wide() == "", "Unknown extended configuration header")
         flags, = archive.fields("<i")
@@ -52,23 +53,33 @@ def _binary_rows(streams, legacy):
     return rows
 
 
-def _stored_header_matches(data, name, slot, created):
-    """Slot zero can retain an unnamed primary-model handle after its configuration is renamed."""
+def stored_header(data, created):
+    """(configuration name, slot) in a stored configuration's model header, or None. ("", -1) is the primary model's."""
     pos = _declaration(data, b"moCStringHandle_c")
     _, middle = _string(data, pos)
     _, pos = _string(data, middle + 2)
     if data[pos:pos + 7] != b"\x02\x00\x00" + pack("<I", created):
-        return False
+        return None
     pos += 7
     for _ in range(3):
         empty, pos = _string(data, pos)
         if empty:
-            return False
+            return None
     # 00 08 on the files this was measured on; 00 00 on the SOLIDWORKS 2024 U-Joint pin (LONG/SHORT)
     if data[pos:pos + 2] not in (b"\x00\x08", b"\x00\x00") or data[pos + 6:pos + 18] != pack("<IIi", 1, 0, -1):
-        return False
+        return None
     stored_name, pos = _string(data, pos + 18)
-    stored_slot, = unpack_from("<i", data, pos)
+    return stored_name, unpack_from("<i", data, pos)[0]
+
+
+def _stored_header_matches(data, name, slot, created):
+    """Slot zero can retain an unnamed primary-model handle after its configuration is renamed."""
+    found = stored_header(data, created)
+    if found is None:
+        return False
+    stored_name, stored_slot = found
+    if stored_slot == slot and stored_name and name.startswith(stored_name + "<") and name.endswith(">"):
+        return True         # a weldment renames "Default" to "Default<As Machined>"; the header keeps the old name
     return (stored_name, stored_slot) == (name, slot) or (slot == 0 and (stored_name, stored_slot) == ("", -1))
 
 
@@ -79,7 +90,7 @@ def saved_part_index(streams, slots):
     def require(condition, message):
         if not condition:
             raise ValueError(message)
-    require(root.tag == NS + "swSolidWorks" and version in ("9000", "17000"),
+    require(root.tag == NS + "swSolidWorks" and version in ("9000", "16000", "17000"),
             "Unsupported named part configuration index")
     legacy = version == "9000"
     rows = _binary_rows(streams, legacy)

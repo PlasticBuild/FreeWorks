@@ -17,7 +17,7 @@ On:
 - Delete a style: its links are taken off (SolidWorks: the annotations keep their look).
 - <NONE> / Default in the Style list leaves the dimensions unlinked.
 
-Off by default until the PC check passes: Preferences parameter "DimensionStyleLinks" (Mod/FreeWorks/Drawings) =
+On by default. Switch: Preferences parameter "DimensionStyleLinks" (Mod/FreeWorks/Drawings) =
 True, read live. install() (drawannot calls it when it loads) wraps drawpmparts' _apply_style and _style_action.
 """
 
@@ -44,7 +44,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, False)
+        return App.ParamGet(PARAM_GROUP).GetBool(PARAM, True)
     except Exception:
         return False
 

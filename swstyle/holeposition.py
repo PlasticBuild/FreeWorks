@@ -22,6 +22,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+from . import viewpixel
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
@@ -82,6 +83,8 @@ def message_box(parent):
 
 
 def _diameters(spec):
+    if spec.get("diameters"):               # a feature with sizes of its own (Advanced Hole)
+        return sorted(spec["diameters"])
     from . import holespec
     bore, head = holespec.hole_sizes(spec)[:2]
     if spec.get("custom") and spec.get("cdia"):
@@ -249,7 +252,8 @@ class _Rings:
 def _centers(sketch):
     from . import holewizard
     from . import sketchstart
-    if sketchstart.positions(sketch) is not None and holewizard._targets.get(sketch.Name) is sketch:
+    if ((sketchstart.positions(sketch) is not None or sketch.Name in holewizard._edits)
+            and holewizard._targets.get(sketch.Name) is sketch):
         return [(p.x, p.y) for p in holewizard._position_plan(sketch, options=holewizard.choices(sketch))[0]]
     import Part
     return [(g.X, g.Y) if isinstance(g, Part.Point) else (g.Center.x, g.Center.y)
@@ -308,7 +312,7 @@ class HolePositionPage(sketchtoolpm.ToolPage):
         self.watch.start()
         try:
             from . import holespec
-            if spec.get("kind") in holespec.KINDS:
+            if spec.get("kind") in holespec.KINDS or spec.get("diameters"):
                 self._preview = rings if rings is not None else _Rings(sketch, spec)
                 self._count()
         except Exception as error:
@@ -435,7 +439,7 @@ class HolePositionPage(sketchtoolpm.ToolPage):
         best, radius2 = None, 12 ** 2
         holewizard._position_plan(self.sketch, options=self.options)
         for key, p in self.options.rows:
-            x, y = view.getPointOnViewport(plane.multVec(p))
+            x, y = viewpixel.on_screen(view, plane.multVec(p))
             d2 = (x / scale - at.x()) ** 2 + (vp.height() - y / scale - at.y()) ** 2
             if d2 <= radius2:
                 best, radius2 = key, d2
@@ -516,7 +520,9 @@ class HolePositionPage(sketchtoolpm.ToolPage):
 
     def accept(self):
         """The green check: the holes are made (holewizard makes them as the sketch closes)."""
-        if self.options is not None and self.sketch.GeometryCount and not self.points():
+        from . import holewizard
+        if (self.options is not None and (self.sketch.GeometryCount or self.sketch.Name in holewizard._edits)
+                and not self.points()):
             self.show_note("Select at least one hole position.", True)
             return
         self.done = True
@@ -549,7 +555,7 @@ class HolePositionPage(sketchtoolpm.ToolPage):
             if check_escape and sketchtoolpm.current() is None:
                 if rings is not None:
                     rings.clear()
-                _cancel(doc, name, sketch, ticket)
+                _cancel(doc, name, sketch, ticket, slip=True)
                 return
             _resume(sketch, name, spec, rings)
         QtCore.QTimer.singleShot(0, after)
@@ -596,6 +602,18 @@ def slot_angle(spec):
         return 0.0
 
 
+def turns_slot(obj, event):
+    """A Tab in the graphics area, not one in a typed box or in a dialog of its own."""
+    if event.type() != QtCore.QEvent.KeyPress or event.key() != QtCore.Qt.Key_Tab \
+            or event.modifiers() & (QtCore.Qt.ControlModifier | QtCore.Qt.AltModifier):
+        return False
+    typed = (QtWidgets.QLineEdit, QtWidgets.QAbstractSpinBox, QtWidgets.QTextEdit,
+             QtWidgets.QPlainTextEdit, QtWidgets.QComboBox)
+    if isinstance(obj, typed) or isinstance(QtWidgets.QApplication.focusWidget(), typed):
+        return False
+    return not isinstance(obj, QtWidgets.QWidget) or obj.window() is Gui.getMainWindow()
+
+
 class _SlotTab(QtCore.QObject):
     """Tab in the graphics area while slots are placed: the slot turns 90 degrees clockwise. Tab in a
     typed box (the point's X/Y fields, the pane) keeps its own meaning."""
@@ -606,16 +624,7 @@ class _SlotTab(QtCore.QObject):
 
     def eventFilter(self, obj, event):
         try:
-            if event.type() != QtCore.QEvent.KeyPress or event.key() != QtCore.Qt.Key_Tab \
-                    or event.modifiers() & (QtCore.Qt.ControlModifier | QtCore.Qt.AltModifier):
-                return False
-            typed = (QtWidgets.QLineEdit, QtWidgets.QAbstractSpinBox, QtWidgets.QTextEdit,
-                     QtWidgets.QPlainTextEdit, QtWidgets.QComboBox)
-            if isinstance(obj, typed) or isinstance(QtWidgets.QApplication.focusWidget(), typed):
-                return False
-            if isinstance(obj, QtWidgets.QWidget) and obj.window() is not Gui.getMainWindow():
-                return False            # a dialog of its own
-            if not alive(self.page):
+            if not turns_slot(obj, event) or not alive(self.page):
                 return False
             self.page.turn_slot()
             return True
@@ -667,8 +676,9 @@ def _current_target(doc, name, sketch):
         return False
 
 
-def _cancel(doc, name, sketch, ticket=None):
-    from . import holewizard, sketchstart
+def _cancel(doc, name, sketch, ticket=None, slip=False):
+    """slip: by Esc. What was placed can come back with one Redo."""
+    from . import holewizard
     if ticket is None or holewizard._tickets.get(name) is not ticket:
         return
     if not _current_target(doc, name, sketch) or holewizard._targets.get(name) is not sketch:
@@ -676,11 +686,44 @@ def _cancel(doc, name, sketch, ticket=None):
     editing = holewizard._editing()
     if editing is not None and editing is not sketch:
         return
-    entry = sketchstart.positions(sketch)
-    holewizard._start.pop(doc.Name, None)
+    edit = holewizard._edits.get(name)
+    if edit is not None:
+        holewizard.forget(name, sketch, keep_positions=True)
+        if editing is sketch:
+            _leave_sketch()
+        slip = slip and edit.moved()
+        edit.cancel(slip)
+        if slip:
+            _say_redo(doc)
+        return
     holewizard.forget(name, sketch, keep_positions=True)
     if editing is sketch:
         _leave_sketch()
+    slip = slip and bool(sketch.Geometry)
+    give_up(doc, name, sketch, slip)
+    if slip:
+        _say_redo(doc)
+
+
+def _say_redo(doc):
+    """After Esc: where the hole centers are. Once the view has turned back, which writes its own line."""
+    def say():
+        try:
+            if doc in App.listDocuments().values() and doc.RedoCount and not Gui.Control.activeDialog():
+                Gui.getMainWindow().statusBar().showMessage("Canceled. Redo (Ctrl+Y) brings the hole centers back.", 8000)
+        except Exception as _fw_err:
+            _fw_log("holeposition.py:say-redo", _fw_err)
+    QtCore.QTimer.singleShot(1200, say)
+
+
+def give_up(doc, name, sketch, slip=False):
+    """Cancel, on the Positions tab or back on the Type tab: the hole's new sketch goes, a sketch picked first is as it was."""
+    from . import holespec, holewizard, sketchstart
+    start = holewizard._start.pop(doc.Name, None)
+    entry = sketchstart.positions(sketch)
+    if (start is not None and _current_target(doc, name, sketch) and holewizard._editing() is None
+            and name not in holewizard._targets):
+        start.cancel(holespec._body_of(sketch), slip)
     if (entry is not None and _current_target(doc, name, sketch) and not doc.HasPendingTransaction
             and holewizard._editing() is None and name not in holewizard._targets):
         try:
@@ -704,9 +747,13 @@ def _back_to_type(doc, name, spec, sketch, ticket=None):
     if ticket is None or holewizard._tickets.get(name) is not ticket or holewizard._targets.get(name) is not sketch:
         return
     options = holewizard._choices.get(name)
+    edit = holewizard._edits.get(name)
     holewizard.forget(name, sketch, keep_positions=True)
     _leave_sketch()
     if not _current_target(doc, name, sketch) or holewizard._editing() is not None:
+        return
+    if edit is not None:
+        edit.back(spec, options)
         return
     body = holespec._body_of(sketch)
     if body is None:
@@ -717,7 +764,7 @@ def _back_to_type(doc, name, spec, sketch, ticket=None):
     except Exception as _fw_err:
         _fw_log("holeposition.py:241", _fw_err)
     panel = holespec.show(body, None, holewizard.start_on_face, sketch=sketch)
-    panel.position_options = options
+    panel.position_options, panel.start = options, holewizard._start.get(doc.Name)
 
 
 def open_for(sketch, spec, rings=None):

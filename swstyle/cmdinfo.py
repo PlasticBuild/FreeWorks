@@ -139,11 +139,26 @@ def _paths_key():
         return None
 
 
+def _no_such_icon():
+    """FreeCAD's picture for an unknown name, without its "Cannot find icon" warning: that one popped up over the view."""
+    import FreeCAD as App
+    console, off = App.Console, []
+    try:
+        for name in console.GetObservers():
+            if console.GetStatus(name, "Wrn"):
+                console.SetStatus(name, "Wrn", False)
+                off.append(name)
+        return _icon_orig[0]("FreeWorks_NoSuchIcon_iconleak")
+    finally:
+        for name in off:
+            console.SetStatus(name, "Wrn", True)
+
+
 def _placeholder_image():
     """What FreeCAD hands back for a name it can't find (drawn once: one 47 kB placeholder on 26.3)."""
     if _unknown[0] is None:
         try:
-            ic = _icon_orig[0]("FreeWorks_NoSuchIcon_iconleak")
+            ic = _no_such_icon()
             sizes = ic.availableSizes() if ic is not None else []
             _unknown[0] = (tuple((s.width(), s.height()) for s in sizes),
                            ic.pixmap(16, 16).toImage() if ic is not None and not ic.isNull() else None)
@@ -204,7 +219,7 @@ _ph = [None]
 def _ph_icon():
     from PySide import QtGui
     if _ph[0] is None:
-        _ph[0] = QtGui.QIcon(_icon_orig[0]("FreeWorks_NoSuchIcon_iconleak"))
+        _ph[0] = QtGui.QIcon(_no_such_icon())
     return QtGui.QIcon(_ph[0])
 
 

@@ -84,7 +84,7 @@ def fill_panel(panel, percent):
     would toggle them off and on as the slider moves)."""
     pieces = panel._pieces()
     found = small(pieces, percent)
-    panel._set("Bodies", [multibody.ref_text(i, pieces[i]) for i in found])
+    panel._set("Bodies", [panel._text(i, pieces) for i in found])
     return found, pieces
 
 
